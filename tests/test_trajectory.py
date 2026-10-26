@@ -1,0 +1,270 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from trajevo.trajectory import (
+    AUX,
+    COMPACTION,
+    CONTINUATION,
+    MAIN,
+    SUBAGENT,
+    build_segments,
+    render_transcript,
+    signature,
+    summarize,
+)
+
+TOOLS = [{"type": "function", "function": {"name": "sh"}}]
+MARKERS = ["summarize the conversation"]
+SYS = {"role": "system", "content": "harness system prompt"}
+
+
+def call(name: str, args: dict[str, Any], cid: str = "c") -> dict[str, Any]:
+    return {"role": "assistant", "content": None, "tool_calls": [
+        {"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+    ]}
+
+
+def say(text: str) -> dict[str, Any]:
+    return {"role": "assistant", "content": text}
+
+
+def tool(text: str, cid: str = "c") -> dict[str, Any]:
+    return {"role": "tool", "tool_call_id": cid, "content": text}
+
+
+def user(text: str) -> dict[str, Any]:
+    return {"role": "user", "content": text}
+
+
+def write_log(path: Path, entries: list[tuple[list[dict], dict | None, bool]]) -> Path:
+    with path.open("w", encoding="utf-8") as fh:
+        for seq, (messages, response, with_tools) in enumerate(entries):
+            request = {"messages": messages, **({"tools": TOOLS} if with_tools else {})}
+            fh.write(json.dumps({"seq": seq, "protocol": "openai_chat", "request": request,
+                                 "response": {"message": response}}) + "\n")
+        fh.write(json.dumps({"seq": 99, "protocol": "anthropic", "request": {}, "response": {}}) + "\n")
+    return path
+
+
+def test_single_chain_final_call_is_the_trajectory(tmp_path: Path) -> None:
+    a1, a2 = call("sh", {"cmd": "ls"}), say("done")
+    log = write_log(tmp_path / "g.jsonl", [
+        ([SYS, user("task")], a1, True),
+        ([SYS, user("task"), a1, tool("files")], a2, True),
+    ])
+    segments = build_segments(log, MARKERS)
+    assert [s.kind for s in segments] == [MAIN]
+    assert segments[0].messages[-1] == a2 and len(segments[0].messages) == 5
+    assert summarize(segments)["n_calls"] == 2
+
+
+def test_rewritten_history_and_reordered_args_still_link(tmp_path: Path) -> None:
+    a1 = call("sh", {"cmd": "ls", "cwd": "."})
+    rewritten = call("sh", {"cwd": ".", "cmd": "ls"})  # same call, keys reordered by the harness
+    sys2 = {"role": "system", "content": "harness system prompt + <reminder>"}
+    log = write_log(tmp_path / "g.jsonl", [
+        ([SYS, user("task")], a1, True),
+        ([sys2, user("task"), rewritten, tool("[truncated]")], say("ok"), True),
+    ])
+    assert [s.kind for s in build_segments(log, MARKERS)] == [MAIN]
+
+
+def test_in_place_compaction_then_continuation(tmp_path: Path) -> None:
+    a1 = call("sh", {"cmd": "step1"})
+    summary = say("SUMMARY: step1 done, next do step2")
+    a3 = call("sh", {"cmd": "step2"}, "d")
+    log = write_log(tmp_path / "g.jsonl", [
+        ([SYS, user("task")], a1, True),
+        ([SYS, user("task"), a1, tool("ok"), user("Please summarize the conversation")], summary, True),
+        ([SYS, user("task\n\nSUMMARY: step1 done, next do step2")], a3, True),
+        ([SYS, user("task\n\nSUMMARY: step1 done, next do step2"), a3, tool("ok", "d")], say("fin"), True),
+    ])
+    segments = build_segments(log, MARKERS)
+    assert [(s.kind, s.compacted) for s in segments] == [(MAIN, True), (CONTINUATION, False)]
+    assert segments[0].messages[-1]["content"] == summary["content"]
+    assert summarize(segments)["n_compactions"] == 1
+    transcript = render_transcript(segments)
+    assert "compaction summary" in transcript and "starts from a summary" in transcript
+
+
+def test_standalone_compaction_call(tmp_path: Path) -> None:
+    a1 = call("sh", {"cmd": "x"})
+    log = write_log(tmp_path / "g.jsonl", [
+        ([SYS, user("task")], a1, True),
+        ([user("Please summarize the conversation below:\n...flattened...")], say("SUM-123: ran x, next step is y"), False),
+        ([SYS, user("task. Previous summary: SUM-123: ran x, next step is y")], say("fin"), True),
+    ])
+    kinds = [s.kind for s in build_segments(log, MARKERS)]
+    assert kinds == [MAIN, COMPACTION, CONTINUATION]
+
+
+def test_parallel_subagent_and_aux_calls(tmp_path: Path) -> None:
+    m1, s1 = call("task", {"p": "sub"}, "m"), call("sh", {"cmd": "grep"}, "s")
+    m2, s2 = say("main done"), say("sub result")
+    log = write_log(tmp_path / "g.jsonl", [
+        ([user("title for: task")], say("Title"), False),  # aux
+        ([SYS, user("task")], m1, True),  # main
+        ([SYS, user("sub")], s1, True),  # sub-agent starts
+        ([SYS, user("sub"), s1, tool("hits", "s")], s2, True),  # sub-agent continues
+        ([user("title for main"), m1], say("Another title"), False),  # aux quoting main: must not join
+        ([SYS, user("task"), m1, tool("sub result", "m")], m2, True),  # main continues
+    ])
+    segments = build_segments(log, MARKERS)
+    assert [s.kind for s in segments] == [AUX, MAIN, SUBAGENT, AUX]
+    main = segments[1]
+    assert main.messages[-1] == m2 and main.n_calls == 2
+    assert segments[2].n_calls == 2
+    assert "Title" not in render_transcript(segments)
+
+
+def test_failed_call_retry_joins_by_prefix(tmp_path: Path) -> None:
+    a1 = call("sh", {"cmd": "x"})
+    log = write_log(tmp_path / "g.jsonl", [
+        ([SYS, user("task")], a1, True),
+        ([SYS, user("task"), a1, tool("out")], None, True),  # upstream error, no response
+        ([SYS, user("task"), a1, tool("out")], say("fin"), True),  # retry
+    ])
+    segments = build_segments(log, MARKERS)
+    assert len(segments) == 1 and segments[0].n_calls == 3 and segments[0].messages[-1]["content"] == "fin"
+
+
+def test_signature_and_missing_log(tmp_path: Path) -> None:
+    assert signature(None) is None and signature(say("  ")) is None
+    assert signature(say("a  b")) == signature(say("a b"))
+    assert build_segments(tmp_path / "missing.jsonl", MARKERS) == []
+
+
+def test_task_mentioning_compaction_is_not_a_compaction(tmp_path: Path) -> None:
+    task = user("Implement log compaction and summarize the conversation format in README")
+    a1, a2 = call("sh", {"cmd": "ls"}), say("Implemented compaction; README updated.")
+    log = write_log(tmp_path / "g.jsonl", [
+        ([SYS, task], a1, True),
+        ([SYS, task, a1, tool("files")], a2, True),
+    ])
+    segments = build_segments(log, ["summarize the conversation", "compact"])
+    assert [(s.kind, s.compacted) for s in segments] == [(MAIN, False)]
+    assert "compaction summary" not in render_transcript(segments)
+
+
+def _log_entries(path: Path, entries: list[dict]) -> Path:
+    with path.open("w", encoding="utf-8") as fh:
+        for seq, entry in enumerate(entries):
+            fh.write(json.dumps({"seq": seq, "protocol": "openai_chat", **entry}) + "\n")
+    return path
+
+
+def test_truncated_and_failed_calls_are_flagged(tmp_path: Path) -> None:
+    from trajevo.trajectory import call_stats, rollout_issues
+
+    a1 = call("sh", {"cmd": "ls"})
+    req1 = {"messages": [SYS, user("task")], "tools": TOOLS}
+    req2 = {"messages": [SYS, user("task"), a1, tool("files")], "tools": TOOLS}
+    log = _log_entries(tmp_path / "g.jsonl", [
+        {"request": req1, "status": 200, "response": {"message": a1, "finish_reason": "tool_calls"}},
+        {"request": req2, "status": 502, "error": "ClientError: boom", "response": {"message": None}},
+        {"request": req2, "status": 200, "response": {"message": say("partial answ"), "finish_reason": "length"}},
+    ])
+    segments = build_segments(log, MARKERS)
+    assert len(segments) == 1 and segments[0].n_calls == 3
+    assert segments[0].issues == ("truncated",)
+    assert rollout_issues(segments) == ["segment 0: truncated"]
+    stats = call_stats(log)
+    assert stats["n_ok"] == 2 and stats["n_failed"] == 1 and not stats["last_failed"]
+
+
+def test_stream_error_and_mid_action_end(tmp_path: Path) -> None:
+    from trajevo.trajectory import rollout_issues
+
+    a1 = call("sh", {"cmd": "ls"})
+    req = {"messages": [SYS, user("task")], "tools": TOOLS}
+    errored = _log_entries(tmp_path / "e.jsonl", [
+        {"request": req, "status": 200, "response": {"message": {"role": "assistant", "content": None}, "error": {"message": "oom"}}},
+    ])
+    assert build_segments(errored, MARKERS) == []
+    cut = _log_entries(tmp_path / "c.jsonl", [
+        {"request": req, "status": 200, "response": {"message": a1, "finish_reason": "tool_calls"}},
+    ])
+    issues = rollout_issues(build_segments(cut, MARKERS))
+    assert any("ended mid-action" in i for i in issues)
+    bad_args = _log_entries(tmp_path / "b.jsonl", [
+        {"request": req, "status": 200, "response": {"message": {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "x", "type": "function", "function": {"name": "sh", "arguments": '{"cmd": "l'}}]}}},
+    ])
+    assert "invalid_tool_arguments" in build_segments(bad_args, MARKERS)[0].issues
+    unparsed = _log_entries(tmp_path / "u.jsonl", [
+        {"request": req, "status": 200, "response": {"message": say('<tool_call>{"name": "sh"}</tool_call>')}},
+    ])
+    assert "unparsed_tool_call" in build_segments(unparsed, MARKERS)[0].issues
+
+
+def test_parallel_subagents_with_identical_first_action_stay_apart(tmp_path: Path) -> None:
+    a1, b1 = call("sh", {"cmd": "ls"}, "ida"), call("sh", {"cmd": "ls"}, "idb")
+    log = write_log(tmp_path / "g.jsonl", [
+        ([SYS, user("main task")], call("task", {"p": "x"}, "m"), True),
+        ([SYS, user("sub A")], a1, True),
+        ([SYS, user("sub B")], b1, True),
+        ([SYS, user("sub A"), a1, tool("files", "ida")], say("A done"), True),
+        ([SYS, user("sub B"), b1, tool("files", "idb")], say("B done"), True),
+    ])
+    segments = build_segments(log, MARKERS)
+    subs = {s.messages[1]["content"]: s.messages[-1]["content"] for s in segments if s.kind == SUBAGENT}
+    assert subs == {"sub A": "A done", "sub B": "B done"}
+
+
+def test_title_call_quoting_a_marker_is_aux_not_compaction(tmp_path: Path) -> None:
+    task = user("Write a tool that can summarize the conversation logs")
+    a1 = call("sh", {"cmd": "ls"})
+    log = write_log(tmp_path / "g.jsonl", [
+        ([user("Generate a title for: Write a tool that can summarize the conversation logs")],
+         say("Conversation log summarizer tool"), False),
+        ([SYS, task], a1, True),
+        ([SYS, task, a1, tool("x")], say("done, the tool is in tool.py"), True),
+    ])
+    assert [s.kind for s in build_segments(log, MARKERS)] == [AUX, MAIN]
+
+
+def test_history_turns_are_checked_too(tmp_path: Path) -> None:
+    from trajevo.trajectory import rollout_issues
+
+    raw = say('<tool_call>{"name": "sh", "arguments": {}}</tool_call>')
+    a2 = call("sh", {"cmd": "ls"})
+    req1 = {"messages": [SYS, user("task")], "tools": TOOLS}
+    req2 = {"messages": [SYS, user("task"), raw, user("tool call not understood"), ], "tools": TOOLS}
+    req3 = {"messages": [SYS, user("task"), raw, user("tool call not understood"), a2, tool("x")], "tools": TOOLS}
+    log = _log_entries(tmp_path / "g.jsonl", [
+        {"request": req1, "status": 200, "stream": True, "response": {"message": raw, "finish_reason": "stop"}},
+        {"request": req2, "status": 200, "stream": True, "response": {"message": a2, "finish_reason": "tool_calls"}},
+        {"request": req3, "status": 200, "stream": True, "response": {"message": say("all done here")}},
+    ])
+    (segment,) = build_segments(log, MARKERS)
+    assert "history: unparsed_tool_call" in segment.issues
+    assert "stream_without_finish" in segment.issues
+    assert rollout_issues([segment])
+
+
+def test_subagent_cut_off_mid_action_is_flagged(tmp_path: Path) -> None:
+    from trajevo.trajectory import rollout_issues
+
+    m1, s1 = call("task", {"p": "sub"}, "m"), call("sh", {"cmd": "grep"}, "s")
+    log = write_log(tmp_path / "g.jsonl", [
+        ([SYS, user("main")], m1, True),
+        ([SYS, user("sub")], s1, True),  # sub-agent never continues
+        ([SYS, user("main"), m1, tool("sub failed", "m")], say("main finished anyway"), True),
+    ])
+    issues = rollout_issues(build_segments(log, MARKERS))
+    assert any("segment 1: ended mid-action" in i for i in issues)
+
+
+def test_call_stats_separates_client_errors(tmp_path: Path) -> None:
+    from trajevo.trajectory import call_stats
+
+    req = {"messages": [SYS, user("task")], "tools": TOOLS}
+    log = _log_entries(tmp_path / "g.jsonl", [
+        {"request": req, "status": 200, "response": {"message": say("hi"), "finish_reason": "stop"}},
+        {"request": req, "status": 400, "response": {"message": None, "raw": "maximum context length"}},
+    ])
+    stats = call_stats(log)
+    assert stats["last_failed"] and not stats["last_infra_failed"] and stats["n_infra_failed"] == 0

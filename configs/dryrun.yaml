@@ -1,0 +1,53 @@
+# Dry run with fake CLIs and a fake model server (no GPUs/NPUs, no cloud CLIs needed).
+#   python tests/fakes/fake_upstream.py --port 8199     # terminal 1
+#   trajevo run --config configs/dryrun.yaml --iter 0   # terminal 2
+
+run_root: ../runs_dryrun/runs
+pool_path: ../runs_dryrun/pool/sft.jsonl
+sandbox_root: ../runs_dryrun/sandbox
+seed_directions: ../tests/fixtures/seeds.json
+
+eval:
+  diagnostic_dir: ../tests/fixtures/eval/diagnostic
+  heldout_dir: ../tests/fixtures/eval/heldout
+  heldout_out_dir: ../runs_dryrun/heldout_runs
+  k: 1
+
+endpoints:
+  student: {upstream: "http://127.0.0.1:8199", model: fake-student}
+  strong:  {upstream: "http://127.0.0.1:8199", model: fake-strong}
+
+gateway:
+  host: 127.0.0.1
+  port: 8198
+
+roles:
+  feedback:    {cli: fake, timeout_s: 60}
+  designer:    {cli: fake, timeout_s: 60}
+  env_builder: {cli: fake, timeout_s: 60}
+  validator:   {cli: fake, timeout_s: 60}
+  judge:       {cli: fake, timeout_s: 60}
+
+harnesses:
+  student: {cli: fake, endpoint: student, timeout_s: 60}
+  strong:  {cli: fake, endpoint: strong, timeout_s: 60}
+
+cli_templates:
+  fake:
+    teacher:
+      argv: ["{python}", "{config_dir}/../tests/fakes/fake_cli.py", teacher, --role, "{role}"]
+      stdin: true
+    rollout:
+      argv: ["{python}", "{config_dir}/../tests/fakes/fake_cli.py", rollout,
+             --base-url, "{base_url}", --model, "{model}", --rollout-id, "{rollout_id}"]
+      stdin: true
+
+rollout:
+  k_student: 4
+  k_strong: 1
+
+export:
+  max_tokens: 32768
+
+trajectory:
+  compaction_markers: ["summarize the conversation"]

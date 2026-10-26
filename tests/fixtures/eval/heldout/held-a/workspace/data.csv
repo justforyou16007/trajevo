@@ -1,0 +1,6 @@
+id,item,qty,warehouse,notes
+1,widget-alpha,120,north,restocked after the quarterly audit
+2,widget-beta,75,south,pending migration to the new inventory schema
+3,gadget-gamma,40,east,legacy config uses the v1 field names
+4,gadget-delta,15,west,needs manual review before migration
+5,part-epsilon,300,north,bulk item tracked in the old system

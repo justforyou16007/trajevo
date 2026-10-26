@@ -1,0 +1,11 @@
+{
+  "directions": [
+    {
+      "id": "seed-one",
+      "category": "fake-category",
+      "description": "Seed direction for the dry run.",
+      "priority": 3,
+      "target_tasks": 4
+    }
+  ]
+}
