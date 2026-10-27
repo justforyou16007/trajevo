@@ -415,6 +415,12 @@ async def run_teacher(
             if (links := find_symlinks(cwd / name))
         ]
         problems += [f"output {name} was not written" for name in outputs if not (cwd / name).exists()]
+        # a session that timed out or failed is not successful, whatever it left behind (export
+        # applies the same rule to judge and validator records)
+        if result.timed_out:
+            problems.append(f"the session timed out after {role_cfg.timeout_s}s")
+        elif result.returncode != 0:
+            problems.append(f"the CLI exited with code {result.returncode}")
         if not problems:
             for check in checks:
                 problems.extend(check(cwd))

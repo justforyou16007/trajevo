@@ -4,7 +4,10 @@ Curate decides which rollouts are candidates (``curate/selection.json``); export
 every candidate from the files on disk before it can become training data:
 
 1. the task passes ``check task``; its leakage record is passing and current for the task's
-   content and for the configured benchmark index and settings
+   content and for the configured benchmark index and settings; its review verdict
+   (``validation.output``) is ``ok`` and came from the one successful ``validation.role``
+   session whose inputs are the task's current files; and (``validation.require_strong_pass``)
+   some rollout of a strong harness passed it, recomputed from provenanced grades
 2. the rollout ran on exactly this version of the task (task digest recorded at open)
 3. the trace, recomputed from the raw logs, is ``ok`` with no issues
 4. what the student was sent: turn 1 is exactly the task's instruction.md; a task without a
@@ -29,10 +32,10 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from trajevo.check import check_selection, check_task, outcome_from_files
+from trajevo.check import check_selection, check_task, check_validation, outcome_from_files
 from trajevo.config import Config
 from trajevo.leakage import current_digest, record_problem
-from trajevo.schemas import Selection, SelectionItem, SftRecord
+from trajevo.schemas import Outcome, Selection, SelectionItem, SftRecord
 from trajevo.storage import (
     RunLayout,
     file_digest,
@@ -62,31 +65,143 @@ def _inside(child: Path, parent: Path) -> bool:
     return child == parent or parent in child.parents
 
 
-def grade_provenance(config: Config, task_dir: Path, rollout_dir: Path, grade: Path) -> str | None:
-    """None if the one successful judge session in the grade's directory produced ``grade``
-    from this rollout and task; else why not. A session that timed out or exited with an
-    error is not successful, even if it left a valid-looking grade behind."""
-    label = f"{grade.parent.name}/grade.json"
-    role = config.grading.judge_role
-    records = [read_json(p) for p in sorted((grade.parent / ".trajevo").glob("*.spawn.json"))]
+def _the_session(directory: Path, role: str) -> tuple[dict[str, Any] | None, str]:
+    """The one successful spawn session of ``role`` in ``directory`` (else None and why). A
+    session that timed out or exited with an error is not successful, even if it left a
+    valid-looking product behind."""
+    records = [read_json(p) for p in sorted((directory / ".trajevo").glob("*.spawn.json"))]
     ok = [r for r in records if r.get("ok") and not r.get("timed_out") and r.get("returncode") == 0]
     if len(ok) != 1 or ok[0].get("role") != role:
-        return f"{label}: expected exactly one successful {role!r} session in its directory, found " \
-               f"{[(r.get('role'), r.get('attempt')) for r in ok]}"
-    expected = {
+        return None, f"expected exactly one successful {role!r} session, found {[(r.get('role'), r.get('attempt')) for r in ok]}"
+    return ok[0], ""
+
+
+def _input_mismatch(record: dict[str, Any], expected: dict[str, str]) -> list[str]:
+    inputs = record.get("inputs") or {}
+    return sorted(name for name, digest in expected.items() if inputs.get(name) != digest)
+
+
+def grade_provenance(config: Config, task_dir: Path, rollout_dir: Path, grade: Path) -> str | None:
+    """None if the one successful judge session in the grade's directory produced ``grade``
+    from this rollout and task; else why not."""
+    label = f"{grade.parent.name}/grade.json"
+    record, why = _the_session(grade.parent, config.grading.judge_role)
+    if record is None:
+        return f"{label}: {why} in its directory"
+    wrong = _input_mismatch(record, {
         "workspace": tree_digest(rollout_dir / "workspace"),
         "transcript.md": file_digest(rollout_dir / "transcript.md"),
         "rubric.json": file_digest(task_dir / "rubric.json"),
         "instruction.md": file_digest(task_dir / "instruction.md"),
-    }
-    record = ok[0]
-    inputs = record.get("inputs") or {}
-    wrong = sorted(name for name, digest in expected.items() if inputs.get(name) != digest)
+    })
     if wrong:
         return f"{label}: the judge's inputs {wrong} are not this rollout's / task's"
     if (record.get("outputs") or {}).get("grade.json") != file_digest(grade):
         return f"{label} is not the file the judge session produced"
     return None
+
+
+def validation_provenance(config: Config, task_dir: Path) -> str | None:
+    """None if the task's review verdict is ``ok`` and was produced by the one successful
+    validator session, whose inputs are the task's current files; else why not."""
+    path = task_dir / config.validation.output
+    label = config.validation.output
+    if not path.is_file():
+        return f"{label} is missing (the task was not reviewed)"
+    record, why = _the_session(path.parent, config.validation.role)
+    if record is None:
+        return f"{label}: {why} (to review again, delete {path.parent.name}/ entirely first)"
+    expected = {
+        "workspace": tree_digest(task_dir / "workspace"),
+        "rubric.json": file_digest(task_dir / "rubric.json"),
+        "instruction.md": file_digest(task_dir / "instruction.md"),
+    }
+    if (task_dir / "user_sim.md").exists():
+        expected["user_sim.md"] = file_digest(task_dir / "user_sim.md")
+    wrong = _input_mismatch(record, expected)
+    if wrong:
+        return f"{label}: the review saw other versions of {wrong} (the task changed after review; " \
+               f"delete {path.parent.name}/ and review again)"
+    if (record.get("outputs") or {}).get(path.name) != file_digest(path):
+        return f"{label} is not the file the validator session produced"
+    problems = check_validation(path)
+    if problems:
+        return f"{label}: {problems}"
+    if not read_json(path).get("ok"):
+        return f"{label}: the review rejected the task"
+    return None
+
+
+def graded_outcome(config: Config, task_dir: Path, rollout_dir: Path) -> tuple[Outcome | None, list[str]]:
+    """Pass/fail of a rollout, recomputed from exactly ``grading.n_judges`` provenanced grades."""
+    grades = sorted((rollout_dir / "grades").glob("*/grade.json"))
+    problems = []
+    if len(grades) != config.grading.n_judges:
+        problems.append(f"{len(grades)} grade(s), expected exactly grading.n_judges={config.grading.n_judges}")
+    problems.extend(p for g in grades if (p := grade_provenance(config, task_dir, rollout_dir, g)))
+    outcome, grade_problems = outcome_from_files(task_dir / "rubric.json", grades, config.grading.pass_threshold)
+    problems.extend(f"grades: {p}" for p in grade_problems)
+    return outcome, problems
+
+
+def attempt_problems(config: Config, task_dir: Path, rollout_dir: Path
+                     ) -> tuple[dict[str, Any], list[Segment], list[str]]:
+    """(trace report, segments, problems) of one attempt: it ran on the task's current version,
+    was sent exactly what its sources allow, and its transcript is the one its logs render."""
+    report, segments = analyse(config, rollout_dir)
+    problems = []
+    if report["task_sha256"] != task_digest(task_dir):
+        problems.append("the rollout did not run on the current version of the task")
+    session_path = rollout_dir / "session.json"
+    if not session_path.exists():
+        return report, segments, [*problems, "no session.json"]
+    conversation = (task_dir / "user_sim.md").exists()
+    problems.extend(_turn_problems(task_dir, rollout_dir, read_json(session_path), report, conversation))
+    problems.extend(_transcript_problems(rollout_dir, segments))
+    return report, segments, problems
+
+
+def strong_pass_problem(config: Config, task_dir: Path) -> str | None:
+    """None if some rollout of a strong harness passed the task's current version, as a
+    clean attempt (same checks as an exported rollout, minus trace issues that do not make a
+    pass doubtful) with provenanced grades; else why not, attempt by attempt."""
+    harnesses = set(config.validation.strong_harnesses)
+    why: list[str] = []
+    for rollout_dir in sorted(p for p in (task_dir / "rollouts").glob("*") if p.is_dir()):
+        try:
+            session = rollout_dir / "session.json"
+            if not session.exists() or read_json(session).get("harness") not in harnesses:
+                continue
+            report, _, problems = attempt_problems(config, task_dir, rollout_dir)
+            if report["status"] == "infra_error":
+                problems.append(f"trace status infra_error ({report['reason']})")
+            outcome, grade_problems = graded_outcome(config, task_dir, rollout_dir)
+            problems.extend(grade_problems)
+            if outcome is not None and not outcome.passed:
+                problems.append(f"did not pass (score {outcome.score})")
+        except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:  # one bad attempt must not hide another
+            problems = [f"unreadable evidence: {type(exc).__name__}: {exc}"]
+        if not problems:
+            return None
+        why.append(f"{rollout_dir.name}: {problems[0]}")
+    detail = "; ".join(why) if why else "no attempt found"
+    return f"no rollout of {sorted(harnesses)} passed this version of the task ({detail})"
+
+
+def task_problems(config: Config, task_dir: Path, index_digest: str) -> list[str]:
+    """Everything a task must satisfy before any of its rollouts is exported."""
+    problems = list(check_task(task_dir, config.harness_files))
+    leak = record_problem(task_dir, index_digest)
+    if leak:
+        problems.append(leak)
+    review = validation_provenance(config, task_dir)
+    if review:
+        problems.append(review)
+    if config.validation.require_strong_pass:
+        strong = strong_pass_problem(config, task_dir)
+        if strong:
+            problems.append(strong)
+    return problems
 
 
 def _turn_problems(task_dir: Path, rollout_dir: Path, session: dict[str, Any], report: dict[str, Any],
@@ -115,41 +230,39 @@ def _turn_problems(task_dir: Path, rollout_dir: Path, session: dict[str, Any], r
     return problems
 
 
-def verify(config: Config, iter_dir: Path, item: SelectionItem, index_digest: str
-           ) -> tuple[list[dict[str, Any]], dict[str, Any], list[str]]:
-    """(segments, evidence, problems) for one selected rollout."""
+def _task_verdict(config: Config, task_dir: Path, index_digest: str, cache: dict[Path, list[str]]) -> list[str]:
+    key = task_dir.resolve()
+    if key not in cache:
+        try:
+            cache[key] = task_problems(config, task_dir, index_digest)
+        except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+            cache[key] = [f"unreadable evidence: {type(exc).__name__}: {exc}"]
+    return cache[key]
+
+
+def verify(config: Config, iter_dir: Path, item: SelectionItem, index_digest: str,
+           task_cache: dict[Path, list[str]] | None = None) -> tuple[list[dict[str, Any]], dict[str, Any], list[str]]:
+    """(segments, evidence, problems) for one selected rollout. ``task_cache`` keeps the
+    task-level verdict across the items of one export (several rollouts per task)."""
     task_dir, rollout_dir = iter_dir / item.task_dir, iter_dir / item.rollout_dir
     if not _inside(rollout_dir, task_dir / "rollouts"):
         return [], {}, [f"{item.rollout_dir} is not a rollout of {item.task_dir}"]
-    problems = list(check_task(task_dir, config.harness_files))
-    leak = record_problem(task_dir, index_digest)
-    if leak:
-        problems.append(leak)
-    report, segments = analyse(config, rollout_dir)
-    if report["task_sha256"] != task_digest(task_dir):
-        problems.append("the rollout did not run on the current version of the task")
+    problems = [f"task: {p}" for p in _task_verdict(config, task_dir, index_digest,
+                                                     task_cache if task_cache is not None else {})]
+    report, segments, attempt = attempt_problems(config, task_dir, rollout_dir)
     if not report["exportable"]:
         problems.append(f"trace: status={report['status']} {report['reason']} issues={report['issues']}")
-    session_path = rollout_dir / "session.json"
-    if not session_path.exists():
-        return [], {}, [*problems, "no session.json"]
-    conversation = (task_dir / "user_sim.md").exists()
-    problems.extend(_turn_problems(task_dir, rollout_dir, read_json(session_path), report, conversation))
+    problems.extend(attempt)
     if report["harness"] != item.source:
         problems.append(f"source {item.source!r} does not match the session's harness {report['harness']!r}")
-    problems.extend(_transcript_problems(rollout_dir, segments))
-    grades = sorted((rollout_dir / "grades").glob("*/grade.json"))
-    if len(grades) != config.grading.n_judges:
-        problems.append(f"{len(grades)} grade(s), expected exactly grading.n_judges={config.grading.n_judges}")
-    problems.extend(p for g in grades if (p := grade_provenance(config, task_dir, rollout_dir, g)))
-    outcome, grade_problems = outcome_from_files(task_dir / "rubric.json", grades, config.grading.pass_threshold)
-    problems.extend(f"grades: {p}" for p in grade_problems)
+    outcome, grade_problems = graded_outcome(config, task_dir, rollout_dir)
+    problems.extend(grade_problems)
     if outcome is not None:
         if item.role == "chosen" and not outcome.passed:
             problems.append(f"chosen rollout did not pass (score {outcome.score}, failed {list(outcome.failed_items)})")
         if item.role == "rejected" and outcome.passed:
             problems.append("rejected rollout actually passed")
-    evidence = {"score": outcome.score if outcome else None, "n_judges": len(grades), "trace": report}
+    evidence = {"score": outcome.score if outcome else None, "n_judges": config.grading.n_judges, "trace": report}
     return [asdict(s) for s in segments], evidence, problems
 
 
@@ -261,11 +374,12 @@ def run_export(config: Config, iteration: int) -> dict[str, Any]:
     shares: list[float] = []
     records: list[SftRecord] = []
     refused: list[dict[str, Any]] = []
+    task_cache: dict[Path, list[str]] = {}
     chosen_main: dict[str, list[tuple[SelectionItem, dict[str, Any]]]] = {}
     rejected_main: dict[str, list[tuple[SelectionItem, dict[str, Any]]]] = {}
     for item in selection.items:
         try:
-            segments, evidence, item_problems = verify(config, layout.iter_dir, item, index_digest)
+            segments, evidence, item_problems = verify(config, layout.iter_dir, item, index_digest, task_cache)
         except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
             segments, evidence, item_problems = [], {}, [f"unreadable evidence: {type(exc).__name__}: {exc}"]
         if item_problems:

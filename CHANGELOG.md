@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.3.1] - 2026-10-27
+
+### Features
+- **审查结论进入 export 证据关卡**（参考 Auto Research Loop 的"只认绑定当前内容摘要的审查结果"）：新增配置段 `validation`（`role`、`output`、`require_strong_pass`、`strong_harnesses`）。export 对每个任务要求：
+  - `validation/validation.json` 为 `ok`，来自该目录里恰好一次成功的 validator 会话（未超时、退出码 0），其输入摘要等于任务当前的 `workspace`、`rubric.json`、`instruction.md`（对话任务再加 `user_sim.md`）；
+  - 默认还要求至少一个强模型 harness 的 rollout 按判分重新计算为通过：这次尝试要跑在任务的当前版本上、经过与导出 rollout 相同的轮次与 transcript 核对、trace 不是 `infra_error`，判分来源可核对；一次读不出的尝试不会挡住另一次通过的尝试，拒绝原因按尝试逐条列出。
+  - 任一条不满足，该任务下所有被选中的 rollout 都拒绝，原因以 `task:` 前缀写进 `refused`；任务级结果在一次 export 内缓存。
+- 判分与审查共用"恰好一次成功会话 + 输入摘要核对"的逻辑（`_the_session`、`graded_outcome`、`attempt_problems`）。
+- `spawn teacher`：会话超时或退出码非 0 时不再算成功（`ok: false`，产物不拷回），与 export 对判分 / 审查会话的要求一致。
+- `validation.output` 拒绝绝对路径、盘符和 `..`（Windows 与 POSIX 写法都检查）。
+- 一轮只读 claude-code 审查后的修正：旧版本任务上的强模型通过不再算数、带提示的强模型尝试不再算数、单次读不出的尝试不再挡住整道题、拒绝信息提示删除整个产物目录重做。暂缓：同一工作区在一次 export 中被重复计算摘要（性能）。
+
+### Design Rationale
+- runbook 早就规定"审查不过、强模型做不出的题不进 rollout"，但之前只靠 operator 自觉；按 v2 的原则，什么能进训练数据必须由确定的关卡判定。
+- 关卡要回答的是"这道题在当前版本上能被做出来"，所以任意一次干净的强模型尝试（含 `-retry<N>`）通过即可，不限制重试次数；可用 `require_strong_pass: false` 关闭。
+
+### Notes & Caveats
+- 破坏性：没有审查记录或审查早于任务修改的旧任务，重新审查前不能导出；对话任务的审查必须把 `user_sim.md` 作为输入；任务改过之后强模型要重新实测；超时但写出了合格产物的 teacher 会话现在算失败，需要重跑。
+
 ## [0.3.0] - 2026-10-27
 
 ### Features

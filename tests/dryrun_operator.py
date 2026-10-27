@@ -126,12 +126,14 @@ class Operator:
             if not leakage["tasks"][task.name]["passed"]:  # hard gate: never goes to rollout
                 self.log.append(f"{task.name} rejected by leakage")
                 continue
-            review = self.teacher("validator", task / "validation", "Review this task.",
-                                  {"workspace": task / "workspace", "rubric.json": task / "rubric.json",
-                                   "instruction.md": task / "instruction.md"},
+            inputs = {"workspace": task / "workspace", "rubric.json": task / "rubric.json",
+                      "instruction.md": task / "instruction.md"}
+            if (task / "user_sim.md").exists():
+                inputs["user_sim.md"] = task / "user_sim.md"
+            review = self.teacher("validator", task / "validation", "Review this task.", inputs,
                                   ["validation.json"], ["validation:validation.json"], hint=task.name)
-            verdict = json.loads((task / "validation" / "validation.json").read_text(encoding="utf-8"))
-            if not review["ok"] or not verdict["ok"]:
+            verdict_file = task / "validation" / "validation.json"
+            if not review["ok"] or not json.loads(verdict_file.read_text(encoding="utf-8"))["ok"]:
                 self.log.append(f"{task.name} rejected by validator")
                 continue
             outcome = self.rollout_and_grade(task, "strong", "strong-0")

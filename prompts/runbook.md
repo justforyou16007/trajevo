@@ -26,7 +26,7 @@
 | 1 | feedback | `prompts/feedback.md` | `feedback/directions.json` | `trajevo check directions` |
 | 2 | design | `prompts/design.md` | 每个任务目录有 `rubric.json`、`direction.json` | `trajevo check rubric` |
 | 3 | build | `prompts/build.md` | `instruction.md`、`workspace/`（对话任务另有 `user_sim.md`） | `trajevo check task` + 下一阶段的泄漏关卡 |
-| 4 | validate | `prompts/validate.md` | `leakage.json` 通过、审查结论、强模型实测记录 | **`trajevo leakage`（硬关卡）** |
+| 4 | validate | `prompts/validate.md` | `leakage.json` 通过、`validation/validation.json`、强模型实测记录 | **`trajevo leakage`（硬关卡）**；审查结论与强模型通过由 export 复核 |
 | 5 | rollout | `prompts/rollout.md` | 每个 rollout 目录有取回的日志与 `trace.json` | `trajevo bundle` + `trajevo trace` |
 | 6 | grade | `prompts/grade.md` | `grades/<judge>/grade.json`（恰好 `grading.n_judges` 个）+ `outcome.json` | `trajevo check grade` / `outcome` |
 | 7 | curate | `prompts/curate.md` | `curate/selection.json`、`difficulty.json` | `trajevo check selection` |
@@ -36,7 +36,8 @@
 
 ## 幂等与重入
 
-- 产物存在就视为该步已完成，重入时跳过；要重做就先删除对应产物。
+- 产物存在就视为该步已完成，重入时跳过；要重做就先删除对应产物。由 `spawn teacher` 产出的判分和审查，要删除整个产物目录（`grades/<judge>/`、`validation/`）：目录里的会话记录也是证据，export 要求恰好一次成功的会话。
+- `spawn teacher` 只有在产物通过校验、且会话没有超时、退出码为 0 时才算成功（`ok`）。
 - 某个产物如果是在上游产物改动之前生成的（例如任务改了之后的旧泄漏记录），视为无效——工具会拒绝它（`leakage.json` 记录了任务内容哈希）。
 
 ## 失败处置
