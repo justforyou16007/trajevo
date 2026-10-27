@@ -72,7 +72,7 @@ python tests/dryrun_operator.py --config configs/dryrun.yaml --iter 0 \
 
 curate 只决定"选谁"（`curate/selection.json`），`trajevo export` 会对每个候选重新核对：
 
-1. 任务通过 `check task`，泄漏记录通过，且任务内容、题面索引和泄漏设置自检查以来没有变过；
+1. 任务通过 `check task`，泄漏记录通过，且任务内容、题面索引和泄漏设置自检查以来没有变过；审查结论 `validation/validation.json` 为 `ok`，来自唯一一次成功的 validator 会话，且它审查的就是任务现在的文件；（`validation.require_strong_pass`）至少一次强模型尝试按判分重新计算是通过的；
 2. 从原始日志重新算出的 trace 状态为 `ok`，并且没有任何问题。会检查的问题包括：截断、流没有结束标记、空回复、非法的工具参数、没解析出来的工具调用、停在没有执行结果的工具调用上、对话任务没有结束、dialogue.jsonl 与 sim 日志对不上；
 3. rollout 运行时的任务版本（`task_sha256`）与当前任务一致；
 4. 第一轮发送的就是 instruction.md；单轮任务只有一轮；对话任务之后每一轮都与模拟用户的回复一致、顺序一致，模拟用户看到的每条回复都是学生的真实回答（比较时忽略 BOM、换行符和首尾空白）；

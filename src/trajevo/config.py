@@ -188,6 +188,26 @@ class GradingConfig(_Cfg):
     n_judges: int = Field(default=1, ge=1)  # export requires exactly this many grades per rollout
 
 
+class ValidationConfig(_Cfg):
+    """What export requires of a task before any of its rollouts can become training data."""
+
+    role: str = "validator"  # the review must come from a spawn record of this role
+    output: str = "validation/validation.json"  # relative to the task dir; dest = its parent
+    require_strong_pass: bool = True  # a rollout of a strong harness passed (recomputed from grades)
+    strong_harnesses: list[str] = Field(default_factory=lambda: ["strong"])
+
+    @model_validator(mode="after")
+    def _output_inside_task(self) -> ValidationConfig:
+        from pathlib import PurePosixPath, PureWindowsPath
+
+        rel = self.output.replace("\\", "/")
+        parts = PurePosixPath(rel).parts
+        anchored = PurePosixPath(rel).anchor or PureWindowsPath(self.output).anchor or ":" in rel
+        if anchored or any(p in ("", ".", "..") for p in parts) or len(parts) < 2:
+            raise ValueError("validation.output must be <dir>/<file> inside the task dir")
+        return self
+
+
 class LeakageConfig(_Cfg):
     ngram: int = Field(default=8, ge=2)  # tokens: latin words / single CJK characters
     max_containment: float = Field(default=0.3, ge=0, le=1)
@@ -231,6 +251,7 @@ class Config(_Cfg):
     skills: SkillsConfig = SkillsConfig()
     rollout: RolloutConfig = RolloutConfig()
     grading: GradingConfig = GradingConfig()
+    validation: ValidationConfig = ValidationConfig()
     leakage: LeakageConfig = LeakageConfig()
     export: ExportConfig = ExportConfig()
 

@@ -141,3 +141,19 @@ async def test_full_iteration_through_the_cli(upstream, tmp_path: Path) -> None:
     shutil.rmtree(easy / "grades" / "judge_1")
     (easy / "transcript.md").write_text("a different transcript", encoding="utf-8")
     assert "transcript.md does not match" in json.dumps(run_export(config, 0)["refused"])
+
+    # the task itself: its review and the strong model's pass are evidence for every rollout of it
+    hard = next(i for i in selection["items"] if i["rollout_dir"].endswith("single-gap-2/rollouts/strong-0"))
+    hard_task = iter_dir / hard["task_dir"]
+    write_json(iter_dir / "curate" / "selection.json", {"items": [hard]})
+    assert run_export(config, 0)["n_refused"] == 0  # still intact here
+    review = hard_task / "validation" / "validation.json"
+    original_review = review.read_bytes()
+    review.unlink()
+    assert "not reviewed" in json.dumps(run_export(config, 0)["refused"])
+    review.write_bytes(original_review)
+    strong_grade = iter_dir / hard["rollout_dir"] / "grades" / "judge_0" / "grade.json"
+    strong_grade.write_text(strong_grade.read_text(encoding="utf-8").replace('"passed": true', '"passed": false'),
+                            encoding="utf-8")
+    refused_hard = json.dumps(run_export(config, 0)["refused"])
+    assert "no rollout of ['strong'] passed" in refused_hard and "not the file the judge" in refused_hard

@@ -90,6 +90,15 @@ grading:
   judge_role: judge   # export only accepts grades from spawn records of this role
   n_judges: 1         # export requires exactly this many grades per rollout
 
+# What export requires of a task before any of its rollouts becomes training data: an "ok"
+# review from the one successful validator session that saw the task's current files, and
+# (require_strong_pass) a passing, provenanced grade of some strong-harness rollout.
+validation:
+  role: validator
+  output: validation/validation.json
+  require_strong_pass: true
+  strong_harnesses: [strong]
+
 # Harness instruction/config files: refused in task workspaces, never brought back from a
 # rollout (matched by name at any depth, case-insensitive).
 harness_files: [CLAUDE.md, CLAUDE.local.md, .claude, .mcp.json, AGENTS.md, .codex]

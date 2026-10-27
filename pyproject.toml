@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "trajevo"
-version = "0.3.0"
+version = "0.3.1"
 description = "Rubric-driven, CLI-agent-orchestrated trajectory data evolution loop"
 requires-python = ">=3.10"
 dependencies = ["pydantic>=2.5", "pyyaml>=6", "aiohttp>=3.9"]
