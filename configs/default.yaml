@@ -1,156 +1,105 @@
-# TrajEvo configuration for an Ascend A2 deployment.
-# Relative paths are resolved against this file's directory.
-# Items marked "Phase 0" must be verified against your installed CLI / vLLM-Ascend versions.
+# TrajEvo v2 configuration (local side). Keep this file ASCII-only: some Windows tools read
+# YAML as GBK. Relative paths are resolved against this file's directory. Real model names,
+# proxy address and keys are provided by the operator; the values below are placeholders.
 
 run_root: ../runs
 pool_path: ../data/pool/sft.jsonl
-# Scratch dirs for rollouts and teacher attempts (must be outside run_root). Agents run here,
-# away from rubrics, other rollouts and eval artifacts. For real isolation run the CLIs in a
-# container/bwrap that only mounts this directory (see README "Isolation").
-sandbox_root: /tmp/trajevo-sandbox
-# Used for iteration 0 when there are no diagnostic eval results yet.
+# sandbox_root defaults to <system temp>/trajevo-sandbox (must be outside run_root). No ancestor
+# directory may contain CLAUDE.md, CLAUDE.local.md, .claude/CLAUDE.md or .git (spawn refuses).
 seed_directions: seeds/directions.example.json
-# A stage with more failed items than this is not marked done (re-run to retry them).
-max_error_ratio: 0.1
 
-eval:
-  diagnostic_dir: ../eval_sets/diagnostic
-  # Keep held-out tasks OUTSIDE every directory a teacher CLI can read (ideally not mounted
-  # in the teacher container at all). Held-out rollouts/grades go to heldout_out_dir
-  # (default "<heldout_dir>_runs"); run_root only receives aggregate numbers.
-  heldout_dir: /srv/trajevo-secure/heldout
-  heldout_out_dir: /srv/trajevo-secure/heldout_runs
-  k: 1
+# Written by skills/env-adapt after probing the target environment. Tools refuse to run
+# (spawn, trace, export) until it exists. Example shape:
+# environment:
+#   compaction_markers: ["<exact phrase from the harness's compaction request>"]
+#   claude_config_dir_env: CLAUDE_CONFIG_DIR
+#   home_env_vars: [HOME, USERPROFILE, APPDATA]
+#   compaction_env: {CLAUDE_CODE_AUTO_COMPACT_WINDOW: "{compact_at_tokens}"}
+#   notes: "date, claude-code version, findings"
+
+external_eval:
+  results_dir: ../eval/results        # raw results of the external benchmark (any format)
+  task_texts_dir: ../eval/task_texts  # benchmark task texts (*.txt) for the leakage index only
+
+corpus:
+  dir: null                           # optional local corpus for build
+
+generation:
+  language: zh
 
 endpoints:
-  student:
-    # vllm-ascend serve <student> --max-model-len 32768 (= harnesses.*.context_window),
-    # with the tool-call parser enabled.
-    upstream: http://127.0.0.1:8000
-    model: student
-    api_key_env: null
-  strong:
-    upstream: http://127.0.0.1:8001   # e.g. Qwen3.8-27B / MiniMax-M3 on A2
-    model: strong
-    api_key_env: null
+  # All model traffic goes through the trajevo gateway, which injects the real key from
+  # api_key_env. Agents only ever see a placeholder token.
+  student: {upstream: "http://127.0.0.1:4000", model: "student-model", api_key_env: PROXY_API_KEY}
+  strong:  {upstream: "http://127.0.0.1:4000", model: "teacher-think-model", api_key_env: PROXY_API_KEY}
+  teacher: {upstream: "http://127.0.0.1:4000", model: "teacher-think-model", api_key_env: PROXY_API_KEY}
 
 gateway:
   host: 127.0.0.1
   port: 8100
   read_timeout_s: 600
-
-roles:
-  feedback:    {cli: claude, timeout_s: 1800, concurrency: 1}
-  designer:    {cli: claude, timeout_s: 1800, concurrency: 4}
-  env_builder: {cli: claude, timeout_s: 1800, concurrency: 8}
-  # Judge/validator on a different CLI (model) than the designer to reduce self-preference.
-  validator:   {cli: codex, timeout_s: 1200, concurrency: 8}
-  judge:       {cli: codex, timeout_s: 900, concurrency: 16}
-
-harnesses:
-  # context_window / compact_at_tokens keep every exported segment inside the training
-  # window (32K here). Serve the model with the same --max-model-len.
-  student: {cli: codex_local, endpoint: student, concurrency: 16, timeout_s: 3600,
-            context_window: 32768, compact_at_tokens: 24000}
-  strong:  {cli: codex_local, endpoint: strong, concurrency: 8, timeout_s: 3600,
-            context_window: 32768, compact_at_tokens: 24000}
+  admin_token_env: TRAJEVO_GATEWAY_TOKEN   # only in the operator's env; never passed to sessions
+  # Only POSTs to these model-protocol paths are forwarded (everything else is refused and
+  # logged as blocked), so a session can never reach the proxy's admin / key routes.
+  allowed_paths: [v1/messages, v1/messages/count_tokens, v1/chat/completions]
 
 cli_templates:
-  # Teacher roles use the CLIs' own (cloud) models and authentication. They run in fresh
-  # scratch dirs under sandbox_root holding only their inputs.
   claude:
-    teacher:
-      argv: [claude, -p, "{prompt}", --output-format, json,
-             --permission-mode, acceptEdits,
-             --allowedTools, "Read Write Edit Glob Grep Bash",
-             --disallowedTools, "Task WebFetch WebSearch"]
-  codex:
-    teacher:
-      argv: [codex, exec, --skip-git-repo-check, --sandbox, workspace-write, --cd, "{cwd}", "-"]
-      stdin: true
+    argv: [claude, --settings, "{settings_file}", --permission-mode, bypassPermissions,
+           -p, --output-format, json]
+    stdin: true
+    protocol: anthropic
+  claude_resume:
+    argv: [claude, --settings, "{settings_file}", --permission-mode, bypassPermissions,
+           -p, --output-format, json, --resume, "{session_id}"]
+    stdin: true
+    protocol: anthropic
 
-  # Rollout harnesses drive a local model through the logging gateway. They get a minimal
-  # environment (no cloud API keys); add names via harnesses.*.env_passthrough if needed.
-  # Phase 0: confirm these keys with `codex exec --strict-config ...`; switch wire_api to
-  # "responses" only if this codex version dropped chat support (the gateway then needs a converter).
-  codex_local:
-    rollout:
-      protocol: openai_chat
-      argv: [codex, exec, --skip-git-repo-check, --ephemeral, --ignore-user-config,
-             --sandbox, workspace-write, --cd, "{cwd}",
-             -c, 'model_provider="trajevo"',
-             -c, 'model_providers.trajevo.name="trajevo"',
-             -c, 'model_providers.trajevo.base_url="{base_url}"',
-             -c, 'model_providers.trajevo.wire_api="chat"',
-             -c, "model_context_window={context_window}",
-             -c, "model_auto_compact_token_limit={compact_at_tokens}",
-             -m, "{model}", "-"]
-      stdin: true
+# Teacher roles (any names). Each session gets a private claude config dir with only its
+# settings and these skills. Default ["@library"] = approved library skills (review decision
+# "approve" and unchanged sha256); repository skills under skills/ must be listed by name.
+roles:
+  feedback:    {endpoint: teacher, timeout_s: 1800}
+  designer:    {endpoint: teacher, timeout_s: 1800}
+  env_builder: {endpoint: teacher, timeout_s: 3600, env_passthrough: [HTTP_PROXY, HTTPS_PROXY, NO_PROXY]}
+  validator:   {endpoint: teacher, timeout_s: 1800}
+  judge:       {endpoint: teacher, timeout_s: 1800}
+  reviewer:    {endpoint: teacher, timeout_s: 1800, skills: [skill-review]}
 
-  # Optional bwrap wrapper (Linux): the agent only sees the scratch workspace, read-only
-  # system dirs and its CLI install. Verify the bind list on your host before using it.
-  # codex_local_bwrap:
-  #   rollout:
-  #     protocol: openai_chat
-  #     argv: [bwrap, --ro-bind, /usr, /usr, --ro-bind, /etc, /etc, --symlink, usr/lib, /lib,
-  #            --symlink, usr/lib64, /lib64, --symlink, usr/bin, /bin, --proc, /proc, --dev, /dev,
-  #            --tmpfs, /tmp, --bind, "{cwd}", "{cwd}", --chdir, "{cwd}", --unshare-pid, --die-with-parent,
-  #            codex, exec, ...same flags as codex_local...]
-  #     stdin: true
+# Rollout harnesses: never get skills. timeout_s is the budget of the student's turns.
+# `settings` is merged into the session's settings.json, e.g. to deny web tools for offline
+# rollouts (the real guarantee is a generation side without network egress):
+#   settings: {permissions: {deny: [WebFetch, WebSearch]}}
+harnesses:
+  student: {endpoint: student, timeout_s: 7200, context_window: 131072, compact_at_tokens: 100000}
+  strong:  {endpoint: strong, timeout_s: 7200, context_window: 131072, compact_at_tokens: 100000}
 
-  # claude-code speaks the Anthropic protocol. v1 only extracts trajectories from OpenAI chat
-  # logs, so config validation rejects it as a harness until a converter exists (Phase 0).
-  # Note: --autocompact accepts 100k–1M only, so it cannot keep segments within 32K.
-  claude_local:
-    rollout:
-      protocol: anthropic
-      argv: [claude, -p, "{prompt}", --bare, --output-format, stream-json, --verbose,
-             --permission-mode, acceptEdits,
-             --allowedTools, "Read Write Edit Glob Grep Bash",
-             --disallowedTools, "Task WebFetch WebSearch",
-             --no-session-persistence, --model, "{model}"]
-      env:
-        ANTHROPIC_BASE_URL: "{gateway_root}"
-        ANTHROPIC_API_KEY: trajevo-local
+skills:
+  repo_dir: ../skills
+  library_root: ../data/skills_library   # staging/ (awaiting review) and approved/
+  max_entries: 200
 
 rollout:
-  k_student: 4
-  k_strong: 2
-  setup_timeout_s: 600
-  # infra_error / setup_failed attempts are re-run on later invocations at most this often,
-  # then marked "abandoned" (excluded from pass rates).
-  max_retries: 2
-  # setup.sh (not the agent) also gets these, e.g. proxies for pip/git on the A2 host.
-  setup_env_passthrough: [HTTP_PROXY, HTTPS_PROXY, NO_PROXY, ALL_PROXY, PIP_INDEX_URL,
-                          PIP_EXTRA_INDEX_URL, PIP_TRUSTED_HOST, NPM_CONFIG_REGISTRY, UV_INDEX_URL]
+  max_turns: 8
+  sim_endpoint: teacher
+  sim_system_file: ../prompts/sim_contract.md
+  sim_done_marker: "[DONE]"
 
 grading:
   pass_threshold: 0.8
-  judge_votes: 1
+  judge_role: judge   # export only accepts grades from spawn records of this role
+  n_judges: 1         # export requires exactly this many grades per rollout
 
-curation:
-  cap_per_task: 2
-  drop_too_easy: true
+# Harness instruction/config files: refused in task workspaces, never brought back from a
+# rollout (matched by name at any depth, case-insensitive).
+harness_files: [CLAUDE.md, CLAUDE.local.md, .claude, .mcp.json, AGENTS.md, .codex]
 
 leakage:
-  ngram: 8                 # word shingles
-  max_containment: 0.3     # reject if 30% of an eval task's shingles appear in a generated task
+  ngram: 8
+  max_containment: 0.3
   min_shared_file_bytes: 256
 
-design:
-  max_tasks_per_iter: 50
-
 export:
-  max_tokens: 32768
-  # Hugging Face path of the student tokenizer (needs `pip install transformers`); without it
-  # lengths are estimated from characters.
-  tokenizer: null
-
-trajectory:
-  # Phase 0: replace with the exact phrases your harness uses in its compaction request.
-  compaction_markers: ["summarize the conversation", "summary of the conversation"]
-
-hooks:
-  # Optional. Placeholders: $sft_path $pool_path $iter $next_iter (paths are shell-quoted).
-  # Leave null to stop after export.
-  train_cmd: null
+  max_tokens: 131072
+  tokenizer: null          # Hugging Face path of the student tokenizer (needs transformers)
+  max_pairs_per_task: 2

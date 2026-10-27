@@ -1,129 +1,120 @@
 # TrajEvo
 
-Rubric 驱动、由 CLI agent（claude-code / codex）编排的 agent 轨迹数据自进化流水线。每一轮：
+一个自进化的 agent 轨迹数据生产循环：外部测评 → 找能力缺口 → 先写 rubric 再反向搭建任务 → student 在生成侧做题（含多轮对话）→ 按 rubric 判分 → 筛选 → 导出 SFT / 偏好对 → 外部训练 → 下一轮。
 
-```
-eval（诊断集 + 留出集） → feedback（只看诊断集，给类别级方向） → design（写 rubric）
-→ build（由 rubric 反向生成 instruction + workspace） → validate（程序检查 + 泄漏过滤 + 验证 agent + 强模型可解性）
-→ rollout（Student 在 harness 里做 k 次） → grade（Judge 按 rubric 逐条判分）
-→ curate（按通过率路由） → export（SFT JSONL + 偏好对） → [外部训练 + 部署] → 下一轮
-```
+v2 的核心分工：
 
-## 安装
+- **阶段 = 指令**：每个阶段是 `prompts/` 里的一份指令（目标、目录约定、产物 schema、底线），由 agent 执行。没有编排器，`prompts/runbook.md` 写明阶段顺序和失败处置原则。
+- **代码 = 工具箱**：`trajevo` 只在必须确定的地方出现，每件工具钉死一条不能交给 agent 自觉的不变量。工具里没有任何阶段语义，换基准、换语料、换任务形态都不用改代码。
+- **skills = 能力层**：环境适配、场景能力、审查都做成 skill（`SKILL.md` + `scripts/`）。agent 运行中沉淀的新 skill 先审核、再收录。
+
+## 工具箱
+
+| 命令 | 钉死的不变量 |
+|---|---|
+| `trajevo gateway` | 调用记录完整精确（OpenAI chat 与 Anthropic messages 都记录并拼合流式响应）；key 绑定 endpoint 和模型（请求的模型名一律改成会话的模型，原名记为 `requested_model`）；只转发 `allowed_paths` 里的模型协议路径，其余拒绝并记为 `blocked`；真实密钥由 gateway 注入，agent 只拿到占位 token；管理接口需要只存在于操作者环境的口令 |
+| `trajevo spawn` | 隔离与凭据纪律：每个会话一个私有 claude 配置目录（只有 settings 和该角色的 skills）、私有 HOME、最小环境变量；teacher 产物校验后只拷回声明的输出；新 skill 只进暂存区；每次 spawn 写一份带输入/产物摘要的来源记录；多轮会话用会话句柄（同一 cwd / HOME / 配置目录 / key，带锁；第一轮固定发送 open 时复制的 instruction.md；学生的时间预算只计算它自己的轮次；每轮记录 prompt 摘要）；open 时核对解包后的任务与清单一致；Windows 上用 Job Object 保证超时能杀掉整棵进程树，清理能删掉只读文件 |
+| `trajevo sim` | 模拟用户在本地运行：user_sim.md 不出本地，调用经本地 gateway 落日志；按学生轮次号记录回复，可安全重复调用；学生轮数上限由代码执行 |
+| `trajevo bundle` | 跨机器边界只过白名单：发往生成侧只有 instruction.md + workspace/；取回只有日志、会话记录、最终工作区、CLI 输出，链接 / junction、特殊文件、不可移植的文件名和 harness 配置文件按原因跳过并列入清单，打包后删除生成侧的 rollout 目录；打包任务时强制泄漏关卡（记录必须与当前任务和题面索引一致）；解包流式校验、拒绝路径穿越、Windows 设备名/盘符和只差大小写的重名，保留可执行位，不覆盖已有文件 |
+| `trajevo trace` | 训练数据质量判定确定：多份日志合并、切段（主链 / 压缩后续 / 子 agent / 辅助 / 模拟用户）、逐轮查问题、区分基础设施故障与 agent 失败 |
+| `trajevo leakage` | 防泄题：对 `task_texts_dir` 的包含率与相同文件检查（拉丁词 + CJK 单字，能读 Office 文档和 GB18030 文本，读不了的二进制默认判不通过）；instruction.md、工作区、user_sim.md 不得带 rubric 的大部分条目原文，发往生成侧的内容不得带 user_sim.md；Office 文档读全部 XML，git 仓库经 git 读出全部历史对象；记录绑定任务内容哈希和题面索引哈希 |
+| `trajevo check` | schema 关卡（directions / rubric / task / validation / grade / selection / skill / config，config 分 `--side local|generation`），以及唯一的通过与否计算（`check outcome`） |
+| `trajevo export` | 证据关卡：按落盘证据重新核对每个候选再导出 SFT 与偏好对，并按训练窗口过滤 |
+| `trajevo layout` | 打印一轮迭代的目录约定 |
+
+所有命令输出 JSON。退出码：0 = 成功，1 = 关卡不通过（原因在 `problems`），2 = 用法、配置或工具错误（包括任何未预料的异常）。
+
+## 安装与测试
 
 ```bash
 python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
-pytest -q --cov=trajevo                               # 全部使用假 CLI 和假模型，不需要 NPU
+pytest -q --cov=trajevo                               # 全部使用假 claude-code 与假模型服务
 ```
 
-## 快速体验（dryrun）
+## Dry run（假 claude-code 跑完整一轮）
 
 ```bash
-python tests/fakes/fake_upstream.py --port 8199          # 终端 1：假模型服务
-trajevo run --config configs/dryrun.yaml --iter 0        # 终端 2：跑完整一轮
-trajevo status --config configs/dryrun.yaml --iter 0
+export TRAJEVO_GATEWAY_TOKEN=dry
+python tests/fakes/fake_upstream.py --port 8199 &                    # 假模型服务（两种协议）
+trajevo gateway --config configs/dryrun.yaml &                       # 记录网关
+python tests/dryrun_operator.py --config configs/dryrun.yaml --iter 0 \
+  --generation-root runs_dryrun/generation --results-dir tests/fixtures/results
 ```
 
-产物在 `runs_dryrun/` 下：`runs/`（run_root）、`heldout_runs/`（留出集产物）、`sandbox/`（临时目录，跑完会清空）。再跑一次 `run`，已完成的阶段会被跳过。
+`tests/dryrun_operator.py` 是一个按 runbook 调用 `trajevo` CLI 的脚本化 operator，覆盖 feedback、design、build、validate、单轮和多轮 rollout、grade、curate、export。真实运行时，operator 是读 `prompts/runbook.md` 的 agent。
 
-## 在 A2 上使用
+## 部署
 
-1. 用 vLLM-Ascend 部署 Student 和强模型：打开 tool-call parser，`--max-model-len` 设成和 `harnesses.*.context_window` 一样（默认 32768）。地址填进 `configs/default.yaml` 的 `endpoints`。
-2. 先做 **Phase 0**（见下文），确认 harness 能经过 gateway 跑通、压缩阈值生效。
-3. 准备测评集：每道题一个目录，包含 `rubric.json`、`instruction.md`、`workspace/`，可选 `setup.sh`。诊断集放在 `eval.diagnostic_dir`。**留出集和它的产物目录（`eval.heldout_out_dir`）都放在 Teacher CLI 读不到的路径**，最好不挂载进 Teacher 的容器。
-4. 第 0 轮：`trajevo run --config configs/default.yaml --iter 0`。没有诊断结果时使用 `seed_directions`。
-5. 流水线在 export 之后停下。用 `runs/iter_000/export/sft.jsonl`（或者累积池 `data/pool/sft.jsonl`）训练并部署新的 Student，然后运行 `--iter 1`。第 1 轮的 eval 测的就是新模型；`report.json` 里的 `heldout_delta` 是判断有没有提升的依据，`served_models` 显示实际答题的是哪个模型，`heldout_comparable` 表示两轮题目是否一致。也可以配置 `hooks.train_cmd`（占位符 `$sft_path $pool_path $iter $next_iter`），导出后自动调用训练。
-6. 只跑部分阶段：`--stages eval,feedback`。前置阶段没完成会直接报错。
-7. `--force`：重跑选中的阶段，并把它之后所有阶段标记为未完成。已经完成的单项结果（建好的题、判过分的 rollout 等）会被复用，要重算就删掉对应文件。
+1. **配置**：复制 `configs/default.yaml` 为本地配置，填写 endpoints（代理地址、模型名，`api_key_env` 指向存放代理密钥的环境变量）。配置文件保持 ASCII。
+2. **环境适配**：按 `skills/env-adapt` 逐项实测，写入配置的 `environment` 段。缺这一段时，spawn、trace、export 都会直接报错。
+3. **泄漏题面**：按 `skills/task-texts` 把测评题面整理进 `external_eval.task_texts_dir`。
+4. **启动 gateway**：本地一个，生成侧一个（同机时可以共用）。设置管理口令 `TRAJEVO_GATEWAY_TOKEN`（只在操作者环境里），`trajevo gateway --config <cfg>`。各 endpoint 的 `api_key_env` 指向的环境变量缺失时 gateway 拒绝启动。
+5. **沙箱位置**：`sandbox_root` 的任何上级目录里都不能有 `CLAUDE.md`、`CLAUDE.local.md`、`.claude/CLAUDE.md` 或 `.git`（claude-code 会向上查找并加载它们），spawn 会检查并拒绝。测试里用 `sandbox_check: false` 关掉。
+6. **生成侧**：同样的 config 结构，只需 `environment`、`endpoints`、`harnesses`、`gateway`、`sandbox_root`；不要把测评题面、skills 库、模拟用户契约带过去。
+7. **机器级策略文件**：claude-code 的 managed settings / CLAUDE.md（`managed_policy_paths`）对所有会话生效，存在时 `check config` 和 spawn 都会拒绝。
+8. **自检**：本地 `trajevo check config --config <cfg>`，生成侧 `trajevo check config --side generation --config <cfg>`（生成侧 gateway 用 `trajevo gateway --side generation`，只需要 harness endpoint 的凭据），然后由 operator 按 `prompts/runbook.md` 跑一轮。
+9. **secrets**：`env_passthrough` 不能包含管理口令或任何 `api_key_env`（配置校验会拒绝）。
 
-### 失败处理
+## 物理隔离
 
-- 一个阶段里失败的单项超过 `max_error_ratio`（默认 10%），这个阶段就不会被标记完成，本轮停下，命令退出码为 1。修好原因后重跑，只会重试失败的单项。
-- 每个 rollout 都有一个状态：
-  - `ok`：正常完成。
-  - `timeout`：超时，算一次失败的尝试，不送 Judge，也不导出。
-  - `cli_failed`：CLI 非零退出，但不是上游故障造成的，算一次失败的尝试。上游返回 4xx（比如 prompt 超过 `--max-model-len`）也算这一类：是请求本身的问题，不是服务挂了。
-  - `setup_failed`：`setup.sh` 失败。
-  - `infra_error`：没有任何一次模型调用成功、最后一次调用是上游故障（5xx、连接中断、流内错误），或者 CLI 退出后日志没有写完。
-  - `abandoned`：`infra_error` 和 `setup_failed` 不缓存、不判分，下次运行时自动重跑，最多重跑 `rollout.max_retries` 次（默认 2）；还失败就标为 `abandoned`，不再重试，也不计入通过率和错误数。
-- 还可以重试的失败超过 `max_error_ratio` 时，整个阶段中止。
-- 强模型或 Judge 不可用时，validate 不会写入"不可解"的结论，下次重试。
-- eval 失败过多时不写 `report.json`，避免一次不完整的测评成为下一轮的对比基线。
-- `train_cmd` 对同一份导出数据（按 sha256 判断）只执行一次。
+- **本地**：rubric、feedback、外部测评结果、判分、user_sim.md、directions、泄漏题面。teacher 会话、模拟用户、判分、导出都在本地运行。
+- **生成侧**：只有经 `bundle` 送来的 instruction.md 和 workspace/。student 和 strong 的会话在这里运行，生成侧 gateway 的日志里只有 student 自己的流量。
+- 跨边界只用 `trajevo bundle`；多轮对话每轮额外只传 `--result-out` / `--message-out` 写出的两个文件（export 会核对两个方向）。rollout 循环只由 operator 驱动。`skills/env-adapt/scripts/check_generation_side.py` 可以检查生成侧有没有本地专属文件、真实密钥或与本地文件内容相同的文件。
+- 同一系统用户下，agent 知道路径就能读同侧文件、看同用户进程的环境变量。生成侧会话最好用独立的低权限系统用户或容器；做到之前，同一道题的多次尝试依次运行。
 
-## 隔离（重要）
+## 128K 训练窗口
 
-- **rollout**：Student 在 `sandbox_root` 下的临时目录里工作，目录里只有 workspace 的副本，跑完把最终状态拷回 `rollouts/<id>/workspace`。Student 看不到 rubric、强模型的解、其他 rollout 和测评产物。
-  - CLI 只拿到最小的环境变量集合（不含云端 API key 和代理），`HOME` 指向一个空的临时目录，读不到操作者的 `~/.codex` 等凭据。需要的其他变量用 `harnesses.*.env_passthrough` 加。
-  - `setup.sh` 额外拿到 `rollout.setup_env_passthrough` 里的变量（默认是代理和包镜像），这样可以安装依赖，而 agent 本身仍然没有网络配置。
-  - 每个 rollout key 绑定一个 endpoint，Student 不能借 gateway 去调用强模型。
-- **临时目录**：在 POSIX 上，各级父目录是 `0711` 权限（能进入，不能列出内容），临时目录名带 32 位十六进制随机串，猜不到别的 agent 的临时目录。运行开始时会清理超过 `sandbox_max_age_h`（默认 24 小时）的残留目录（比如进程崩溃后留下的）；收到 SIGTERM 时会先取消任务、清理现场再退出。
-- **Teacher**：每个角色每次调用都在新的临时目录里运行，只放它的输入；结束后只拷回约定好的输出。所以 env_builder 改不了 rubric，也伪造不了 `status.json`。输出里包含符号链接会被拒绝，Teacher 没法借链接把别处的文件带进来。
-- **留出集**：留出集的 rollout、判分、轨迹写在 `eval.heldout_out_dir`（必须在 `run_root` 和 `sandbox_root` 之外），`run_root` 里只有汇总数字。`status.json` 里的泄漏检查结果不会写出留出集的题名，只写 `heldout/<redacted>`。
-- **局限**：上面这些只是把敏感文件移出 agent 顺手能读到的路径。claude 的 Bash、codex 的 `workspace-write` 沙箱都能读整个磁盘，**要真正防住读取，必须用容器或 bwrap 只挂载临时目录**。`configs/default.yaml` 里有一个注释掉的 bwrap 模板，用之前要在 A2 上核对挂载列表。
+- harness 的 `context_window`（131072）和 `compact_at_tokens`（100000），通过 `environment.compaction_env` 渲染后同时写进进程环境变量和 settings.json。哪种方式真正生效，由 env-adapt 判定。
+- 导出时按 `export.max_tokens`（131072）过滤：配了 `export.tokenizer` 就用 chat template 精确计数，否则按字符估算，CJK 字符按约一字一 token。summary 里会记录 system prompt 加工具定义占的 token 比例。
 
-## 32K 训练窗口与压缩
+## 训练数据的证据关卡
 
-切段方式：在压缩处切开，每段是"模型当时看到的完整上下文 + 它的回复"。段 0 = 开头到压缩（末尾是模型写的摘要），段 1 = 摘要 + 后续，依此类推。压缩发生在部署时的 200K、而训练只有 32K 时，这样切出来的段会放不进训练窗口，所以：
+curate 只决定"选谁"（`curate/selection.json`），`trajevo export` 会对每个候选重新核对：
 
-1. **生成阶段就按训练窗口压缩**：`harnesses.*.context_window`（32768）和 `compact_at_tokens`（24000）通过 `-c model_context_window=… -c model_auto_compact_token_limit=…` 传给 codex（键名要在 Phase 0 用 `--strict-config` 确认）。vLLM 的 `--max-model-len` 设成同样的值。
-2. **导出时按长度过滤**：`export.max_tokens` 设为 32768。配了 `export.tokenizer`（Student 的 HF 路径，需要 `transformers`）时，用 chat template 精确计算 token 数；没配时按字符数估算。丢掉了多少段记在 export 摘要的 `dropped_segments` 里。
-3. **部署时最好用相近的压缩阈值**，让训练和部署的行为一致。
-4. claude-code 的 `--autocompact` 只能设 100K–1M，没法把阈值压到 32K 以内。
+1. 任务通过 `check task`，泄漏记录通过，且任务内容、题面索引和泄漏设置自检查以来没有变过；
+2. 从原始日志重新算出的 trace 状态为 `ok`，并且没有任何问题。会检查的问题包括：截断、流没有结束标记、空回复、非法的工具参数、没解析出来的工具调用、停在没有执行结果的工具调用上、对话任务没有结束、dialogue.jsonl 与 sim 日志对不上；
+3. rollout 运行时的任务版本（`task_sha256`）与当前任务一致；
+4. 第一轮发送的就是 instruction.md；单轮任务只有一轮；对话任务之后每一轮都与模拟用户的回复一致、顺序一致，模拟用户看到的每条回复都是学生的真实回答（比较时忽略 BOM、换行符和首尾空白）；
+5. 恰好 `grading.n_judges` 个判分，每个判分目录里恰好一次成功的 `grading.judge_role` 会话，其输入就是这个 rollout 的工作区、transcript 和任务的 rubric、instruction；transcript.md 与从日志重新渲染的一致；
+6. 用 judge 的判分重新计算通过与否，结果要和角色对得上：`chosen` 必须通过，`rejected` 必须不通过；同一个 rollout 不能被选两次。
 
-## Phase 0：harness 打通验证（必须先做）
+pool 只收与当前题面索引一致的迭代；测评题面更新后，旧迭代列在 `stale_iterations` 里，重新 export 后才回到 pool。
 
-| 检查项 | 怎么做 |
-|---|---|
-| vLLM-Ascend 的工具调用 | 直接请求 `/v1/chat/completions` 带 `tools`，确认返回 `tool_calls` |
-| codex + 自定义 provider | `scripts/phase0/codex_student.sh`（带 `--strict-config`，配置键写错会直接报错）。如果当前版本不支持 `wire_api="chat"`，就要改用 responses 协议，gateway 也要加对应的转换器 |
-| 压缩阈值 | `COMPACT_LIMIT=4000 scripts/phase0/codex_student.sh` 强制触发压缩；`inspect_log.py` 输出的 `max prompt_tokens` 应该在阈值附近 |
-| 压缩识别 | 用 `inspect_log.py` 的 `new_user=` 列查看压缩请求的原文，把 `trajectory.compaction_markers` 改成你的 harness 实际使用的措辞（不要用单个常见词） |
-| 历史中的 reasoning | `inspect_log.py` 会报告历史 assistant 轮里还保留 `reasoning_content` 的比例。如果 harness 把它去掉了，每段只有最后一轮带推理，要决定训练时带不带推理 |
-| claude-code | `scripts/phase0/claude_student.sh`。它走 Anthropic 协议，v1 **还不能**从这类日志中提取轨迹，配置校验也会拒绝把它用作 harness。需要你决定：vLLM `/v1/messages` + 转换器，或者在 gateway 前面加一层协议转换 |
-| 切分结果 | `trajevo segments --log <gateway.jsonl> --transcript t.md`，同时输出 `rollout_issues` |
+不满足的会被拒绝，原因写在 `export/summary.json` 的 `refused` 里。
 
-## 关键设计
+## skills
 
-- **轨迹来源是 gateway 日志**，不是 CLI 自己的日志。URL 中的 `/r/{endpoint}/{rollout_key}` 标识是哪一次 rollout，key 每次尝试都带随机后缀。每条记录保存完整请求和拼合后的响应；上游错误、流内错误事件、客户端断开也会记录下来。CLI 退出后，会先等这次 rollout 的所有请求处理完、写进日志，再去读日志。
-- **调用链切分**（`trajectory.py`）：新调用最近一条 assistant 消息和某条链上次的响应一致（tool call id 也一致时优先匹配），就并入那条链；重试按前缀匹配。链的类型分为 `main` / `continuation` / `compaction` / `subagent` / `aux`。只有在模型上一轮之后**新加入**的 user/system 消息里出现压缩标记，才判定为压缩。没有历史、也不带 tools 的单次调用（独立压缩调用），只有在后面某条链确实从它的摘要开始时，才算压缩；否则归为 `aux`（比如引用了任务原文的标题生成调用）。
-- **训练数据只来自完整、通过的 rollout**：
-  - 状态为 `ok`、Judge 判为通过；
-  - 每段的最终回复，以及历史中的每一轮 assistant 回复，都没有截断（`finish_reason=length`）、缺失结束标记的流、空回复、流错误、非法的工具参数、没解析出来的工具调用；
-  - 整个 rollout 和每个子 agent 都不是停在一个没有执行结果的工具调用上；
-  - 长度不超过 `export.max_tokens`。
-- **判分**：Judge 在临时目录里的最终 workspace 副本上，自己执行 `how_to_verify` 去验证，每条判决要写证据；workspace 和 transcript 里的内容一律当作不可信数据。`pass` = 所有 critical 条目通过（每个 rubric 至少有一个 critical 条目），并且加权分 ≥ `pass_threshold`。
-- **泄漏过滤**：
-  - 用 8 词 shingle 算**包含率**：测评题的 instruction 和 rubric 分别建索引，看它们有多大比例出现在新任务（instruction + rubric + `setup.sh` + workspace 里的文本）中。把测评题原文夹在大量无关文字里也会被发现。
-  - 不足 8 个词的测评文本（比如 "Fix the failing tests"）太笼统，不参与判断。
-  - 检查新任务的 workspace 里有没有和测评 workspace 相同的文件；文本文件先统一换行符、去掉行尾空白再比较。
-  - 局限：测评 workspace 的文本内容没有做 shingle 比较，所以改写过的测评代码仓库查不出来。
-- **路由**：p=0 用强模型的通过轨迹；0<p<1 用学生的通过轨迹，每题最多 `cap_per_task` 条；p=1 默认丢弃。失败但正常结束的 rollout 和通过的配对，写进 `pairs.jsonl`。
+- 仓库 `skills/`：`env-adapt`（环境适配）、`task-texts`（泄漏题面）、`skill-review`（审核新 skill、检视已收录的 skill）。
+- 运行期沉淀：teacher 把新 skill 写进 scratch 的 `skills_new/<名字>/`。会话成功后，spawn 把它搬进 `skills.library_root/staging/`；审查 agent 用 `skill-review` 审核，通过后移入 `approved/`。**暂存区里的 skill 永远不会被装配。**
+- skill 目录里只能有 `SKILL.md`、`scripts/` 和库的记账文件 `_meta.json`；审核哈希覆盖除 `_meta.json` 外的全部内容。
+- 每个角色装配哪些 skill，由 `roles.<role>.skills` 决定：默认 `["@library"]`（所有已审核通过的库内 skill），仓库 `skills/` 里的需要按名字列出。只有 `_meta.json` 里 `review.decision == "approve"` 且内容哈希没变的库内 skill 才会被装配。student 和 strong 会话不装任何 skill。
 
-## 目录约定
+## 目录约定（`trajevo layout`）
 
 ```
-runs/iter_N/                                   # run_root（Teacher 可能读到）
-  eval/diagnostic/<task>/rollouts/…, eval/report.json   # 留出集只有汇总
-  feedback/input/diagnostic/…, feedback/directions.json
+runs/iter_NNN/                                       # 本地
+  feedback/directions.json
   design/<direction>/rubric_k.json
-  tasks/<task>/rubric.json, direction.json, instruction.md, workspace/, setup.sh?,
-               build.json, validation.json, status.json,
-               rollouts/{strong,student}-k/{workspace/, gateway.jsonl, trajectory.json,
-                                            transcript.md, rollout.json, judge_v/grade.json,
-                                            grade.json, outcome.json}
-  curate/difficulty.json, selection.json
-  export/sft.jsonl, pairs.jsonl
-  .stages/<stage>.done
-<heldout_out_dir>/iter_N/<task>/…              # 留出集产物，在 run_root 之外
-<sandbox_root>/{rollout,judge,designer,…}/…    # 临时目录，用完删除
+  tasks/<task>/direction.json rubric.json instruction.md workspace/ user_sim.md? leakage.json validation/
+  tasks/<task>/rollouts/<rollout>/
+      gateway.jsonl session.json workspace/ cli/               # 从生成侧取回（重试用 <rollout>-retry2 …）
+      dialogue.jsonl sim.jsonl                                 # 本地（对话任务）
+      trace.json transcript.md grades/<judge>/{grade.json,.trajevo/judge-*.spawn.json} outcome.json
+  curate/selection.json difficulty.json
+  export/sft.jsonl pairs.jsonl summary.json
+<sandbox_root>/{teacher,rollout}/<name>-<随机串>/            # 临时目录，用完即删
+<skills.library_root>/{staging,approved,rejected}/
 ```
 
-## 已知限制（v1）
+## 已知限制
 
-- 只能从 OpenAI chat 协议的日志中提取轨迹（见 Phase 0）。
-- 多轮对话还没实现：目录约定中预留了 `user_sim.md`，计划在 v2 用 User Simulator 配合 `--resume` / `exec resume` 实现。
-- 还不支持"错误步骤不计 loss"，通过的轨迹中所有 assistant 回复都会被训练。
-- 导出的是服务端解析后的 OpenAI 格式消息，不是原始 token；如果 tool-call parser 解析失败，这一段会被标记为 `unparsed_tool_call` 并丢弃。
-- Teacher 重试时沿用上一次尝试的临时目录（这样它可以在上次的文件基础上修正）；每次重新运行阶段都会用全新的目录。
+- 只接 claude-code 这一种 harness（spawn 的模板机制留了扩展位）。
+- 错误步骤不做 loss masking，通过的轨迹里所有 assistant 回复都参与训练。
+- 代理丢弃 reasoning 时，训练数据里只有最终回复（属于部署侧问题）。
+- 在同一个系统用户下，agent 如果知道确切路径，仍然能读到同侧的其他文件和同用户进程的环境变量。物理隔离只保证本地专属内容不出现在生成侧；更强的隔离靠部署（独立用户或容器）。
+- judge 会执行学生写的代码（`how_to_verify`）。本地 judge 的隔离同样只到私有 HOME / 配置目录 / 最小环境这一层。
+- 无网只靠部署保证：`harnesses.<h>.settings` 可以 deny WebFetch/WebSearch，但学生仍能用 Bash 联网，生成侧需要网络出口限制。
+- POSIX 上学生用 `setsid` / 守护进程方式启动的进程不会随超时被杀掉；SIGTERM/SIGHUP 会让 trajevo 先收尾，Windows 上 Job Object 设为 kill-on-close。彻底收干净靠容器或 cgroup。
+- 学生会话里 harness 的小模型 / 子 agent 调用被 gateway 改成会话的模型，这些调用产出的段会作为学生数据导出。
+- 来源记录和日志由同一用户的进程写成，能防住 agent 的无意越界和常见伪造，防不住有意篡改本地文件的同用户进程。

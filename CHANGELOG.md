@@ -1,5 +1,75 @@
 # Changelog
 
+## [0.3.0] - 2026-10-27
+
+### Features
+- **架构倒置**：阶段改为指令（`prompts/runbook.md` + feedback/design/build/validate/rollout/grade/curate 七份阶段指令 + 模拟用户契约 `sim_contract.md`），代码改为工具箱。删除 `stages/`、`loop.py`、`agent_cli.py`、`prompt_loader.py`、v1 的 eval 阶段和 codex 的 Phase 0 脚本。
+- **工具箱**（`trajevo gateway|spawn|sim|bundle|trace|leakage|check|export|layout`，输出 JSON，退出码 0/1/2）：
+  - `spawn`：每个会话一个私有 claude 配置目录（只有 settings.json 和该角色的 skills）、私有 HOME（按 `environment.home_env_vars` 重定向）、最小环境变量、绑定 endpoint 的 gateway key；teacher 单次尝试，产物校验后只拷回声明的输出；rollout 用会话句柄（open/turn/close），跨轮复用 cwd/HOME/配置目录/key，整段对话一个截止时间。
+  - `gateway`：新增 Anthropic messages 记录（流式重组，容忍重复的 message_start）、带口令的管理接口（register/unregister/inflight）、日志记录 key/endpoint/kind、真实密钥由 gateway 注入。
+  - `sim`：本地模拟用户，dialogue.jsonl 记录对话，`[DONE]` 契约来自配置文件，代码强制 `max_turns`。
+  - `bundle`：本地与生成侧之间的白名单打包（带 sha256 清单），打包时强制泄漏关卡并拒绝含 rubric/user_sim 内容的工作区，解包拒绝链接、路径穿越、白名单外文件，且不覆盖已有文件。
+  - `trace`：多份日志按时间合并；Anthropic 归一化（唯一转换点）；`usersim` 链；`dialogue_hit_turn_limit` / `dialogue_not_finished`；历史轮次也查问题；只统计模型调用（忽略 count_tokens），区分 infra 与 agent 失败。
+  - `export`：证据关卡，重核 rubric、泄漏记录（含任务内容哈希）、trace、对话结束、重新计算的通过与否；记录 system+tools 的 token 占比。
+  - `check`：directions/rubric/validation/grade/outcome/selection/skill/config。
+- **skills**：`env-adapt`、`task-texts`、`skill-review`（SKILL.md + scripts/）。新 skill 进暂存区，审核后才可装配。
+- **配置**：窗口默认 128K（131072 / 压缩阈值 100000 / 导出上限 131072）；新增 `environment`（由 env-adapt 写入，缺失即报错）、`external_eval`、`corpus`、`generation.language`、`skills`、`rollout.max_turns/sim_*`、角色 `model/skills/env_passthrough`；`configs/default.yaml` 保持 ASCII。
+- **Direction** 新增 `conversation`、`language`；新增 `Selection` schema。
+
+- **第一轮审查后的修正**（3 个 claude-code 只读审查：Skeptic / Architect / Minimalist）：
+  - 安全边界：解包拒绝盘符、`:`、Windows 保留名、结尾的点/空格和路径穿越，并核对解析后的路径仍在目标目录内；pack-result 打包后删除生成侧 rollout 目录；跳过符号链接并列入清单；spawn 拒绝在含 `CLAUDE.md` / `.git` 的上级目录下建沙箱；TEMP/TMP/TMPDIR 重定向进 scratch。
+  - 泄漏：分词改为拉丁词 + CJK 单字；读取 Office XML；读不了的二进制默认判不通过（`allow_unchecked_binaries`）；记录绑定题面索引摘要（索引或泄漏设置变了即失效）。
+  - 证据链：每次 spawn 写 `<role>-<attempt>.spawn.json`（输入/产物摘要）；export 校验判分来源、任务版本、对话每一轮的 prompt 摘要与模拟用户回复逐字一致、选择不重复，单项不合格只拒绝该项。
+  - 会话：`.session.lock` 文件锁；`--resume` 必须有 session_id；截止时间先于 session_id 检查；`registration_lost`（gateway 重启）归为 infra 失败；trace 的判定顺序固定为 timeout → registration_lost → 日志未写完 → 不支持的协议 → 无成功调用 → 最后一次是 infra 失败 → cli_failed → 无主链 → ok。
+  - 重试：每次尝试一个 rollout 目录，重试用 `<id>-r<N>`，`trace --stats` 按尝试汇总；删除"重开时归档旧尝试"。
+  - Windows：进程以 CREATE_SUSPENDED 启动、加入 Job Object 后再恢复，超时能杀掉孙进程。
+  - 其他：`check task`；新增 `trajevo job`（后台运行长命令）；任何未预料的异常退出码都是 2；gateway 缺凭据环境变量时拒绝启动；日志坏行容忍并计数；sim 重试时幂等追加；角色 `skills` 默认 `["@library"]`，库内 skill 必须有审核通过记录且哈希未变。
+  - skills：env-adapt 去掉 probe 模式（删除 `probe_chain.sh`），`check_generation_side.py` 改为分块扫描密钥并可与本地 run 根目录比对文件哈希；skill-review 的 `decide.py` 支持 `--from review_decisions.json`。
+  - 拒绝的建议：去掉多份日志合并（计划 C8 要求保留）以及若干措辞类意见。
+- **第二轮审查后的修正**（同样三个视角，验证第一轮修复并找新问题）：
+  - gateway：只转发 `gateway.allowed_paths` 里的模型协议路径（POST），其余 403 并记为 `blocked`，会话拿着注入的真实密钥也碰不到代理的管理 / key 路由；key 注册时绑定模型，请求里的模型名一律改成会话的模型（原名记为 `requested_model`）；不再在 rollout 目录被删后重建它（晚到的日志丢弃）；unregister 不再丢弃同一日志的锁和序号。
+  - 发给学生的内容：第一轮固定发送 open 时复制的 instruction.md（`--prompt-file` 只用于后续轮次）；export 核对第一轮、单轮任务只有一轮、模拟用户看到的回复就是学生的回答；摘要忽略 BOM / 换行符 / 首尾空白；`spawn turn --result-out` 与 `sim next --message-out` 写出原样文件，operator 只搬文件。
+  - sim：`--turn` 必填，按学生轮次记录回复，同一轮同一回复重复调用返回已有回答（`replayed`），轮次乱序或回复不同直接报错；文件锁；空消息报错；第 `max_turns` 轮的回答不是结束就直接 `limit_reached`，不再多跑一轮注定作废的学生轮次；trace 以 dialogue.jsonl 为准并与 sim 日志交叉核对；有 user_sim.md 的任务没有对话也判 `dialogue_not_finished`。
+  - 判分证据：`grading.n_judges`（恰好这么多判分）、`grading.judge_role`；每个判分目录恰好一次成功会话；transcript.md 的摘要纳入来源核对，且必须与从日志重新渲染的一致。
+  - 时间预算：学生的预算只计算它自己的轮次（`budget_s` / `used_s`），轮间等待不算；预算用尽时若服务端在故障（排除被杀掉的那次调用）判 `infra_error`；gateway 丢 key 优先于 timeout。
+  - harness 配置文件：`harness_files`（`CLAUDE.md`、`.claude/`、`.mcp.json`、`AGENTS.md`…）在任务工作区里被 `check task` / `pack-task` 拒绝，在取回时跳过。
+  - 文件系统：Windows junction / 重解析点按链接处理（不跟随、不复制、不打包）；特殊文件跳过；删除时清除只读属性并检查结果（记录 `scratch_removed`）；result bundle 跳过不可移植文件名和只差大小写的重名，不再整个失败；解包流式校验、拒绝只差大小写的重名、保留可执行位；`pack-result` 拒绝打包带有本地文件的目录；scratch 名缩短。
+  - spawn：open 加锁并核对解包后的任务与 `.bundle.json` 清单一致；总是用最新返回的 session id 续跑；`compaction_env` 可用 `{model}`；轮次中刷新 scratch 的 mtime。
+  - leakage：instruction.md 与 user_sim.md 也检查 rubric（任一 critical 条目原文即拒绝），instruction.md 也检查 user_sim.md；整文件判断 NUL、UTF-8 / GB18030 严格解码、PDF 等已知二进制直接判为不可检查；Office XML 只在段落 / 单元格边界断词；题面摘要不再重建索引（export 每次只算一次）。
+  - 配置：`env_passthrough` 不能包含管理口令或任何 `api_key_env`；`sandbox_max_age_h` 必须比最长超时多一小时；skills 目录不能与 sandbox 或彼此重叠；`check config --side generation`。
+  - skills：只有 `_meta.json` 不计入审核哈希，其他 `_*` 条目不再允许。
+  - export：pool 只收与当前题面索引一致的迭代（`stale_iterations`）；token 计数失败只丢弃该段；不再 `trust_remote_code`。
+  - 重试命名改为 `<id>-retry<N>`（`-r<N>` 会把 `student-r1` 这类独立尝试误并）。
+  - 删除 `trajevo job`：它不钉死任何不变量，还会在生成侧留下学生回答；长命令由 operator 的 shell 后台运行。
+  - 文档：rollout 循环只由 operator 驱动（派生会话没有管理口令）；强模型实测目录 `rollouts/strong-<k>`；生成侧 config 的范围；env-adapt 增加 `allowed_paths` / `requested_model` 核对。
+  - 暂缓（第二轮）：`analyse` 多次解析同一份日志（性能，低）；会话锁不检查持有进程是否存活（`timeout_s + 600` 后视为过期）；`selection` 的 `source` / `task_dir` 字段冗余（保留，export 会核对）。
+
+- **第三轮审查后的修正**：
+  - transcript.md 以原样字节写出、export 以字节比较（之前带 `\r` 的工具输出在任何平台都会让 export 永久拒绝该 rollout）；`write_jsonl` 用私有临时文件，pool 重建加锁。
+  - sim 的轮数上限按学生轮次（`--turn`）而非模拟用户调用次数计算；trace 的 `dialogue_hit_turn_limit` 同样按学生轮次。
+  - 判分来源：超时或非零退出的 judge 会话不算成功；spawn 记录 `prompt_sha256`。
+  - 工作区完整性：result 的清单解包后留在本地 `.bundle.json`；除链接外有文件没带回、或 close 时有文件读不出，trace 记 `workspace_incomplete`，不导出。
+  - spawn close：首次 close 记录注册状态再注销，重跑 close 不再误判为 gateway 重启；读不出的文件列入 `uncopied` 而不是让 close 永远失败；删除时先恢复目录权限（学生 `chmod 000` / `a-w`）。
+  - 进程：Windows Job Object 设 kill-on-close；CLI 收到 SIGTERM/SIGHUP 时按 Ctrl-C 收尾（杀会话、注销 key）。
+  - teacher 输入里的 harness 配置文件（如测评结果里的仓库快照带 `CLAUDE.md`）不复制进 scratch，记在 `excluded_from_inputs`。
+  - leakage：去掉"任一 critical 条目原文"规则（中文按字切分时会误伤合理的任务说明，交给 validate 审查）；Office 文档读全部 XML 部件（批注、属性、图表…）；工作区里的 git 仓库经 `git cat-file --batch-all-objects` 读出全部历史，不再整体判为二进制。
+  - 配置：`env_passthrough` 的密钥检查不区分大小写；`roles/harnesses.<x>.settings` 合并进 settings.json（例如 deny web 工具）；`environment.unparsed_tool_call_patterns`（模型族相关的"没解析的工具调用"特征移出代码）；`managed_policy_paths`（存在即拒绝）；`gateway --side generation` 与 `check config --side generation` 只要求 harness endpoint 的凭据。
+  - 偏好对同样按训练窗口过滤；transcript 中"模拟用户"标注改为整块精确匹配；direction id 大小写不敏感地唯一。
+  - 暂缓（第三轮）：POSIX 上 `setsid` 逃逸的进程与独立系统用户切换（文档说明，交给容器/cgroup）；网络出口（部署保证，env-adapt 第 8 项实测）。
+
+### Design Rationale
+- 按 v2 计划第 15 节：代码只放任何场景都成立、而且必须确定的东西；会随场景变化的能力做成 skill；信息隔离靠物理位置；模型选择是部署问题。
+- 证据关卡放在 export：curate 由 agent 决定，但"什么能进训练数据"必须是确定的。
+- 会话句柄而不是"每次 spawn 一个新环境"：claude-code 的 `--resume` 依赖同一 cwd 与配置目录。
+- 管理接口取代进程内注册：spawn 和 sim 是独立的 CLI 进程，且必须防止 agent 自己注册 key。
+
+### Notes & Caveats
+- 破坏性变更：v0.2 的 `trajevo run/status/segments`、阶段标记、`max_error_ratio`、`hooks.train_cmd`、`eval` 配置段全部移除；重试与否由 operator 决定。
+- rubric 泄漏检查按字段整段匹配（防止重新序列化的 rubric 绕过 shingle 检查）。
+- `prompt_loader` 不再使用而删除（计划写的是保留）：阶段指令由 operator 直接读取，不经代码加载。
+- 同一系统用户下的读取与伪造（读 /proc 环境变量、改本地文件）只在文档中说明，代码层面不处理；部署时用独立用户或容器。
+- 破坏性变更（第二轮）：`sim next` 需要 `--assistant-file` 与 `--turn`；`spawn turn` 第一轮不接受 `--prompt-file`；session.json 的 `deadline` 改为 `budget_s` / `used_s`；bundle 清单的 `skipped_symlinks` 改为按原因分组的 `skipped`；`trajevo job` 删除；重试后缀改为 `-retry<N>`；判分目录必须恰好 `grading.n_judges` 个。第三轮：泄漏规则不再拒绝单条 critical 条目原文；`copy_tree` 返回读不出的条目列表；trace 新增 `workspace_incomplete`。
+
 ## [0.2.0] - 2026-10-23
 
 ### Features

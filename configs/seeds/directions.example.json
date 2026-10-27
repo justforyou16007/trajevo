@@ -15,6 +15,15 @@
       "evidence_summary": "Seed direction written by hand for iteration 0.",
       "priority": 3,
       "target_tasks": 3
+    },
+    {
+      "id": "clarify-then-deliver",
+      "category": "dialogue-clarification",
+      "description": "Multi-turn business document tasks (notices, memos, reports drafted from a data file plus a guideline document) where key requirements are only revealed when the agent asks, and the user may change a requirement mid-way. The agent must ask before guessing and keep finished parts intact after changes.",
+      "evidence_summary": "Seed direction written by hand for iteration 0.",
+      "priority": 3,
+      "target_tasks": 2,
+      "conversation": true
     }
   ]
 }

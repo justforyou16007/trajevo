@@ -67,3 +67,29 @@ def test_majority_grade_ties_fail() -> None:
     assert three.verdicts[0].passed
     with pytest.raises(ValueError):
         majority_grade([])
+
+
+def test_direction_conversation_and_selection_paths() -> None:
+    from trajevo.schemas import Direction, Selection
+
+    assert Direction(id="d", category="c", description="x").conversation is False
+    assert Direction(id="d", category="c", description="x", conversation=True, language="en").language == "en"
+    item = {"task_dir": "tasks/t", "rollout_dir": "tasks/t/rollouts/r", "role": "chosen", "source": "student"}
+    assert Selection.model_validate({"items": [item]}).items[0].role == "chosen"
+    for bad in ({"task_dir": "/abs"}, {"rollout_dir": "tasks/../../x"}, {"task_dir": "C:/x"}, {"role": "maybe"}):
+        with pytest.raises(ValidationError):
+            Selection.model_validate({"items": [{**item, **bad}]})
+
+
+def test_shipped_seeds_skills_and_prompts_are_valid() -> None:
+    from pathlib import Path
+
+    from trajevo.check import check_directions, check_skill
+
+    root = Path(__file__).resolve().parents[1]
+    assert check_directions(root / "configs" / "seeds" / "directions.example.json") == []
+    for skill in (root / "skills").iterdir():
+        assert check_skill(skill) == [], skill.name
+    stages = {"runbook", "feedback", "design", "build", "validate", "rollout", "grade", "curate", "sim_contract"}
+    assert stages <= {p.stem for p in (root / "prompts").glob("*.md")}
+    assert "{done_marker}" in (root / "prompts" / "sim_contract.md").read_text(encoding="utf-8")

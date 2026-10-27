@@ -1,53 +1,59 @@
-# Dry run with fake CLIs and a fake model server (no GPUs/NPUs, no cloud CLIs needed).
-#   python tests/fakes/fake_upstream.py --port 8199     # terminal 1
-#   trajevo run --config configs/dryrun.yaml --iter 0   # terminal 2
+# Dry run: fake claude-code (tests/fakes/fake_cli.py) and a fake model server, no NPUs and
+# no cloud CLIs. Drive it with the scripted operator:
+#   python tests/fakes/fake_upstream.py --port 8199          # terminal 1
+#   TRAJEVO_GATEWAY_TOKEN=dry trajevo gateway --config configs/dryrun.yaml   # terminal 2
+#   TRAJEVO_GATEWAY_TOKEN=dry python tests/dryrun_operator.py --config configs/dryrun.yaml
+#       --generation-root runs_dryrun/generation --results-dir tests/fixtures/results    # terminal 3
 
 run_root: ../runs_dryrun/runs
 pool_path: ../runs_dryrun/pool/sft.jsonl
-sandbox_root: ../runs_dryrun/sandbox
+sandbox_root: ../../trajevo-dryrun-sandbox   # outside the git repo (claude-code reads CLAUDE.md/.git upwards)
 seed_directions: ../tests/fixtures/seeds.json
 
-eval:
-  diagnostic_dir: ../tests/fixtures/eval/diagnostic
-  heldout_dir: ../tests/fixtures/eval/heldout
-  heldout_out_dir: ../runs_dryrun/heldout_runs
-  k: 1
+environment:
+  compaction_markers: ["summarize the conversation"]
+  claude_config_dir_env: CLAUDE_CONFIG_DIR
+  home_env_vars: [HOME, USERPROFILE]
+  compaction_env: {CLAUDE_CODE_AUTO_COMPACT_WINDOW: "{compact_at_tokens}"}
+  notes: "dry run with fakes"
+
+external_eval:
+  results_dir: ../tests/fixtures/results
+  task_texts_dir: ../tests/fixtures/task_texts
 
 endpoints:
   student: {upstream: "http://127.0.0.1:8199", model: fake-student}
   strong:  {upstream: "http://127.0.0.1:8199", model: fake-strong}
+  teacher: {upstream: "http://127.0.0.1:8199", model: fake-teacher}
 
 gateway:
   host: 127.0.0.1
   port: 8198
 
+cli_templates:
+  claude:
+    argv: ["{python}", "{config_dir}/../tests/fakes/fake_cli.py", teacher, --role, "{role}", --settings, "{settings_file}"]
+  student:
+    argv: ["{python}", "{config_dir}/../tests/fakes/fake_cli.py", student, --settings, "{settings_file}"]
+  student_resume:
+    argv: ["{python}", "{config_dir}/../tests/fakes/fake_cli.py", student, --settings, "{settings_file}",
+           --resume, "{session_id}"]
+
 roles:
-  feedback:    {cli: fake, timeout_s: 60}
-  designer:    {cli: fake, timeout_s: 60}
-  env_builder: {cli: fake, timeout_s: 60}
-  validator:   {cli: fake, timeout_s: 60}
-  judge:       {cli: fake, timeout_s: 60}
+  feedback:    {timeout_s: 60}
+  designer:    {timeout_s: 60}
+  env_builder: {timeout_s: 60}
+  validator:   {timeout_s: 60}
+  judge:       {timeout_s: 60}
 
 harnesses:
-  student: {cli: fake, endpoint: student, timeout_s: 60}
-  strong:  {cli: fake, endpoint: strong, timeout_s: 60}
+  student: {cli: student, resume_cli: student_resume, endpoint: student, timeout_s: 120}
+  strong:  {cli: student, resume_cli: student_resume, endpoint: strong, timeout_s: 120}
 
-cli_templates:
-  fake:
-    teacher:
-      argv: ["{python}", "{config_dir}/../tests/fakes/fake_cli.py", teacher, --role, "{role}"]
-      stdin: true
-    rollout:
-      argv: ["{python}", "{config_dir}/../tests/fakes/fake_cli.py", rollout,
-             --base-url, "{base_url}", --model, "{model}", --rollout-id, "{rollout_id}"]
-      stdin: true
+skills:
+  repo_dir: ../skills
+  library_root: ../runs_dryrun/skills_library
 
 rollout:
-  k_student: 4
-  k_strong: 1
-
-export:
-  max_tokens: 32768
-
-trajectory:
-  compaction_markers: ["summarize the conversation"]
+  max_turns: 3
+  sim_system_file: ../tests/fixtures/sim_contract.md
