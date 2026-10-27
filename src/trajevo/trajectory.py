@@ -13,17 +13,29 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from trajevo.anthropic import normalize_assistant, normalize_finish, normalize_request
+from trajevo.config import DEFAULT_UNPARSED_TOOL_CALL_PATTERNS
 from trajevo.storage import iter_jsonl
 
 MAIN, CONTINUATION, COMPACTION, SUBAGENT, AUX = "main", "continuation", "compaction", "subagent", "aux"
+USERSIM = "usersim"  # calls of the simulated user (trajevo sim): never trained on
 TRAINABLE_KINDS = frozenset({MAIN, CONTINUATION, COMPACTION, SUBAGENT})
+MODEL_PROTOCOLS = frozenset({"openai_chat", "anthropic"})
+UNSUPPORTED_PROTOCOLS = frozenset({"openai_responses"})
 GOOD_FINISH = frozenset({None, "stop", "tool_calls"})
 MIN_SUMMARY_CHARS = 20  # shorter "summaries" are too generic to identify a continuation
 
 _WS = re.compile(r"\s+")
-# Raw tool-call text that the server's parser failed to turn into ``tool_calls``.
-_UNPARSED_TOOL_CALL = re.compile(r"^\s*(<tool_call>|<\|tool_call|\{\s*\"name\"\s*:\s*\"[^\"]+\"\s*,\s*\"arguments\")")
-_INFRA_STATUSES = frozenset({None, 408, 429}) | frozenset(range(500, 600))
+# Raw tool-call text that the server's parser failed to turn into ``tool_calls``: the
+# patterns are model-family specific and come from environment.unparsed_tool_call_patterns.
+DEFAULT_UNPARSED = re.compile("|".join(f"(?:{p})" for p in DEFAULT_UNPARSED_TOOL_CALL_PATTERNS))
+
+
+def unparsed_pattern(patterns: list[str]) -> re.Pattern[str] | None:
+    return re.compile("|".join(f"(?:{p})" for p in patterns)) if patterns else None
+# Serving-side failures: proxy auth / routing (401, 403, 404, 407), timeouts, rate limits, 5xx.
+# Other 4xx (400, 413, 422 …) are problems of the request the agent made.
+_INFRA_STATUSES = frozenset({None, 401, 403, 404, 407, 408, 429}) | frozenset(range(500, 600))
 
 
 @dataclass(frozen=True)
@@ -34,6 +46,7 @@ class Call:
     response: dict[str, Any] | None  # None when the call failed (upstream error, bad status)
     finish_reason: str | None = None
     streamed: bool = False
+    kind: str = "rollout"  # gateway registration kind: rollout / teacher / sim
 
 
 @dataclass
@@ -112,28 +125,88 @@ def _entry_ok(entry: dict[str, Any]) -> bool:
     )
 
 
-def load_calls(log_path: Path) -> list[Call]:
+LogPaths = Path | list[Path] | tuple[Path, ...]
+
+
+def _paths(logs: LogPaths) -> list[Path]:
+    return [logs] if isinstance(logs, Path) else list(logs)
+
+
+def _read_log(path: Path) -> tuple[list[dict[str, Any]], int]:
+    """(entries, number of unreadable lines) — a gateway killed mid-append leaves a partial line."""
+    entries, bad = [], 0
+    if not path.exists():
+        return entries, bad
+    with path.open(encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                bad += 1
+                continue
+            if isinstance(entry, dict):
+                entries.append(entry)
+            else:
+                bad += 1
+    return entries, bad
+
+
+def corrupt_lines(logs: LogPaths) -> int:
+    return sum(_read_log(path)[1] for path in _paths(logs))
+
+
+def load_entries(logs: LogPaths) -> list[dict[str, Any]]:
+    """Entries of several gateway logs merged in time order (e.g. student log + local sim log)."""
+    merged = []
+    for index, path in enumerate(_paths(logs)):
+        for entry in _read_log(path)[0]:
+            merged.append((float(entry.get("ts") or 0), index, int(entry.get("seq") or 0), entry))
+    merged.sort(key=lambda item: item[:3])
+    return [entry for *_, entry in merged]
+
+
+def _normalize(entry: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None, str | None] | None:
+    """(messages, tools, response message, finish reason) in the internal shape, or None."""
+    request = entry.get("request") or {}
+    response = entry.get("response") or {}
+    if entry.get("protocol") == "anthropic":
+        if not isinstance(request.get("messages"), list):
+            return None
+        messages, tools = normalize_request(request)
+        raw = response.get("message")
+        message = normalize_assistant(raw.get("content")) if isinstance(raw, dict) else None
+        return messages, tools, message, normalize_finish(response.get("finish_reason"))
+    messages = request.get("messages")
+    if not isinstance(messages, list):
+        return None
+    return messages, list(request.get("tools") or ()), response.get("message"), response.get("finish_reason")
+
+
+def load_calls(logs: LogPaths) -> list[Call]:
     calls = []
-    for entry in iter_jsonl(log_path):
-        if entry.get("protocol") != "openai_chat":
+    for entry in load_entries(logs):
+        if entry.get("protocol") not in MODEL_PROTOCOLS:
             continue
-        request = entry.get("request") or {}
-        messages = request.get("messages")
-        if not isinstance(messages, list):
+        normalized = _normalize(entry)
+        if normalized is None:
             continue
+        messages, tools, message, finish = normalized
         ok = _entry_ok(entry)
-        response = entry.get("response") or {}
         calls.append(
             Call(
-                seq=int(entry.get("seq", len(calls))),
+                seq=len(calls),
                 messages=tuple(messages),
-                tools=tuple(request.get("tools") or ()),
-                response=response.get("message") if ok else None,
-                finish_reason=response.get("finish_reason") if ok else None,
+                tools=tuple(tools),
+                response=message if ok else None,
+                finish_reason=finish if ok else None,
                 streamed=bool(entry.get("stream")),
+                kind=str(entry.get("kind") or "rollout"),
             )
         )
-    return sorted(calls, key=lambda c: c.seq)
+    return calls
 
 
 def _infra_failure(entry: dict[str, Any]) -> bool:
@@ -146,26 +219,56 @@ def _infra_failure(entry: dict[str, Any]) -> bool:
     return status in _INFRA_STATUSES or status == 200  # 200 without a message: broken response
 
 
-def call_stats(log_path: Path) -> dict[str, Any]:
-    """Counts over every logged call (any protocol), used to tell infra failures from agent ones.
+def call_stats(logs: LogPaths, kinds: tuple[str, ...] = ("rollout",)) -> dict[str, Any]:
+    """Counts over the model calls of the given kinds, used to tell infra failures from agent ones.
 
-    4xx responses (e.g. a prompt longer than --max-model-len) are request problems: they are
-    failed calls of the agent, not infrastructure failures.
+    Only model calls count (``count_tokens`` and other side requests are ignored). 4xx responses
+    (e.g. a prompt longer than --max-model-len) are request problems: failed calls of the agent,
+    not infrastructure failures.
     """
-    entries = list(iter_jsonl(log_path))
-    chat = [e for e in entries if e.get("protocol") == "openai_chat"]
-    failed = [e for e in entries if not _entry_ok(e)]
+    entries = [e for e in load_entries(logs) if str(e.get("kind") or "rollout") in kinds]
+    model = [e for e in entries if e.get("protocol") in MODEL_PROTOCOLS]
+    failed = [e for e in model if not _entry_ok(e)]
+    completed = [e for e in model if not e.get("client_disconnected")]
     return {
         "n_logged": len(entries),
-        "n_chat": len(chat),
-        "n_ok": sum(_entry_ok(e) for e in chat),
+        "n_model_calls": len(model),
+        "n_ok": sum(_entry_ok(e) for e in model),
         "n_failed": len(failed),
-        "n_infra_failed": sum(_infra_failure(e) for e in entries),
-        "other_protocols": sorted({str(e.get("protocol")) for e in entries} - {"openai_chat"}),
-        "last_failed": bool(entries) and not _entry_ok(entries[-1]),
-        "last_infra_failed": bool(entries) and _infra_failure(entries[-1]),
+        "n_infra_failed": sum(_infra_failure(e) for e in model),
+        "unsupported_protocols": sorted({str(e.get("protocol")) for e in entries} & UNSUPPORTED_PROTOCOLS),
+        "last_failed": bool(model) and not _entry_ok(model[-1]),
+        "last_infra_failed": bool(model) and _infra_failure(model[-1]),
+        # the same, ignoring calls the client abandoned (e.g. killed at the end of its budget)
+        "last_completed_infra_failed": bool(completed) and _infra_failure(completed[-1]),
         "last_error": next((e.get("error") or e.get("status") for e in reversed(failed)), None),
+        "n_blocked": sum(e.get("protocol") == "blocked" for e in entries),
     }
+
+
+def dialogue_stats(logs: LogPaths, done_marker: str, dialogue: Path | None = None) -> dict[str, Any]:
+    """How many simulated-user turns there were and whether the user ended the dialogue.
+
+    ``dialogue.jsonl`` (what was actually recorded and delivered) is the source; the sim log
+    must back it: a reply that was logged but never recorded (e.g. lost to a crash) does not
+    count, and a recorded end without a logged reply carrying the marker is a problem.
+    """
+    sim = [c for c in load_calls(logs) if c.kind == "sim" and c.response is not None]
+    replies = [text_of(c.response.get("content")) for c in sim if c.response]
+    logged_done = any(done_marker in r for r in replies)
+    if dialogue is None or not dialogue.exists():
+        return {"n_sim_calls": len(sim), "done": logged_done, "problems": []}
+    rows = list(iter_jsonl(dialogue))
+    events = [row for row in rows if "event" in row]
+    n_calls = sum(e["event"] == "sim_call" for e in events)
+    done = any(e["event"] == "done" for e in events)
+    n_student_turns = sum(row.get("role") == "assistant" for row in rows)
+    problems = []
+    if done and not logged_done:
+        problems.append("dialogue.jsonl records an end the sim log does not show")
+    if n_calls > len(sim):
+        problems.append(f"dialogue.jsonl records {n_calls} simulated-user calls, the sim log only {len(sim)}")
+    return {"n_sim_calls": n_calls, "n_student_turns": n_student_turns, "done": done, "problems": problems}
 
 
 def _new_user_text(call: Call) -> str:
@@ -215,10 +318,15 @@ def _link_score(chain: _Chain, call: Call, markers: list[str]) -> int:
     return 0
 
 
+def _group(kind: str) -> str:
+    return "sim" if kind == "sim" else "agent"
+
+
 def build_chains(calls: list[Call], markers: list[str]) -> list[_Chain]:
     chains: list[_Chain] = []
     for call in calls:
-        scored = [(_link_score(chain, call, markers), chain.calls[-1].seq, chain) for chain in chains]
+        candidates = [c for c in chains if _group(c.calls[0].kind) == _group(call.kind)]
+        scored = [(_link_score(chain, call, markers), chain.calls[-1].seq, chain) for chain in candidates]
         best = max((s for s in scored if s[0] > 0), key=lambda s: (s[0], s[1]), default=None)
         if best is None:
             target = _Chain()
@@ -247,10 +355,10 @@ def _clean_message(message: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in message.items() if v is not None}
 
 
-def _message_issues(message: dict[str, Any]) -> list[str]:
+def _message_issues(message: dict[str, Any], unparsed: re.Pattern[str] | None = DEFAULT_UNPARSED) -> list[str]:
     issues = []
     content = text_of(message.get("content"))
-    if not message.get("tool_calls") and _UNPARSED_TOOL_CALL.search(content):
+    if not message.get("tool_calls") and unparsed is not None and unparsed.search(content):
         issues.append("unparsed_tool_call")
     for tc in message.get("tool_calls") or []:
         arguments = (tc.get("function") or {}).get("arguments")
@@ -263,7 +371,7 @@ def _message_issues(message: dict[str, Any]) -> list[str]:
     return issues
 
 
-def response_issues(call: Call) -> tuple[str, ...]:
+def response_issues(call: Call, unparsed: re.Pattern[str] | None = DEFAULT_UNPARSED) -> tuple[str, ...]:
     response = call.response or {}
     issues = []
     if not text_of(response.get("content")).strip() and not response.get("tool_calls"):
@@ -274,16 +382,16 @@ def response_issues(call: Call) -> tuple[str, ...]:
         issues.append("stream_without_finish")
     elif call.finish_reason not in GOOD_FINISH:
         issues.append(f"finish_reason={call.finish_reason}")
-    issues.extend(_message_issues(response))
+    issues.extend(_message_issues(response, unparsed))
     return tuple(issues)
 
 
-def segment_issues(chain: _Chain, final: Call) -> tuple[str, ...]:
+def segment_issues(chain: _Chain, final: Call, unparsed: re.Pattern[str] | None = DEFAULT_UNPARSED) -> tuple[str, ...]:
     """Issues of the final response plus every earlier assistant turn kept in its history."""
-    issues = list(response_issues(final))
+    issues = list(response_issues(final, unparsed))
     for message in final.messages:
         if message.get("role") == "assistant":
-            issues.extend(f"history: {i}" for i in _message_issues(message))
+            issues.extend(f"history: {i}" for i in _message_issues(message, unparsed))
     truncated = {signature(c.response) for c in chain.calls if c is not final and c.finish_reason == "length"}
     truncated.discard(None)
     if any(m.get("role") == "assistant" and signature(m) in truncated for m in final.messages):
@@ -303,18 +411,21 @@ def _confirmed_standalone(chains: list[_Chain], index: int, markers: list[str]) 
     chain = chains[index]
     final = _final_call(chain)
     first = chain.calls[0]
-    if final is None or len(chain.calls) != 1 or first.tools or _has_history(first):
+    if first.kind == "sim" or final is None or len(chain.calls) != 1 or first.tools or _has_history(first):
         return False
     if not is_compaction_call(first, markers):
         return False
     summary = _summary_of(final)
     if len(summary) < MIN_SUMMARY_CHARS:
         return False
-    return any(_contains_summary(later.calls[0], [summary]) for later in chains[index + 1 :])
+    return any(
+        _contains_summary(later.calls[0], [summary]) for later in chains[index + 1 :] if later.calls[0].kind != "sim"
+    )
 
 
-def build_segments(log_path: Path, compaction_markers: list[str]) -> list[Segment]:
-    chains = build_chains(load_calls(log_path), compaction_markers)
+def build_segments(logs: LogPaths, compaction_markers: list[str],
+                   unparsed: re.Pattern[str] | None = DEFAULT_UNPARSED) -> list[Segment]:
+    chains = build_chains(load_calls(logs), compaction_markers)
     segments: list[Segment] = []
     summaries: list[str] = []
     seen_main = False
@@ -323,6 +434,15 @@ def build_segments(log_path: Path, compaction_markers: list[str]) -> list[Segmen
         if final is None:
             continue
         first, last = chain.calls[0], chain.calls[-1]
+        if first.kind == "sim":
+            segments.append(
+                Segment(
+                    index=len(segments), kind=USERSIM, compacted=False,
+                    messages=(*final.messages, _clean_message(final.response or {})), tools=final.tools,
+                    first_seq=first.seq, last_seq=last.seq, n_calls=len(chain.calls),
+                )
+            )
+            continue
         standalone = _confirmed_standalone(chains, position, compaction_markers)
         ends_in_compaction = standalone or (_has_history(last) and is_compaction_call(last, compaction_markers))
         has_tools = any(c.tools for c in chain.calls)
@@ -351,16 +471,28 @@ def build_segments(log_path: Path, compaction_markers: list[str]) -> list[Segmen
                 first_seq=first.seq,
                 last_seq=chain.calls[-1].seq,
                 n_calls=len(chain.calls),
-                issues=segment_issues(chain, final),
+                issues=segment_issues(chain, final, unparsed),
             )
         )
     return segments
 
 
-def rollout_issues(segments: list[Segment]) -> list[str]:
-    """Reasons a whole rollout must not be exported, beyond per-segment issues."""
+def rollout_issues(
+    segments: list[Segment], dialogue: dict[str, Any] | None = None, max_turns: int | None = None,
+    conversation: bool = False,
+) -> list[str]:
+    """Reasons a whole rollout must not be exported, beyond per-segment issues.
+
+    ``conversation``: the task has a simulated user, so the dialogue must have been ended by it.
+    """
     trainable = [s for s in segments if s.kind in TRAINABLE_KINDS]
     issues = sorted({f"segment {s.index}: {i}" for s in trainable for i in s.issues})
+    if dialogue and (dialogue["n_sim_calls"] or conversation) and not dialogue["done"]:
+        turns = dialogue.get("n_student_turns", dialogue["n_sim_calls"])
+        hit = max_turns is not None and turns >= max_turns
+        issues.append("dialogue_hit_turn_limit" if hit else "dialogue_not_finished")
+    if dialogue:
+        issues.extend(dialogue.get("problems") or [])
     if not any(s.kind == MAIN for s in trainable):
         issues.append("no main segment")
     if trainable:
@@ -377,6 +509,7 @@ def summarize(segments: list[Segment]) -> dict[str, int]:
         "n_compactions": sum(s.kind == COMPACTION or s.compacted for s in segments),
         "n_subagents": sum(s.kind == SUBAGENT for s in segments),
         "n_aux": sum(s.kind == AUX for s in segments),
+        "n_usersim": sum(s.kind == USERSIM for s in segments),
         "n_calls": sum(s.n_calls for s in segments),
     }
 
@@ -385,14 +518,22 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else f"{text[:limit]}\n…[{len(text) - limit} chars truncated]"
 
 
-def _render_message(message: dict[str, Any], limit: int) -> str:
+def _blocks(content: Any) -> list[str]:
+    """The text blocks of a message (a plain string is one block). A harness may add its own
+    blocks (reminders …) next to the user's text, so labels match whole blocks."""
+    return [text_of([block]) for block in content] if isinstance(content, list) else [text_of(content)]
+
+
+def _render_message(message: dict[str, Any], limit: int, simulated: frozenset[str] = frozenset()) -> str:
     role = message.get("role", "?")
     if role == "system":
         return f"**system**: [omitted, {len(text_of(message.get('content')))} chars]"
     lines = []
     body = text_of(message.get("content"))
+    from_sim = role == "user" and any(_norm(block) in simulated for block in _blocks(message.get("content")))
+    label = "user (simulated user)" if from_sim else role
     if body:
-        lines.append(f"**{role}**: {_clip(body, limit)}")
+        lines.append(f"**{label}**: {_clip(body, limit)}")
     for tc in message.get("tool_calls") or []:
         fn = tc.get("function") or {}
         lines.append(f"**{role} → tool** `{fn.get('name')}`: {_clip(str(fn.get('arguments', '')), limit)}")
@@ -400,10 +541,18 @@ def _render_message(message: dict[str, Any], limit: int) -> str:
 
 
 def render_transcript(segments: list[Segment], limit: int = 3000) -> str:
-    """Chronological, human-readable view for the judge; auxiliary calls are left out."""
+    """Chronological, human-readable view for the judge.
+
+    Auxiliary calls and the simulated user's own calls are left out; user turns that came from
+    the simulator are labelled as such.
+    """
+    simulated = frozenset(
+        text for s in segments if s.kind == USERSIM
+        if (text := _norm(text_of(s.messages[-1].get("content"))))
+    )
     out = ["# Rollout transcript", ""]
     for segment in segments:
-        if segment.kind == AUX:
+        if segment.kind in (AUX, USERSIM):
             continue
         out.append(f"## Segment {segment.index} — {segment.kind}")
         if segment.kind == CONTINUATION:
@@ -413,6 +562,6 @@ def render_transcript(segments: list[Segment], limit: int = 3000) -> str:
             is_last = i == len(segment.messages) - 1
             if segment.compacted and is_last:
                 out.append("--- [compaction summary written by the agent] ---")
-            out.append(_render_message(message, limit))
+            out.append(_render_message(message, limit, simulated))
             out.append("")
     return "\n".join(out)

@@ -1,28 +1,43 @@
-"""Logging reverse proxy between rollout CLIs and the model server.
+"""Logging reverse proxy between CLIs (or trajevo sim) and the model server.
 
-Clients use ``{gateway}/r/{endpoint}/{rollout_key}/...``; the rest of the path is forwarded
-to the endpoint's upstream. Every POST is appended to that rollout's ``gateway.jsonl`` with
-the full request and the assistant message (streams are reassembled). Upstream errors and
-client disconnects are logged too, so infrastructure failures can be told apart from agent
-failures.
+Clients use ``{gateway}/r/{endpoint}/{key}/...``; the rest of the path is forwarded to the
+endpoint's upstream. Every model call is appended to the key's log with the full request,
+the reassembled response, and the key / endpoint / kind it was registered with. Upstream
+errors and client disconnects are logged too, so infrastructure failures can be told apart
+from agent failures.
+
+Keys are registered through an admin API protected by a token that spawned agents never
+see. The registry lives in memory, so a restart drops every key (spawn detects this at
+close). The gateway also injects the real upstream credential (``api_key_env``), so
+settings files only ever hold a placeholder; it refuses to start if that variable is unset.
+
+Only POSTs to the model-protocol paths in ``gateway.allowed_paths`` are forwarded: a session
+holding a key must not reach the proxy's admin or key-management routes with the injected
+credential. Refused requests are logged as ``blocked``. A key registered with a model has
+every request pinned to that model (the original name is logged as ``requested_model``).
 """
 
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
 
-from trajevo.config import EndpointConfig
+from trajevo.anthropic import anthropic_response_record
+from trajevo.config import DEFAULT_ALLOWED_PATHS, EndpointConfig
 
 log = logging.getLogger(__name__)
+
+KINDS = ("rollout", "teacher", "sim")
 
 _DROP_REQUEST_HEADERS = {
     "host",
@@ -38,7 +53,7 @@ def detect_protocol(tail: str) -> str:
     tail = tail.rstrip("/")
     if tail.endswith("chat/completions"):
         return "openai_chat"
-    if tail.endswith("messages"):
+    if tail.endswith("/messages") or tail == "messages":
         return "anthropic"
     if tail.endswith("responses"):
         return "openai_responses"
@@ -121,93 +136,74 @@ def response_record(protocol: str, streamed: bool, text: str) -> dict[str, Any]:
             }
         except (json.JSONDecodeError, KeyError, IndexError, TypeError):
             return {"message": None, "raw": text[:2000]}
-    # Anthropic / Responses / other: keep raw until Phase 0 shows a converter is needed.
-    return {"message": None, "raw": text}
+    if protocol == "anthropic":
+        return anthropic_response_record(streamed, text)
+    return {"message": None, "raw": text[:2000]}
 
 
-class Resolver:
-    """Maps a rollout key to its log file and tracks requests in flight for that key."""
+# --- key registry ---------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Registration:
+    path: Path
+    endpoint: str
+    kind: str
+    model: str | None = None  # every request of the key is pinned to this model
+
+
+class RegistryResolver:
+    """Registered keys -> log file, bound endpoint and kind; tracks requests in flight."""
 
     def __init__(self) -> None:
+        self._entries: dict[str, Registration] = {}
         self._inflight: dict[str, int] = {}
 
-    def path(self, rollout: str) -> Path | None:
-        raise NotImplementedError
+    def register(self, key: str, path: Path, endpoint: str, kind: str, model: str | None = None) -> None:
+        if key in self._entries:
+            raise ValueError(f"key {key!r} is already registered")
+        if kind not in KINDS:
+            raise ValueError(f"unknown kind {kind!r}")
+        if not path.is_absolute():
+            raise ValueError("log path must be absolute")
+        self._entries[key] = Registration(path, endpoint, kind, model)
 
-    def allows(self, rollout: str, endpoint: str) -> bool:
-        return True
+    def unregister(self, key: str) -> Registration | None:
+        return self._entries.pop(key, None)
 
-    def begin(self, rollout: str, endpoint: str | None = None) -> Path | None:
-        path = self.path(rollout)
-        if path is not None and endpoint is not None and not self.allows(rollout, endpoint):
-            return None
-        if path is not None:
-            self._inflight[rollout] = self._inflight.get(rollout, 0) + 1
-        return path
+    def registered(self, key: str) -> bool:
+        return key in self._entries
 
-    def end(self, rollout: str) -> None:
-        remaining = self._inflight.get(rollout, 0) - 1
+    def lookup(self, key: str) -> Registration | None:
+        return self._entries.get(key)
+
+    def entries(self) -> list[Registration]:
+        return list(self._entries.values())
+
+    def begin(self, key: str, endpoint: str) -> Registration | None:
+        registration = self._entries.get(key)
+        if registration is None or registration.endpoint != endpoint:
+            return None  # unknown key, or a key used for another model than it is bound to
+        self._inflight[key] = self._inflight.get(key, 0) + 1
+        return registration
+
+    def end(self, key: str) -> None:
+        remaining = self._inflight.get(key, 0) - 1
         if remaining > 0:
-            self._inflight[rollout] = remaining
+            self._inflight[key] = remaining
         else:
-            self._inflight.pop(rollout, None)
+            self._inflight.pop(key, None)
 
-    async def drain(self, rollout: str, timeout_s: float = 30) -> bool:
-        """Wait until no request of ``rollout`` is in flight (its log is then complete)."""
-        deadline = time.monotonic() + timeout_s
-        while self._inflight.get(rollout):
-            if time.monotonic() > deadline:
-                return False
-            await asyncio.sleep(0.05)
-        return True
-
-
-class DirectoryResolver(Resolver):
-    """Standalone mode (Phase 0): any rollout key logs to ``log_dir/<key>.jsonl``."""
-
-    def __init__(self, log_dir: Path) -> None:
-        super().__init__()
-        self._log_dir = log_dir
-
-    def path(self, rollout: str) -> Path | None:
-        if not rollout or "/" in rollout or "\\" in rollout or rollout.startswith("."):
-            return None
-        return self._log_dir / f"{rollout}.jsonl"
-
-
-class RegistryResolver(Resolver):
-    """Pipeline mode: only registered rollouts are accepted."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self._paths: dict[str, Path] = {}
-        self._endpoints: dict[str, str] = {}
-
-    def register(self, rollout: str, path: Path, endpoint: str | None = None) -> None:
-        """``endpoint`` binds the key: a student cannot route its calls to another model."""
-        if rollout in self._paths:
-            raise ValueError(f"rollout key {rollout!r} is already registered")
-        self._paths[rollout] = path
-        if endpoint is not None:
-            self._endpoints[rollout] = endpoint
-
-    def unregister(self, rollout: str) -> None:
-        self._paths.pop(rollout, None)
-        self._endpoints.pop(rollout, None)
-
-    def allows(self, rollout: str, endpoint: str) -> bool:
-        return self._endpoints.get(rollout, endpoint) == endpoint
-
-    def path(self, rollout: str) -> Path | None:
-        return self._paths.get(rollout)
-
-
-def directory_resolver(log_dir: Path) -> DirectoryResolver:
-    return DirectoryResolver(log_dir)
+    def inflight(self, key: str) -> int:
+        return self._inflight.get(key, 0)
 
 
 def _append_line(path: Path, line: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.parent.is_dir():
+        # created at registration; gone means the attempt was packed and deleted (a request
+        # that outlived its drain): never recreate it on the generation side
+        log.warning("dropping a late log record: %s no longer exists", path.parent)
+        return
     with path.open("a", encoding="utf-8") as fh:
         fh.write(line)
 
@@ -219,13 +215,26 @@ def _count_lines(path: Path) -> int:
         return sum(1 for _ in fh)
 
 
+# --- server ---------------------------------------------------------------------------
+
+
 class Gateway:
     def __init__(
-        self, endpoints: Mapping[str, EndpointConfig], resolver: Resolver, read_timeout_s: float = 600
+        self,
+        endpoints: Mapping[str, EndpointConfig],
+        resolver: RegistryResolver,
+        read_timeout_s: float = 600,
+        admin_token: str | None = None,
+        allowed_paths: Iterable[str] = DEFAULT_ALLOWED_PATHS,
     ) -> None:
+        missing = [n for n, e in endpoints.items() if e.api_key_env and not os.environ.get(e.api_key_env)]
+        if missing:
+            raise ValueError(f"credential env var not set for endpoints {missing} (api_key_env)")
         self._endpoints = dict(endpoints)
         self._resolver = resolver
         self._read_timeout_s = read_timeout_s
+        self._admin_token = admin_token
+        self._allowed_paths = frozenset(p.strip("/") for p in allowed_paths)
         self._locks: dict[Path, asyncio.Lock] = {}
         self._seq: dict[Path, int] = {}
         self._session: ClientSession | None = None
@@ -233,7 +242,11 @@ class Gateway:
 
     def app(self) -> web.Application:
         app = web.Application(client_max_size=256 * 1024 * 1024)
-        app.router.add_route("*", "/r/{endpoint}/{rollout}/{tail:.*}", self._handle)
+        app.router.add_get("/_admin/health", self._health)
+        app.router.add_post("/_admin/register", self._admin_register)
+        app.router.add_post("/_admin/unregister", self._admin_unregister)
+        app.router.add_get("/_admin/inflight/{key}", self._admin_inflight)
+        app.router.add_route("*", "/r/{endpoint}/{key}/{tail:.*}", self._handle)
         app.on_startup.append(self._open_session)
         app.on_cleanup.append(self._close_session)
         return app
@@ -257,6 +270,52 @@ class Gateway:
             await self._runner.cleanup()
             self._runner = None
 
+    # --- admin API -------------------------------------------------------------------
+    def _authorized(self, request: web.Request) -> bool:
+        if not self._admin_token:
+            return False
+        supplied = request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+        return hmac.compare_digest(supplied.encode(), self._admin_token.encode())
+
+    def _registry(self, request: web.Request) -> RegistryResolver:
+        if not self._authorized(request):
+            raise web.HTTPForbidden(text="admin token required")
+        return self._resolver
+
+    async def _health(self, _request: web.Request) -> web.Response:
+        return web.json_response({"ok": True, "endpoints": sorted(self._endpoints)})
+
+    async def _admin_register(self, request: web.Request) -> web.Response:
+        registry = self._registry(request)
+        body = await request.json()
+        endpoint = body.get("endpoint")
+        if endpoint not in self._endpoints:
+            raise web.HTTPBadRequest(text=f"unknown endpoint {endpoint!r}")
+        model = body.get("model")
+        try:
+            log_path = Path(str(body["log_path"]))
+            registry.register(str(body["key"]), log_path, endpoint, str(body.get("kind", "rollout")),
+                              str(model) if model else None)
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+        except KeyError as exc:
+            raise web.HTTPBadRequest(text=f"missing field {exc}") from exc
+        except ValueError as exc:
+            raise web.HTTPConflict(text=str(exc)) from exc
+        return web.json_response({"ok": True})
+
+    async def _admin_unregister(self, request: web.Request) -> web.Response:
+        registry = self._registry(request)
+        body = await request.json()
+        registry.unregister(str(body.get("key", "")))
+        # per-path locks and counters are kept: a request that outlived its drain may still append
+        return web.json_response({"ok": True})
+
+    async def _admin_inflight(self, request: web.Request) -> web.Response:
+        registry = self._registry(request)
+        key = request.match_info["key"]
+        return web.json_response({"inflight": registry.inflight(key), "registered": registry.registered(key)})
+
+    # --- proxy -------------------------------------------------------------------------
     async def _append(self, path: Path, record: dict[str, Any]) -> None:
         lock = self._locks.setdefault(path, asyncio.Lock())
         async with lock:
@@ -276,19 +335,34 @@ class Gateway:
         return headers
 
     async def _handle(self, request: web.Request) -> web.StreamResponse:
-        endpoint = self._endpoints.get(request.match_info["endpoint"])
+        endpoint_name = request.match_info["endpoint"]
+        endpoint = self._endpoints.get(endpoint_name)
         if endpoint is None:
             raise web.HTTPNotFound(text="unknown endpoint")
-        rollout = request.match_info["rollout"]
-        log_path = self._resolver.begin(rollout, request.match_info["endpoint"])
-        if log_path is None:
-            raise web.HTTPNotFound(text="unknown rollout")
+        key = request.match_info["key"]
+        registration = self._resolver.begin(key, endpoint_name)
+        if registration is None:
+            raise web.HTTPNotFound(text="unknown key")
         try:
-            return await self._proxy(request, endpoint, log_path)
+            tail = request.match_info["tail"].strip("/")
+            if request.method != "POST" or tail not in self._allowed_paths:
+                return await self._blocked(request, endpoint_name, key, registration, tail)
+            return await self._proxy(request, endpoint, endpoint_name, key, registration)
         finally:
-            self._resolver.end(rollout)
+            self._resolver.end(key)
 
-    async def _proxy(self, request: web.Request, endpoint: EndpointConfig, log_path: Path) -> web.StreamResponse:
+    async def _blocked(self, request: web.Request, endpoint_name: str, key: str, reg: Registration,
+                       tail: str) -> web.Response:
+        await self._append(reg.path, {
+            "ts": time.time(), "key": key, "endpoint": endpoint_name, "kind": reg.kind, "method": request.method,
+            "path": tail, "protocol": "blocked", "status": 403, "error": "path not allowed by the gateway",
+        })
+        return web.json_response({"error": {"message": f"gateway: {request.method} /{tail} is not allowed"}},
+                                 status=403)
+
+    async def _proxy(
+        self, request: web.Request, endpoint: EndpointConfig, endpoint_name: str, key: str, reg: Registration
+    ) -> web.StreamResponse:
         tail = request.match_info["tail"]
         url = f"{endpoint.upstream.rstrip('/')}/{tail}"
         if request.query_string:
@@ -299,6 +373,11 @@ class Gateway:
             request_json = json.loads(body) if body else None
         except json.JSONDecodeError:
             request_json = None
+        requested_model = None
+        if reg.model and isinstance(request_json, dict) and request_json.get("model") not in (None, reg.model):
+            requested_model = request_json["model"]
+            request_json = {**request_json, "model": reg.model}
+            body = json.dumps(request_json, ensure_ascii=False).encode("utf-8")
         started = time.time()
         buffer = bytearray()
         status: int | None = None
@@ -342,10 +421,13 @@ class Gateway:
                 text = buffer.decode("utf-8", errors="replace")
                 record_response = response_record(protocol, streamed, text) if status is not None else {"message": None}
                 await self._append(
-                    log_path,
+                    reg.path,
                     {
                         "ts": started,
                         "latency_s": round(time.time() - started, 3),
+                        "key": key,
+                        "endpoint": endpoint_name,
+                        "kind": reg.kind,
                         "method": request.method,
                         "path": tail,
                         "protocol": protocol,
@@ -355,6 +437,7 @@ class Gateway:
                         "client_disconnected": client_gone,
                         "request": request_json,
                         "response": record_response,
+                        **({"requested_model": requested_model} if requested_model else {}),
                     },
                 )
         if error is not None:
@@ -363,3 +446,50 @@ class Gateway:
             return web.json_response({"error": {"message": f"gateway: {error}"}}, status=502)
         assert response is not None
         return response
+
+
+# --- admin client (used by spawn and sim) ---------------------------------------------
+
+
+class AdminError(RuntimeError):
+    pass
+
+
+class GatewayAdmin:
+    """Registers keys with a running gateway. The token comes from the operator's env."""
+
+    def __init__(self, admin_url: str, token: str) -> None:
+        if not token:
+            raise AdminError("gateway admin token is empty: set the env var named by gateway.admin_token_env")
+        self._url = admin_url.rstrip("/")
+        self._headers = {"Authorization": f"Bearer {token}"}
+
+    async def _call(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        try:
+            async with ClientSession(timeout=ClientTimeout(total=30)) as session:
+                async with session.request(method, f"{self._url}{path}", json=body, headers=self._headers) as resp:
+                    text = await resp.text()
+                    if resp.status != 200:
+                        raise AdminError(f"gateway {path} -> {resp.status}: {text}")
+                    return json.loads(text)
+        except (ClientError, asyncio.TimeoutError) as exc:
+            raise AdminError(f"gateway unreachable at {self._url}: {type(exc).__name__}: {exc}") from exc
+
+    async def register(self, key: str, log_path: Path, endpoint: str, kind: str, model: str | None = None) -> None:
+        await self._call("POST", "/_admin/register", {"key": key, "log_path": str(log_path.resolve()),
+                                                      "endpoint": endpoint, "kind": kind, "model": model})
+
+    async def unregister(self, key: str) -> None:
+        await self._call("POST", "/_admin/unregister", {"key": key})
+
+    async def status(self, key: str) -> dict[str, Any]:
+        return await self._call("GET", f"/_admin/inflight/{key}")
+
+    async def drain(self, key: str, timeout_s: float = 30) -> bool:
+        """Wait until no request of ``key`` is in flight (its log is then complete)."""
+        deadline = time.monotonic() + timeout_s
+        while (await self.status(key))["inflight"]:
+            if time.monotonic() > deadline:
+                return False
+            await asyncio.sleep(0.05)
+        return True

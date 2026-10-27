@@ -16,12 +16,14 @@ class _AgentFile(BaseModel):
 
 
 class Direction(_AgentFile):
-    id: str = Field(min_length=1)
+    id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")  # used as a directory name
     category: str = Field(min_length=1)
     description: str = Field(min_length=1)
     evidence_summary: str = ""
     priority: int = Field(default=3, ge=1, le=5)
     target_tasks: int = Field(default=2, ge=1)
+    conversation: bool = False  # multi-turn task with a simulated user (needs user_sim.md)
+    language: str | None = None  # overrides generation.language for this direction
 
 
 class DirectionsFile(_AgentFile):
@@ -29,9 +31,9 @@ class DirectionsFile(_AgentFile):
 
     @model_validator(mode="after")
     def _unique_ids(self) -> DirectionsFile:
-        ids = [d.id for d in self.directions]
+        ids = [d.id.casefold() for d in self.directions]  # ids become directory names
         if len(ids) != len(set(ids)):
-            raise ValueError("direction ids must be unique")
+            raise ValueError("direction ids must be unique (ignoring case)")
         return self
 
 
@@ -103,6 +105,27 @@ class SftRecord(BaseModel):
     messages: list[dict[str, Any]]
     tools: list[dict[str, Any]] | None = None
     meta: dict[str, Any] = Field(default_factory=dict)
+
+
+class SelectionItem(_AgentFile):
+    """One rollout picked by curate. Paths are relative to the iteration directory."""
+
+    task_dir: str = Field(min_length=1)
+    rollout_dir: str = Field(min_length=1)
+    role: Literal["chosen", "rejected"]  # chosen -> SFT; rejected -> only as the losing side of a pair
+    source: str = Field(min_length=1)  # harness name, e.g. student / strong
+
+    @model_validator(mode="after")
+    def _relative(self) -> SelectionItem:
+        for value in (self.task_dir, self.rollout_dir):
+            parts = value.replace("\\", "/").split("/")
+            if value.startswith(("/", "\\")) or ":" in value or ".." in parts:
+                raise ValueError(f"path must be relative to the iteration dir: {value!r}")
+        return self
+
+
+class Selection(_AgentFile):
+    items: list[SelectionItem]
 
 
 def majority_grade(grades: list[Grade]) -> Grade:

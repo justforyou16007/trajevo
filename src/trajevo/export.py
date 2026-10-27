@@ -1,0 +1,311 @@
+"""``trajevo export``: SFT JSONL + preference pairs, behind an evidence gate.
+
+Curate decides which rollouts are candidates (``curate/selection.json``); export re-verifies
+every candidate from the files on disk before it can become training data:
+
+1. the task passes ``check task``; its leakage record is passing and current for the task's
+   content and for the configured benchmark index and settings
+2. the rollout ran on exactly this version of the task (task digest recorded at open)
+3. the trace, recomputed from the raw logs, is ``ok`` with no issues
+4. what the student was sent: turn 1 is exactly the task's instruction.md; a task without a
+   simulated user has exactly one turn; in a conversation every later user message is
+   exactly a simulated-user reply, in order, every student reply the simulated user saw is
+   exactly what the student answered, and the simulated user ended the dialogue
+5. exactly ``grading.n_judges`` grades, each produced by the one successful session of role
+   ``grading.judge_role`` in its directory, whose recorded inputs are this rollout's final
+   workspace and transcript and the task's rubric and instruction; pass/fail is recomputed
+   from those grades: ``chosen`` must pass, ``rejected`` (losing side of a pair) must not
+
+Anything missing or failing is refused and listed with its reasons in the summary. The pool
+(all iterations' SFT records) only takes iterations exported against the current benchmark
+index; older ones are listed as stale until they are exported again.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+from trajevo.check import check_selection, check_task, outcome_from_files
+from trajevo.config import Config
+from trajevo.leakage import current_digest, record_problem
+from trajevo.schemas import Selection, SelectionItem, SftRecord
+from trajevo.storage import (
+    RunLayout,
+    file_digest,
+    file_lock,
+    iter_jsonl,
+    normalize_text,
+    read_json,
+    task_digest,
+    text_digest,
+    tree_digest,
+    write_json,
+    write_jsonl,
+)
+from trajevo.token_count import Counter, make_counter
+from trajevo.trace import DIALOGUE_FILE, analyse
+from trajevo.trajectory import MAIN, TRAINABLE_KINDS, Segment, render_transcript
+
+log = logging.getLogger(__name__)
+
+
+class ExportError(RuntimeError):
+    pass
+
+
+def _inside(child: Path, parent: Path) -> bool:
+    child, parent = child.resolve(), parent.resolve()
+    return child == parent or parent in child.parents
+
+
+def grade_provenance(config: Config, task_dir: Path, rollout_dir: Path, grade: Path) -> str | None:
+    """None if the one successful judge session in the grade's directory produced ``grade``
+    from this rollout and task; else why not. A session that timed out or exited with an
+    error is not successful, even if it left a valid-looking grade behind."""
+    label = f"{grade.parent.name}/grade.json"
+    role = config.grading.judge_role
+    records = [read_json(p) for p in sorted((grade.parent / ".trajevo").glob("*.spawn.json"))]
+    ok = [r for r in records if r.get("ok") and not r.get("timed_out") and r.get("returncode") == 0]
+    if len(ok) != 1 or ok[0].get("role") != role:
+        return f"{label}: expected exactly one successful {role!r} session in its directory, found " \
+               f"{[(r.get('role'), r.get('attempt')) for r in ok]}"
+    expected = {
+        "workspace": tree_digest(rollout_dir / "workspace"),
+        "transcript.md": file_digest(rollout_dir / "transcript.md"),
+        "rubric.json": file_digest(task_dir / "rubric.json"),
+        "instruction.md": file_digest(task_dir / "instruction.md"),
+    }
+    record = ok[0]
+    inputs = record.get("inputs") or {}
+    wrong = sorted(name for name, digest in expected.items() if inputs.get(name) != digest)
+    if wrong:
+        return f"{label}: the judge's inputs {wrong} are not this rollout's / task's"
+    if (record.get("outputs") or {}).get("grade.json") != file_digest(grade):
+        return f"{label} is not the file the judge session produced"
+    return None
+
+
+def _turn_problems(task_dir: Path, rollout_dir: Path, session: dict[str, Any], report: dict[str, Any],
+                   conversation: bool) -> list[str]:
+    """What the student was sent and what the simulated user saw, against their sources."""
+    turns = session.get("turns") or []
+    instruction = (task_dir / "instruction.md").read_text(encoding="utf-8")
+    if not turns or turns[0].get("prompt_sha256") != text_digest(instruction):
+        return ["the first turn did not send the task's instruction.md"]
+    if not conversation:
+        return [] if len(turns) == 1 else [f"a task without a simulated user had {len(turns)} turns"]
+    if not report["dialogue"]["done"]:
+        return ["conversation task without a finished dialogue"]
+    dialogue = list(iter_jsonl(rollout_dir / DIALOGUE_FILE))
+    spoken = [t for t in dialogue if t.get("role") in ("user", "assistant")]
+    problems = []
+    if not spoken or spoken[0].get("source") != "instruction" or \
+            normalize_text(spoken[0].get("content") or "") != normalize_text(instruction):
+        problems.append("dialogue.jsonl does not start with the task's instruction.md")
+    sim_messages = [t["content"] for t in spoken if t.get("role") == "user" and t.get("source") == "sim"]
+    if [t.get("prompt_sha256") for t in turns[1:]] != [text_digest(m) for m in sim_messages]:
+        problems.append("the user turns sent to the student are not exactly the simulated user's replies")
+    replies = [t["content"] for t in spoken if t.get("role") == "assistant"]
+    if [normalize_text(r) for r in replies] != [normalize_text(t.get("result") or "") for t in turns]:
+        problems.append("the replies the simulated user saw are not exactly the student's answers")
+    return problems
+
+
+def verify(config: Config, iter_dir: Path, item: SelectionItem, index_digest: str
+           ) -> tuple[list[dict[str, Any]], dict[str, Any], list[str]]:
+    """(segments, evidence, problems) for one selected rollout."""
+    task_dir, rollout_dir = iter_dir / item.task_dir, iter_dir / item.rollout_dir
+    if not _inside(rollout_dir, task_dir / "rollouts"):
+        return [], {}, [f"{item.rollout_dir} is not a rollout of {item.task_dir}"]
+    problems = list(check_task(task_dir, config.harness_files))
+    leak = record_problem(task_dir, index_digest)
+    if leak:
+        problems.append(leak)
+    report, segments = analyse(config, rollout_dir)
+    if report["task_sha256"] != task_digest(task_dir):
+        problems.append("the rollout did not run on the current version of the task")
+    if not report["exportable"]:
+        problems.append(f"trace: status={report['status']} {report['reason']} issues={report['issues']}")
+    session_path = rollout_dir / "session.json"
+    if not session_path.exists():
+        return [], {}, [*problems, "no session.json"]
+    conversation = (task_dir / "user_sim.md").exists()
+    problems.extend(_turn_problems(task_dir, rollout_dir, read_json(session_path), report, conversation))
+    if report["harness"] != item.source:
+        problems.append(f"source {item.source!r} does not match the session's harness {report['harness']!r}")
+    problems.extend(_transcript_problems(rollout_dir, segments))
+    grades = sorted((rollout_dir / "grades").glob("*/grade.json"))
+    if len(grades) != config.grading.n_judges:
+        problems.append(f"{len(grades)} grade(s), expected exactly grading.n_judges={config.grading.n_judges}")
+    problems.extend(p for g in grades if (p := grade_provenance(config, task_dir, rollout_dir, g)))
+    outcome, grade_problems = outcome_from_files(task_dir / "rubric.json", grades, config.grading.pass_threshold)
+    problems.extend(f"grades: {p}" for p in grade_problems)
+    if outcome is not None:
+        if item.role == "chosen" and not outcome.passed:
+            problems.append(f"chosen rollout did not pass (score {outcome.score}, failed {list(outcome.failed_items)})")
+        if item.role == "rejected" and outcome.passed:
+            problems.append("rejected rollout actually passed")
+    evidence = {"score": outcome.score if outcome else None, "n_judges": len(grades), "trace": report}
+    return [asdict(s) for s in segments], evidence, problems
+
+
+def _transcript_problems(rollout_dir: Path, segments: list[Segment]) -> list[str]:
+    """The transcript the judges saw must be the one rendered from this rollout's logs."""
+    path = rollout_dir / "transcript.md"
+    if not path.exists():
+        return ["transcript.md is missing (run `trajevo trace`)"]
+    if path.read_bytes() != render_transcript(segments).encode("utf-8"):
+        return ["transcript.md does not match the rollout's logs (re-run `trajevo trace` and re-grade)"]
+    return []
+
+
+def _category(task_dir: Path) -> str | None:
+    path = task_dir / "direction.json"
+    return read_json(path).get("category") if path.exists() else None
+
+
+def _records(
+    item: SelectionItem, segments: list[dict[str, Any]], score: float | None, iteration: int, iter_dir: Path,
+    counter: Counter | None, max_tokens: int | None, dropped: dict[str, int], shares: list[float],
+) -> list[SftRecord]:
+    records = []
+    for segment in segments:
+        if segment["kind"] not in TRAINABLE_KINDS:
+            continue
+        messages, tools = list(segment["messages"]), list(segment["tools"]) or None
+        try:
+            n_tokens = counter(messages, tools) if counter else None
+        except Exception as exc:  # noqa: BLE001 - a chat template that rejects a record drops only it
+            log.warning("cannot count tokens of %s segment %s: %s", item.rollout_dir, segment["index"], exc)
+            dropped["uncountable"] = dropped.get("uncountable", 0) + 1
+            continue
+        if n_tokens is not None and max_tokens is not None and n_tokens > max_tokens:
+            dropped["too_long"] = dropped.get("too_long", 0) + 1
+            continue
+        if counter and n_tokens:
+            try:
+                fixed = counter([m for m in messages if m.get("role") == "system"], tools)
+                shares.append(fixed / n_tokens)
+            except Exception:  # noqa: BLE001 - e.g. templates that require a user turn; share is informational
+                pass
+        records.append(SftRecord(
+            messages=messages,
+            tools=tools,
+            meta={
+                "iter": iteration,
+                "task_id": Path(item.task_dir).name,
+                "rollout": item.rollout_dir,
+                "source": item.source,
+                "score": score,
+                "category": _category(iter_dir / item.task_dir),
+                "chain_type": segment["kind"],
+                "segment_idx": segment["index"],
+                "compacted": segment["compacted"],
+                "n_tokens": n_tokens,
+            },
+        ))
+    return records
+
+
+def _single_main(segments: list[dict[str, Any]], counter: Counter | None, max_tokens: int | None
+                 ) -> dict[str, Any] | None:
+    """Pairs are only built from simple rollouts: exactly one trainable segment, the main one,
+    within the training window."""
+    trainable = [s for s in segments if s["kind"] in TRAINABLE_KINDS]
+    if len(trainable) != 1 or trainable[0]["kind"] != MAIN:
+        return None
+    main = trainable[0]
+    if counter is not None and max_tokens is not None:
+        try:
+            if counter(list(main["messages"]), list(main["tools"]) or None) > max_tokens:
+                return None
+        except Exception:  # noqa: BLE001 - uncountable: not used, like in the SFT records
+            return None
+    return main
+
+
+def rebuild_pool(config: Config, index_digest: str) -> tuple[int, list[str]]:
+    """(pool size, stale iterations): only exports made against the current benchmark index.
+    Locked: several exports (iterations) may rebuild it at the same time."""
+    with file_lock(config.pool_path.with_name(config.pool_path.name + ".lock"), wait_s=600, stale_s=3600):
+        return _rebuild_pool(config, index_digest)
+
+
+def _rebuild_pool(config: Config, index_digest: str) -> tuple[int, list[str]]:
+    current, stale = [], []
+    for summary in sorted(config.run_root.glob("iter_*/export/summary.json")):
+        exported = read_json(summary).get("index_sha256")
+        (current if exported == index_digest else stale).append(summary.parent)
+
+    def rows():
+        for export_dir in current:
+            yield from iter_jsonl(export_dir / "sft.jsonl")
+
+    return write_jsonl(config.pool_path, rows()), [d.parent.name for d in stale]
+
+
+def run_export(config: Config, iteration: int) -> dict[str, Any]:
+    layout = RunLayout(config.run_root, iteration)
+    problems = check_selection(layout.selection, layout.iter_dir)
+    if problems:
+        raise ExportError(f"selection: {problems}")
+    config.require_compaction_markers()
+    selection = Selection.model_validate(read_json(layout.selection))
+    index_digest = current_digest(config)  # once: it hashes every benchmark text
+    counter = make_counter(config.export)
+    dropped: dict[str, int] = {}
+    shares: list[float] = []
+    records: list[SftRecord] = []
+    refused: list[dict[str, Any]] = []
+    chosen_main: dict[str, list[tuple[SelectionItem, dict[str, Any]]]] = {}
+    rejected_main: dict[str, list[tuple[SelectionItem, dict[str, Any]]]] = {}
+    for item in selection.items:
+        try:
+            segments, evidence, item_problems = verify(config, layout.iter_dir, item, index_digest)
+        except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+            segments, evidence, item_problems = [], {}, [f"unreadable evidence: {type(exc).__name__}: {exc}"]
+        if item_problems:
+            refused.append({"rollout": item.rollout_dir, "role": item.role, "problems": item_problems})
+            continue
+        main = _single_main(segments, counter, config.export.max_tokens)
+        bucket = chosen_main if item.role == "chosen" else rejected_main
+        if main is not None:
+            bucket.setdefault(item.task_dir, []).append((item, main))
+        if item.role == "chosen":
+            records.extend(_records(item, segments, evidence["score"], iteration, layout.iter_dir,
+                                    counter, config.export.max_tokens, dropped, shares))
+    pairs = []
+    for task, losers in rejected_main.items():
+        winners = chosen_main.get(task) or []
+        if not winners:
+            continue
+        for n, (loser, loser_seg) in enumerate(losers[: config.export.max_pairs_per_task]):
+            winner, winner_seg = winners[n % len(winners)]
+            pairs.append({
+                "task_id": Path(task).name,
+                "tools": winner_seg["tools"],
+                "chosen": {"rollout": winner.rollout_dir, "source": winner.source, "messages": winner_seg["messages"]},
+                "rejected": {"rollout": loser.rollout_dir, "source": loser.source, "messages": loser_seg["messages"]},
+            })
+    n_sft = write_jsonl(layout.export_dir / "sft.jsonl", (r.model_dump() for r in records))
+    n_pairs = write_jsonl(layout.export_dir / "pairs.jsonl", pairs)
+    summary: dict[str, Any] = {
+        "index_sha256": index_digest,
+        "n_selected": len(selection.items),
+        "n_refused": len(refused),
+        "refused": refused,
+        "n_sft_records": n_sft,
+        "n_pairs": n_pairs,
+        "dropped_segments": dropped,
+        "mean_system_tools_token_share": round(sum(shares) / len(shares), 4) if shares else None,
+        "sft_path": str(layout.export_dir / "sft.jsonl"),
+    }
+    write_json(layout.export_dir / "summary.json", summary)
+    pool_size, stale = rebuild_pool(config, index_digest)
+    summary = {**summary, "pool_size": pool_size, "stale_iterations": stale}
+    write_json(layout.export_dir / "summary.json", summary)
+    return summary

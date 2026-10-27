@@ -268,3 +268,55 @@ def test_call_stats_separates_client_errors(tmp_path: Path) -> None:
     ])
     stats = call_stats(log)
     assert stats["last_failed"] and not stats["last_infra_failed"] and stats["n_infra_failed"] == 0
+
+
+def _chat_entry(seq: int, ts: float, kind: str, messages: list, response: dict, tools: bool = True) -> dict:
+    return {"seq": seq, "ts": ts, "kind": kind, "protocol": "openai_chat", "status": 200,
+            "request": {"messages": messages, **({"tools": TOOLS} if tools else {})},
+            "response": {"message": response, "finish_reason": "stop"}}
+
+
+def test_sim_log_merges_into_usersim_chains(tmp_path: Path) -> None:
+    from trajevo.trajectory import USERSIM, dialogue_stats, rollout_issues
+
+    a1, a2 = call("sh", {"cmd": "ls"}), say("report written")
+    follow = "Please also add a summary table"
+    a3 = say("table added")
+    student = tmp_path / "gateway.jsonl"
+    student.write_text("".join(json.dumps(e) + "\n" for e in [
+        _chat_entry(0, 1.0, "rollout", [SYS, user("task")], a1),
+        _chat_entry(1, 2.0, "rollout", [SYS, user("task"), a1, tool("x")], a2),
+        _chat_entry(2, 4.0, "rollout", [SYS, user("task"), a1, tool("x"), a2, user(follow)], a3),
+    ]), encoding="utf-8")
+    sim_sys = {"role": "system", "content": "[[SIM]] persona"}
+    sim = tmp_path / "sim.jsonl"
+    sim.write_text("".join(json.dumps(e) + "\n" for e in [
+        _chat_entry(0, 3.0, "sim", [sim_sys, user("### user\ntask\n\n### assistant\nreport written")], say(follow), tools=False),
+        _chat_entry(1, 5.0, "sim", [sim_sys, user("### assistant\ntable added")], say("great [DONE]"), tools=False),
+    ]), encoding="utf-8")
+    segments = build_segments([student, sim], MARKERS)
+    assert [s.kind for s in segments] == [MAIN, USERSIM, USERSIM]
+    assert segments[0].n_calls == 3 and segments[0].messages[-1]["content"] == "table added"
+    transcript = render_transcript(segments)
+    assert f"**user (simulated user)**: {follow}" in transcript and "[[SIM]]" not in transcript
+    dialogue = dialogue_stats([student, sim], "[DONE]")
+    assert dialogue == {"n_sim_calls": 2, "done": True, "problems": []}
+    assert rollout_issues(segments, dialogue, 3) == []
+    unfinished = {"n_sim_calls": 3, "done": False}
+    assert rollout_issues(segments, unfinished, 3) == ["dialogue_hit_turn_limit"]
+    assert rollout_issues(segments, {"n_sim_calls": 1, "done": False}, 3) == ["dialogue_not_finished"]
+
+
+def test_call_stats_only_counts_requested_kinds(tmp_path: Path) -> None:
+    from trajevo.trajectory import call_stats
+
+    log = tmp_path / "g.jsonl"
+    log.write_text("".join(json.dumps(e) + "\n" for e in [
+        _chat_entry(0, 1.0, "rollout", [SYS, user("task")], say("ok")),
+        {**_chat_entry(1, 2.0, "sim", [user("x")], None, tools=False), "status": 502, "error": "boom"},
+        {"seq": 2, "ts": 3.0, "kind": "rollout", "protocol": "openai_responses", "request": {}, "response": {}},
+    ]), encoding="utf-8")
+    stats = call_stats(log)
+    assert stats["n_ok"] == 1 and stats["n_failed"] == 0 and not stats["last_infra_failed"]
+    assert stats["unsupported_protocols"] == ["openai_responses"]
+    assert call_stats(log, kinds=("sim",))["n_infra_failed"] == 1

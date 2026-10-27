@@ -1,0 +1,1 @@
+HELDOUT-SECRET: migrate the inventory service configuration to the new v2 schema, keep the old field names readable for one release, and write result.txt describing every renamed field.

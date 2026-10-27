@@ -30,7 +30,7 @@ def _hf_counter(name: str) -> Counter:
         from transformers import AutoTokenizer  # type: ignore[import-not-found]
     except ImportError as exc:
         raise RuntimeError("export.tokenizer is set but `transformers` is not installed") from exc
-    tokenizer = AutoTokenizer.from_pretrained(name, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(name)  # never trust_remote_code: no code from the repo runs
 
     def count(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> int:
         ids = tokenizer.apply_chat_template(messages, tools=tools, tokenize=True)
