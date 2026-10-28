@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.4.0] - 2026-10-28
+
+依据部署方的上游反馈（`trajevo-UPSTREAM_FEEDBACK.md`，F1–F12）。
+
+### Features
+- **材料采集阶段（F1）**：新阶段 `prompts/collect.md`，按 feedback 的 `material_requirements` 批量采集；新 skill `corpus-ingest`（按内容去重、规范化、`index.jsonl` 只追加、提示疑似个人信息、检索、拒绝批次外的路径；隔离区放在语料库外的 `<corpus>.quarantine/`，build 拿不到）；`trajevo leakage --corpus <dir>` 逐文件对测评题面筛查（跳过 `index.jsonl`，目录不存在时报错）。新角色 `collector`。build 先查语料库，缺了才现场补搜。
+- **派生闭环：加难 / 降难（F2 / F6）**：Direction 新增 `kind`（`new_capability` / `hardening` / `easing`）、`derived_from`、`round`、`continues`、`rationale`；DirectionsFile 新增 `material_requirements`。`check directions --config` 核对派生链条：原题存在、`round` = 原题深度 + 1、不超过 `lineage.max_rounds`（默认 3）、同一道题只派生一次（链条从最新的题继续）、同一文件里不重复派生。curate 不再丢弃全对的题，改列入 `hardening_candidates`，一直做不对的列入 `easing_candidates`；feedback 必须用上 `difficulty.json`；design / build 在原题的 rubric、蓝图和生成器上改。新 skill `direction-ledger`：记录每轮的方向、导出量和测评分数，输出不超过 1000 字的摘要（✔ / ✘ / ?，派生链条按原题显示深度）；feedback 会话用 `summary --with-eval` 在本轮测评正式记录之前就能看到它。
+- **判分（F3）**：判决可带 `failure_class`（多数票合并时保留）；文档建议 judge 用与 designer 不同的模型族；**锚集审计**：新模块 `audit.py` 与命令 `trajevo audit lock|check`，配置 `grading.audit`（`anchors_dir`、`min_agreement`、`mode: refuse|warn`）。judge 只能拿到锚的四个输入（核对输入名集合），锚集锁定后任何改动、锁定后新增的锚都让审计失败；锚的工作区里不能有 harness 文件；export 重算审计，`refuse` 时不达标本轮不导出，并且每个 rollout 的判分必须来自审计覆盖过的 judge（endpoint、model、prompt 摘要；spawn 记录新增 `endpoint`、`model`）；所有判分只能有恰好四个输入；`warn` 时只记录；审计文件损坏或锚集目录缺失不会让 export 崩溃。
+- **多初始状态（F4）**：不改 rubric schema，用约定实现：每个初始状态一个任务目录，基础任务的 rubric、direction、instruction、generators 由 operator 原样复制，蓝图写 `initial_state_of` / `initial_state_seed`；`check task` 要求这三份文件字节一致、工作区不同；export 记录 `initial_state_of`。
+- **蓝图（F5）**（代码只查覆盖关系：不重跑生成器、不核对 URL 来源；"大段数据不能手写"最终靠审查和 prompt 约束）：build 先写 `blueprint.json`（目标、难点、信息边界、逐条 acceptance、执行基底、生成器、原样拷贝的材料），`check blueprint` / `check task` 校验：acceptance 恰好覆盖 rubric 且不为空、信息边界不全空（对话任务要有 `conversation`）、生成器脚本在 `generators/` 下且存在、超过 `build.inline_limit_bytes`（默认 8 KB）的工作区文件必须由生成器产出或在 `materials` 中声明（`corpus:` 来源要与语料库文件字节一致），`.git/` 不计（`build.require_blueprint` 默认开）。
+- **Direction 的 `language` 改为必填**：由 feedback 按测评数据填写（design / build 看不到测评数据）。
+- **配置与 CLI（F7–F12）**：
+  - 删除 `generation.language`，语言由方向和测评数据推断，direction 的 `language` 仍可强制。
+  - 生成侧配置不再需要 `run_root`、`pool_path`、`rollout.sim_endpoint`（改为可选，用到时由 `require_*` 报错；`check config --side local` 仍要求它们）。
+  - CLI 输出固定 UTF-8（GBK 控制台不再崩溃）；新增 `python -m trajevo`；README 写明必须用 venv 安装。
+  - 文档更正：bypassPermissions 下 `permissions.deny` 不生效，不是出网控制手段（之前的文档写错了）。
+  - gateway 对 HEAD 探测（如 `HEAD api/hello`）本地回 200、不转发，记为 `probe` 而非 `blocked`。
+
+- **审查后的修正**（两轮）：第二轮验证审查又报了 12 条（0 高），修了 11 条：`derived_from` 统一写法（`\\`、`./`、结尾 `/`，比较不区分大小写）；只有产出过学生 rollout 的派生才"占用"原题（构建或审查失败的派生不会锁死原题，重跑本轮关卡也不会卡在自己的设计上）；不能从初始状态变体派生；对话任务的变体也要共享 `user_sim.md`，变体之间工作区和 seed 不能重复；`check task --config` / `check blueprint --config` 与 export 用同样的语料库核对；build 现场取材改为声明 URL 并经 `collect_new/` 交给 operator 入库；方向记录对"先练后测"的种子方向也给出 ✔ / ✘；judge 身份加入 prompt 摘要并要求恰好四个输入；锚的工作区不能有 harness 文件；早期 `direction.json` 读不出时报问题而不是丢掉整个 feedback 会话。未改：生成器不重跑（设计边界，已写明）。第一轮只读 claude-code 审查报了 18 条（1 高 7 中 10 低），均已处理：大文件规则误伤真实材料（新增 `materials`、`.git` 不计）、生成器可随便指一个文件、语言实际上没人推断、方向记录的调用顺序不可能执行、变体流程跑不通、同一道题可反复派生、审计没绑定判分用的 judge、隔离文件仍会给到 build，以及若干低级问题（语料筛查漏洞、validate 没带 `--config`、F11 残留注释、蓝图可为空、锚集新增与崩溃、链条显示、"持续 0 分"没有方向类型、`variant_of` 一词两义）。配置段 `hardening` 改名 `lineage`。
+
+### Design Rationale
+- 新增的都是"agent 做判断、代码钉死可检查的部分"：蓝图内容由 agent 写，代码只查覆盖关系和大文件来源；硬化方向由 agent 选，代码只查链条；锚集由人标，代码只管锁定和一致率。
+- F4 用目录约定而不是 schema 扩展，因为 bundle、任务摘要、泄漏检查和 export 都以"一个任务目录"为单位，约定方案不改这些工具。
+- 锚集审计默认 `refuse`：judge 判错会同时污染 SFT 正例和偏好对；没有配置锚集时不阻塞，只在摘要里写 "not configured"。
+
+### Notes & Caveats
+- 破坏性：配置里的 `generation` 段要删掉（会被拒绝）；`rollout.sim_endpoint` 不再默认为 `teacher`，本地配置要显式写；Direction 必须有 `language`；没有 `blueprint.json` 的旧任务不能通过 `check task`（可临时设 `build.require_blueprint: false`）；配置了锚集后，没有 `iter_NNN/audit/` 的旧迭代重新 export 时会被拒绝（`mode: refuse`）。
+- `leakage --corpus` 只是早期筛查；任务本身仍在 validate 阶段做完整泄漏检查。
+- 硬化需要的输入（原题蓝图、学生通过的 transcript）由 operator 作为 spawn 输入给出，代码不自动拼装。
+
 ## [0.3.1] - 2026-10-27
 
 ### Features

@@ -138,5 +138,5 @@ def test_direction_ids_must_differ_beyond_case() -> None:
 
     with pytest.raises(ValidationError, match="ignoring case"):
         DirectionsFile.model_validate({"directions": [
-            {"id": "Report", "category": "c", "description": "x"},
-            {"id": "report", "category": "c", "description": "y"}]})
+            {"id": "Report", "category": "c", "description": "x", "language": "en"},
+            {"id": "report", "category": "c", "description": "y", "language": "en"}]})

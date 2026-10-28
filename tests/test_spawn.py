@@ -26,7 +26,7 @@ def _all_bytes(root: Path) -> bytes:
 
 def _direction(tmp_path: Path, conversation: bool = False) -> Path:
     path = tmp_path / "inputs" / "direction.json"
-    write_json(path, {"id": "d1", "category": "c", "description": "x", "conversation": conversation})
+    write_json(path, {"id": "d1", "category": "c", "description": "x", "language": "en", "conversation": conversation})
     return path
 
 

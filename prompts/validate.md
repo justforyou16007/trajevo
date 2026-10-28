@@ -10,9 +10,9 @@
 
 ## 产物
 
-- 先过 `trajevo check task <任务目录>`（对话任务必须有 user_sim.md，单轮任务不能有；工作区里不能有 `CLAUDE.md`、`.claude/`、`.mcp.json` 等 harness 指令/配置文件）。
+- 先过 `trajevo check task <任务目录> --config <cfg>`（含蓝图、生成器、初始状态变体的检查；对话任务必须有 user_sim.md，单轮任务不能有；工作区里不能有 `CLAUDE.md`、`.claude/`、`.mcp.json` 等 harness 指令/配置文件）。
 - `leakage.json`：由 `trajevo leakage --config <cfg> <任务目录...>` 写入。**硬关卡**：不通过的任务不得进入 rollout（`trajevo bundle pack-task` 也会拒绝它）；任务内容、测评题面或泄漏设置之后再变，记录自动失效，需要重跑。
-- 审查结论：`validation/validation.json`（`{"ok": true/false, "reasons": [...]}`，可用 `trajevo check validation` 校验），由 `trajevo spawn teacher --role validator --dest <任务>/validation --output validation.json …` 产出。输入名字固定：`workspace`、`rubric.json`、`instruction.md`，对话任务再加 `user_sim.md`。export 只认这个目录里恰好一次成功的 validator 会话、且它看到的就是任务现在的这些文件——**审查之后改了任务，就要删掉整个 `validation/` 目录重审**（只删 `validation.json` 会留下两次成功的会话，export 会拒绝）。多个审查 agent 分工时，由其中一个 validator 会话汇总写出唯一的结论。审查点由审查者决定，至少覆盖：每条 rubric 能否从 instruction + workspace 推出；instruction 是否抄了 rubric；初始工作区里 critical 的确定性检查当前确实不通过（还没被解决）；无网无人帮助下是否可完成；对话任务的 `user_sim.md` 是否守住信息边界、能否被合理执行。
+- 审查结论：`validation/validation.json`（`{"ok": true/false, "reasons": [...]}`，可用 `trajevo check validation` 校验），由 `trajevo spawn teacher --role validator --dest <任务>/validation --output validation.json …` 产出。输入名字固定：`workspace`、`rubric.json`、`instruction.md`，对话任务再加 `user_sim.md`。可以另外给出 `blueprint.json`（核对信息边界和 acceptance 是否站得住），它不影响证据核对。export 只认这个目录里恰好一次成功的 validator 会话、且它看到的就是任务现在的这些文件——**审查之后改了任务，就要删掉整个 `validation/` 目录重审**（只删 `validation.json` 会留下两次成功的会话，export 会拒绝）。多个审查 agent 分工时，由其中一个 validator 会话汇总写出唯一的结论。审查点由审查者决定，至少覆盖：每条 rubric 能否从 instruction + workspace 推出；instruction 是否抄了 rubric；初始工作区里 critical 的确定性检查当前确实不通过（还没被解决）；无网无人帮助下是否可完成；对话任务的 `user_sim.md` 是否守住信息边界、能否被合理执行。
 - 强模型实测记录（export 默认要求，`validation.require_strong_pass`）：由 operator 在生成侧用强模型做这道题（与 rollout 阶段同样的循环，见 `prompts/rollout.md`，harness 用 `strong`，rollout 目录放在 `tasks/<task>/rollouts/strong-<k>/`），取回后判分（`prompts/grade.md`）。一次都没通过的任务不进入 rollout；export 也会按判分重新核对，没有任何一次强模型尝试通过的任务，它的所有 rollout 都不导出。被认可的强模型尝试要和学生 rollout 一样干净：跑在任务的当前版本上（任务改了就要重新实测）、第一轮是 instruction.md、单轮任务只有一轮（不得追加提示）、transcript 与日志一致、trace 不是 `infra_error`、判分来源可核对。
 
 ## 底线

@@ -284,3 +284,25 @@ def test_concurrent_pool_rebuilds_are_serialized(tmp_path: Path) -> None:
     assert not errors
     assert len(config.pool_path.read_text(encoding="utf-8").splitlines()) == 1000
     assert not list(config.pool_path.parent.glob(".*.tmp"))
+
+
+def test_corpus_is_screened_file_by_file(tmp_path: Path, capsys) -> None:
+    import yaml
+
+    from conftest import base_config
+    from trajevo.cli import EXIT_GATE, EXIT_OK, main
+
+    corpus = tmp_path / "corpus"
+    (corpus / "docs").mkdir(parents=True)
+    (corpus / "docs" / "guide.md").write_text("How to reconcile quarterly invoices with the ledger.", encoding="utf-8")
+    config = tmp_path / "c.yaml"
+    config.write_text(yaml.safe_dump(base_config(tmp_path, "http://x")), encoding="utf-8")
+    assert main(["leakage", "--config", str(config), "--corpus", str(corpus)]) == EXIT_OK
+    capsys.readouterr()
+    bench = (FIXTURES / "task_texts" / "bench-001.txt").read_text(encoding="utf-8")
+    (corpus / "docs" / "copied.txt").write_text(bench, encoding="utf-8")
+    (corpus / "scan.pdf").write_bytes(b"%PDF-1.4\x00")
+    assert main(["leakage", "--config", str(config), "--corpus", str(corpus)]) == EXIT_GATE
+    out = json.loads(capsys.readouterr().out)
+    assert out["flagged"] == ["docs/copied.txt", "scan.pdf"] and "bench-001" not in json.dumps(out)
+    assert (corpus / ".leakage.json").exists()

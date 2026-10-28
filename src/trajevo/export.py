@@ -81,13 +81,24 @@ def _input_mismatch(record: dict[str, Any], expected: dict[str, str]) -> list[st
     return sorted(name for name, digest in expected.items() if inputs.get(name) != digest)
 
 
-def grade_provenance(config: Config, task_dir: Path, rollout_dir: Path, grade: Path) -> str | None:
+Judges = frozenset[tuple[str, str, str]] | None  # judges the audit covered; None = no audit
+JUDGE_INPUTS = ("workspace", "transcript.md", "rubric.json", "instruction.md")
+
+
+def judge_identity(record: dict[str, Any]) -> tuple[str, str, str]:
+    """What makes a judge the same judge: endpoint, model and the exact prompt."""
+    return str(record.get("endpoint")), str(record.get("model")), str(record.get("prompt_sha256"))
+
+
+def grade_provenance(config: Config, task_dir: Path, rollout_dir: Path, grade: Path, judges: Judges = None) -> str | None:
     """None if the one successful judge session in the grade's directory produced ``grade``
-    from this rollout and task; else why not."""
+    from this rollout and task (and, with an audit, ran on a judge the audit covered)."""
     label = f"{grade.parent.name}/grade.json"
     record, why = _the_session(grade.parent, config.grading.judge_role)
     if record is None:
         return f"{label}: {why} in its directory"
+    if set(record.get("inputs") or {}) != set(JUDGE_INPUTS):
+        return f"{label}: a judge gets exactly {list(JUDGE_INPUTS)}, this one got {sorted(record.get('inputs') or {})}"
     wrong = _input_mismatch(record, {
         "workspace": tree_digest(rollout_dir / "workspace"),
         "transcript.md": file_digest(rollout_dir / "transcript.md"),
@@ -98,6 +109,10 @@ def grade_provenance(config: Config, task_dir: Path, rollout_dir: Path, grade: P
         return f"{label}: the judge's inputs {wrong} are not this rollout's / task's"
     if (record.get("outputs") or {}).get("grade.json") != file_digest(grade):
         return f"{label} is not the file the judge session produced"
+    if judges is not None and judge_identity(record) not in judges:
+        endpoint, model, prompt = judge_identity(record)
+        return (f"{label}: graded by ({endpoint}, {model}, prompt {prompt[:12]}), a judge the audit did not cover "
+                f"(use the same judge role and prompt file for anchors and rollouts)")
     return None
 
 
@@ -132,13 +147,14 @@ def validation_provenance(config: Config, task_dir: Path) -> str | None:
     return None
 
 
-def graded_outcome(config: Config, task_dir: Path, rollout_dir: Path) -> tuple[Outcome | None, list[str]]:
+def graded_outcome(config: Config, task_dir: Path, rollout_dir: Path, judges: Judges = None
+                   ) -> tuple[Outcome | None, list[str]]:
     """Pass/fail of a rollout, recomputed from exactly ``grading.n_judges`` provenanced grades."""
     grades = sorted((rollout_dir / "grades").glob("*/grade.json"))
     problems = []
     if len(grades) != config.grading.n_judges:
         problems.append(f"{len(grades)} grade(s), expected exactly grading.n_judges={config.grading.n_judges}")
-    problems.extend(p for g in grades if (p := grade_provenance(config, task_dir, rollout_dir, g)))
+    problems.extend(p for g in grades if (p := grade_provenance(config, task_dir, rollout_dir, g, judges)))
     outcome, grade_problems = outcome_from_files(task_dir / "rubric.json", grades, config.grading.pass_threshold)
     problems.extend(f"grades: {p}" for p in grade_problems)
     return outcome, problems
@@ -161,7 +177,7 @@ def attempt_problems(config: Config, task_dir: Path, rollout_dir: Path
     return report, segments, problems
 
 
-def strong_pass_problem(config: Config, task_dir: Path) -> str | None:
+def strong_pass_problem(config: Config, task_dir: Path, judges: Judges = None) -> str | None:
     """None if some rollout of a strong harness passed the task's current version, as a
     clean attempt (same checks as an exported rollout, minus trace issues that do not make a
     pass doubtful) with provenanced grades; else why not, attempt by attempt."""
@@ -175,7 +191,7 @@ def strong_pass_problem(config: Config, task_dir: Path) -> str | None:
             report, _, problems = attempt_problems(config, task_dir, rollout_dir)
             if report["status"] == "infra_error":
                 problems.append(f"trace status infra_error ({report['reason']})")
-            outcome, grade_problems = graded_outcome(config, task_dir, rollout_dir)
+            outcome, grade_problems = graded_outcome(config, task_dir, rollout_dir, judges)
             problems.extend(grade_problems)
             if outcome is not None and not outcome.passed:
                 problems.append(f"did not pass (score {outcome.score})")
@@ -188,9 +204,9 @@ def strong_pass_problem(config: Config, task_dir: Path) -> str | None:
     return f"no rollout of {sorted(harnesses)} passed this version of the task ({detail})"
 
 
-def task_problems(config: Config, task_dir: Path, index_digest: str) -> list[str]:
+def task_problems(config: Config, task_dir: Path, index_digest: str, judges: Judges = None) -> list[str]:
     """Everything a task must satisfy before any of its rollouts is exported."""
-    problems = list(check_task(task_dir, config.harness_files))
+    problems = list(check_task(task_dir, config.harness_files, config.build, config.corpus.dir))
     leak = record_problem(task_dir, index_digest)
     if leak:
         problems.append(leak)
@@ -198,7 +214,7 @@ def task_problems(config: Config, task_dir: Path, index_digest: str) -> list[str
     if review:
         problems.append(review)
     if config.validation.require_strong_pass:
-        strong = strong_pass_problem(config, task_dir)
+        strong = strong_pass_problem(config, task_dir, judges)
         if strong:
             problems.append(strong)
     return problems
@@ -230,32 +246,34 @@ def _turn_problems(task_dir: Path, rollout_dir: Path, session: dict[str, Any], r
     return problems
 
 
-def _task_verdict(config: Config, task_dir: Path, index_digest: str, cache: dict[Path, list[str]]) -> list[str]:
+def _task_verdict(config: Config, task_dir: Path, index_digest: str, cache: dict[Path, list[str]],
+                  judges: Judges) -> list[str]:
     key = task_dir.resolve()
     if key not in cache:
         try:
-            cache[key] = task_problems(config, task_dir, index_digest)
+            cache[key] = task_problems(config, task_dir, index_digest, judges)
         except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
             cache[key] = [f"unreadable evidence: {type(exc).__name__}: {exc}"]
     return cache[key]
 
 
 def verify(config: Config, iter_dir: Path, item: SelectionItem, index_digest: str,
-           task_cache: dict[Path, list[str]] | None = None) -> tuple[list[dict[str, Any]], dict[str, Any], list[str]]:
+           task_cache: dict[Path, list[str]] | None = None, judges: Judges = None
+           ) -> tuple[list[dict[str, Any]], dict[str, Any], list[str]]:
     """(segments, evidence, problems) for one selected rollout. ``task_cache`` keeps the
     task-level verdict across the items of one export (several rollouts per task)."""
     task_dir, rollout_dir = iter_dir / item.task_dir, iter_dir / item.rollout_dir
     if not _inside(rollout_dir, task_dir / "rollouts"):
         return [], {}, [f"{item.rollout_dir} is not a rollout of {item.task_dir}"]
     problems = [f"task: {p}" for p in _task_verdict(config, task_dir, index_digest,
-                                                     task_cache if task_cache is not None else {})]
+                                                     task_cache if task_cache is not None else {}, judges)]
     report, segments, attempt = attempt_problems(config, task_dir, rollout_dir)
     if not report["exportable"]:
         problems.append(f"trace: status={report['status']} {report['reason']} issues={report['issues']}")
     problems.extend(attempt)
     if report["harness"] != item.source:
         problems.append(f"source {item.source!r} does not match the session's harness {report['harness']!r}")
-    outcome, grade_problems = graded_outcome(config, task_dir, rollout_dir)
+    outcome, grade_problems = graded_outcome(config, task_dir, rollout_dir, judges)
     problems.extend(grade_problems)
     if outcome is not None:
         if item.role == "chosen" and not outcome.passed:
@@ -276,9 +294,12 @@ def _transcript_problems(rollout_dir: Path, segments: list[Segment]) -> list[str
     return []
 
 
-def _category(task_dir: Path) -> str | None:
-    path = task_dir / "direction.json"
-    return read_json(path).get("category") if path.exists() else None
+def _task_meta(task_dir: Path) -> dict[str, Any]:
+    """What a record says about its task: category, direction kind / lineage, initial-state base."""
+    direction = read_json(task_dir / "direction.json") if (task_dir / "direction.json").exists() else {}
+    blueprint = read_json(task_dir / "blueprint.json") if (task_dir / "blueprint.json").exists() else {}
+    return {"category": direction.get("category"), "direction_kind": direction.get("kind", "new_capability"),
+            "derived_from": direction.get("derived_from"), "initial_state_of": blueprint.get("initial_state_of")}
 
 
 def _records(
@@ -314,7 +335,7 @@ def _records(
                 "rollout": item.rollout_dir,
                 "source": item.source,
                 "score": score,
-                "category": _category(iter_dir / item.task_dir),
+                **_task_meta(iter_dir / item.task_dir),
                 "chain_type": segment["kind"],
                 "segment_idx": segment["index"],
                 "compacted": segment["compacted"],
@@ -344,13 +365,14 @@ def _single_main(segments: list[dict[str, Any]], counter: Counter | None, max_to
 def rebuild_pool(config: Config, index_digest: str) -> tuple[int, list[str]]:
     """(pool size, stale iterations): only exports made against the current benchmark index.
     Locked: several exports (iterations) may rebuild it at the same time."""
-    with file_lock(config.pool_path.with_name(config.pool_path.name + ".lock"), wait_s=600, stale_s=3600):
+    pool = config.require_pool_path()
+    with file_lock(pool.with_name(pool.name + ".lock"), wait_s=600, stale_s=3600):
         return _rebuild_pool(config, index_digest)
 
 
 def _rebuild_pool(config: Config, index_digest: str) -> tuple[int, list[str]]:
     current, stale = [], []
-    for summary in sorted(config.run_root.glob("iter_*/export/summary.json")):
+    for summary in sorted(config.require_run_root().glob("iter_*/export/summary.json")):
         exported = read_json(summary).get("index_sha256")
         (current if exported == index_digest else stale).append(summary.parent)
 
@@ -358,17 +380,21 @@ def _rebuild_pool(config: Config, index_digest: str) -> tuple[int, list[str]]:
         for export_dir in current:
             yield from iter_jsonl(export_dir / "sft.jsonl")
 
-    return write_jsonl(config.pool_path, rows()), [d.parent.name for d in stale]
+    return write_jsonl(config.require_pool_path(), rows()), [d.parent.name for d in stale]
 
 
 def run_export(config: Config, iteration: int) -> dict[str, Any]:
-    layout = RunLayout(config.run_root, iteration)
+    config.require_pool_path()  # fail before any work, not after
+    layout = RunLayout(config.require_run_root(), iteration)
     problems = check_selection(layout.selection, layout.iter_dir)
     if problems:
         raise ExportError(f"selection: {problems}")
     config.require_compaction_markers()
     selection = Selection.model_validate(read_json(layout.selection))
     index_digest = current_digest(config)  # once: it hashes every benchmark text
+    from trajevo.audit import export_verdict
+
+    audit_problem, audit_status, judges = export_verdict(config, iteration)
     counter = make_counter(config.export)
     dropped: dict[str, int] = {}
     shares: list[float] = []
@@ -379,9 +405,11 @@ def run_export(config: Config, iteration: int) -> dict[str, Any]:
     rejected_main: dict[str, list[tuple[SelectionItem, dict[str, Any]]]] = {}
     for item in selection.items:
         try:
-            segments, evidence, item_problems = verify(config, layout.iter_dir, item, index_digest, task_cache)
+            segments, evidence, item_problems = verify(config, layout.iter_dir, item, index_digest, task_cache, judges)
         except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
             segments, evidence, item_problems = [], {}, [f"unreadable evidence: {type(exc).__name__}: {exc}"]
+        if audit_problem:
+            item_problems = [*item_problems, audit_problem]
         if item_problems:
             refused.append({"rollout": item.rollout_dir, "role": item.role, "problems": item_problems})
             continue
@@ -409,6 +437,7 @@ def run_export(config: Config, iteration: int) -> dict[str, Any]:
     n_pairs = write_jsonl(layout.export_dir / "pairs.jsonl", pairs)
     summary: dict[str, Any] = {
         "index_sha256": index_digest,
+        "judge_audit": audit_status,
         "n_selected": len(selection.items),
         "n_refused": len(refused),
         "refused": refused,

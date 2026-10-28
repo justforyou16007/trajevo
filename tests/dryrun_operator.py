@@ -107,8 +107,9 @@ class Operator:
             if not (task / "instruction.md").exists():
                 result = self.teacher("env_builder", task, "Build the task from its rubric.",
                                       {"rubric.json": task / "rubric.json", "direction.json": task / "direction.json"},
-                                      ["instruction.md", "workspace"], ["exists:instruction.md"],
-                                      optional=["user_sim.md"], hint=task.name)
+                                      ["instruction.md", "workspace", "blueprint.json"],
+                                      ["exists:instruction.md", "blueprint:blueprint.json"],
+                                      optional=["user_sim.md", "generators"], hint=task.name)
                 if not result["ok"]:
                     self.log.append(f"build {task.name} failed: {result['problems']}")
                     continue

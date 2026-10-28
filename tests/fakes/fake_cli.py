@@ -98,9 +98,9 @@ def _probe(role: str) -> None:
 def feedback(_prompt: str) -> None:
     n_results = len(list(Path("results").rglob("*"))) if Path("results").exists() else 0
     _write("directions.json", {"directions": [
-        {"id": "single-gap", "category": "cat-single", "description": f"from {n_results} result files",
+        {"id": "single-gap", "category": "cat-single", "description": f"from {n_results} result files", "language": "en",
          "priority": 4, "target_tasks": 4},
-        {"id": "chat-gap", "category": "cat-chat", "description": "clarify before acting",
+        {"id": "chat-gap", "category": "cat-chat", "description": "clarify before acting", "language": "en",
          "priority": 3, "target_tasks": 1, "conversation": True},
     ]})
 
@@ -121,11 +121,26 @@ def designer(prompt: str) -> None:
 
 
 def env_builder(_prompt: str) -> None:
-    title = _read_json("rubric.json")["title"]
+    rubric = _read_json("rubric.json")
+    title = rubric["title"]
     flavour = title.split()[0]
     _write("instruction.md", f"[{flavour}] Create result.txt with the word that means finished. ({title})")
+    # the data file is produced by a generator, as build.md asks (blueprint first, then materialize)
+    _write("generators/make_data.py", "import sys\nopen(sys.argv[1], 'w').write('n\\n' * 6000)\n")
+    _write("workspace/data/lines.txt", "n\n" * 6000)
     _write("workspace/README.md", "fake workspace\n")
-    if _read_json("direction.json").get("conversation"):
+    conversation = bool(_read_json("direction.json").get("conversation"))
+    boundary = {"instruction": ["the output file name"], "workspace": ["README"], "inferred": ["the word"]}
+    if conversation:
+        boundary["conversation"] = ["asked: whether a note is wanted"]
+    _write("blueprint.json", {
+        "goal": "write result.txt", "challenges": ["find the right word"],
+        "information_boundary": boundary,
+        "acceptance": {i["id"]: "checked by the judge" for i in rubric["items"]},
+        "substrate": "plain files",
+        "generators": [{"script": "generators/make_data.py", "outputs": ["data/lines.txt"], "seed": 0}],
+    })
+    if conversation:
         _write("user_sim.md", "Persona: a busy manager.\nSAY: Please also leave a short note for me.\n")
 
 

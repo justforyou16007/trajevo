@@ -85,7 +85,7 @@ def base_config(tmp_path: Path, upstream_url: str, gateway_port: int | None = No
         "gateway": {"host": "127.0.0.1", "port": gateway_port or free_port()},
         "external_eval": {"results_dir": str(FIXTURES / "results"), "task_texts_dir": str(FIXTURES / "task_texts")},
         "skills": {"repo_dir": str(REPO / "skills"), "library_root": str(tmp_path / "skills_lib")},
-        "rollout": {"sim_system_file": str(FIXTURES / "sim_contract.md"), "max_turns": 3},
+        "rollout": {"sim_system_file": str(FIXTURES / "sim_contract.md"), "max_turns": 3, "sim_endpoint": "teacher"},
         "export": {"max_tokens": 131072},
     }
     data.update(overrides)

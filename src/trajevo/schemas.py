@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class _AgentFile(BaseModel):
@@ -23,17 +23,62 @@ class Direction(_AgentFile):
     priority: int = Field(default=3, ge=1, le=5)
     target_tasks: int = Field(default=2, ge=1)
     conversation: bool = False  # multi-turn task with a simulated user (needs user_sim.md)
-    language: str | None = None  # overrides generation.language for this direction
+    # the language the tasks are written in, read off the evaluation data by feedback (design
+    # and build never see that data, so they cannot infer it themselves)
+    language: str = Field(min_length=1)
+    # new_capability: a gap seen in the external evaluation. Derived from an earlier task
+    # (derived_from = "iter_NNN/tasks/<task>" under run_root, round = depth in that lineage):
+    # hardening when the student always solved it, easing when it never did.
+    kind: Literal["new_capability", "hardening", "easing"] = "new_capability"
+    derived_from: str | None = None
+    round: int | None = Field(default=None, ge=1)
+    continues: list[str] = Field(default_factory=list)  # earlier direction ids this one continues
+    rationale: str = ""
+
+    @field_validator("derived_from", mode="before")
+    @classmethod
+    def _one_spelling(cls, value: object) -> object:
+        """One spelling per task, so "derived once" and lineages compare reliably."""
+        if not isinstance(value, str):
+            return value
+        parts = [p for p in value.replace("\\", "/").split("/") if p not in ("", ".")]
+        return "/".join(parts)
+
+    @model_validator(mode="after")
+    def _lineage_fields(self) -> Direction:
+        if self.kind != "new_capability":
+            if not self.derived_from or self.round is None:
+                raise ValueError(f"{self.kind} direction {self.id!r} needs derived_from and round")
+            parts = self.derived_from.replace("\\", "/").split("/")
+            if self.derived_from.startswith(("/", "\\")) or ":" in self.derived_from or ".." in parts:
+                raise ValueError(f"derived_from must be relative to run_root: {self.derived_from!r}")
+        elif self.derived_from is not None or self.round is not None:
+            raise ValueError(f"direction {self.id!r}: derived_from / round need kind 'hardening' or 'easing'")
+        return self
+
+
+class MaterialRequirement(_AgentFile):
+    """What the collection stage should gather for a direction (domain x material type)."""
+
+    direction_id: str = Field(min_length=1)
+    domain: str = Field(min_length=1)
+    material_type: str = Field(min_length=1)  # e.g. "regulation text", "sales spreadsheet", "API doc"
+    notes: str = ""
 
 
 class DirectionsFile(_AgentFile):
     directions: list[Direction] = Field(min_length=1)
+    material_requirements: list[MaterialRequirement] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _unique_ids(self) -> DirectionsFile:
         ids = [d.id.casefold() for d in self.directions]  # ids become directory names
         if len(ids) != len(set(ids)):
             raise ValueError("direction ids must be unique (ignoring case)")
+        known = {d.id for d in self.directions}
+        unknown = sorted({m.direction_id for m in self.material_requirements} - known)
+        if unknown:
+            raise ValueError(f"material_requirements name unknown directions {unknown}")
         return self
 
 
@@ -76,6 +121,7 @@ class ItemVerdict(_AgentFile):
     id: str
     passed: bool
     evidence: str = ""
+    failure_class: str | None = None  # for failed items: a short class (e.g. wrong_format, missing_output)
 
 
 class Grade(_AgentFile):
@@ -87,6 +133,56 @@ class Grade(_AgentFile):
         ids = [v.id for v in self.verdicts]
         if len(ids) != len(set(ids)):
             raise ValueError("each rubric item must be graded exactly once")
+        return self
+
+
+class InformationBoundary(_AgentFile):
+    """Where each fact the student needs comes from (it must come from somewhere)."""
+
+    instruction: list[str] = Field(default_factory=list)  # stated in instruction.md
+    workspace: list[str] = Field(default_factory=list)  # discoverable in the workspace
+    inferred: list[str] = Field(default_factory=list)  # to be reasoned out from the above
+    conversation: list[str] = Field(default_factory=list)  # revealed by the simulated user when asked
+
+    @model_validator(mode="after")
+    def _not_empty(self) -> InformationBoundary:
+        if not any([self.instruction, self.workspace, self.inferred, self.conversation]):
+            raise ValueError("information_boundary is empty: say where the facts the student needs come from")
+        return self
+
+
+class Material(_AgentFile):
+    """A workspace file taken as is from real material (not typed out, not generated)."""
+
+    path: str = Field(min_length=1)  # workspace-relative file or directory
+    source: str = Field(min_length=1)  # "corpus:<path in corpus.dir>" or where it came from (URL …)
+
+
+class Generator(_AgentFile):
+    script: str = Field(min_length=1)  # relative to the task dir, e.g. generators/make_sales.py
+    outputs: list[str] = Field(min_length=1)  # workspace-relative files or directories it writes
+    seed: int | None = None
+    description: str = ""
+
+
+class Blueprint(_AgentFile):
+    """build's plan, written before materializing the task (task_dir/blueprint.json, local only)."""
+
+    goal: str = Field(min_length=1)
+    challenges: list[str] = Field(min_length=1)
+    information_boundary: InformationBoundary
+    acceptance: dict[str, str]  # rubric item id -> how instruction + workspace make it achievable and checkable
+    substrate: str = Field(min_length=1)  # what the task runs on: files, a local API, a database …
+    generators: list[Generator] = Field(default_factory=list)
+    materials: list[Material] = Field(default_factory=list)
+    initial_state_of: str | None = None  # sibling task dir: same rubric and instruction, another initial state
+    initial_state_seed: int | None = None
+
+    @model_validator(mode="after")
+    def _acceptance_filled(self) -> Blueprint:
+        empty = sorted(k for k, v in self.acceptance.items() if not v.strip())
+        if empty:
+            raise ValueError(f"acceptance is empty for {empty}")
         return self
 
 
@@ -143,7 +239,9 @@ def majority_grade(grades: list[Grade]) -> Grade:
         yes = sum(v.passed for v in verdicts)
         passed = yes * 2 > len(grades)
         evidence = " | ".join(v.evidence for v in verdicts if v.evidence)
-        merged.append(ItemVerdict(id=item_id, passed=passed, evidence=evidence))
+        classes = [v.failure_class for v in verdicts if not v.passed and v.failure_class]
+        failure_class = None if passed or not classes else max(sorted(set(classes)), key=classes.count)
+        merged.append(ItemVerdict(id=item_id, passed=passed, evidence=evidence, failure_class=failure_class))
     return Grade(verdicts=merged, notes=f"majority of {len(grades)} votes")
 
 

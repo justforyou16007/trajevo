@@ -102,3 +102,37 @@ def test_check_task_and_config_sides(tmp_path: Path, capsys) -> None:
     capsys.readouterr()
     # the generation side needs no benchmark texts and no simulated-user contract
     assert main(["check", "config", "--side", "generation", "--config", str(tmp_path / "gen.yaml")]) == EXIT_OK
+
+
+
+def test_generation_side_config_needs_no_local_fields(tmp_path: Path, capsys) -> None:
+    data = base_config(tmp_path, "http://x")
+    for key in ("run_root", "pool_path", "external_eval", "roles", "skills", "seed_directions"):
+        data.pop(key, None)
+    data["rollout"] = {"max_turns": 3}  # no sim_endpoint, no contract
+    data["endpoints"] = {k: v for k, v in data["endpoints"].items() if k != "teacher"}
+    (tmp_path / "gen.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
+    assert main(["check", "config", "--side", "generation", "--config", str(tmp_path / "gen.yaml")]) == EXIT_OK
+    capsys.readouterr()
+    assert main(["check", "config", "--config", str(tmp_path / "gen.yaml")]) == EXIT_GATE  # but not as local
+    problems = " ".join(_out(capsys)["problems"])
+    assert "run_root" in problems and "pool_path" in problems and "sim_endpoint" in problems
+    assert main(["layout", "--config", str(tmp_path / "gen.yaml"), "--iter", "0"]) == EXIT_ERROR
+    assert "run_root is not set" in _out(capsys)["error"]
+
+
+def test_python_dash_m_and_utf8_output_on_a_gbk_console(tmp_path: Path) -> None:
+    import os
+    import subprocess
+    import sys
+
+    task = tmp_path / "任务"
+    (task / "workspace").mkdir(parents=True)
+    env = {**os.environ, "PYTHONIOENCODING": "gbk"}  # what a Chinese Windows console gives
+    proc = subprocess.run([sys.executable, "-m", "trajevo", "check", "task", str(task)], capture_output=True, env=env)
+    assert proc.returncode == EXIT_GATE, proc.stderr.decode("utf-8", "replace")
+    out = json.loads(proc.stdout.decode("utf-8"))  # UTF-8 even though the console says GBK
+    assert any("instruction.md" in p for p in out["problems"])
+    proc = subprocess.run([sys.executable, "-m", "trajevo", "check", "rubric", str(tmp_path / "缺失.json")],
+                          capture_output=True, env=env)
+    assert "缺失.json" in proc.stdout.decode("utf-8")

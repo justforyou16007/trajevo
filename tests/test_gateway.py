@@ -300,3 +300,19 @@ async def test_late_records_never_recreate_a_deleted_rollout(upstream, tmp_path:
     finally:
         await gateway.stop()
     assert not (tmp_path / "gone").exists()  # registered directly (no admin call): nothing was created
+
+
+async def test_head_probes_are_answered_locally(upstream, tmp_path: Path) -> None:
+    url, app = upstream
+    resolver = RegistryResolver()
+    log_path = tmp_path / "r1.jsonl"
+    resolver.register("r1", log_path, "student", "rollout")
+    gateway, gw = await _start(url, resolver)
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.head(f"{gw}/r/student/r1/api/hello") as resp:
+                assert resp.status == 200
+    finally:
+        await gateway.stop()
+    (entry,) = list(iter_jsonl(log_path))
+    assert entry["protocol"] == "probe" and entry["status"] == 200

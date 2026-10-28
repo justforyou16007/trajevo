@@ -41,7 +41,7 @@ def test_rubric_ids_unique() -> None:
 
 
 def test_directions_ids_unique_and_extra_keys_ignored() -> None:
-    d = {"id": "x", "category": "c", "description": "d", "unexpected": 1}
+    d = {"id": "x", "category": "c", "description": "d", "language": "en", "unexpected": 1}
     assert DirectionsFile.model_validate({"directions": [d]}).directions[0].id == "x"
     with pytest.raises(ValidationError):
         DirectionsFile.model_validate({"directions": [d, d]})
@@ -72,7 +72,7 @@ def test_majority_grade_ties_fail() -> None:
 def test_direction_conversation_and_selection_paths() -> None:
     from trajevo.schemas import Direction, Selection
 
-    assert Direction(id="d", category="c", description="x").conversation is False
+    assert Direction(id="d", category="c", description="x", language="en").conversation is False
     assert Direction(id="d", category="c", description="x", conversation=True, language="en").language == "en"
     item = {"task_dir": "tasks/t", "rollout_dir": "tasks/t/rollouts/r", "role": "chosen", "source": "student"}
     assert Selection.model_validate({"items": [item]}).items[0].role == "chosen"

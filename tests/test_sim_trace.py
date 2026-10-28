@@ -39,7 +39,7 @@ async def test_sim_follows_script_logs_locally_and_finishes(env: Env, tmp_path: 
 
 async def test_sim_turn_limit_is_enforced(upstream, tmp_path: Path) -> None:
     e = await start_env(tmp_path, upstream, rollout={"sim_system_file": str(Path(__file__).parent / "fixtures" / "sim_contract.md"),
-                                                     "max_turns": 2})
+                                                     "max_turns": 2, "sim_endpoint": "teacher"})
     user_sim = tmp_path / "user_sim.md"
     user_sim.write_text("REPEAT: not yet\n", encoding="utf-8")
     dialogue, log = tmp_path / "d.jsonl", tmp_path / "sim.jsonl"
@@ -168,7 +168,7 @@ async def test_sim_retry_does_not_duplicate_the_reply(env: Env, tmp_path: Path) 
 
 async def test_a_repeated_sim_call_does_not_use_up_a_student_turn(upstream, tmp_path: Path) -> None:
     contract = str(Path(__file__).parent / "fixtures" / "sim_contract.md")
-    e = await start_env(tmp_path, upstream, rollout={"sim_system_file": contract, "max_turns": 2})
+    e = await start_env(tmp_path, upstream, rollout={"sim_system_file": contract, "max_turns": 2, "sim_endpoint": "teacher"})
     user_sim = tmp_path / "user_sim.md"
     user_sim.write_text("SAY: second please\nSAY: third please\n", encoding="utf-8")
     dialogue, log = tmp_path / "d.jsonl", tmp_path / "sim.jsonl"

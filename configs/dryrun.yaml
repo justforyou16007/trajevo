@@ -56,4 +56,5 @@ skills:
 
 rollout:
   max_turns: 3
+  sim_endpoint: teacher
   sim_system_file: ../tests/fixtures/sim_contract.md

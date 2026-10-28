@@ -59,7 +59,7 @@ def _system_prompt(config: Config, user_sim: Path) -> str:
 
 
 async def _chat(config: Config, key: str, system: str, transcript: str) -> str:
-    endpoint = config.rollout.sim_endpoint
+    endpoint = config.require_sim_endpoint()
     url = f"{config.gateway.url}/r/{endpoint}/{key}/v1/chat/completions"
     body = {
         "model": config.endpoints[endpoint].model,
@@ -130,8 +130,8 @@ async def _next_locked(config: Config, dialogue: Path, user_sim: Path, log_path:
         raise SimError(f"turn {turn} is out of order: the dialogue has {len(replies)} student replies")
     admin = admin or admin_client(config)
     key = f"s-{safe_id(dialogue.parent.name, 48)}-{secrets.token_hex(8)}"
-    sim_model = config.endpoints[config.rollout.sim_endpoint].model
-    await admin.register(key, log_path, config.rollout.sim_endpoint, "sim", sim_model)
+    sim_endpoint = config.require_sim_endpoint()
+    await admin.register(key, log_path, sim_endpoint, "sim", config.endpoints[sim_endpoint].model)
     try:
         reply = await _chat(config, key, _system_prompt(config, user_sim), render_dialogue(turns))
     finally:

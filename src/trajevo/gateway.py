@@ -13,7 +13,8 @@ settings files only ever hold a placeholder; it refuses to start if that variabl
 
 Only POSTs to the model-protocol paths in ``gateway.allowed_paths`` are forwarded: a session
 holding a key must not reach the proxy's admin or key-management routes with the injected
-credential. Refused requests are logged as ``blocked``. A key registered with a model has
+credential. Refused requests are logged as ``blocked``; HEAD probes are answered locally and
+logged as ``probe``. A key registered with a model has
 every request pinned to that model (the original name is logged as ``requested_model``).
 """
 
@@ -345,11 +346,22 @@ class Gateway:
             raise web.HTTPNotFound(text="unknown key")
         try:
             tail = request.match_info["tail"].strip("/")
+            if request.method == "HEAD":
+                return await self._probe(endpoint_name, key, registration, tail)
             if request.method != "POST" or tail not in self._allowed_paths:
                 return await self._blocked(request, endpoint_name, key, registration, tail)
             return await self._proxy(request, endpoint, endpoint_name, key, registration)
         finally:
             self._resolver.end(key)
+
+    async def _probe(self, endpoint_name: str, key: str, reg: Registration, tail: str) -> web.Response:
+        """Connectivity probes (claude-code sends ``HEAD api/hello`` at start-up) are answered
+        here: never forwarded, so they never carry the credential upstream."""
+        await self._append(reg.path, {
+            "ts": time.time(), "key": key, "endpoint": endpoint_name, "kind": reg.kind, "method": "HEAD",
+            "path": tail, "protocol": "probe", "status": 200, "error": None,
+        })
+        return web.Response(status=200)
 
     async def _blocked(self, request: web.Request, endpoint_name: str, key: str, reg: Registration,
                        tail: str) -> web.Response:

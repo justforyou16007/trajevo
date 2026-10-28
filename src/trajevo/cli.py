@@ -1,4 +1,4 @@
-"""Command line: ``trajevo gateway|spawn|sim|bundle|trace|leakage|check|export|layout``.
+"""Command line: ``trajevo gateway|spawn|sim|bundle|trace|leakage|check|audit|export|layout``.
 
 Every command prints JSON. Exit codes: 0 ok, 1 a gate said no (reasons in the output),
 2 usage / configuration / tool error (anything unexpected also exits 2, never 1).
@@ -83,7 +83,7 @@ def _cmd_spawn(args: argparse.Namespace) -> int:
 
     config = _config(args)
     if args.action == "teacher":
-        checks = [parse_output_check(spec) for spec in args.check or []]
+        checks = [parse_output_check(spec, config) for spec in args.check or []]
         prompt = Path(args.prompt_file).read_text(encoding="utf-8")
         origin = {"iter": args.iter} if args.iter is not None else {}
         result = asyncio.run(spawn.run_teacher(
@@ -176,6 +176,22 @@ def _cmd_leakage(args: argparse.Namespace) -> int:
     index = index_for(cfg, config.require_task_texts())
     if not index.names:
         raise ConfigError("external_eval.task_texts_dir contains no *.txt files")
+    if args.corpus:
+        from trajevo.leakage import CORPUS_RECORD, check_corpus
+        from trajevo.storage import write_json
+
+        corpus = Path(args.corpus)
+        if args.tasks:
+            raise ConfigError("give either task dirs or --corpus, not both")
+        if not corpus.is_dir():
+            raise ConfigError(f"--corpus {corpus} is not a directory")
+        record = check_corpus(corpus, index, cfg)
+        write_json(corpus / CORPUS_RECORD, record)
+        _emit({"ok": record["passed"], "n_files": len(record["files"]), "flagged": record["flagged"],
+               "reasons": {rel: record["files"][rel]["reasons"] for rel in record["flagged"]}})
+        return EXIT_OK if record["passed"] else EXIT_GATE
+    if not args.tasks:
+        raise ConfigError("leakage needs task dirs (or --corpus DIR)")
     results = {}
     for task in (Path(t) for t in args.tasks):
         record = check_task(task, index, cfg)
@@ -193,16 +209,25 @@ def _cmd_check(args: argparse.Namespace) -> int:
     from trajevo import check
 
     kind = args.kind
+    if kind == "directions" and args.config:
+        config = _config(args)
+        return _gate(check.check_directions(Path(args.path), config.run_root, config.lineage))
     if kind in ("directions", "rubric", "validation"):
         problems = getattr(check, f"check_{kind}")(Path(args.path))
         return _gate(problems)
+    if kind == "blueprint":
+        if args.config:
+            config = _config(args)
+            return _gate(check.check_blueprint(Path(args.path), config.build, config.corpus.dir))
+        return _gate(check.check_blueprint(Path(args.path)))
     if kind == "grade":
         return _gate(check.check_grade(Path(args.path), Path(args.rubric)))
     if kind == "skill":
         return _gate(check.check_skill(Path(args.path)))
     if kind == "task":
         if args.config:
-            return _gate(check.check_task(Path(args.path), _config(args).harness_files))
+            config = _config(args)
+            return _gate(check.check_task(Path(args.path), config.harness_files, config.build, config.corpus.dir))
         return _gate(check.check_task(Path(args.path)))
     config = _config(args)
     if kind == "outcome":
@@ -215,7 +240,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
     if kind == "selection":
         from trajevo.storage import RunLayout
 
-        layout = RunLayout(config.run_root, args.iter)
+        layout = RunLayout(config.require_run_root(), args.iter)
         return _gate(check.check_selection(layout.selection, layout.iter_dir))
     return _gate(_config_problems(config, args.side), {"side": args.side})
 
@@ -227,7 +252,8 @@ def _config_problems(config: Config, side: str) -> list[str]:
 
     requirements = [config.require_environment]
     if side == "local":
-        requirements += [config.require_compaction_markers, config.require_task_texts]
+        requirements += [config.require_compaction_markers, config.require_task_texts, config.require_run_root,
+                         config.require_pool_path, config.require_sim_endpoint]
     problems = []
     for requirement in requirements:
         try:
@@ -252,10 +278,25 @@ def _cmd_export(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_audit(args: argparse.Namespace) -> int:
+    from trajevo import audit
+
+    config = _config(args)
+    if args.action == "lock":
+        result = audit.lock_anchors(config)
+        _emit(result)
+        return EXIT_OK if result["ok"] else EXIT_GATE
+    if args.iter is None:
+        raise ConfigError("audit check needs --iter")
+    result = audit.audit(config, args.iter)
+    _emit({"ok": result["passed"], **result})
+    return EXIT_OK if result["passed"] else EXIT_GATE
+
+
 def _cmd_layout(args: argparse.Namespace) -> int:
     from trajevo.storage import RunLayout
 
-    _emit(RunLayout(_config(args).run_root, args.iter).describe())
+    _emit(RunLayout(_config(args).require_run_root(), args.iter).describe())
     return EXIT_OK
 
 
@@ -337,13 +378,14 @@ def build_parser() -> argparse.ArgumentParser:
     trace.add_argument("--stats", action="store_true", help="aggregate statistics only (writes nothing)")
     trace.set_defaults(func=_cmd_trace)
 
-    leakage = with_config(sub.add_parser("leakage", help="check tasks against the benchmark texts"))
-    leakage.add_argument("tasks", nargs="+")
+    leakage = with_config(sub.add_parser("leakage", help="check tasks (or a corpus) against the benchmark texts"))
+    leakage.add_argument("tasks", nargs="*")
+    leakage.add_argument("--corpus", help="screen collected material file by file instead of tasks")
     leakage.set_defaults(func=_cmd_leakage)
 
     check = sub.add_parser("check", help="schema gates")
-    check.add_argument("kind", choices=["directions", "rubric", "validation", "grade", "skill", "task", "outcome",
-                                        "selection", "config"])
+    check.add_argument("kind", choices=["directions", "rubric", "validation", "grade", "skill", "task", "blueprint",
+                                        "outcome", "selection", "config"])
     check.add_argument("path", nargs="?")
     check.add_argument("--rubric")
     check.add_argument("--grades", nargs="*", default=[])
@@ -358,6 +400,13 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument("--iter", type=int, required=True)
     export.set_defaults(func=_cmd_export)
 
+    audit = sub.add_parser("audit", help="check the judge against the locked anchor set")
+    audit_sub = audit.add_subparsers(dest="action", required=True)
+    with_config(audit_sub.add_parser("lock", help="freeze the hand-graded anchor set"))
+    checker = with_config(audit_sub.add_parser("check", help="agreement of this iteration's judges"))
+    checker.add_argument("--iter", type=int)
+    audit.set_defaults(func=_cmd_audit)
+
     layout = with_config(sub.add_parser("layout", help="directory conventions of an iteration"))
     layout.add_argument("--iter", type=int, required=True)
     layout.set_defaults(func=_cmd_layout)
@@ -368,7 +417,7 @@ def build_parser() -> argparse.ArgumentParser:
 def _validate_check_args(args: argparse.Namespace) -> None:
     if args.command != "check":
         return
-    needs_path = {"directions", "rubric", "validation", "grade", "skill", "task"}
+    needs_path = {"directions", "rubric", "validation", "grade", "skill", "task", "blueprint"}
     if args.kind in needs_path and not args.path:
         raise ConfigError(f"check {args.kind} needs a path")
     if args.kind in ("grade", "outcome") and not args.rubric:
@@ -377,6 +426,15 @@ def _validate_check_args(args: argparse.Namespace) -> None:
         raise ConfigError(f"check {args.kind} needs --config")
     if args.kind == "selection" and args.iter is None:
         raise ConfigError("check selection needs --iter")
+
+
+def _utf8_streams() -> None:
+    """Every command prints UTF-8 JSON, whatever the console's code page (GBK on Chinese
+    Windows would otherwise crash on the first non-ASCII character)."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8", errors="replace")
 
 
 def _unwind_on_termination() -> None:
@@ -401,6 +459,7 @@ def main(argv: list[str] | None = None) -> int:
         stream=sys.stderr,
     )
     if argv is None:  # a real process, not a test calling main()
+        _utf8_streams()
         _unwind_on_termination()
     try:
         _validate_check_args(args)

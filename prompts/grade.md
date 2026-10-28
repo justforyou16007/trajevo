@@ -15,13 +15,21 @@
 `grade.json`，每条 rubric 恰好一个判决，必须通过 `trajevo check grade grade.json --rubric rubric.json`：
 
 ```json
-{"verdicts": [{"id": "r1", "passed": true, "evidence": "执行 head -1 result.csv → date,total"}],
+{"verdicts": [{"id": "r1", "passed": true, "evidence": "执行 head -1 result.csv → date,total"},
+              {"id": "r2", "passed": false, "evidence": "报告没有提到币种", "failure_class": "missing_requirement"}],
  "notes": "可选的整体说明"}
 ```
 
-judge 由 `trajevo spawn teacher --role judge --dest <rollout>/grades/<judge 名> …` 运行（输入：`workspace`=rollout 的最终工作区、`rubric.json`、`instruction.md`、`transcript.md`，名字必须是这四个）。spawn 记录下输入和产物的摘要；export 只认这样产生的判分：每个 rollout 恰好 `grading.n_judges` 个判分目录，每个目录里恰好一次成功的 `grading.judge_role` 会话，输入与该 rollout 的工作区、transcript 和任务的 rubric、instruction 对得上。要重判，先删掉整个判分目录。
+- 每条 rubric 一个判决，逐条给证据；不通过的条目尽量写 `failure_class`（短的英文类名，如 `wrong_format`、`missing_output`、`wrong_value`、`unverified_claim`、`missing_requirement`），便于跨轮统计失败类型。
+
+judge 由 `trajevo spawn teacher --role judge --dest <rollout>/grades/<judge 名> …` 运行（输入：`workspace`=rollout 的最终工作区、`rubric.json`、`instruction.md`、`transcript.md`，**恰好这四个**，不能多给）。同一轮所有判分（包括锚集审计）用同一份判分 prompt 文件：配置了锚集审计时，export 只认审计覆盖过的 judge（endpoint、model、prompt）。spawn 记录下输入和产物的摘要；export 只认这样产生的判分：每个 rollout 恰好 `grading.n_judges` 个判分目录，每个目录里恰好一次成功的 `grading.judge_role` 会话，输入与该 rollout 的工作区、transcript 和任务的 rubric、instruction 对得上。要重判，先删掉整个判分目录。
 
 判分后由 operator 运行 `trajevo check outcome --config <cfg> --rubric … --grades <所有 judge 的 grade.json> --write <rollout>/outcome.json`：多个 judge 时按条目多数票合并，再按确定性规则（critical 全过且加权分 ≥ `grading.pass_threshold`）得出通过与否。
+
+## 部署建议
+
+- judge 最好与 designer、student 来自**不同的模型族**：同族模型容易有共同的盲区，也更容易被学生的"看起来对"骗过。用哪个模型是部署决策，配置在 judge 角色的 `endpoint` / `model` 上。
+- 每轮用锁定的锚集审计 judge（`trajevo audit`，见 runbook）：锚集是人工判过分的 rollout，judge 只拿到它的四个输入，期望答案永远不给 judge 看，也永远不进训练数据。
 
 ## 底线
 

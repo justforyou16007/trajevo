@@ -2,6 +2,8 @@
 # YAML as GBK. Relative paths are resolved against this file's directory. Real model names,
 # proxy address and keys are provided by the operator; the values below are placeholders.
 
+# run_root, pool_path, external_eval, skills.library_root and rollout.sim_* are local-side
+# only; a generation-side config leaves them out (check with `check config --side generation`).
 run_root: ../runs
 pool_path: ../data/pool/sft.jsonl
 # sandbox_root defaults to <system temp>/trajevo-sandbox (must be outside run_root). No ancestor
@@ -22,10 +24,7 @@ external_eval:
   task_texts_dir: ../eval/task_texts  # benchmark task texts (*.txt) for the leakage index only
 
 corpus:
-  dir: null                           # optional local corpus for build
-
-generation:
-  language: zh
+  dir: ../data/corpus                 # local corpus filled by the collect stage (skills/corpus-ingest)
 
 endpoints:
   # All model traffic goes through the trajevo gateway, which injects the real key from
@@ -59,17 +58,20 @@ cli_templates:
 # settings and these skills. Default ["@library"] = approved library skills (review decision
 # "approve" and unchanged sha256); repository skills under skills/ must be listed by name.
 roles:
-  feedback:    {endpoint: teacher, timeout_s: 1800}
+  feedback:    {endpoint: teacher, timeout_s: 1800, skills: ["@library", direction-ledger]}
+  collector:   {endpoint: teacher, timeout_s: 3600, skills: ["@library", corpus-ingest],
+                env_passthrough: [HTTP_PROXY, HTTPS_PROXY, NO_PROXY]}
   designer:    {endpoint: teacher, timeout_s: 1800}
-  env_builder: {endpoint: teacher, timeout_s: 3600, env_passthrough: [HTTP_PROXY, HTTPS_PROXY, NO_PROXY]}
+  env_builder: {endpoint: teacher, timeout_s: 3600, skills: ["@library", corpus-ingest],
+                env_passthrough: [HTTP_PROXY, HTTPS_PROXY, NO_PROXY]}
   validator:   {endpoint: teacher, timeout_s: 1800}
-  judge:       {endpoint: teacher, timeout_s: 1800}
+  judge:       {endpoint: teacher, timeout_s: 1800}   # prefer a model family other than designer's
   reviewer:    {endpoint: teacher, timeout_s: 1800, skills: [skill-review]}
 
 # Rollout harnesses: never get skills. timeout_s is the budget of the student's turns.
-# `settings` is merged into the session's settings.json, e.g. to deny web tools for offline
-# rollouts (the real guarantee is a generation side without network egress):
-#   settings: {permissions: {deny: [WebFetch, WebSearch]}}
+# `settings` is merged into the session's settings.json. It is NOT a network control:
+# under --permission-mode bypassPermissions, permissions.deny is not enforced (verified with
+# claude-code 2.1.258). Offline rollouts need a generation side without network egress.
 harnesses:
   student: {endpoint: student, timeout_s: 7200, context_window: 131072, compact_at_tokens: 100000}
   strong:  {endpoint: strong, timeout_s: 7200, context_window: 131072, compact_at_tokens: 100000}
@@ -89,6 +91,23 @@ grading:
   pass_threshold: 0.8
   judge_role: judge   # export only accepts grades from spawn records of this role
   n_judges: 1         # export requires exactly this many grades per rollout
+  # Locked, hand-graded anchor set the judge is checked against every iteration
+  # (trajevo audit lock / audit check). Keep it outside run_root.
+  audit:
+    anchors_dir: null       # e.g. ../data/anchors; null = no audit ("not configured" in export)
+    min_agreement: 0.9      # item-level agreement with the human verdicts
+    mode: refuse            # refuse: below min_agreement nothing is exported; warn: only recorded
+
+# build writes blueprint.json first; workspace files above inline_limit_bytes must come from
+# a generator script listed in the blueprint.
+build:
+  require_blueprint: true
+  inline_limit_bytes: 8192
+
+# Tasks the student always solves are hardened, tasks it never solves are eased, instead of
+# being dropped; one derivation chain goes at most max_rounds deep.
+lineage:
+  max_rounds: 3
 
 # What export requires of a task before any of its rollouts becomes training data: an "ok"
 # review from the one successful validator session that saw the task's current files, and

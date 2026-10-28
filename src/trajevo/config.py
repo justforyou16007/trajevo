@@ -108,8 +108,8 @@ class HarnessConfig(_Cfg):
     context_window: int = Field(default=131072, ge=1024)
     compact_at_tokens: int = Field(default=100000, ge=512)
     env_passthrough: list[str] = Field(default_factory=list)
-    # merged into settings.json, e.g. {"permissions": {"deny": ["WebFetch", "WebSearch"]}} for
-    # offline rollouts (the real guarantee is a generation side without network egress)
+    # merged into settings.json. Not a network control: under bypassPermissions
+    # permissions.deny is not enforced; offline rollouts need a generation side without egress.
     settings: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -163,10 +163,6 @@ class CorpusConfig(_Cfg):
     dir: Path | None = None
 
 
-class GenerationConfig(_Cfg):
-    language: str = "zh"
-
-
 class SkillsConfig(_Cfg):
     repo_dir: Path | None = None  # skills shipped with the repository
     library_root: Path | None = None  # agent-made skills: staging/ and approved/
@@ -176,16 +172,25 @@ class SkillsConfig(_Cfg):
 
 class RolloutConfig(_Cfg):
     max_turns: int = Field(default=8, ge=1)
-    sim_endpoint: str = "teacher"
+    sim_endpoint: str | None = None  # local side only (the simulated user runs there)
     sim_system_file: Path | None = None  # the [DONE] contract text (UTF-8 file)
     sim_done_marker: str = "[DONE]"
     sim_timeout_s: float = Field(default=600, gt=0)
+
+
+class AuditConfig(_Cfg):
+    """A locked, hand-graded anchor set the judge is checked against every iteration."""
+
+    anchors_dir: Path | None = None  # None: no audit (export records "not configured")
+    min_agreement: float = Field(default=0.9, ge=0, le=1)  # item-level agreement with the anchors
+    mode: Literal["refuse", "warn"] = "refuse"  # what export does when the audit fails
 
 
 class GradingConfig(_Cfg):
     pass_threshold: float = Field(default=0.8, ge=0, le=1)
     judge_role: str = "judge"  # export only accepts grades from spawn records of this role
     n_judges: int = Field(default=1, ge=1)  # export requires exactly this many grades per rollout
+    audit: AuditConfig = AuditConfig()
 
 
 class ValidationConfig(_Cfg):
@@ -208,6 +213,17 @@ class ValidationConfig(_Cfg):
         return self
 
 
+class BuildConfig(_Cfg):
+    require_blueprint: bool = True  # every task has a valid blueprint.json (``check task``)
+    # workspace files larger than this must be written by a generator listed in the blueprint,
+    # never typed out by the model
+    inline_limit_bytes: int = Field(default=8 * 1024, ge=256)
+
+
+class LineageConfig(_Cfg):
+    max_rounds: int = Field(default=3, ge=1)  # how deep one derivation chain (hardening / easing) may go
+
+
 class LeakageConfig(_Cfg):
     ngram: int = Field(default=8, ge=2)  # tokens: latin words / single CJK characters
     max_containment: float = Field(default=0.3, ge=0, le=1)
@@ -228,8 +244,9 @@ class ExportConfig(_Cfg):
 
 
 class Config(_Cfg):
-    run_root: Path
-    pool_path: Path
+    # local side only: the generation side runs gateway + spawn and needs neither
+    run_root: Path | None = None
+    pool_path: Path | None = None
     sandbox_root: Path = Field(default_factory=lambda: Path(tempfile.gettempdir()) / "trajevo-sandbox")
     sandbox_max_age_h: float = Field(default=24, gt=0)
     # Refuse a sandbox below a git repo or CLAUDE.md files (claude-code reads them upwards).
@@ -247,11 +264,12 @@ class Config(_Cfg):
     gateway: GatewayConfig = GatewayConfig()
     external_eval: ExternalEvalConfig = ExternalEvalConfig()
     corpus: CorpusConfig = CorpusConfig()
-    generation: GenerationConfig = GenerationConfig()
     skills: SkillsConfig = SkillsConfig()
     rollout: RolloutConfig = RolloutConfig()
     grading: GradingConfig = GradingConfig()
     validation: ValidationConfig = ValidationConfig()
+    build: BuildConfig = BuildConfig()
+    lineage: LineageConfig = LineageConfig()
     leakage: LeakageConfig = LeakageConfig()
     export: ExportConfig = ExportConfig()
 
@@ -274,7 +292,7 @@ class Config(_Cfg):
                 raise ValueError(f"harnesses.{name}: resume cli {harness.resume_cli!r} must pass {{session_id}}")
             if harness.endpoint not in self.endpoints:
                 raise ValueError(f"harnesses.{name}: unknown endpoint {harness.endpoint!r}")
-        if self.rollout.sim_endpoint not in self.endpoints:
+        if self.rollout.sim_endpoint is not None and self.rollout.sim_endpoint not in self.endpoints:
             raise ValueError(f"rollout.sim_endpoint: unknown endpoint {self.rollout.sim_endpoint!r}")
         return self
 
@@ -307,8 +325,9 @@ class Config(_Cfg):
             a, b = a.resolve(), b.resolve()
             return a == b or a in b.parents or b in a.parents
 
+        run_root = self.run_root
         for name, path in {"sandbox_root": self.sandbox_root, "skills.library_root": self.skills.library_root}.items():
-            if path is not None and overlap(path, self.run_root):
+            if path is not None and run_root is not None and overlap(path, run_root):
                 raise ValueError(f"{name} ({path}) must not overlap run_root ({self.run_root})")
         for name, path in {"skills.repo_dir": self.skills.repo_dir, "skills.library_root": self.skills.library_root}.items():
             if path is not None and overlap(path, self.sandbox_root):
@@ -316,8 +335,13 @@ class Config(_Cfg):
         repo, library = self.skills.repo_dir, self.skills.library_root
         if repo is not None and library is not None and overlap(repo, library):
             raise ValueError("skills.repo_dir must not overlap skills.library_root (unreviewed skills live there)")
+        anchors = self.grading.audit.anchors_dir
+        if anchors is not None and run_root is not None and overlap(anchors, run_root):
+            raise ValueError("grading.audit.anchors_dir must not overlap run_root (anchors never become data)")
+        if anchors is not None and overlap(anchors, self.sandbox_root):
+            raise ValueError("grading.audit.anchors_dir must not overlap sandbox_root")
         texts = self.external_eval.task_texts_dir
-        if texts is not None and overlap(texts, self.run_root):
+        if texts is not None and run_root is not None and overlap(texts, run_root):
             raise ValueError("external_eval.task_texts_dir must not overlap run_root")
         if texts is not None and overlap(texts, self.sandbox_root):
             raise ValueError("external_eval.task_texts_dir must not overlap sandbox_root")
@@ -334,6 +358,21 @@ class Config(_Cfg):
         if not markers:
             raise ConfigError("environment.compaction_markers is empty: finish skills/env-adapt (item 2) first")
         return markers
+
+    def require_run_root(self) -> Path:
+        if self.run_root is None:
+            raise ConfigError("run_root is not set (needed on the local side)")
+        return self.run_root
+
+    def require_pool_path(self) -> Path:
+        if self.pool_path is None:
+            raise ConfigError("pool_path is not set (needed by export on the local side)")
+        return self.pool_path
+
+    def require_sim_endpoint(self) -> str:
+        if self.rollout.sim_endpoint is None:
+            raise ConfigError("rollout.sim_endpoint is not set (needed by `trajevo sim` on the local side)")
+        return self.rollout.sim_endpoint
 
     def require_task_texts(self) -> Path:
         path = self.external_eval.task_texts_dir
@@ -392,5 +431,8 @@ def load_config(path: str | Path) -> Config:
     for section, keys in _NESTED_PATHS.items():
         if section in data and isinstance(data[section], dict):
             data[section] = {k: (_resolve(base, v) if k in keys else v) for k, v in data[section].items()}
+    audit = (data.get("grading") or {}).get("audit")
+    if isinstance(audit, dict) and audit.get("anchors_dir") is not None:
+        data["grading"] = {**data["grading"], "audit": {**audit, "anchors_dir": _resolve(base, audit["anchors_dir"])}}
     data["template_vars"] = {"config_dir": str(base), **data.get("template_vars", {})}
     return Config.model_validate(data)

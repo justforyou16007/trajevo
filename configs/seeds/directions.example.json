@@ -6,7 +6,8 @@
       "description": "The agent often declares success without checking its work. Generate small data-processing and scripting tasks where the result is easy to get subtly wrong (off-by-one ranges, wrong rounding, missing header rows) unless the agent re-runs and inspects its output.",
       "evidence_summary": "Seed direction written by hand for iteration 0.",
       "priority": 4,
-      "target_tasks": 3
+      "target_tasks": 3,
+      "language": "zh"
     },
     {
       "id": "multi-file-edits",
@@ -14,7 +15,8 @@
       "description": "Tasks that require locating and consistently changing several files in a small Python project (rename an API, propagate a new parameter, update tests).",
       "evidence_summary": "Seed direction written by hand for iteration 0.",
       "priority": 3,
-      "target_tasks": 3
+      "target_tasks": 3,
+      "language": "zh"
     },
     {
       "id": "clarify-then-deliver",
@@ -23,7 +25,8 @@
       "evidence_summary": "Seed direction written by hand for iteration 0.",
       "priority": 3,
       "target_tasks": 2,
-      "conversation": true
+      "conversation": true,
+      "language": "zh"
     }
   ]
 }

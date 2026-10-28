@@ -440,6 +440,8 @@ async def run_teacher(
             "ok": not problems,
             "problems": problems,
             "role": role,
+            "endpoint": role_cfg.endpoint,
+            "model": model,
             "attempt": attempt,
             "returncode": result.returncode,
             "timed_out": result.timed_out,

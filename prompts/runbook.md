@@ -23,16 +23,30 @@
 
 | # | 阶段 | 指令 | 完成的标志（产物存在即完成） | 机器关卡 |
 |---|---|---|---|---|
-| 1 | feedback | `prompts/feedback.md` | `feedback/directions.json` | `trajevo check directions` |
+| 1 | feedback | `prompts/feedback.md`（输入另给 `<run_root>/ledger/events.jsonl` 的副本） | `feedback/directions.json`、`feedback/eval_summary.json` | `trajevo check directions --config`（含派生链条）；通过后 `ledger eval` 记下本轮测评 |
+| 1b | collect | `prompts/collect.md` | 每个有材料需求的方向：材料已入库 `corpus.dir` | `trajevo leakage --corpus` + `corpus-ingest quarantine` |
 | 2 | design | `prompts/design.md` | 每个任务目录有 `rubric.json`、`direction.json` | `trajevo check rubric` |
-| 3 | build | `prompts/build.md` | `instruction.md`、`workspace/`（对话任务另有 `user_sim.md`） | `trajevo check task` + 下一阶段的泄漏关卡 |
+| 3 | build | `prompts/build.md` | `blueprint.json`、`generators/`、`instruction.md`、`workspace/`（对话任务另有 `user_sim.md`） | `trajevo check task --config`（含蓝图与变体）+ 下一阶段的泄漏关卡 |
 | 4 | validate | `prompts/validate.md` | `leakage.json` 通过、`validation/validation.json`、强模型实测记录 | **`trajevo leakage`（硬关卡）**；审查结论与强模型通过由 export 复核 |
 | 5 | rollout | `prompts/rollout.md` | 每个 rollout 目录有取回的日志与 `trace.json` | `trajevo bundle` + `trajevo trace` |
 | 6 | grade | `prompts/grade.md` | `grades/<judge>/grade.json`（恰好 `grading.n_judges` 个）+ `outcome.json` | `trajevo check grade` / `outcome` |
-| 7 | curate | `prompts/curate.md` | `curate/selection.json`、`difficulty.json` | `trajevo check selection` |
+| 6b | audit | 本文件"判分审计" | `audit/<锚>/<judge>/grade.json`（配置了锚集时） | `trajevo audit check`（export 按 `grading.audit.mode` 复核） |
+| 7 | curate | `prompts/curate.md` | `curate/selection.json`、`difficulty.json`（含 `hardening_candidates`） | `trajevo check selection` |
 | 8 | export | （纯工具） | `export/sft.jsonl`、`pairs.jsonl`、`summary.json` | `trajevo export` 自带证据关卡 |
+| 9 | ledger | `skills/direction-ledger` | `ledger record` 记下本轮 | （脚本） |
 
 第 0 轮没有测评结果时，用 config 的 `seed_directions` 作为 directions。export 完成后停下：训练和部署新 student 由外部完成，然后对新 student 做外部测评，把结果放进 `external_eval.results_dir`，开始下一轮。
+
+## 派生闭环（加难 / 降难）
+
+学生通过率为 1 的题不丢弃：curate 把它列入 `hardening_candidates`（一直做不对的列入 `easing_candidates`）→ 下一轮 feedback 产出 `kind: hardening` / `easing` 的方向（`derived_from` 指向原题，`round` = 原题深度 + 1，不超过 `lineage.max_rounds`；每道题只派生一次）→ design 在原 rubric 上改，输入给原题的 `rubric.json`、`blueprint.json` 和学生的 `transcript.md` → build 在原蓝图和生成器上改 → 新题重新经过 validate（泄漏、审查、强模型实测）、rollout、grade。链条到上限的题，就不再投入。
+
+## 判分审计（配置了 `grading.audit.anchors_dir` 时）
+
+- 锚集：人工判过分的 rollout，每个锚一个目录，放 judge 的四个输入（`workspace/`、`rubric.json`、`instruction.md`、`transcript.md`）和人工答案 `expected.json`。整理好后 `trajevo audit lock --config <cfg>` 锁定；之后锚集任何改动都会让审计失败，直到有意重新锁定。
+- 每轮在判分之后，对每个锚运行 judge，**用与判 rollout 完全相同的 judge 角色配置和 prompt 文件**：`trajevo spawn teacher --role judge --prompt-file <同一份判分 prompt> --dest <iter>/audit/<锚 id>/judge_<k> --input workspace=<锚>/workspace --input rubric.json=… --input instruction.md=… --input transcript.md=… --output grade.json --check grade:grade.json@rubric.json`。**只给这四个输入**，永远不给 `expected.json`。
+- `mode: refuse` 时，export 还要求每个 rollout 的判分来自审计覆盖过的 judge（spawn 记录里的 endpoint 与 model）：审计用一个模型、判分换成另一个模型，判分会被拒绝。
+- `trajevo audit check --config <cfg> --iter <N>` 计算逐条一致率；export 会重新计算，`mode: refuse` 时低于 `min_agreement` 本轮不导出任何数据，`mode: warn` 时只记在摘要里。锚集放在 run_root 之外，永远不会成为训练数据。
 
 ## 幂等与重入
 
@@ -49,4 +63,4 @@
 
 ## 人在哪些地方把关
 
-- env-adapt 的适配结论；新 skill 的收录（由审查 agent 审、人抽查）；skills 清理提案；每轮 export 的摘要（`refused` 列表、`dropped_segments`、system+tools 的 token 占比、`stale_iterations`——测评题面更新后，旧迭代要重新 export 才会回到 pool）。
+- env-adapt 的适配结论；新 skill 的收录（由审查 agent 审、人抽查）；skills 清理提案；锚集的标注与锁定；入库材料的隐私提示；每轮 export 的摘要（`judge_audit`、`refused` 列表、`dropped_segments`、system+tools 的 token 占比、`stale_iterations`——测评题面更新后，旧迭代要重新 export 才会回到 pool）。

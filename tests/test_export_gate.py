@@ -27,7 +27,7 @@ def _task(tmp_path: Path, conversation: bool = False) -> Path:
     (task / "workspace" / "data.csv").write_text("a,b\n", encoding="utf-8")
     (task / "instruction.md").write_text("[EASY] Write result.txt.", encoding="utf-8")
     write_json(task / "rubric.json", RUBRIC)
-    write_json(task / "direction.json", {"id": "d", "category": "c", "description": "x", "conversation": conversation})
+    write_json(task / "direction.json", {"id": "d", "category": "c", "description": "x", "language": "en", "conversation": conversation})
     if conversation:
         (task / "user_sim.md").write_text("Persona: busy.", encoding="utf-8")
     return task
@@ -162,3 +162,23 @@ def test_validation_output_must_stay_in_the_task(tmp_path: Path) -> None:
     for bad in ("../x/validation.json", "validation.json", "/elsewhere/v.json", "C:x/v.json", "C:/x/v.json"):
         with pytest.raises(ValidationError, match="validation.output"):
             Config.model_validate({**base_config(tmp_path, "http://x"), "validation": {"output": bad}})
+
+
+
+async def test_rollout_grades_must_come_from_an_audited_judge(env: Env, tmp_path: Path) -> None:
+    from trajevo.export import grade_provenance
+
+    task = _task(tmp_path)
+    rollout = await _strong(env, task, passed=True)
+    grade = rollout / "grades" / "judge_0" / "grade.json"
+    record = next((grade.parent / ".trajevo").glob("*.spawn.json"))
+    write_json(record, {**read_json(record), "endpoint": "teacher", "model": "cheap-judge", "prompt_sha256": "p"})
+    assert grade_provenance(env.config, task, rollout, grade) is None  # no audit: not enforced
+    audited = frozenset({("teacher", "careful-judge", "p")})
+    assert "did not cover" in (grade_provenance(env.config, task, rollout, grade, audited) or "")
+    lenient_prompt = frozenset({("teacher", "cheap-judge", "another prompt")})
+    assert "did not cover" in (grade_provenance(env.config, task, rollout, grade, lenient_prompt) or "")
+    assert grade_provenance(env.config, task, rollout, grade, frozenset({("teacher", "cheap-judge", "p")})) is None
+    inputs = read_json(record)["inputs"]
+    write_json(record, {**read_json(record), "inputs": {**inputs, "blueprint.json": "x"}})  # a fifth input
+    assert "exactly" in (grade_provenance(env.config, task, rollout, grade) or "")

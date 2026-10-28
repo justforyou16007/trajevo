@@ -341,6 +341,34 @@ def check_task(task_dir: Path, index: LeakageIndex, cfg: LeakageConfig) -> dict[
     }
 
 
+CORPUS_RECORD = ".leakage.json"
+CORPUS_INDEX = "index.jsonl"  # corpus-ingest bookkeeping, not material
+
+
+def check_corpus(root: Path, index: LeakageIndex, cfg: LeakageConfig) -> dict[str, Any]:
+    """Screen collected material before build may use it: every file is checked on its own
+    against the benchmark (containment, identical text). Files that fail, or cannot be read,
+    are listed so the collector can quarantine them; benchmark names are never written down.
+    (Tasks built from the corpus are checked again as a whole by ``check_task``.)"""
+    files: dict[str, dict[str, Any]] = {}
+    for rel, path, kind in walk_tree(root):
+        if rel in (CORPUS_RECORD, CORPUS_INDEX) or kind != FILE:
+            continue
+        text, checkable = file_text(path, cfg.max_text_file_bytes)
+        reasons = []
+        if not checkable and not cfg.allow_unchecked_binaries:
+            reasons.append("cannot be checked (provide a text version)")
+        if text:
+            score, _ = index.closest(text)
+            if score > cfg.max_containment:
+                reasons.append(f"too similar to a benchmark task (containment {score})")
+        if hashlib.sha256(_canonical_bytes(path.read_bytes())).hexdigest() in index.files:
+            reasons.append("is a benchmark text")
+        files[rel] = {"sha256": file_digest(path), "passed": not reasons, "reasons": reasons}
+    return {"passed": all(f["passed"] for f in files.values()), "index_sha256": settings_digest(index, cfg),
+            "flagged": sorted(rel for rel, f in files.items() if not f["passed"]), "files": files}
+
+
 def write_record(task_dir: Path, record: dict[str, Any]) -> None:
     write_json(task_dir / RECORD, record)
 
