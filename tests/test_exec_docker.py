@@ -49,11 +49,19 @@ def _config(tmp_path: Path, url: str) -> Path:
 async def _run(cfg: Path, handoff_dir: Path, out: Path) -> dict:
     proc = await asyncio.create_subprocess_exec(
         sys.executable, str(RUN_DOCKER), "--config", str(cfg), "--model", "fake-model", "--run-id", "d1-a0",
-        str(handoff_dir), str(out), env={**os.environ, "FAKE_NO_STREAM": "1", "FAKE_PROBE": "1"},
+        str(handoff_dir), str(out), env=_executor_env(),
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     stdout, stderr = await proc.communicate()
     assert proc.returncode == 0, stderr.decode(errors="replace")
     return json.loads(stdout.decode().strip().splitlines()[-1])
+
+
+def _executor_env() -> dict[str, str]:
+    """What trajevo gives the executor: the minimal environment plus executor.env_passthrough."""
+    from trajevo.agent import minimal_env
+
+    os.environ.update({"FAKE_NO_STREAM": "1", "FAKE_PROBE": "1"})
+    return minimal_env(["FAKE_UPSTREAM_KEY", "FAKE_NO_STREAM", "FAKE_PROBE"])
 
 
 def _leftovers(run_id_part: str) -> list[str]:
@@ -65,7 +73,8 @@ def _leftovers(run_id_part: str) -> list[str]:
 async def test_single_turn_offline_container(tmp_path: Path, upstream) -> None:
     url, _ = upstream
     task = make_task(tmp_path / "tasks", "s01-v1", tools=True)
-    (task / "Dockerfile").write_text("FROM ubuntu:24.04\nRUN mkdir -p /opt/extra && echo ok > /opt/extra/marker\n",
+    marker = os.urandom(4).hex()
+    (task / "Dockerfile").write_text(f"FROM ubuntu:24.04\nRUN mkdir -p /opt/extra && echo {marker} > /opt/extra/marker\n",
                                      encoding="utf-8")
     handoff(task, tmp_path / "handoff", "h1")
     out = tmp_path / "out"

@@ -108,9 +108,11 @@ def _image_exists(tag: str) -> bool:
     return _docker("image", "inspect", tag, check=False).returncode == 0
 
 
-def _build(tag: str, dockerfile: str, context: Path) -> str:
+def _build(tag: str, dockerfile: Path, context: Path) -> str:
+    """Build from a Dockerfile on disk (``-f -`` needs a usable TEMP, which a minimal
+    environment may not have)."""
     if not _image_exists(tag):
-        _docker("build", "-t", tag, "-f", "-", str(context), input_text=dockerfile, timeout=3600)
+        _docker("build", "-t", tag, "-f", str(dockerfile), str(context), timeout=3600)
     return tag
 
 
@@ -120,9 +122,10 @@ _FROM = re.compile(r"^(\s*FROM\s+)(?:--platform=\S+\s+)?(\S+)(.*)$", re.I | re.M
 def harness_image(cfg: DockerSection, base: str) -> str:
     if base not in cfg.bases:
         raise ExecError(f"unsupported base image {base!r}: choose from {sorted(cfg.bases)}")
-    text = (IMAGES / cfg.bases[base]).read_text(encoding="utf-8")
+    path = IMAGES / cfg.bases[base]
+    text = path.read_text(encoding="utf-8")
     tag = f"trajevo-harness:{base.split(':')[-1]}-{hashlib.sha256(text.encode()).hexdigest()[:10]}"
-    return _build(tag, text, IMAGES)
+    return _build(tag, path, IMAGES)
 
 
 def task_image(cfg: DockerSection, dockerfile: str | None, empty_context: Path) -> str:
@@ -145,7 +148,8 @@ def task_image(cfg: DockerSection, dockerfile: str | None, empty_context: Path) 
     text = _FROM.sub(swap, dockerfile)
     tag = f"trajevo-task:{hashlib.sha256(text.encode()).hexdigest()[:16]}"
     empty_context.mkdir(parents=True, exist_ok=True)
-    return _build(tag, text, empty_context)
+    (empty_context.parent / "Dockerfile.task").write_text(text, encoding="utf-8")
+    return _build(tag, empty_context.parent / "Dockerfile.task", empty_context)
 
 
 class DockerAttempt(Attempt):
