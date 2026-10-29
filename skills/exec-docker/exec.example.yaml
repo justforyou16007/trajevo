@@ -1,0 +1,31 @@
+# Docker execution side (scripts/run_docker.py). ASCII only.
+# Secrets never go here: api_key_env names an environment variable the gateway reads.
+
+endpoints:
+  main:
+    upstream: https://api.anthropic.com      # or your relay (no trailing /v1)
+    api_key_env: ANTHROPIC_API_KEY
+    auth_header: x-api-key                   # "bearer" for relays that use Authorization: Bearer
+
+harnesses:
+  default:
+    endpoint: main
+    timeout_s: 3600
+    argv: [claude, -p, --output-format, json, --permission-mode, bypassPermissions,
+           --settings, "{settings}", --strict-mcp-config, --mcp-config, "{mcp_config}"]
+    resume_argv: [claude, -p, --output-format, json, --permission-mode, bypassPermissions,
+                  --settings, "{settings}", --strict-mcp-config, --mcp-config, "{mcp_config}",
+                  --resume, "{session_id}"]
+
+sim:
+  endpoint: main
+  done_marker: "[DONE]"
+
+# host-side scratch (handoff staging); not visible to the agent
+# scratch_root: /srv/trajevo-exec
+
+docker:
+  default_base: "ubuntu:24.04"
+  workdir_prefix: /workspace
+  cpus: 2
+  memory: 2g

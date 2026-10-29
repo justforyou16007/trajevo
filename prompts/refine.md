@@ -8,6 +8,7 @@
 
 - 会话信息里的 `scenario`：要细化的场景（domain、capability、mode、tools、runtime、rationale）。
 - 会话信息里的 `max_variants`：最多几个情境。
+- 会话信息里的 `runtime`（如果有）：任务的执行环境（基础镜像、能否联网）。
 - `feedback.md`：本轮反馈。
 - `materials_index.jsonl`：可用材料的索引。
 

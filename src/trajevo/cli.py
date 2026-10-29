@@ -49,8 +49,8 @@ def _cmd_feedback(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     results = _path(args.results) or config.results_dir
     record = asyncio.run(run_feedback(config, Path(args.out).resolve(), results, _path(args.previous_stats),
-                                      _path(args.previous_feedback)))
-    return _verdict(record["problems"], {"out": args.out})
+                                      _path(args.previous_feedback), _path(args.benchmarks), _path(args.texts_out)))
+    return _verdict(record["problems"], {"out": args.out, "texts_out": args.texts_out})
 
 
 def _cmd_collect(args: argparse.Namespace) -> int:
@@ -118,11 +118,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--only", help=f"comma-separated stages out of {','.join(STAGES)}")
     p.set_defaults(func=_cmd_run)
 
-    p = sub.add_parser("feedback", help="evaluation results -> feedback.md (feedback skill)")
+    p = sub.add_parser("feedback", help="evaluation results and/or benchmark tasks -> feedback.md (feedback skill)")
     p.add_argument("--config", required=True)
     p.add_argument("--results", help="evaluation results (default: config results_dir)")
     p.add_argument("--previous-stats", help="the previous iteration's export/stats.json")
     p.add_argument("--previous-feedback", help="the previous iteration's feedback.md")
+    p.add_argument("--benchmarks", help="a description of the target benchmarks (names, repos); the agent fetches them")
+    p.add_argument("--texts-out", help="also write the benchmark task texts here (benchmark_texts_dir)")
     p.add_argument("--out", required=True)
     p.set_defaults(func=_cmd_feedback)
 

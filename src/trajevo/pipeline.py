@@ -288,6 +288,11 @@ class Pipeline:
         write_json(self.lay.inputs, record)
         return {**record, "excluded": len(excluded), "allowed": len(rows)}
 
+    def _runtime(self, context: dict[str, Any]) -> dict[str, Any]:
+        """The execution environment the tasks will run in, when the deployment describes it."""
+        runtime = self.config.generation.runtime.strip()
+        return {**context, "runtime": runtime} if runtime else context
+
     def _inputs(self) -> dict[str, Path]:
         record = read_json(self.lay.inputs)
         return {"feedback.md": Path(record["feedback"]), "materials_index.jsonl": self.lay.materials_index}
@@ -298,7 +303,8 @@ class Pipeline:
             return {"skipped": "scenarios exist"}
         limit = self.config.generation.max_scenarios
         raw = path.with_suffix(".raw.jsonl")
-        record = await self.agents.run("scenarios", {"iteration": self.iteration, "max_scenarios": limit},
+        record = await self.agents.run("scenarios", self._runtime({"iteration": self.iteration,
+                                                                   "max_scenarios": limit}),
                                        self._inputs(), {"scenarios.jsonl": raw},
                                        lambda cwd: check_scenarios(cwd / "scenarios.jsonl", limit))
         if not record["ok"]:
@@ -315,7 +321,7 @@ class Pipeline:
         allowed = inputs.get("allowed") or []
         raw = path.with_suffix(".raw.jsonl")
         async with self._refine:
-            context = {"scenario": json.dumps(scenario, ensure_ascii=False), "max_variants": quota}
+            context = self._runtime({"scenario": json.dumps(scenario, ensure_ascii=False), "max_variants": quota})
             record = await self.agents.run(
                 "refine", context, self._inputs(), {"variants.jsonl": raw},
                 lambda cwd: check_variants(cwd / "variants.jsonl", quota, materials, allowed),
@@ -365,6 +371,7 @@ class Pipeline:
                    "variant": json.dumps({k: v for k, v in variant.items() if k not in ("id", "scenario_id")},
                                          ensure_ascii=False),
                    "mode": scenario["mode"], "output": "task/"}
+        context = self._runtime(context)
         async with self._build:
             record = await self.agents.run("builder", context, inputs, {"task": self.lay.task(task_id)},
                                            lambda cwd: self.check_built(cwd / "task", scenario, variant),
@@ -489,23 +496,51 @@ class Pipeline:
 # --- producing the inputs on demand ----------------------------------------------------------------
 
 
+TASK_TEXTS = "task_texts"
+
+
+def check_feedback(cwd: Path, cfg: Config, with_texts: bool) -> list[str]:
+    """feedback.md exists; with benchmark texts: they exist and feedback.md does not quote them."""
+    text = (cwd / "feedback.md").read_text(encoding="utf-8", errors="replace") if (cwd / "feedback.md").is_file() else ""
+    if not text.strip():
+        return ["feedback.md is empty"]
+    if not with_texts:
+        return []
+    texts = [p for p in (cwd / TASK_TEXTS).glob("*.txt") if p.read_text(encoding="utf-8", errors="replace").strip()]
+    if not texts:
+        return [f"{TASK_TEXTS}/ holds no benchmark task text (*.txt): write them with the task-texts skill"]
+    problem = text_problem(text, index_for(cfg.leakage, cwd / TASK_TEXTS), cfg.leakage)
+    return [f"feedback.md is {problem}: describe the capabilities and failure types, do not quote the tasks"] \
+        if problem else []
+
+
 async def run_feedback(config: Config, out: Path, results: Path | None = None, previous_stats: Path | None = None,
-                       previous_feedback: Path | None = None) -> dict[str, Any]:
-    """One agent with the feedback skill: evaluation results (and the previous iteration's
-    stats.json / feedback.md) -> feedback.md."""
-    named = {"results": results, "stats.json": previous_stats, "previous_feedback.md": previous_feedback}
+                       previous_feedback: Path | None = None, benchmarks: Path | None = None,
+                       texts_out: Path | None = None) -> dict[str, Any]:
+    """One agent with the feedback skill -> feedback.md. It works from evaluation results, from
+    the benchmarks themselves (``benchmarks``: which benchmarks, where to find them; the agent
+    fetches the tasks), and/or from the previous iteration's stats.json / feedback.md. With
+    ``texts_out`` it also writes the benchmark task texts (one .txt per task) for the leakage
+    check; feedback.md must not quote them."""
+    named = {"results": results, "benchmarks.md": benchmarks, "stats.json": previous_stats,
+             "previous_feedback.md": previous_feedback}
     inputs = {name: path for name, path in named.items() if path is not None}
     if not inputs:
-        raise ConfigError("give evaluation results and/or the previous stats.json / feedback.md")
+        raise ConfigError("give evaluation results, a benchmarks description and/or the previous stats.json")
     missing = [str(p) for p in inputs.values() if not p.exists()]
     if missing:
         raise ConfigError(f"inputs do not exist: {missing}")
-    prompt = (f"按 feedback skill 的说明，阅读 {'、'.join(inputs)}，写出 feedback.md。"
-              "stats.json 是上一轮生成数据的统计，previous_feedback.md 是上一轮的反馈。\n")
-    record = await run_agent(config, "feedback", prompt, inputs, {"feedback.md": out},
-                             out.parent / "logs", lambda cwd: [] if (cwd / "feedback.md").read_text(
-                                 encoding="utf-8", errors="replace").strip() else ["feedback.md is empty"])
-    return record
+    lines = [f"按 feedback skill 的说明，阅读 {'、'.join(inputs)}，写出 feedback.md。"]
+    if benchmarks is not None:
+        lines.append("benchmarks.md 说明了目标测评：用 fetch-github / fetch-hf / fetch-arxiv 取回测评的题目、"
+                     "环境和论文，分析它考察的能力和难点。")
+    if texts_out is not None:
+        lines.append(f"同时按 task-texts skill 的说明，把每道测评题的题面写成 {TASK_TEXTS}/<题目 id>.txt"
+                     "（只要题面，不要答案和评分细则）。")
+    lines.append("stats.json 是上一轮生成数据的统计，previous_feedback.md 是上一轮的反馈。")
+    outputs = {"feedback.md": out, **({TASK_TEXTS: texts_out} if texts_out is not None else {})}
+    return await run_agent(config, "feedback", "\n".join(lines) + "\n", inputs, outputs, out.parent / "logs",
+                           lambda cwd: check_feedback(cwd, config, texts_out is not None))
 
 
 async def run_collect(config: Config, feedback: Path, out: Path, n: int) -> dict[str, Any]:

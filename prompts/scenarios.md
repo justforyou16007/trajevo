@@ -9,6 +9,7 @@
 - `feedback.md`：本轮反馈（被测模型的弱点、建议的环境方向）。
 - `materials_index.jsonl`：可用材料的索引，每行 `{"file", "source"?, "direction"?, "notes"?}`。材料本身这一层看不到，按索引判断有没有合适的素材。
 - 会话信息里的 `max_scenarios`：最多几个场景。
+- 会话信息里的 `runtime`（如果有）：任务的执行环境（基础镜像、能否联网）。场景要能在这个环境里完成。
 
 ## 产物：`scenarios.jsonl`
 

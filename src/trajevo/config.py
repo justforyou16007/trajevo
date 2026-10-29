@@ -80,6 +80,9 @@ class GenerationConfig(_Cfg):
     max_scenarios: int = Field(default=5, ge=1)
     variants_per_scenario: int = Field(default=4, ge=1)
     max_tasks: int = Field(default=20, ge=1)  # over all scenarios
+    # the execution environment, told to the scenario / refine / builder agents (base images,
+    # network, installed tools); e.g. "ubuntu:24.04 or ubuntu:22.04, no network at run time"
+    runtime: str = ""
 
 
 class Concurrency(_Cfg):

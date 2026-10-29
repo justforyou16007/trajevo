@@ -31,7 +31,7 @@ from pydantic import BaseModel, ConfigDict, Field
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gateway import DEFAULT_ALLOWED_PATHS, EndpointConfig, Gateway, wait_drained  # noqa: E402
 
-from trajevo.agent import minimal_env, render_template, run_process  # noqa: E402
+from trajevo.agent import ProcessResult, minimal_env, render_template, run_process  # noqa: E402
 from trajevo.config import CliTemplate  # noqa: E402
 from trajevo.fsutil import copy_tree, remove_tree, safe_relative, write_json  # noqa: E402
 
@@ -104,9 +104,10 @@ def load_handoff(root: Path) -> dict[str, Any]:
     return manifest
 
 
-def mcp_config(servers: dict[str, Any], mcp_dir: Path, workdir: Path) -> dict[str, Any]:
-    """The MCP servers with {mcp_dir} / {workdir} resolved, in --mcp-config shape."""
-    values = {"mcp_dir": str(mcp_dir.resolve()), "workdir": str(workdir.resolve())}
+def mcp_config(servers: dict[str, Any], mcp_dir: str, workdir: str) -> dict[str, Any]:
+    """The MCP servers with {mcp_dir} / {workdir} (absolute paths where the agent runs)
+    resolved, in --mcp-config shape."""
+    values = {"mcp_dir": mcp_dir, "workdir": workdir}
 
     def fill(value: Any) -> Any:
         if isinstance(value, str):
@@ -162,7 +163,15 @@ async def sim_reply(base: str, sim: SimConfig, model: str, system: str, turns: l
 # --- one attempt ------------------------------------------------------------------------------------
 
 
+def served_model(model: str) -> str:
+    """The model name sent upstream: claude-code drops a ``[1M]``-style context suffix."""
+    return re.sub(r"\[[^\]]*\]$", "", model).strip()
+
+
 class Attempt:
+    """One attempt on this machine. Subclasses (e.g. exec-docker) replace the agent-side hooks:
+    ``agent_gateway_url``, ``setup``, ``invoke``, ``collect`` and ``teardown``."""
+
     def __init__(self, cfg: ExecConfig, harness_name: str, model: str | None, handoff: Path, out: Path,
                  run_id: str) -> None:
         if harness_name not in cfg.harnesses:
@@ -182,41 +191,62 @@ class Attempt:
         endpoints = dict(cfg.endpoints)
         if cfg.pin_model and self.harness.endpoint in endpoints:
             endpoint = endpoints[self.harness.endpoint]
-            endpoints[self.harness.endpoint] = endpoint.model_copy(update={"model": endpoint.model or self.model})
+            endpoints[self.harness.endpoint] = endpoint.model_copy(
+                update={"model": endpoint.model or served_model(self.model)})
         self.gateway = Gateway(endpoints, self.logs, allowed_paths=cfg.allowed_paths)
         self.manifest: dict[str, Any] = {}
         self.instruction = self.user_sim = ""
 
     @property
-    def cwd(self) -> Path:
-        return self.prefix / str(self.manifest.get("workdir_name", "work"))
+    def workdir_name(self) -> str:
+        return str(self.manifest.get("workdir_name", "work"))
 
-    def _prepare(self, base: str) -> dict[str, str]:
-        problems = scratch_problems(self.cfg.scratch_root) if self.cfg.scratch_check else []
-        if problems:
-            raise ExecError(problems[0])
+    @property
+    def cwd(self) -> Path:
+        return self.prefix / self.workdir_name
+
+    # --- shared ----------------------------------------------------------------------------------
+    def load(self) -> None:
         self.manifest = load_handoff(self.handoff)
         kinds = {c["kind"] for c in self.manifest["components"]}
         # read what only the harness / simulator may see; never written next to the agent
         self.instruction = (self.handoff / "instruction.md").read_text(encoding="utf-8-sig")
         if "user_sim" in kinds:
             self.user_sim = (self.handoff / "user_sim.md").read_text(encoding="utf-8-sig")
-        copy_tree(self.handoff / "workspace", self.cwd)
-        for sub in ("home", "tmp"):
-            (self.scratch / sub).mkdir()
+
+    def settings(self, base: str) -> dict[str, Any]:
         settings = json.loads(json.dumps(self.harness.settings))
         settings["model"] = self.model
         settings["env"] = {**QUIET_ENV, **(settings.get("env") or {}),
                            "ANTHROPIC_BASE_URL": f"{base}/{self.harness.endpoint}",
                            "ANTHROPIC_AUTH_TOKEN": PLACEHOLDER_TOKEN, "ANTHROPIC_MODEL": self.model}
-        write_json(self.config_dir / "settings.json", settings)
-        for component in self.manifest["components"]:
-            if component["kind"] == "skill":
-                copy_tree(self.handoff / "skills" / component["name"], self.config_dir / "skills" / component["name"])
-        servers = {c["name"]: c["launch"] for c in self.manifest["components"] if c["kind"] == "mcp"}
+        return settings
+
+    def mcp_servers(self) -> dict[str, Any]:
+        return {c["name"]: c["launch"] for c in self.manifest["components"] if c["kind"] == "mcp"}
+
+    def skill_names(self) -> list[str]:
+        return [c["name"] for c in self.manifest["components"] if c["kind"] == "skill"]
+
+    # --- agent side (this machine) ------------------------------------------------------------------
+    def agent_gateway_url(self) -> str:
+        return f"http://127.0.0.1:{self.gateway.port}"
+
+    async def setup(self, base: str) -> dict[str, str]:
+        """Put the task where the agent runs; returns the template variables of the harness argv."""
+        problems = scratch_problems(self.cfg.scratch_root) if self.cfg.scratch_check else []
+        if problems:
+            raise ExecError(problems[0])
+        copy_tree(self.handoff / "workspace", self.cwd)
+        for sub in ("home", "tmp"):
+            (self.scratch / sub).mkdir()
+        write_json(self.config_dir / "settings.json", self.settings(base))
+        for name in self.skill_names():
+            copy_tree(self.handoff / "skills" / name, self.config_dir / "skills" / name)
+        servers = self.mcp_servers()
         if servers:
             copy_tree(self.handoff / "mcp", self.mcp_dir)
-        write_json(self.scratch / "mcp.json", mcp_config(servers, self.mcp_dir, self.cwd))
+        write_json(self.scratch / "mcp.json", mcp_config(servers, str(self.mcp_dir.resolve()), str(self.cwd.resolve())))
         return {"settings": str(self.config_dir / "settings.json"), "mcp_config": str(self.scratch / "mcp.json"),
                 "cwd": str(self.cwd), "config_dir": str(self.config_dir), "python": sys.executable,
                 "model": self.model}
@@ -231,12 +261,24 @@ class Attempt:
         env[h.config_dir_env] = str(self.config_dir)
         return env
 
-    async def _turn(self, n: int, prompt: str, variables: dict[str, str], env: dict[str, str],
-                    budget: float) -> tuple[dict[str, Any], bool]:
-        argv = self.harness.argv if n == 1 else self.harness.resume_argv
+    async def invoke(self, argv: list[str], variables: dict[str, str], prompt: str, budget: float,
+                     stdout: Path, stderr: Path) -> ProcessResult:
         invocation = render_template(CliTemplate(argv=argv), variables, prompt)
-        result = await run_process(invocation, self.cwd, budget, self.out / "harness" / f"turn-{n}.stdout.json",
-                                   self.out / "harness" / f"turn-{n}.stderr.log", env)
+        return await run_process(invocation, self.cwd, budget, stdout, stderr, self._env())
+
+    async def collect(self) -> None:
+        if self.cwd.is_dir():
+            copy_tree(self.cwd, self.out / "workspace")
+
+    async def teardown(self) -> None:
+        remove_tree(self.scratch)
+
+    # --- the dialogue ---------------------------------------------------------------------------------
+    async def _turn(self, n: int, prompt: str, variables: dict[str, str], budget: float
+                    ) -> tuple[dict[str, Any], bool]:
+        argv = self.harness.argv if n == 1 else self.harness.resume_argv
+        result = await self.invoke(argv, variables, prompt, budget, self.out / "harness" / f"turn-{n}.stdout.json",
+                                   self.out / "harness" / f"turn-{n}.stderr.log")
         if result.timed_out:
             return {}, True
         cli = parse_cli_result(result.stdout_path)
@@ -244,7 +286,7 @@ class Attempt:
             raise ExecError(f"turn {n}: the harness failed (exit {result.returncode}): {str(cli.get('result'))[:300]}")
         return cli, False
 
-    async def _dialogue(self, sim_base: str, variables: dict[str, str], env: dict[str, str]) -> dict[str, Any]:
+    async def _dialogue(self, sim_base: str, variables: dict[str, str]) -> dict[str, Any]:
         multi = self.manifest.get("mode") == "multi"
         max_turns = int(self.manifest.get("max_turns") or 1) if multi else 1
         if multi and self.cfg.sim is None:
@@ -263,7 +305,7 @@ class Attempt:
             budget = deadline - time.monotonic()
             if budget <= 0:
                 return {"status": "timeout", "turns": n - 1, "done": False}
-            cli, timed_out = await self._turn(n, prompt, variables, env, budget)
+            cli, timed_out = await self._turn(n, prompt, variables, budget)
             if timed_out:
                 return {"status": "timeout", "turns": n, "done": False}
             variables = {**variables, "session_id": str(cli.get("session_id") or "")}
@@ -271,7 +313,8 @@ class Attempt:
             if not multi:
                 break
             assert self.cfg.sim is not None
-            reply = await sim_reply(sim_base, self.cfg.sim, self.cfg.sim.model or self.model, system, turns)
+            reply = await sim_reply(sim_base, self.cfg.sim, served_model(self.cfg.sim.model or self.model),
+                                    system, turns)
             if self.cfg.sim.done_marker in reply:
                 done = True
                 break
@@ -283,37 +326,41 @@ class Attempt:
     async def run(self) -> dict[str, Any]:
         result: dict[str, Any] = {"status": "error", "agent": self.name, "turns": 0, "done": False}
         await self.gateway.start("127.0.0.1", 0)
-        base = f"http://127.0.0.1:{self.gateway.port}/r/{self.run_id}"
+        local = f"http://127.0.0.1:{self.gateway.port}"
         try:
-            variables = {**self._prepare(f"{base}/agent"), "session_id": ""}
-            result["workdir"] = str(self.cwd)
-            result.update(await self._dialogue(f"{base}/sim", variables, self._env()))
+            self.load()
+            variables = {**await self.setup(f"{self.agent_gateway_url()}/r/{self.run_id}/agent"), "session_id": ""}
+            result["workdir"] = variables["cwd"]
+            result.update(await self._dialogue(f"{local}/r/{self.run_id}/sim", variables))
         except Exception as exc:  # noqa: BLE001 - any failure of the run is reported, never a crash
             result["error"] = f"{type(exc).__name__}: {exc}"
         finally:
-            await wait_drained(f"http://127.0.0.1:{self.gateway.port}", self.run_id)
+            await wait_drained(local, self.run_id)
             await self.gateway.stop()
             log = self.gateway.log_path(self.run_id)
             if log.exists():
                 shutil.copyfile(log, self.out / "gateway.jsonl")
-            if self.cwd.is_dir():
-                copy_tree(self.cwd, self.out / "workspace")
+            try:
+                await self.collect()
+            except Exception as exc:  # noqa: BLE001 - the result must still be written
+                result.setdefault("error", f"collecting the workspace failed: {type(exc).__name__}: {exc}")
+                result["status"] = "error"
             write_json(self.out / "result.json", result)
-            remove_tree(self.scratch)
+            await self.teardown()
             remove_tree(self.logs)
         return result
 
 
-def load_exec_config(path: Path) -> ExecConfig:
+def load_exec_config(path: Path, model: type[ExecConfig] = ExecConfig) -> ExecConfig:
     data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     if "scratch_root" in data:
         root = Path(str(data["scratch_root"])).expanduser()
         data["scratch_root"] = root if root.is_absolute() else (path.parent / root).resolve()
-    return ExecConfig.model_validate(data)
+    return model.model_validate(data)
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="TrajEvo example execution side")
+def parse_args(argv: list[str] | None, description: str) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--harness", default="default")
     parser.add_argument("--model")
@@ -321,11 +368,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("handoff", type=Path)
     parser.add_argument("out", type=Path)
     args = parser.parse_args(argv)
-    cfg = load_exec_config(args.config)
-    run_id = re.sub(r"[^A-Za-z0-9_.-]+", "-", args.run_id or "run").strip("-.")[:80] or "run"
-    run_id = f"{run_id}-{secrets.token_hex(4)}"
     args.out.mkdir(parents=True, exist_ok=True)
-    result = asyncio.run(Attempt(cfg, args.harness, args.model, args.handoff, args.out, run_id).run())
+    return args
+
+
+def make_run_id(value: str | None) -> str:
+    run_id = re.sub(r"[^A-Za-z0-9_.-]+", "-", value or "run").strip("-.")[:80] or "run"
+    return f"{run_id}-{secrets.token_hex(4)}"
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv, "TrajEvo example execution side")
+    cfg = load_exec_config(args.config)
+    attempt = Attempt(cfg, args.harness, args.model, args.handoff, args.out, make_run_id(args.run_id))
+    result = asyncio.run(attempt.run())
     print(json.dumps(result, ensure_ascii=False))
     return 0
 

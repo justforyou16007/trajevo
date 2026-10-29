@@ -217,6 +217,9 @@ def normalize_request(request: dict[str, Any]) -> tuple[list[dict[str, Any]], li
             continue
         if message.get("role") == "assistant":
             messages.append(normalize_assistant(message.get("content")))
+        elif message.get("role") == "system":
+            # harness context sent inside the conversation (claude-code: agent types, reminders)
+            messages.append({"role": "system", "content": _block_text(message.get("content"))})
         else:
             messages.extend(_normalize_user(message.get("content")))
     tools = [

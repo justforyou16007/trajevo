@@ -133,3 +133,13 @@ def test_max_tokens_maps_to_truncated(tmp_path: Path) -> None:
     log = _write(tmp_path / "g.jsonl", [_entry(0, [{"role": "user", "content": "task"}],
                                                [{"type": "text", "text": "partial"}], "max_tokens")])
     assert "truncated" in build_segments(log, [])[0].issues
+
+
+def test_system_messages_inside_the_conversation_stay_system() -> None:
+    messages, _ = normalize_request({"system": "top", "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "the task"}]},
+        {"role": "system", "content": "Available agent types: ..."},
+        {"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
+    ]})
+    assert [m["role"] for m in messages] == ["system", "user", "system", "assistant"]
+    assert messages[2]["content"] == "Available agent types: ..."

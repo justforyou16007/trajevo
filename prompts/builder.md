@@ -46,6 +46,8 @@ task/
 
 ### Dockerfile（可选）
 
+会话信息里的 `runtime`（如果有）说明了执行环境：可用的基础镜像、执行时能否联网、已经装好的工具。Dockerfile 的 `FROM` 只能用它列出的基础镜像；执行时不联网的话，需要的软件都要在 Dockerfile 里装好，需要的数据都要放进 workspace。
+
 场景的 `runtime` 要求特殊运行环境（系统包、语言运行时、服务）时才写。它**只描述运行环境**：`FROM`、`RUN apt-get/pip install …`、`ENV` 等；**不要 COPY/ADD 任务文件**——任务文件都在 `workspace/`，由执行侧拷贝。
 
 ### rubric.json

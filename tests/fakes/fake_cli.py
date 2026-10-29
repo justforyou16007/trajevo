@@ -25,8 +25,6 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from trajevo.trajectory import assemble_anthropic_stream
-
 TOOLS = [{
     "name": "write_file",
     "description": "Write a file in the working directory",
@@ -74,7 +72,10 @@ def _probe(role: str, extra: dict[str, Any] | None = None) -> None:
 # --- local agents ---------------------------------------------------------------------------------
 
 
-def feedback(_prompt: str) -> None:
+def feedback(prompt: str) -> None:
+    if "task_texts/" in prompt:
+        _write("task_texts/bench-a.txt", "Reconcile the vendor invoices against the purchase orders and "
+                                         "report every mismatch above the approval threshold to the controller.\n")
     n = len([p for p in Path("results").rglob("*") if p.is_file()]) if Path("results").exists() else 0
     revised = " (revised from stats.json)" if Path("stats.json").exists() else ""
     _write("feedback.md", f"# Feedback{revised}\n\nRead {n} result files. The model does not verify its output.\n")
@@ -193,7 +194,8 @@ class Client:
         self.calls = 0
 
     def messages(self, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> dict[str, Any]:
-        stream = self.calls % 2 == 1  # alternate to exercise both gateway paths
+        # alternate to exercise both gateway paths (FAKE_NO_STREAM: in containers without trajevo)
+        stream = self.calls % 2 == 1 and not os.environ.get("FAKE_NO_STREAM")
         self.calls += 1
         body: dict[str, Any] = {"model": self.model, "max_tokens": 1024, "system": system,
                                 "messages": messages, "stream": stream}
@@ -206,6 +208,8 @@ class Client:
         with urllib.request.urlopen(request, timeout=30) as response:
             raw = response.read().decode()
         if stream:
+            from trajevo.trajectory import assemble_anthropic_stream
+
             return assemble_anthropic_stream(raw)["message"]
         return {"role": "assistant", "content": json.loads(raw)["content"]}
 

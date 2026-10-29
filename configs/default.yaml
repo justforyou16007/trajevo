@@ -20,7 +20,9 @@ agents:
   env_passthrough: [ANTHROPIC_API_KEY]
   roles:
     feedback:
-      skills: [../skills/feedback]
+      timeout_s: 3600
+      skills: [../skills/feedback, ../skills/task-texts, ../skills/fetch-github, ../skills/fetch-hf, ../skills/fetch-arxiv]
+      env_passthrough: [HTTPS_PROXY, HTTP_PROXY, NO_PROXY, GITHUB_TOKEN, HF_TOKEN]
     collector:
       timeout_s: 3600
       skills: [../skills/collect, ../skills/fetch-github, ../skills/fetch-hf, ../skills/fetch-arxiv]

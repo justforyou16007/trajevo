@@ -156,6 +156,19 @@ async def test_leaky_inputs(tmp_path: Path, upstream) -> None:
     assert [r["file"] for r in iter_jsonl(pipeline.lay.materials_index)] == ["a/y.md"]
 
 
+async def test_feedback_from_benchmarks_writes_task_texts(tmp_path: Path, upstream) -> None:
+    from trajevo.pipeline import TASK_TEXTS
+
+    url, _ = upstream
+    config = make_config(tmp_path, url)
+    benchmarks = tmp_path / "benchmarks.md"
+    benchmarks.write_text("Target: an invoice reconciliation benchmark (github.com/example/bench)\n", encoding="utf-8")
+    out, texts = tmp_path / "in" / "feedback.md", tmp_path / "texts"
+    record = await run_feedback(config, out, benchmarks=benchmarks, texts_out=texts)
+    assert record["ok"] and (texts / "bench-a.txt").exists() and out.exists()
+    assert TASK_TEXTS == "task_texts"
+
+
 async def test_feedback_reads_previous_stats(tmp_path: Path, upstream) -> None:
     url, _ = upstream
     config = make_config(tmp_path, url)

@@ -1,0 +1,255 @@
+"""Docker execution side for TrajEvo handoffs: every attempt runs in its own container that
+cannot reach the network, only the recording gateway.
+
+    python run_docker.py --config exec.yaml [--harness default] [--model M] [--run-id ID] HANDOFF OUT
+
+Per attempt:
+- image: the harness image of the task's base (``ubuntu:24.04`` default, ``ubuntu:22.04``),
+  built from ``images/`` on first use; a task Dockerfile is built on top of it (its ``FROM`` is
+  rewritten to the harness image), cached by content. Building may use the network.
+- network: an ``--internal`` docker network (no route out) holding the task container and a
+  relay container; the relay also sits on the default network and forwards to the gateway,
+  which runs on this machine (exec-local's gateway, simulated user and result handling).
+- the task container: ``workspace/`` copied to ``<workdir_prefix>/<workdir_name>/`` and owned
+  by the non-root user, skills in a fresh claude config dir, MCP files in ``/opt/trajevo/mcp``;
+  every turn is ``docker exec -u <user> … claude -p …`` (``--resume`` for later turns).
+- afterwards the working directory is copied back and the containers and network removed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent.parent / "exec-local" / "scripts"))
+from run import (  # noqa: E402
+    Attempt,
+    ExecConfig,
+    ExecError,
+    load_exec_config,
+    make_run_id,
+    mcp_config,
+    parse_args,
+)
+
+from trajevo.agent import Invocation, ProcessResult, minimal_env, render_template, run_process  # noqa: E402
+from trajevo.config import CliTemplate  # noqa: E402
+from trajevo.fsutil import write_json  # noqa: E402
+
+IMAGES = HERE.parent / "images"
+RELAY_PORT = 8080
+# a stdlib TCP relay: <listen 0.0.0.0:8080> -> argv[1]:argv[2]
+RELAY = r"""
+import socket, sys, threading
+target = (sys.argv[1], int(sys.argv[2]))
+server = socket.socket(); server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+server.bind(("0.0.0.0", 8080)); server.listen(128)
+def pipe(a, b):
+    try:
+        while True:
+            data = a.recv(65536)
+            if not data: break
+            b.sendall(data)
+    except OSError: pass
+    try: b.shutdown(socket.SHUT_WR)
+    except OSError: pass
+def handle(client):
+    try: upstream = socket.create_connection(target, timeout=30)
+    except OSError: client.close(); return
+    upstream.settimeout(None)
+    t = threading.Thread(target=pipe, args=(client, upstream), daemon=True); t.start()
+    pipe(upstream, client); t.join()
+    client.close(); upstream.close()
+while True:
+    conn, _ = server.accept()
+    threading.Thread(target=handle, args=(conn,), daemon=True).start()
+"""
+
+
+class DockerSection(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    bases: dict[str, str] = Field(default_factory=lambda: {"ubuntu:24.04": "harness-24.04.Dockerfile",
+                                                          "ubuntu:22.04": "harness-22.04.Dockerfile"})
+    default_base: str = "ubuntu:24.04"
+    workdir_prefix: str = "/workspace"
+    user: str = "agent"
+    home: str = "/home/agent"
+    cpus: float | None = 2
+    memory: str | None = "2g"
+    gateway_host: str = "host.docker.internal"  # how a container reaches this machine
+    copy_in: dict[str, str] = Field(default_factory=dict)  # host path -> container path (custom harnesses)
+    keep_failed: bool = False  # leave containers for inspection when a run fails
+
+
+class DockerExecConfig(ExecConfig):
+    docker: DockerSection = DockerSection()
+
+
+def _docker(*args: str, check: bool = True, input_text: str | None = None, timeout: float = 600
+            ) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(["docker", *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          input=input_text, timeout=timeout)
+    if check and proc.returncode != 0:
+        raise ExecError(f"docker {' '.join(args[:3])} failed: {(proc.stderr or proc.stdout).strip()[-800:]}")
+    return proc
+
+
+def _image_exists(tag: str) -> bool:
+    return _docker("image", "inspect", tag, check=False).returncode == 0
+
+
+def _build(tag: str, dockerfile: str, context: Path) -> str:
+    if not _image_exists(tag):
+        _docker("build", "-t", tag, "-f", "-", str(context), input_text=dockerfile, timeout=3600)
+    return tag
+
+
+_FROM = re.compile(r"^(\s*FROM\s+)(?:--platform=\S+\s+)?(\S+)(.*)$", re.I | re.M)
+
+
+def harness_image(cfg: DockerSection, base: str) -> str:
+    if base not in cfg.bases:
+        raise ExecError(f"unsupported base image {base!r}: choose from {sorted(cfg.bases)}")
+    text = (IMAGES / cfg.bases[base]).read_text(encoding="utf-8")
+    tag = f"trajevo-harness:{base.split(':')[-1]}-{hashlib.sha256(text.encode()).hexdigest()[:10]}"
+    return _build(tag, text, IMAGES)
+
+
+def task_image(cfg: DockerSection, dockerfile: str | None, empty_context: Path) -> str:
+    """The harness image, or the task Dockerfile built on top of it (its base must be supported)."""
+    if not dockerfile:
+        return harness_image(cfg, cfg.default_base)
+    stages: set[str] = set()
+
+    def swap(match: re.Match[str]) -> str:
+        image, rest = match.group(2), match.group(3)
+        alias = re.search(r"\bAS\s+(\S+)", rest, re.I)
+        if image in stages:
+            out = match.group(0)
+        else:
+            out = f"{match.group(1)}{harness_image(cfg, image)}{rest}"
+        if alias:
+            stages.add(alias.group(1))
+        return out
+
+    text = _FROM.sub(swap, dockerfile)
+    tag = f"trajevo-task:{hashlib.sha256(text.encode()).hexdigest()[:16]}"
+    empty_context.mkdir(parents=True, exist_ok=True)
+    return _build(tag, text, empty_context)
+
+
+class DockerAttempt(Attempt):
+    def __init__(self, cfg: DockerExecConfig, *args: Any) -> None:
+        super().__init__(cfg, *args)
+        self.dcfg = cfg.docker
+        name = re.sub(r"[^a-z0-9_.-]+", "-", self.run_id.lower())[:60]
+        self.network, self.relay, self.container = f"trajevo-net-{name}", f"trajevo-relay-{name}", f"trajevo-task-{name}"
+        self.config_home = PurePosixPath(self.dcfg.home) / ".trajevo"
+        self.mcp_home = PurePosixPath("/opt/trajevo/mcp")
+        self.created: list[tuple[str, str]] = []
+        self.failed = False
+
+    @property
+    def workdir(self) -> str:
+        return str(PurePosixPath(self.dcfg.workdir_prefix) / self.workdir_name)
+
+    def agent_gateway_url(self) -> str:
+        return f"http://gateway:{RELAY_PORT}"
+
+    def _setup_sync(self, base: str) -> dict[str, str]:
+        d = self.dcfg
+        dockerfile = (self.handoff / "Dockerfile").read_text(encoding="utf-8") \
+            if any(c["kind"] == "dockerfile" for c in self.manifest["components"]) else None
+        image = task_image(d, dockerfile, self.scratch / "empty-context")
+        relay_image = harness_image(d, d.default_base)
+        _docker("network", "create", "--internal", self.network)
+        self.created.append(("network", self.network))
+        _docker("run", "-d", "--name", self.relay, "--add-host", f"{d.gateway_host}:host-gateway",
+                "--network", "bridge", relay_image, "python3", "-c", RELAY, d.gateway_host, str(self.gateway.port))
+        self.created.append(("container", self.relay))
+        _docker("network", "connect", "--alias", "gateway", self.network, self.relay)
+        limits = [*(["--cpus", str(d.cpus)] if d.cpus else []), *(["--memory", d.memory] if d.memory else [])]
+        _docker("run", "-d", "--init", "--name", self.container, "--network", self.network, *limits,
+                image, "sleep", "infinity")
+        self.created.append(("container", self.container))
+        # staged on this machine, then copied in: settings, skills, MCP files and config
+        stage = self.scratch / "stage"
+        (stage / "config").mkdir(parents=True)
+        write_json(stage / "config" / "settings.json", self.settings(base))
+        servers = self.mcp_servers()
+        write_json(stage / "mcp.json", mcp_config(servers, str(self.mcp_home), self.workdir))
+        _docker("exec", "-u", "root", self.container, "mkdir", "-p", self.workdir, f"{self.config_home}/skills",
+                str(self.mcp_home))
+        _docker("cp", f"{self.handoff / 'workspace'}/.", f"{self.container}:{self.workdir}/")
+        _docker("cp", f"{stage / 'config'}/.", f"{self.container}:{self.config_home}/")
+        _docker("cp", str(stage / "mcp.json"), f"{self.container}:{self.config_home}/mcp.json")
+        for name in self.skill_names():
+            _docker("cp", str(self.handoff / "skills" / name), f"{self.container}:{self.config_home}/skills/{name}")
+        if servers:
+            _docker("cp", f"{self.handoff / 'mcp'}/.", f"{self.container}:{self.mcp_home}/")
+        for src, dst in d.copy_in.items():
+            _docker("exec", "-u", "root", self.container, "mkdir", "-p", str(PurePosixPath(dst).parent))
+            _docker("cp", src, f"{self.container}:{dst}")
+        owner = f"{d.user}:{d.user}"
+        _docker("exec", "-u", "root", self.container, "chown", "-R", owner, self.workdir, str(self.config_home),
+                str(self.mcp_home))
+        return {"settings": f"{self.config_home}/settings.json", "mcp_config": f"{self.config_home}/mcp.json",
+                "cwd": self.workdir, "config_dir": str(self.config_home), "python": "python3", "model": self.model}
+
+    async def setup(self, base: str) -> dict[str, str]:
+        return await asyncio.to_thread(self._setup_sync, base)
+
+    async def invoke(self, argv: list[str], variables: dict[str, str], prompt: str, budget: float,
+                     stdout: Path, stderr: Path) -> ProcessResult:
+        inner = render_template(CliTemplate(argv=argv), variables, prompt)
+        env = [f"HOME={self.dcfg.home}", f"{self.harness.config_dir_env}={self.config_home}", "TMPDIR=/tmp"]
+        env += [f"{k}={v}" for k, v in minimal_env(self.harness.env_passthrough).items()
+                if k in self.harness.env_passthrough]
+        prefix = ["docker", "exec", "-i", "-u", self.dcfg.user, "-w", self.workdir]
+        for item in env:
+            prefix += ["-e", item]
+        invocation = Invocation(argv=(*prefix, self.container, *inner.argv), env={}, stdin_text=inner.stdin_text)
+        result = await run_process(invocation, self.scratch, budget, stdout, stderr, minimal_env())
+        if result.timed_out or result.returncode != 0:
+            self.failed = True
+        return result
+
+    async def collect(self) -> None:
+        if not any(kind == "container" and name == self.container for kind, name in self.created):
+            return
+        target = self.out / "workspace"
+        target.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(_docker, "cp", f"{self.container}:{self.workdir}/.", str(target))
+
+    async def teardown(self) -> None:
+        if not (self.failed and self.dcfg.keep_failed):
+            for kind, name in reversed(self.created):
+                if kind == "container":
+                    await asyncio.to_thread(_docker, "rm", "-f", name, check=False)
+                else:
+                    await asyncio.to_thread(_docker, "network", "rm", name, check=False)
+        await super().teardown()
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv, "TrajEvo Docker execution side")
+    cfg = load_exec_config(args.config, DockerExecConfig)
+    assert isinstance(cfg, DockerExecConfig)
+    attempt = DockerAttempt(cfg, args.harness, args.model, args.handoff, args.out, make_run_id(args.run_id))
+    result = asyncio.run(attempt.run())
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
