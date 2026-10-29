@@ -121,6 +121,9 @@ class ExportConfig(_Cfg):
     chars_per_token: float = Field(default=3.0, gt=0)
     compaction_markers: list[str] = Field(default_factory=list)  # phrases of the harness's compaction request
     unparsed_tool_call_patterns: list[str] = Field(default_factory=lambda: list(DEFAULT_UNPARSED_TOOL_CALL_PATTERNS))
+    # text that only appears when the agent looks at its own harness (gateway route, placeholder key)
+    harness_patterns: list[str] = Field(default_factory=lambda: [r"trajevo-placeholder",
+                                                                 r"/r/[A-Za-z0-9][A-Za-z0-9_.-]*/(?:agent|sim)/"])
     pairs: bool = False  # preference pairs from passing vs failing attempts of the same task
     max_pairs_per_task: int = Field(default=2, ge=0)
 

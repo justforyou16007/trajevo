@@ -50,6 +50,7 @@ from trajevo.generate import (
     check_variants,
     handoff,
     load_spec,
+    mcp_smoke,
     scenario_ids,
     variant_ids,
 )
@@ -358,6 +359,9 @@ class Pipeline:
             return problems
         if load_spec(task_dir).mode != scenario["mode"]:
             return [f"the scenario is {scenario['mode']}-turn, {TASK_JSON} says {spec.get('mode')}"]
+        problems = mcp_smoke(task_dir)
+        if problems:
+            return problems
         return check_task(task_dir, self.index(), self.config.leakage)["reasons"]
 
     async def build(self, scenario: dict[str, Any], variant: dict[str, Any]) -> dict[str, Any]:

@@ -14,6 +14,7 @@ from trajevo.generate import (
     check_scenarios,
     check_variants,
     handoff,
+    mcp_smoke,
     near_duplicates,
 )
 
@@ -203,3 +204,23 @@ def test_outcome_median_and_ratio(tmp_path: Path) -> None:
     result, problems = outcome_from_files(tmp_path / "rubric.json", files, 0.9)
     assert problems == [] and result is not None and not result.passed
     assert outcome_from_files(tmp_path / "rubric.json", [], 0.9) == (None, ["no grades"])
+
+
+SERVER = """import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get('id') == 1: print(json.dumps({'jsonrpc': '2.0', 'id': 1, 'result': {}}), flush=True)
+    if m.get('id') == 2: print(json.dumps({'jsonrpc': '2.0', 'id': 2, 'result': {'tools': [{'name': 'lookup'}]}}), flush=True)
+"""
+
+
+def test_mcp_servers_are_started_and_reserved_names_refused(tmp_path: Path) -> None:
+    t = task(tmp_path)
+    write(t / "mcp" / "db_server.py", SERVER)
+    write(t / "mcp" / "servers.json", {"mcpServers": {"crm": {"command": "python3", "args": ["{mcp_dir}/db_server.py"]}}})
+    assert check_env(t) == [] and mcp_smoke(t) == []
+    write(t / "mcp" / "servers.json", {"mcpServers": {"workspace": {"command": "python", "args": ["{mcp_dir}/db_server.py"]}}})
+    assert any("reserved MCP server name" in p for p in check_env(t))
+    write(t / "mcp" / "broken.py", "import sys; sys.exit(3)\n")
+    write(t / "mcp" / "servers.json", {"mcpServers": {"crm": {"command": "python", "args": ["{mcp_dir}/broken.py"]}}})
+    assert "did not answer" in mcp_smoke(t)[0]

@@ -52,6 +52,9 @@ MCP_SERVERS = "mcp/servers.json"
 HANDOFF = "handoff.json"
 TASK_ID = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
 WORKDIR_NAME = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+# server names a harness refuses to load (claude-code: "workspace is a reserved MCP server name")
+RESERVED_MCP_NAMES = frozenset({"workspace"})
+MCP_NAME = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$"
 DUPLICATE_CONTAINMENT = 0.6  # a description sharing this much with a sibling is a near-duplicate
 
 
@@ -336,10 +339,74 @@ def _mcp_problems(task_dir: Path) -> list[str]:
         return [f"{MCP_SERVERS} must map server names to {{command, args, env}}"]
     problems = []
     for name, server in servers.items():
+        if name.casefold() in RESERVED_MCP_NAMES:
+            problems.append(f"{MCP_SERVERS}: {name!r} is a reserved MCP server name (the harness will not load it): "
+                            "use a name of your own, e.g. the company or system name")
+        elif not re.match(MCP_NAME, name):
+            problems.append(f"{MCP_SERVERS}: server name {name!r} must be letters, digits, '-' or '_'")
         try:
             McpServer.model_validate(server)
         except ValidationError as exc:
             problems.append(f"{MCP_SERVERS}: {name}: {exc.errors()[0]['msg']}")
+    return problems
+
+
+def _fill(value: Any, values: dict[str, str]) -> Any:
+    if isinstance(value, str):
+        return re.sub(r"\{(mcp_dir|workdir)\}", lambda m: values[m.group(1)], value)
+    if isinstance(value, list):
+        return [_fill(v, values) for v in value]
+    if isinstance(value, dict):
+        return {k: _fill(v, values) for k, v in value.items()}
+    return value
+
+
+def mcp_smoke(task_dir: Path, timeout_s: float = 30) -> list[str]:
+    """Start every MCP server on a copy of the task and ask it for its tools (MCP initialize +
+    tools/list over stdio). ``python`` / ``python3`` run with this interpreter."""
+    if not (task_dir / MCP_SERVERS).is_file():
+        return []
+    import subprocess
+    import sys
+    import tempfile
+
+    problems = []
+    with tempfile.TemporaryDirectory(prefix="trajevo-mcp-") as tmp:
+        mcp_dir, workdir = Path(tmp) / "mcp", Path(tmp) / "work"
+        copy_tree(task_dir / MCP, mcp_dir)
+        if (task_dir / WORKSPACE).is_dir():
+            copy_tree(task_dir / WORKSPACE, workdir)
+        values = {"mcp_dir": str(mcp_dir), "workdir": str(workdir)}
+        requests = [{"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                     "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                                "clientInfo": {"name": "trajevo-check", "version": "1"}}},
+                    {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}]
+        stdin = "".join(json.dumps(r) + "\n" for r in requests)
+        for name, server in mcp_servers(task_dir).items():
+            spec = _fill(server, values)
+            command = sys.executable if spec.get("command") in ("python", "python3") else spec.get("command")
+            try:
+                proc = subprocess.run([command, *spec.get("args", [])], input=stdin, capture_output=True, text=True,
+                                      encoding="utf-8", errors="replace", timeout=timeout_s, cwd=workdir if
+                                      workdir.is_dir() else tmp, env={**__import__("os").environ, **spec.get("env", {})})
+            except subprocess.TimeoutExpired as exc:  # servers that keep reading stdin are fine once it closes
+                out = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", "replace")
+                proc = subprocess.CompletedProcess([], 0, out, "")
+            except OSError as exc:
+                problems.append(f"MCP server {name!r} could not be started: {exc}")
+                continue
+            tools = None
+            for line in proc.stdout.splitlines():
+                try:
+                    reply = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(reply, dict) and reply.get("id") == 2:
+                    tools = (reply.get("result") or {}).get("tools")
+            if not tools:
+                problems.append(f"MCP server {name!r} did not answer initialize + tools/list with its tools "
+                                f"(stderr: {(proc.stderr or '').strip()[-300:]!r})")
     return problems
 
 

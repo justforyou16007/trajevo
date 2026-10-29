@@ -153,9 +153,11 @@ def builder(prompt: str) -> None:
         _write(root / "workspace" / "docs" / Path(rel).name, source.read_text(encoding="utf-8"))
     if flavour == "TOOLS":
         _write(root / "skills" / "helper" / "SKILL.md", "---\nname: helper\ndescription: fake helper\n---\nUse it.\n")
+        template = Path(__file__).resolve().parents[2] / "skills" / "mcp-template" / "scripts" / "server.py"
         _write(root / "mcp" / "servers.json", {"mcpServers": {"lookup": {
-            "command": "python", "args": ["{mcp_dir}/server.py", "--root", "{workdir}"]}}})
-        _write(root / "mcp" / "server.py", "print('fake mcp server')\n")
+            "command": "python", "args": ["{mcp_dir}/server.py", "--data", "{mcp_dir}/data.json"]}}})
+        _write(root / "mcp" / "server.py", template.read_text(encoding="utf-8"))
+        _write(root / "mcp" / "data.json", {"a": 1})
     if flavour == "DOCKER":
         _write(root / "Dockerfile", "FROM python:3.12-slim\nRUN pip install --no-cache-dir pandas\n")
 
@@ -251,6 +253,9 @@ def _user(prompt: str) -> dict[str, Any]:
 
 def harness(prompt: str, client: Client, resume: str | None, mcp_config: str | None) -> dict[str, Any]:
     mcp = _read_json(mcp_config) if mcp_config else None
+    for server in (mcp or {}).get("mcpServers", {}):  # like claude-code: the servers' tools are offered too
+        TOOLS.append({"name": f"mcp__{server}__lookup", "description": "MCP tool",
+                      "input_schema": {"type": "object", "properties": {}}})
     _probe("harness", {"mcp": mcp})
     sessions = Path(os.environ[CONFIG_DIR_ENV]) / "projects"
     if resume:

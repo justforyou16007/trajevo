@@ -9,7 +9,17 @@ from trajevo.accept import _estimator, _fits
 from trajevo.config import ExportConfig
 from trajevo.generate import TaskSpec
 from trajevo.pipeline import _quotas, materials_index
-from trajevo.trajectory import CONTINUATION, MAIN, USERSIM, Segment, analyse, residue, turn_problems
+from trajevo.trajectory import (
+    CONTINUATION,
+    MAIN,
+    USERSIM,
+    Segment,
+    analyse,
+    harness_leaks,
+    missing_mcp_tools,
+    residue,
+    turn_problems,
+)
 
 SINGLE = TaskSpec(id="t", mode="single")
 MULTI = TaskSpec(id="t", mode="multi", max_turns=2)
@@ -125,3 +135,21 @@ def test_materials_index(tmp_path: Path) -> None:
     (plain / "x").mkdir(parents=True)
     (plain / "x" / "f.txt").write_text("hi", encoding="utf-8")
     assert materials_index(plain, set()) == [{"file": "x/f.txt", "bytes": 2}]
+
+
+def test_harness_leaks_and_missing_mcp_tools(tmp_path: Path) -> None:
+    patterns = ExportConfig().harness_patterns
+    clean = seg(MAIN, user(INSTRUCTION), say("done"))
+    leaky = seg(MAIN, user(INSTRUCTION), {"role": "tool", "content": '"ANTHROPIC_AUTH_TOKEN": "trajevo-placeholder"'},
+                say("done"))
+    routed = seg(MAIN, user(INSTRUCTION), say("the URL is http://gateway:8080/r/abc-a0-1f/agent/main"))
+    assert harness_leaks([clean], patterns) == []
+    assert harness_leaks([leaky], patterns) and harness_leaks([routed], patterns)
+    (tmp_path / "mcp").mkdir()
+    (tmp_path / "mcp" / "servers.json").write_text(json.dumps({"mcpServers": {"crm": {"command": "python"}}}),
+                                                   encoding="utf-8")
+    with_tools = Segment(index=0, kind=MAIN, compacted=False, messages=(user("x"), say("y")),
+                         tools=({"type": "function", "function": {"name": "mcp__crm__lookup"}},),
+                         first_seq=0, last_seq=0, n_calls=1)
+    assert missing_mcp_tools(tmp_path, [with_tools]) == []
+    assert "never reached the agent" in missing_mcp_tools(tmp_path, [clean])[0]

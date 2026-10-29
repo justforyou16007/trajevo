@@ -28,7 +28,7 @@ from typing import Any
 
 from trajevo.agent import minimal_env, render_template, run_process
 from trajevo.config import CliTemplate, Config, DEFAULT_UNPARSED_TOOL_CALL_PATTERNS, ExportConfig
-from trajevo.generate import INSTRUCTION, TaskSpec
+from trajevo.generate import INSTRUCTION, MCP_SERVERS, TaskSpec, mcp_servers
 from trajevo.fsutil import read_json, remove_tree, write_json
 
 # --- Anthropic protocol -----------------------------------------------------------------------------
@@ -904,6 +904,30 @@ def turn_problems(spec: TaskSpec, instruction: str, segments: list[Segment], res
     return problems, n_turns
 
 
+def harness_leaks(segments: list[Segment], patterns: list[str]) -> list[str]:
+    """Trainable segments showing harness internals (gateway routes, placeholder credentials):
+    the agent looked at its own harness; such a conversation must not be trained on."""
+    compiled = [re.compile(p) for p in patterns]
+    out = []
+    for segment in segments:
+        if segment.kind not in TRAINABLE_KINDS:
+            continue
+        text = json.dumps(segment.messages[1:], ensure_ascii=False)  # the system prompt may name the harness
+        hits = sorted({p.pattern for p in compiled if p.search(text)})
+        if hits:
+            out.append(f"segment {segment.index}: shows harness internals ({hits})")
+    return out
+
+
+def missing_mcp_tools(task_dir: Path, segments: list[Segment]) -> list[str]:
+    """MCP servers of the task whose tools never reached the main conversation."""
+    if not (task_dir / MCP_SERVERS).is_file():
+        return []
+    names = {str((t.get("function") or {}).get("name", "")) for s in segments if s.kind == MAIN for t in s.tools}
+    return [f"the tools of MCP server {server!r} never reached the agent (the server did not load)"
+            for server in mcp_servers(task_dir) if not any(server in name for name in names)]
+
+
 def analyse(task_dir: Path, spec: TaskSpec, out: Path, export: ExportConfig,
             process: dict[str, Any] | None = None) -> tuple[dict[str, Any], list[Segment]]:
     """(report, segments) of one attempt's result dir."""
@@ -923,6 +947,8 @@ def analyse(task_dir: Path, spec: TaskSpec, out: Path, export: ExportConfig,
             issues.append(f"{bad} unreadable line(s) in {GATEWAY_LOG}")
         if stats["n_blocked"]:
             issues.append(f"{stats['n_blocked']} request(s) blocked by the gateway")
+        issues += missing_mcp_tools(task_dir, segments)
+        issues += harness_leaks(segments, export.harness_patterns)
     report = {
         "status": status,
         "reason": reason,
