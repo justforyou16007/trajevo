@@ -402,6 +402,7 @@ def handoff(task_dir: Path, out: Path, handoff_id: str) -> dict[str, Any]:
         "files": files,
         "return": {"gateway.jsonl": "every model call through the recording gateway (kind agent / sim)",
                    "workspace/": "the working directory after the run",
+                   "mcp_state/": "the mcp/ directory after the run (when the task has MCP servers)",
                    "result.json": '{"status": "ok"|"timeout"|"error", "agent", "turns", "done", "workdir"}'},
     }
     write_json(out / HANDOFF, manifest)

@@ -64,6 +64,7 @@ async def test_single_turn_with_skills_and_mcp(tmp_path: Path, upstream) -> None
     assert Path(result["workdir"]).name == "ledger-review"
     assert (out / "workspace" / "result.txt").read_text(encoding="utf-8") == "done"
     assert (out / "workspace" / "data" / "abc.csv").exists()  # workspace/ mapped into the working dir
+    assert (out / "mcp_state" / "server.py").exists()  # the MCP dir comes back for the judge
     probe = read_json(out / "workspace" / ".fake_probe.json")
     assert Path(probe["cwd"]).name == "ledger-review" and "s01-v1" not in probe["cwd"]
     # the task's skills are installed, MCP placeholders resolved, the key never reaches the agent

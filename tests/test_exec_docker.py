@@ -75,6 +75,7 @@ async def test_single_turn_offline_container(tmp_path: Path, upstream) -> None:
     assert (out / "workspace" / "net.txt").read_text().strip() == "OFFLINE"
     assert (out / "workspace" / "result.txt").read_text(encoding="utf-8") == "done"
     assert (out / "workspace" / "data" / "abc.csv").exists()
+    assert (out / "mcp_state" / "server.py").exists()  # the MCP dir comes back for the judge
     probe = json.loads((out / "workspace" / ".fake_probe.json").read_text(encoding="utf-8"))
     assert probe["cwd"] == "/workspace/ledger-review" and probe["skills"] == ["helper"]
     assert probe["mcp"]["mcpServers"]["db"]["args"] == ["/opt/trajevo/mcp/server.py", "/workspace/ledger-review"]

@@ -190,3 +190,11 @@ def test_gb18030_benchmark_texts(tmp_path: Path) -> None:
     (tmp_path / "zh.txt").write_bytes(ZH_BENCH.encode("gb18030"))
     index = LeakageIndex.from_texts_dir(tmp_path, 8, 256)
     assert index.closest("请帮忙：" + ZH_BENCH)[0] == 1.0
+
+
+def test_latin1_text_is_readable(tmp_path: Path) -> None:
+    (tmp_path / "LICENSE.txt").write_bytes("Copyright \u00a9 2015 Example. All rights reserved.\n".encode("latin-1"))
+    text, ok = file_text(tmp_path / "LICENSE.txt", 10**6)
+    assert ok and "2015 Example" in (text or "")
+    (tmp_path / "blob.dat").write_bytes(bytes(range(1, 32)) * 50 + b"\xa9")
+    assert file_text(tmp_path / "blob.dat", 10**6) == (None, False)

@@ -9,6 +9,7 @@
 - `rubric.json`：评分标准，每条有 `max_score`（得分范围 0..max_score）和可选的 `guide`（各分数档的含义）。
 - `instruction.md`、`task.json`；多轮任务还有 `user_sim.md`（模拟用户的剧本，帮助你理解用户的意图）。
 - `transcript.md`：执行过程（agent 的回复、工具调用、多轮任务里标为 "user (simulated user)" 的用户轮次）。
+- `initial_mcp/`、`final_mcp/`（任务有 MCP 工具时）：MCP 服务的目录在执行前后的状态（服务把数据库、账户等状态存在这里），用来核验 agent 通过工具做的修改。
 - `workspace/`：执行结束时 agent 工作目录的**最终**副本（instruction 里的相对路径都相对于它）；`initial_workspace/`：开始时的工作目录，用来对比 agent 改了什么。
 
 ## 产物

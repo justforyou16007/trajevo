@@ -269,6 +269,8 @@ class Attempt:
     async def collect(self) -> None:
         if self.cwd.is_dir():
             copy_tree(self.cwd, self.out / "workspace")
+        if self.mcp_servers() and self.mcp_dir.is_dir():
+            copy_tree(self.mcp_dir, self.out / "mcp_state")  # the MCP servers' final state, for the judge
 
     async def teardown(self) -> None:
         remove_tree(self.scratch)

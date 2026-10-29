@@ -40,6 +40,7 @@ from trajevo.config import STAGES, Config, ConfigError
 from trajevo.fsutil import FILE, iter_jsonl, read_json, walk_tree, write_json, write_jsonl
 from trajevo.generate import (
     INSTRUCTION,
+    MCP,
     RUBRIC,
     TASK_JSON,
     USER_SIM,
@@ -471,6 +472,10 @@ class Pipeline:
         inputs.update({"transcript.md": attempt_dir / "transcript.md", "initial_workspace": task_dir / WORKSPACE})
         if (attempt_dir / "out" / WORKSPACE).is_dir():
             inputs[WORKSPACE] = attempt_dir / "out" / WORKSPACE
+        if (task_dir / MCP).is_dir():
+            inputs["initial_mcp"] = task_dir / MCP
+            if (attempt_dir / "out" / "mcp_state").is_dir():
+                inputs["final_mcp"] = attempt_dir / "out" / "mcp_state"
 
         async def one(j: int) -> dict[str, Any]:
             async with self._judge:

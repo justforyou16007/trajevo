@@ -230,6 +230,9 @@ class DockerAttempt(Attempt):
         target = self.out / "workspace"
         target.mkdir(parents=True, exist_ok=True)
         await asyncio.to_thread(_docker, "cp", f"{self.container}:{self.workdir}/.", str(target))
+        if self.mcp_servers():  # the MCP servers' final state, for the judge
+            (self.out / "mcp_state").mkdir(parents=True, exist_ok=True)
+            await asyncio.to_thread(_docker, "cp", f"{self.container}:{self.mcp_home}/.", str(self.out / "mcp_state"))
 
     async def teardown(self) -> None:
         if not (self.failed and self.dcfg.keep_failed):

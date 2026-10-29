@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.5.1] - 2026-10-30
+
+第一次用真实模型跑通（tau2-bench / AutomationBench 方向，执行在不联网的 Docker 容器里）时补上和修正的部分。
+
+### Features
+- `trajevo feedback --benchmarks <说明> --texts-out <目录>`：没有测评结果时直接基于测评题目写反馈（agent 用 fetch-* skills 取题、读代码和论文），并同时写出防泄漏用的测评题面；feedback.md 会与这些题面比对。
+- `skills/exec-docker`：每次执行一个容器（`--internal` 网络 + 中转容器，只能访问宿主机上的记录网关）；Ubuntu 24.04（基于 `skillsbench-ubuntu-base:cc`）/ 22.04 的 harness 镜像，非 root 用户运行 claude-code；任务 Dockerfile 叠在 harness 镜像上，按内容缓存。exec-local 的执行逻辑拆成钩子供它复用。
+- `generation.runtime`：把执行环境（基础镜像、不联网、已装工具）告诉场景、细化和出题 agent。
+- 执行方回传 `mcp_state/`（MCP 目录的最终状态），评分者可以核验通过工具做的数据库修改。
+
+### Fixes
+- claude-code 会在 `messages` 里发送 `role: system` 的上下文（例如可用的 agent 类型）；之前被当成用户轮次，导致单轮任务被判为"多了一轮"。现在保留为 system。
+- 固定模型时去掉 `[1M]` 之类的上下文后缀（上游收到的模型名不带它）。
+- 泄漏检查能读 Latin-1 文本（之前含版权符号的许可证文件会被当成读不了的二进制）。
+
+### Notes & Caveats
+- 模拟用户只能说话：需要"用户侧也有工具"的场景（τ²-bench 的 dual control）要写进剧本或改成 agent 的工具。
+- judge 在宿主机上运行，只看文件、transcript 和 MCP 状态，不在任务容器里执行程序。
+- exec-docker 里 MCP 目录归 agent 用户所有，agent 理论上能绕过工具直接读写状态文件；评分者能从 transcript 看到。
+
 ## [0.5.0] - 2026-10-29
 
 重写。主流程只做"生成数据 → 获取轨迹 → 验收"，其余都交给 skills 和执行方。

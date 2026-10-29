@@ -70,7 +70,8 @@ def _is_text(data: bytes) -> bool:
 
 
 def _decode(data: bytes) -> str | None:
-    """Text of a file, or None for binaries (any NUL byte, or neither UTF-8 nor GB18030)."""
+    """Text of a file, or None for binaries: any NUL byte, or not UTF-8 / GB18030 and not
+    plain Latin-1 text either (more than 1% control characters)."""
     if not _is_text(data):
         return None
     for encoding in ("utf-8-sig", "gb18030"):
@@ -78,7 +79,10 @@ def _decode(data: bytes) -> str | None:
             return data.decode(encoding)
         except UnicodeDecodeError:
             continue
-    return None
+    text = data.decode("latin-1")
+    controls = sum(1 for ch in text if (ord(ch) < 32 and ch not in "\t\n\r\f") or 0x7F <= ord(ch) < 0xA0)
+
+    return text if controls <= len(text) / 100 else None
 
 
 def _office_text(path: Path) -> str | None:

@@ -9,7 +9,7 @@ feedback.md + materials/  ──►  生成数据  ──►  获取轨迹  ─�
 
 - **主流程只做三件事**，输入是一份 `feedback.md` 和一个材料目录。
 - **feedback 和采集材料是 skills**，按需调用：`skills/feedback`、`skills/collect`，以及按来源取材的 `fetch-github` / `fetch-hf` / `fetch-arxiv`。另有两条命令可以直接产出主流程的输入。
-- **执行交给执行方**：代码只把任务按组件整理成交接目录、调用一条配置好的命令、读回结果。构建容器、传输、启动 MCP 由执行方的 skill 负责；`skills/exec-local` 是本机 claude-code 的示例。
+- **执行交给执行方**：代码只把任务按组件整理成交接目录、调用一条配置好的命令、读回结果。构建容器、传输、启动 MCP 由执行方的 skill 负责：`skills/exec-local` 在本机运行，`skills/exec-docker` 每次执行起一个不联网的容器（Ubuntu 24.04 / 22.04）。
 - **全程同一个模型**（参考 RSR 的做法）：顶层 `model` 用于本地 agent、执行和模拟用户；角色可单独覆盖（例如 judge 换一个模型族以减少自评偏差）。
 
 ## 三个阶段
@@ -59,6 +59,7 @@ tasks/<任务>/
 - `gateway.jsonl`：所有模型调用，由记录网关产生（harness 为 kind `agent`，模拟用户为 `sim`）
 - `workspace/`：结束时的工作目录
 - `result.json`：`{"status": "ok"|"timeout"|"error", "agent", "turns", "done", "workdir"}`
+- `mcp_state/`（任务有 MCP 时）：MCP 目录在执行后的状态（服务存的数据库等），交给评分者核验
 
 `error` 会换新编号重跑（`pipeline.infra_retries`）；但如果日志显示是模型拒绝了 agent 自己的请求（例如上下文超长），记为 `agent_error`，和 `timeout` 一样算作没做出来。instruction.md 和模拟用户的每句话必须原样作为用户轮次发出：代码会逐轮核对，被注入其他内容的轨迹不导出。细节见 `skills/exec-local/SKILL.md`。
 
@@ -84,7 +85,10 @@ tasks/<任务>/
 python -m venv .venv && .venv/Scripts/pip install -e ".[dev]"     # Linux/macOS: .venv/bin/pip
 
 # 1. 准备输入（任选：用 skills 产出，或人工准备）
-trajevo feedback --config configs/default.yaml --results path/to/results --out inputs/feedback.md \
+#    基于测评结果（--results），或者直接基于测评题目（--benchmarks 写明测评名称与仓库，agent 自己取题、读论文）；
+#    --texts-out 同时写出防泄漏用的测评题面
+trajevo feedback --config configs/default.yaml --benchmarks benchmarks.md --texts-out benchmark-texts \
+    --out inputs/feedback.md [--results path/to/results] \
     [--previous-stats runs/iter-001/export/stats.json --previous-feedback inputs/feedback-1.md]
 trajevo collect  --config configs/default.yaml --feedback inputs/feedback.md --out inputs/materials --n 4
 
@@ -110,6 +114,7 @@ trajevo run --config configs/default.yaml --iter 1 --feedback inputs/feedback.md
 | `task-texts` | 整理测评题面，供泄漏检查 |
 | `mcp-template` | 只依赖标准库的 MCP stdio 服务模板，出题人写 MCP 工具时参考 |
 | `exec-local` | 执行方示例：本机 claude-code + 记录网关 + 模拟用户；也是写其他执行方 skill 的模板 |
+| `exec-docker` | 执行方：每次执行一个容器，`--internal` 网络不联网，经中转容器只能访问记录网关；任务的 Dockerfile 叠在 harness 镜像上 |
 
 ## 代码结构
 
