@@ -1,3 +1,3 @@
-"""TrajEvo: toolbox for a rubric-driven, agent-run trajectory data loop."""
+"""TrajEvo: concurrent pipeline that turns evaluation feedback into verified agent trajectories."""
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"

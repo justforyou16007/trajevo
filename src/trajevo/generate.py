@@ -1,0 +1,408 @@
+"""Generating data: the three generation layers, the environment format and the handoff.
+
+Layers (each one fills a few fields, so every step can be checked and fanned out in parallel):
+
+1. scenarios  ``scenarios.jsonl``        domain, capability, mode, tools, runtime, rationale
+2. variants   ``variants/<scenario>.jsonl``  situation, persona, materials, challenge, difficulty
+3. tasks      ``tasks/<task>/``          the complete environment:
+
+```
+<task>/
+  task.json        {"id", "mode": "single"|"multi", "max_turns" (multi), "language"?,
+                    "scenario_id"?, "variant_id"?, "workdir_name"?}
+  instruction.md   the request (the first turn of a dialogue); paths relative to the working dir
+  rubric.json      criteria with score ranges (stays local, never handed off)
+  Dockerfile       optional: the runtime only (packages, tools); never COPYs task files
+  workspace/       everything copied into the execution environment, at <prefix>/<workdir_name>/
+  skills/<name>/SKILL.md (+ scripts/)   optional: installed into the harness's skills dir
+  mcp/servers.json (+ server files)     optional: started by the execution side before the agent
+  user_sim.md      mode "multi" only: the simulated user's script (for the simulator, not the agent)
+```
+
+Ids of scenarios and variants are assigned by code (``s01``, ``s01-v2``); the task of a variant
+has the variant's id. ``workdir_name`` is the neutral name of the working directory the agent
+sees (internal ids never reach the execution side). In ``mcp/servers.json``
+(``{"mcpServers": {name: {command, args, env}}}``) the execution side replaces ``{mcp_dir}`` and
+``{workdir}`` with absolute paths.
+
+``handoff`` writes what the execution side gets, organised by component (handoff.json lists
+each one with where it goes or how it is started); rubric.json and local files never go.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import secrets
+import shutil
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+from trajevo.config import DEFAULT_HARNESS_FILES
+from trajevo.fsutil import FILE, copy_tree, find_named, iter_jsonl, read_json, safe_relative, walk_tree, write_json
+from trajevo.leakage import containment, shingles
+
+TASK_JSON, INSTRUCTION, RUBRIC, WORKSPACE, SKILLS, MCP, USER_SIM, DOCKERFILE = (
+    "task.json", "instruction.md", "rubric.json", "workspace", "skills", "mcp", "user_sim.md", "Dockerfile")
+MCP_SERVERS = "mcp/servers.json"
+HANDOFF = "handoff.json"
+TASK_ID = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+WORKDIR_NAME = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+DUPLICATE_CONTAINMENT = 0.6  # a description sharing this much with a sibling is a near-duplicate
+
+
+class _File(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+
+def file_problems(path: Path, model: type[BaseModel]) -> list[str]:
+    if not path.is_file():
+        return [f"{path.name} was not written"]
+    try:
+        model.model_validate(read_json(path))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        return [f"{path.name} is not valid JSON: {exc}"]
+    except ValidationError as exc:
+        return [f"{path.name}: {'.'.join(str(p) for p in e['loc']) or '<root>'}: {e['msg']}" for e in exc.errors()]
+    return []
+
+
+def _row_problems(rows: list[Any], model: type[BaseModel], label: str) -> list[str]:
+    problems = []
+    for n, row in enumerate(rows, 1):
+        try:
+            model.model_validate(row)
+        except ValidationError as exc:
+            error = exc.errors()[0]
+            problems.append(f"{label} line {n}: {'.'.join(str(p) for p in error['loc']) or '<row>'}: {error['msg']}")
+    return problems
+
+
+def _read_rows(path: Path) -> tuple[list[Any], list[str]]:
+    try:
+        return list(iter_jsonl(path)), []
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        return [], [f"{path.name} is missing or not JSON lines: {exc}"]
+
+
+def near_duplicates(texts: list[str], n: int = 5, threshold: float = DUPLICATE_CONTAINMENT) -> list[tuple[int, int]]:
+    """Pairs (i, j), i < j, whose descriptions mostly repeat each other."""
+    grams = [shingles(t, n) for t in texts]
+    return [(i, j) for i in range(len(texts)) for j in range(i + 1, len(texts))
+            if max(containment(grams[i], grams[j]), containment(grams[j], grams[i])) >= threshold]
+
+
+# --- layer 1: scenarios ------------------------------------------------------------------------------
+
+
+class Scenario(_File):
+    domain: str = Field(min_length=1)
+    capability: str = Field(min_length=1)  # what the model must learn to do (from the feedback)
+    mode: Literal["single", "multi"]
+    tools: list[str] = Field(default_factory=list)  # skills / MCP tools the agent needs, if any
+    runtime: str = ""  # what the runtime needs beyond plain files (packages, services): a Dockerfile
+    rationale: str = Field(min_length=1)  # which part of the feedback this answers
+
+
+def check_scenarios(path: Path, limit: int) -> list[str]:
+    rows, problems = _read_rows(path)
+    if problems:
+        return problems
+    problems = _row_problems(rows, Scenario, path.name)
+    if not rows:
+        problems.append(f"{path.name} lists no scenario")
+    if len(rows) > limit:
+        problems.append(f"{path.name} lists {len(rows)} scenarios, at most {limit} allowed")
+    if not problems:
+        texts = [f"{r['domain']} {r['capability']}" for r in rows]
+        problems += [f"{path.name}: lines {i + 1} and {j + 1} describe nearly the same scenario"
+                     for i, j in near_duplicates(texts)]
+    return problems
+
+
+def scenario_ids(rows: list[Any]) -> list[str]:
+    return [f"s{k:02d}" for k in range(1, len(rows) + 1)]
+
+
+# --- layer 2: variants --------------------------------------------------------------------------------
+
+
+class Variant(_File):
+    situation: str = Field(min_length=1)  # the concrete situation the request comes from
+    persona: str = Field(min_length=1)  # who asks, and how
+    materials: list[str] = Field(default_factory=list)  # paths relative to the materials dir
+    challenge: str = Field(min_length=1)  # what makes it hard
+    difficulty: str = Field(min_length=1)
+
+
+def check_variants(path: Path, limit: int, materials: Path, allowed: Iterable[str]) -> list[str]:
+    """``allowed``: the screened materials (files or directories, relative paths); a variant may
+    select one of them or anything below one."""
+    rows, problems = _read_rows(path)
+    if problems:
+        return problems
+    problems = _row_problems(rows, Variant, path.name)
+    if not rows:
+        problems.append(f"{path.name} lists no variant")
+    if len(rows) > limit:
+        problems.append(f"{path.name} lists {len(rows)} variants, at most {limit} allowed")
+    if problems:
+        return problems
+    allowed_set = set(allowed)
+    for n, row in enumerate(rows, 1):
+        for rel in row.get("materials") or []:
+            try:
+                rel = safe_relative(rel)
+            except ValueError:
+                problems.append(f"{path.name} line {n}: material {rel!r} is not a relative path")
+                continue
+            parts = rel.split("/")
+            listed = any("/".join(parts[:k]) in allowed_set for k in range(1, len(parts) + 1))
+            if not listed or not (materials / rel).exists():
+                problems.append(f"{path.name} line {n}: material {rel!r} is not available")
+    texts = [f"{r['situation']} {r['challenge']}" for r in rows]
+    problems += [f"{path.name}: lines {i + 1} and {j + 1} describe nearly the same variant"
+                 for i, j in near_duplicates(texts)]
+    return problems
+
+
+def variant_ids(scenario_id: str, rows: list[Any]) -> list[str]:
+    return [f"{scenario_id}-v{k}" for k in range(1, len(rows) + 1)]
+
+
+# --- layer 3: the environment ------------------------------------------------------------------------
+
+
+class Criterion(_File):
+    id: str = Field(min_length=1)
+    criterion: str = Field(min_length=1)
+    max_score: int = Field(default=5, ge=1)
+    guide: str = ""  # how to score it, e.g. "5 = fully correct; 3 = right but misses X; 0 = not done"
+
+
+class Rubric(_File):
+    items: list[Criterion] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _unique(self) -> Rubric:
+        ids = [i.id for i in self.items]
+        if len(ids) != len(set(ids)):
+            raise ValueError("rubric item ids must be unique")
+        return self
+
+    @property
+    def max_total(self) -> int:
+        return sum(i.max_score for i in self.items)
+
+
+def check_rubric(path: Path) -> list[str]:
+    return file_problems(path, Rubric)
+
+
+class TaskSpec(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    id: str = Field(pattern=TASK_ID)
+    mode: Literal["single", "multi"]
+    max_turns: int | None = Field(default=None, ge=1, le=50)  # multi: the agent's turns at most
+    language: str | None = None
+    scenario_id: str | None = None
+    variant_id: str | None = None
+    workdir_name: str | None = Field(default=None, pattern=WORKDIR_NAME)  # what the agent sees
+    notes: str = ""
+
+    @model_validator(mode="after")
+    def _turns(self) -> TaskSpec:
+        if self.mode == "multi" and self.max_turns is None:
+            raise ValueError("a multi-turn task needs max_turns")
+        if self.mode == "single" and self.max_turns not in (None, 1):
+            raise ValueError("a single-turn task has one turn")
+        return self
+
+
+class McpServer(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="allow")
+
+    command: str = Field(min_length=1)
+    args: list[str] = Field(default_factory=list)
+    env: dict[str, str] = Field(default_factory=dict)
+
+
+def load_spec(task_dir: Path) -> TaskSpec:
+    return TaskSpec.model_validate(read_json(task_dir / TASK_JSON))
+
+
+def _text(path: Path) -> str:
+    return path.read_text(encoding="utf-8-sig", errors="replace") if path.is_file() else ""
+
+
+_COPY = re.compile(r"^\s*(COPY|ADD)\s+(.*)$", re.I | re.M)
+
+
+def _dockerfile_problems(path: Path) -> list[str]:
+    if not path.exists():
+        return []
+    if not path.is_file():
+        return [f"{DOCKERFILE} must be a file"]
+    problems = []
+    for match in _COPY.finditer(_text(path)):
+        sources = [a for a in match.group(2).split() if not a.startswith("--")]
+        from_stage = "--from=" in match.group(2)
+        local = [s for s in sources[:-1] if not re.match(r"^[a-z]+://", s)]
+        if local and not from_stage:
+            problems.append(f"{DOCKERFILE} must not {match.group(1).upper()} task files ({local[:3]}): "
+                            f"{WORKSPACE}/ is copied by the execution side")
+    return problems
+
+
+def check_env(task_dir: Path, harness_files: Iterable[str] = DEFAULT_HARNESS_FILES,
+              expected_id: str | None = None) -> list[str]:
+    """Problems with a built task (empty list = valid). The id must equal ``expected_id``
+    (default: the directory name)."""
+    problems: list[str] = []
+    try:
+        spec = load_spec(task_dir)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        return [f"{TASK_JSON} is missing or not UTF-8 JSON: {exc}"]
+    except ValidationError as exc:
+        return [f"{TASK_JSON}: {'.'.join(str(p) for p in e['loc']) or '<root>'}: {e['msg']}" for e in exc.errors()]
+    expected_id = expected_id or task_dir.name
+    if spec.id != expected_id:
+        problems.append(f"{TASK_JSON} id {spec.id!r} is not {expected_id!r}")
+    instruction = _text(task_dir / INSTRUCTION)
+    try:
+        (task_dir / INSTRUCTION).read_bytes().decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        problems.append(f"{INSTRUCTION} must be UTF-8")
+    if not instruction.strip():
+        problems.append(f"{INSTRUCTION} is missing or empty")
+    elif spec.id in instruction:
+        problems.append(f"{INSTRUCTION} mentions the internal task id {spec.id!r}")
+    problems += check_rubric(task_dir / RUBRIC)
+    if not (task_dir / WORKSPACE).is_dir():
+        problems.append(f"{WORKSPACE}/ is missing")
+    has_sim = bool(_text(task_dir / USER_SIM).strip())
+    if spec.mode == "multi" and not has_sim:
+        problems.append(f"a multi-turn task needs {USER_SIM}")
+    if spec.mode == "single" and (task_dir / USER_SIM).exists():
+        problems.append(f"{USER_SIM} belongs to multi-turn tasks only")
+    problems += _dockerfile_problems(task_dir / DOCKERFILE)
+    problems += _skills_problems(task_dir / SKILLS)
+    problems += _mcp_problems(task_dir)
+    for top in (WORKSPACE, SKILLS, MCP):
+        links = [rel for rel, _, kind in walk_tree(task_dir / top) if kind != FILE]
+        if links:
+            problems.append(f"{top}/ may only hold regular files (links / special files: {links[:5]})")
+        for rel, _, _ in walk_tree(task_dir / top):
+            try:
+                safe_relative(rel)
+            except ValueError:
+                problems.append(f"{top}/{rel!r} is not a portable file name")
+    found = find_named(task_dir / WORKSPACE, harness_files)
+    if found:
+        problems.append(f"{WORKSPACE}/ holds harness instruction/config files the agent would load: {found[:5]}")
+    return problems
+
+
+def _skills_problems(root: Path) -> list[str]:
+    if not root.exists():
+        return []
+    problems = []
+    for skill in sorted(p for p in root.iterdir()):
+        if not skill.is_dir():
+            problems.append(f"{SKILLS}/{skill.name} is not a skill directory")
+        elif not (skill / "SKILL.md").is_file():
+            problems.append(f"{SKILLS}/{skill.name} has no SKILL.md")
+    return problems
+
+
+def mcp_servers(task_dir: Path) -> dict[str, Any]:
+    data = json.loads((task_dir / MCP_SERVERS).read_bytes().decode("utf-8-sig"))
+    return data.get("mcpServers", data) if isinstance(data, dict) else {}
+
+
+def _mcp_problems(task_dir: Path) -> list[str]:
+    if not (task_dir / MCP).exists():
+        return []
+    try:
+        servers = mcp_servers(task_dir)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        return [f"{MCP_SERVERS} is missing or not UTF-8 JSON: {exc}"]
+    if not isinstance(servers, dict) or not servers:
+        return [f"{MCP_SERVERS} must map server names to {{command, args, env}}"]
+    problems = []
+    for name, server in servers.items():
+        try:
+            McpServer.model_validate(server)
+        except ValidationError as exc:
+            problems.append(f"{MCP_SERVERS}: {name}: {exc.errors()[0]['msg']}")
+    return problems
+
+
+# --- handoff -------------------------------------------------------------------------------------------
+
+
+def _component_files(root: Path, prefix: str) -> dict[str, str]:
+    return {f"{prefix}{rel}": hashlib.sha256(path.read_bytes()).hexdigest()
+            for rel, path, kind in walk_tree(root) if kind == FILE}
+
+
+def handoff(task_dir: Path, out: Path, handoff_id: str) -> dict[str, Any]:
+    """Write the handoff dir for the execution side; returns handoff.json."""
+    spec = load_spec(task_dir)
+    if out.exists():
+        if any(out.iterdir()) and not (out / HANDOFF).is_file():
+            raise FileExistsError(f"{out} is not empty and holds no {HANDOFF}: refusing to replace it")
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    workdir_name = spec.workdir_name or f"work-{secrets.token_hex(4)}"
+    components: list[dict[str, Any]] = [
+        {"kind": "instruction", "path": INSTRUCTION, "use": "the first user turn, sent verbatim"},
+        {"kind": "workspace", "path": f"{WORKSPACE}/", "place": f"<prefix>/{workdir_name}/",
+         "use": "copied as is; the agent's working directory"},
+    ]
+    shutil.copyfile(task_dir / INSTRUCTION, out / INSTRUCTION)
+    copy_tree(task_dir / WORKSPACE, out / WORKSPACE)
+    files = {INSTRUCTION: hashlib.sha256((out / INSTRUCTION).read_bytes()).hexdigest(),
+             **_component_files(out / WORKSPACE, f"{WORKSPACE}/")}
+    if (task_dir / DOCKERFILE).is_file():
+        shutil.copyfile(task_dir / DOCKERFILE, out / DOCKERFILE)
+        components.append({"kind": "dockerfile", "path": DOCKERFILE,
+                           "use": "build the runtime; task files are not in it (they come from workspace/)"})
+        files[DOCKERFILE] = hashlib.sha256((out / DOCKERFILE).read_bytes()).hexdigest()
+    if (task_dir / SKILLS).is_dir():
+        for skill in sorted(p for p in (task_dir / SKILLS).iterdir() if p.is_dir()):
+            copy_tree(skill, out / SKILLS / skill.name)
+            components.append({"kind": "skill", "name": skill.name, "path": f"{SKILLS}/{skill.name}/",
+                               "place": "the harness's skills directory"})
+        files.update(_component_files(out / SKILLS, f"{SKILLS}/"))
+    if (task_dir / MCP).is_dir():
+        copy_tree(task_dir / MCP, out / MCP)
+        for name, server in mcp_servers(task_dir).items():
+            components.append({"kind": "mcp", "name": name, "path": f"{MCP}/", "launch": server,
+                               "use": "start before the agent and give the agent its connection config; "
+                                      "{mcp_dir} / {workdir} are absolute paths of mcp/ and the working dir"})
+        files.update(_component_files(out / MCP, f"{MCP}/"))
+    if (task_dir / USER_SIM).is_file():
+        shutil.copyfile(task_dir / USER_SIM, out / USER_SIM)
+        components.append({"kind": "user_sim", "path": USER_SIM,
+                           "use": "for the simulated user only; never shown to the agent"})
+        files[USER_SIM] = hashlib.sha256((out / USER_SIM).read_bytes()).hexdigest()
+    manifest = {
+        "handoff_id": handoff_id,
+        "mode": spec.mode,
+        "max_turns": spec.max_turns or 1,
+        "language": spec.language,
+        "workdir_name": workdir_name,
+        "components": components,
+        "files": files,
+        "return": {"gateway.jsonl": "every model call through the recording gateway (kind agent / sim)",
+                   "workspace/": "the working directory after the run",
+                   "result.json": '{"status": "ok"|"timeout"|"error", "agent", "turns", "done", "workdir"}'},
+    }
+    write_json(out / HANDOFF, manifest)
+    return manifest

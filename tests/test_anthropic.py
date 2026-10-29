@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from trajevo.anthropic import (
+from trajevo.trajectory import (
     anthropic_response_record,
     assemble_anthropic_stream,
     normalize_assistant,
@@ -88,7 +88,7 @@ def test_normalize_request_splits_tool_results_and_maps_tools() -> None:
 
 
 def _entry(seq: int, messages: list, response_content: list | None, stop: str | None = "end_turn",
-           tools: bool = True, kind: str = "rollout", usage: dict | None = None, ts: float | None = None) -> dict:
+           tools: bool = True, kind: str = "agent", usage: dict | None = None, ts: float | None = None) -> dict:
     request = {"system": "harness", "messages": messages, **({"tools": [{"name": "Bash", "input_schema": {}}]} if tools else {})}
     response = {"message": {"role": "assistant", "content": response_content} if response_content is not None else None,
                 "finish_reason": stop, "usage": usage or {"output_tokens": 3}}
@@ -108,7 +108,7 @@ def test_anthropic_chain_links_and_exports_like_chat(tmp_path: Path) -> None:
         _entry(1, [{"role": "user", "content": "task"}, {"role": "assistant", "content": call},
                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "a.py"}]}],
                [{"type": "text", "text": "done"}]),
-        {"seq": 2, "ts": 2.0, "kind": "rollout", "protocol": "other", "status": 200, "path": "v1/messages/count_tokens",
+        {"seq": 2, "ts": 2.0, "kind": "agent", "protocol": "other", "status": 200, "path": "v1/messages/count_tokens",
          "request": {"messages": []}, "response": {"message": None}},
     ])
     segments = build_segments(log, ["summarize the conversation"])

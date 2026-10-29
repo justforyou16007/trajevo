@@ -8,9 +8,9 @@ Scripted student/strong policy (shared by both protocols, see ``decide``):
 - otherwise -> a write_file tool call; LONG tasks first write notes.txt, the final file is
   result.txt whose content is "done" (MODE: pass in the system prompt) or "wrong".
 
-Simulated user (chat endpoint, system prompt contains ``[[SIM]]``): user_sim.md lines
-``SAY: <text>`` are spoken in order, one per student reply; afterwards it answers the done
-marker. ``REPEAT: <text>`` never finishes (turn-limit tests).
+Simulated user (chat endpoint, system prompt is skills/exec-reference/sim_contract.md + user_sim.md):
+user_sim.md lines ``SAY: <text>`` are spoken in order, one per agent reply; afterwards it answers
+the done marker. ``REPEAT: <text>`` never finishes (turn-limit tests).
 
 Streaming responses split text and tool arguments across chunks to exercise reassembly.
 """
@@ -24,6 +24,7 @@ from typing import Any
 
 from aiohttp import web
 
+SIM_PHRASE = "你在扮演一位真实的用户"
 SUMMARY = "SUMMARY: wrote notes.txt for the first half of the task"
 REQUESTS = web.AppKey("requests", list)
 
@@ -43,7 +44,7 @@ def _sim_reply(system: str, transcript: str) -> str:
     if repeat:
         return repeat.group(1)
     lines = re.findall(r"^SAY: (.+)$", system, re.M)
-    marker = re.search(r"done marker is (\S+)", system)
+    marker = re.search(r"结束标记：(\S+)", system)
     done = marker.group(1) if marker else "[DONE]"
     return lines[student_replies - 1] if 0 < student_replies <= len(lines) else f"Thanks, that's all. {done}"
 
@@ -72,7 +73,7 @@ def decide(system: str, turns: list[dict[str, Any]], has_tools: bool) -> dict[st
 def _chat_message(body: dict[str, Any]) -> dict[str, Any]:
     messages = body["messages"]
     system = next((_text(m["content"]) for m in messages if m["role"] == "system"), "")
-    if "[[SIM]]" in system:
+    if SIM_PHRASE in system:
         return {"role": "assistant", "content": _sim_reply(system, _text(messages[-1]["content"]))}
     turns = [{"role": m["role"], "text": _text(m.get("content"))} for m in messages if m["role"] != "system"]
     action = decide(system, turns, bool(body.get("tools")))

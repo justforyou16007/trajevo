@@ -1,0 +1,192 @@
+from __future__ import annotations
+
+import io
+import json
+import shutil
+import subprocess
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from conftest import FIXTURES
+from trajevo.config import LeakageConfig
+from trajevo.leakage import LeakageIndex, check_task, file_text, screen_materials, tokens
+from trajevo.pipeline import _quarantine, check_materials
+
+CFG = LeakageConfig()
+EVAL_TEXT = "Migrate the inventory service config to schema v2 and write a short report of what changed"
+ZH_BENCH = "根据《二〇二五年度客户名单》和《通知撰写指南》，起草一批随文件寄出的通知，同时输出纯文本和文档两种格式。"
+UNRELATED = LeakageIndex.build([("x.txt", "unrelated benchmark text about something else entirely here")], 8)
+
+
+def _task(root: Path, instruction: str, files: dict[str, str | bytes] | None = None,
+          rubric: list[dict] | None = None) -> Path:
+    (root / "workspace").mkdir(parents=True)
+    (root / "instruction.md").write_text(instruction, encoding="utf-8")
+    (root / "rubric.json").write_text(json.dumps({"items": rubric or [{"id": "r1", "criterion": "done"}]},
+                                                 ensure_ascii=False), encoding="utf-8")
+    for name, data in (files or {}).items():
+        path = root / "workspace" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
+    return root
+
+
+def test_containment_survives_padding(tmp_path: Path) -> None:
+    index = LeakageIndex.build([("a.txt", EVAL_TEXT)], 8)
+    padding = " ".join(f"filler sentence {i} about cooking pasta." for i in range(300))
+    assert index.closest(f"{padding} {EVAL_TEXT} {padding}")[0] == 1.0
+    leaked = check_task(_task(tmp_path / "a", f"Please: {EVAL_TEXT}"), index, CFG)
+    assert not leaked["passed"] and "too similar" in leaked["reasons"][0]
+    clean = check_task(_task(tmp_path / "b", "Summarise the meeting notes into three action items."), index, CFG)
+    assert clean["passed"] and clean["max_containment"] < 0.3
+    assert "a.txt" not in json.dumps(leaked)  # benchmark names are never written down
+
+
+def test_identical_benchmark_file(tmp_path: Path) -> None:
+    index = LeakageIndex.from_texts_dir(FIXTURES / "task_texts", 30, 64)
+    bench = (FIXTURES / "task_texts" / "bench-002.txt").read_text(encoding="utf-8")
+    copied = check_task(_task(tmp_path, "Please help.", {"notes.md": bench.replace("\n", "\r\n") + "  "}), index, CFG)
+    assert not copied["passed"] and any("verbatim" in r for r in copied["reasons"])
+
+
+def test_chinese_text_is_shingled_per_character() -> None:
+    assert tokens("起草通知 draft v2") == ["起", "草", "通", "知", "draft", "v2"]
+    index = LeakageIndex.build([("zh.txt", ZH_BENCH)], 8)
+    edited = ZH_BENCH.replace("二〇二五", "二〇二六").replace("通知", "公告", 1)
+    assert index.closest("请帮忙：" + ZH_BENCH)[0] == 1.0
+    assert index.closest(edited)[0] > 0.5
+    assert index.closest("请把会议纪要整理成三条待办事项，并发给项目组。")[0] < 0.1
+
+
+def _docx(text: str) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("word/document.xml", f"<w:document><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>")
+        archive.writestr("word/comments.xml", "<w:comments><w:p><w:t>secret comment</w:t></w:p></w:comments>")
+    return buffer.getvalue()
+
+
+def test_office_files_are_read_and_unknown_binaries_fail_closed(tmp_path: Path) -> None:
+    index = LeakageIndex.build([("zh.txt", ZH_BENCH)], 8)
+    leaked = check_task(_task(tmp_path / "a", "请完成任务。", {"guide.docx": _docx(ZH_BENCH)}), index, CFG)
+    assert not leaked["passed"] and "too similar" in leaked["reasons"][0]
+    text, ok = file_text(tmp_path / "a" / "workspace" / "guide.docx", 10**6)
+    assert ok and "secret comment" in (text or "")
+    binary = _task(tmp_path / "b", "请完成任务。", {"spec.pdf": b"%PDF-1.7\x00\x01binary", "chart.png": b"\x89PNG\x00"})
+    record = check_task(binary, index, CFG)
+    assert not record["passed"] and record["unchecked_files"] == ["workspace/spec.pdf"]  # images are fine
+    assert check_task(binary, index, LeakageConfig(allow_unchecked_binaries=True))["passed"]
+
+
+RUBRIC = [{"id": "r1", "criterion": "报告按地区汇总上季度收入", "guide": "5 = 每个地区都有汇总"},
+          {"id": "r2", "criterion": "交付前核对了全部数字"}]
+
+
+def test_rubric_copied_into_shipped_files(tmp_path: Path) -> None:
+    copy = json.dumps({"items": RUBRIC}, ensure_ascii=False)
+    task = _task(tmp_path / "a", "写季度报告。", {"copy.json": copy}, RUBRIC)
+    assert any("workspace contains most of rubric.json" in r for r in check_task(task, UNRELATED, CFG)["reasons"])
+    skill = _task(tmp_path / "b", "写季度报告。", rubric=RUBRIC)
+    (skill / "skills" / "s").mkdir(parents=True)
+    (skill / "skills" / "s" / "SKILL.md").write_text(copy, encoding="utf-8")
+    assert any("skills contains most of rubric.json" in r for r in check_task(skill, UNRELATED, CFG)["reasons"])
+    sim = _task(tmp_path / "c", "写季度报告。", rubric=RUBRIC)
+    (sim / "user_sim.md").write_text("你是财务。" + " ".join(i["criterion"] for i in RUBRIC), encoding="utf-8")
+    assert any("user_sim.md contains most" in r for r in check_task(sim, UNRELATED, CFG)["reasons"])
+    exact = _task(tmp_path / "d", "写季度报告。", rubric=RUBRIC)
+    shutil.copyfile(exact / "rubric.json", exact / "workspace" / "r.json")
+    assert any("is a copy of rubric.json" in r for r in check_task(exact, UNRELATED, CFG)["reasons"])
+
+
+def test_user_sim_copied_into_the_instruction(tmp_path: Path) -> None:
+    script = "Persona: the finance lead who only reveals the threshold of five hundred euros when asked directly"
+    task = _task(tmp_path, f"Hello. {script}")
+    (task / "user_sim.md").write_text(script, encoding="utf-8")
+    assert any("instruction.md contains most of user_sim.md" in r for r in check_task(task, UNRELATED, CFG)["reasons"])
+
+
+def test_git_history_is_read_through_git(tmp_path: Path) -> None:
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    rubric = [{"id": "r1", "criterion": "the parser handles quoted commas inside every field"},
+              {"id": "r2", "criterion": "the tests cover empty input and a trailing newline"}]
+    task = _task(tmp_path, "Fix the parser.", {"parser.py": "def parse(line):\n    return line.split(',')\n"}, rubric)
+    ws = task / "workspace"
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=ws, check=True,
+                       capture_output=True)
+
+    git("init", "-q")
+    (ws / "notes.md").write_text(" ".join(i["criterion"] for i in rubric), encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-qm", "solution notes")
+    (ws / "notes.md").unlink()  # removed from the tree, still in the history
+    git("commit", "-qam", "cleanup")
+    record = check_task(task, UNRELATED, CFG)
+    assert record["unchecked_files"] == []
+    assert any("workspace contains most of rubric.json" in r for r in record["reasons"])
+
+
+def test_materials_are_screened_and_quarantined(tmp_path: Path) -> None:
+    index = LeakageIndex.build([("a.txt", EVAL_TEXT)], 8)
+    root = tmp_path / "c0"
+    (root / "d").mkdir(parents=True)
+    (root / "d" / "ok.md").write_text("A checklist for verifying outputs.", encoding="utf-8")
+    (root / "d" / "bench.md").write_text(f"Found online: {EVAL_TEXT}", encoding="utf-8")
+    (root / "d" / "scan.pdf").write_bytes(b"%PDF-1.7\x00\x01")
+    (root / "manifest.jsonl").write_text("".join(json.dumps({"file": f"d/{n}"}) + "\n"
+                                                 for n in ("ok.md", "bench.md", "scan.pdf")), encoding="utf-8")
+    assert check_materials(root) == []
+    flagged = screen_materials(root, index, CFG)
+    assert sorted(flagged) == ["d/bench.md", "d/scan.pdf"]
+    _quarantine(root, tmp_path / "q", flagged)
+    assert sorted(p.name for p in (root / "d").iterdir()) == ["ok.md"]
+    assert (tmp_path / "q" / "d" / "bench.md").exists()
+    assert check_materials(root) == []  # the manifest no longer lists the moved files
+    (root / "manifest.jsonl").write_text(json.dumps({"file": "nope.md"}) + "\n", encoding="utf-8")
+    assert "do not exist" in check_materials(root)[0]
+
+
+def test_dockerfile_is_checked(tmp_path: Path) -> None:
+    task = _task(tmp_path, "Run the nightly job.", rubric=RUBRIC)
+    (task / "Dockerfile").write_text("FROM python:3.12\n# " + " ".join(i["criterion"] for i in RUBRIC), encoding="utf-8")
+    assert any("Dockerfile contains most of rubric.json" in r for r in check_task(task, UNRELATED, CFG)["reasons"])
+    index = LeakageIndex.build([("a.txt", EVAL_TEXT)], 8)
+    (task / "Dockerfile").write_text(f"FROM python:3.12\n# {EVAL_TEXT}\n", encoding="utf-8")
+    assert not check_task(task, index, CFG)["passed"]
+
+
+def test_git_materials_are_screened_through_git(tmp_path: Path) -> None:
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    from trajevo.leakage import text_problem
+
+    index = LeakageIndex.build([("a.txt", EVAL_TEXT)], 8)
+    repo = tmp_path / "m" / "repos" / "tool"
+    repo.mkdir(parents=True)
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=repo, check=True,
+                       capture_output=True)
+
+    git("init", "-q")
+    (repo / "README.md").write_text("A small tool.", encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-qm", "init")
+    assert screen_materials(tmp_path / "m", index, CFG) == {}  # .git objects are not "binaries"
+    (repo / "old.md").write_text(EVAL_TEXT, encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-qm", "add")
+    (repo / "old.md").unlink()
+    git("commit", "-qam", "remove")
+    assert screen_materials(tmp_path / "m", index, CFG) == {"repos/tool": ["too similar to a benchmark task"]}
+    assert text_problem(f"notes: {EVAL_TEXT}", index, CFG) and text_problem("a short note", index, CFG) is None
+
+
+def test_gb18030_benchmark_texts(tmp_path: Path) -> None:
+    (tmp_path / "zh.txt").write_bytes(ZH_BENCH.encode("gb18030"))
+    index = LeakageIndex.from_texts_dir(tmp_path, 8, 256)
+    assert index.closest("请帮忙：" + ZH_BENCH)[0] == 1.0

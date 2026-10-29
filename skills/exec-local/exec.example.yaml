@@ -1,0 +1,36 @@
+# Execution-side config of the example executor (scripts/run.py). ASCII only.
+# Secrets never go here: api_key_env names an environment variable the gateway reads.
+
+endpoints:
+  main:
+    upstream: https://api.anthropic.com      # or your model server / proxy (no trailing /v1)
+    api_key_env: ANTHROPIC_API_KEY
+    auth_header: x-api-key                   # Anthropic API keys; "bearer" for OpenAI-style servers, "both" default
+    # model: claude-opus-5                   # optional: pin this endpoint to one model (default: the run's model)
+  sim:
+    upstream: http://127.0.0.1:4000          # any OpenAI-compatible chat endpoint
+    api_key_env: SIM_API_KEY
+
+harnesses:
+  default:
+    endpoint: main
+    # model: claude-opus-5                   # default when TrajEvo does not pass --model
+    timeout_s: 3600
+    argv: [claude, -p, --output-format, json, --permission-mode, bypassPermissions,
+           --settings, "{settings}", --strict-mcp-config, --mcp-config, "{mcp_config}"]
+    resume_argv: [claude, -p, --output-format, json, --permission-mode, bypassPermissions,
+                  --settings, "{settings}", --strict-mcp-config, --mcp-config, "{mcp_config}",
+                  --resume, "{session_id}"]
+    settings: {}
+    # e.g. HTTPS_PROXY when tasks may use the network; the model key stays in the gateway
+    env_passthrough: []
+
+sim:
+  endpoint: sim
+  # model: ...                               # default: the same model as the harness
+  done_marker: "[DONE]"
+
+# pin_model: true                           # serve sub-agent / fast-model calls with the run's model too
+# Must not lie below a git repository or a directory with CLAUDE.md (claude reads them upwards);
+# on Windows the default (under the user profile) is refused when ~/.claude/CLAUDE.md exists.
+# scratch_root: /srv/trajevo-exec

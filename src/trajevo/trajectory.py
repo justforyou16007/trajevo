@@ -1,24 +1,249 @@
-"""Turn a rollout's gateway log into training segments and a judge transcript.
+"""Getting trajectories: run the executor for an attempt, then turn its gateway log into the
+context the model actually saw, split into training segments, and judge whether the attempt
+really ran (status) and is the task's conversation (turn checks).
 
-Calls are grouped into chains: a call joins the chain whose latest assistant response it
-contains (or whose previous request it extends). This works for any harness and handles
-compaction (history replaced by a summary), sub-agents (parallel chains) and auxiliary calls.
+The log holds every request the model received (system prompt, tools, full history), so the
+context is reconstructed for any harness without parsing its own logs. Calls are grouped into
+chains: a call joins the chain whose latest assistant response it contains (or whose previous
+request it extends). This handles compaction (history replaced by a summary), sub-agents
+(parallel chains), auxiliary calls, and the simulated user's own calls (kind ``sim``, never
+trained on). Anthropic requests are first normalised into the OpenAI-style internal shape.
+
+The executor (one configured command per attempt) receives the handoff dir (``{handoff}``) and
+an empty result dir (``{out}``); how and where the task runs is the execution side's business.
+When it exits, ``{out}`` holds ``gateway.jsonl``, ``workspace/`` (final state of the working
+directory) and ``result.json`` (``{"status": "ok"|"timeout"|"error", "agent", "turns", "done",
+"workdir"?}``).
 """
 
 from __future__ import annotations
 
 import json
 import re
+import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from trajevo.anthropic import normalize_assistant, normalize_finish, normalize_request
-from trajevo.config import DEFAULT_UNPARSED_TOOL_CALL_PATTERNS
-from trajevo.storage import iter_jsonl
+from trajevo.agent import minimal_env, render_template, run_process
+from trajevo.config import CliTemplate, Config, DEFAULT_UNPARSED_TOOL_CALL_PATTERNS, ExportConfig
+from trajevo.generate import INSTRUCTION, TaskSpec
+from trajevo.fsutil import read_json, remove_tree, write_json
+
+# --- Anthropic protocol -----------------------------------------------------------------------------
+
+FINISH_MAP = {
+    "end_turn": "stop",
+    "stop_sequence": "stop",
+    "tool_use": "tool_calls",
+    "max_tokens": "length",
+}
+
+
+def _sse_events(raw: str) -> list[dict[str, Any]]:
+    events = []
+    for line in raw.splitlines():
+        if not line.startswith("data:"):
+            continue
+        payload = line[len("data:") :].strip()
+        if not payload or payload == "[DONE]":
+            continue
+        try:
+            event = json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
+def assemble_anthropic_stream(raw: str) -> dict[str, Any]:
+    """Merge message_start / content_block_* / message_delta events into one message.
+
+    Returns ``{message, finish_reason, usage}`` (+ ``error``); ``message.content`` is the
+    native block list. Repeated ``message_start`` events (seen with some proxies) are ignored.
+    """
+    blocks: dict[int, dict[str, Any]] = {}
+    partial_json: dict[int, list[str]] = {}
+    started = False
+    stop_reason = None
+    usage: dict[str, Any] = {}
+    error = None
+    for event in _sse_events(raw):
+        kind = event.get("type")
+        if kind == "message_start" and not started:
+            started = True
+            usage.update((event.get("message") or {}).get("usage") or {})
+        elif kind == "content_block_start":
+            index = int(event.get("index", len(blocks)))
+            blocks[index] = dict(event.get("content_block") or {})
+        elif kind == "content_block_delta":
+            index = int(event.get("index", 0))
+            block = blocks.setdefault(index, {"type": "text", "text": ""})
+            delta = event.get("delta") or {}
+            dtype = delta.get("type")
+            if dtype == "text_delta":
+                block["text"] = block.get("text", "") + delta.get("text", "")
+            elif dtype == "input_json_delta":
+                partial_json.setdefault(index, []).append(delta.get("partial_json", ""))
+            elif dtype == "thinking_delta":
+                block["thinking"] = block.get("thinking", "") + delta.get("thinking", "")
+        elif kind == "message_delta":
+            stop_reason = (event.get("delta") or {}).get("stop_reason") or stop_reason
+            usage.update(event.get("usage") or {})
+        elif kind == "error":
+            error = event.get("error") or event
+    for index, parts in partial_json.items():
+        text = "".join(parts)
+        try:
+            blocks[index]["input"] = json.loads(text) if text.strip() else {}
+        except json.JSONDecodeError:
+            blocks[index]["input"] = text  # kept as a string; flagged later as invalid arguments
+    message = {"role": "assistant", "content": [blocks[i] for i in sorted(blocks)]}
+    result: dict[str, Any] = {"message": message if started or blocks else None,
+                              "finish_reason": stop_reason, "usage": usage or None}
+    if error is not None:
+        result["error"] = error
+    return result
+
+
+def anthropic_response_record(streamed: bool, text: str) -> dict[str, Any]:
+    if streamed:
+        return assemble_anthropic_stream(text)
+    try:
+        body = json.loads(text)
+    except json.JSONDecodeError:
+        return {"message": None, "raw": text[:2000]}
+    if not isinstance(body, dict) or body.get("type") == "error" or "content" not in body:
+        return {"message": None, "raw": text[:2000], "error": (body or {}).get("error") if isinstance(body, dict) else None}
+    return {
+        "message": {"role": "assistant", "content": body.get("content") or []},
+        "finish_reason": body.get("stop_reason"),
+        "usage": body.get("usage"),
+    }
+
+
+# --- normalisation to the internal (OpenAI-chat style) shape ------------------------
+
+
+def _block_text(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, dict):
+                if block.get("type") == "text":
+                    parts.append(str(block.get("text", "")))
+                elif block.get("type") == "image":
+                    parts.append("[image]")
+            else:
+                parts.append(str(block))
+        return "\n".join(p for p in parts if p)
+    return str(content)
+
+
+def _arguments(value: Any) -> str:
+    if isinstance(value, str):
+        return value  # unparseable partial JSON from the stream
+    return json.dumps(value if value is not None else {}, ensure_ascii=False)
+
+
+def normalize_assistant(content: Any) -> dict[str, Any]:
+    """Anthropic assistant content (string or blocks) -> internal assistant message."""
+    if isinstance(content, str) or content is None:
+        return {"role": "assistant", "content": content or None}
+    texts, calls, thinking = [], [], []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        kind = block.get("type")
+        if kind == "text":
+            texts.append(str(block.get("text", "")))
+        elif kind == "tool_use":
+            calls.append({
+                "id": block.get("id"),
+                "type": "function",
+                "function": {"name": block.get("name", ""), "arguments": _arguments(block.get("input"))},
+            })
+        elif kind in ("thinking", "redacted_thinking"):
+            thinking.append(str(block.get("thinking", "")))
+    message: dict[str, Any] = {"role": "assistant", "content": "".join(texts) or None}
+    if calls:
+        message["tool_calls"] = calls
+    if any(thinking):
+        message["reasoning_content"] = "".join(thinking)
+    return message
+
+
+def _normalize_user(content: Any) -> list[dict[str, Any]]:
+    """A user turn may carry tool results and text; tool results become ``tool`` messages."""
+    if isinstance(content, str) or content is None:
+        return [{"role": "user", "content": content or ""}]
+    out: list[dict[str, Any]] = []
+    pending: list[str] = []
+
+    def flush() -> None:
+        if pending:
+            out.append({"role": "user", "content": "\n".join(pending)})
+            pending.clear()
+
+    for block in content:
+        if not isinstance(block, dict):
+            pending.append(str(block))
+        elif block.get("type") == "tool_result":
+            flush()
+            out.append({"role": "tool", "tool_call_id": block.get("tool_use_id"),
+                        "content": _block_text(block.get("content"))})
+        elif block.get("type") == "text":
+            pending.append(str(block.get("text", "")))
+        elif block.get("type") == "image":
+            pending.append("[image]")
+    flush()
+    return out or [{"role": "user", "content": ""}]
+
+
+def normalize_request(request: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Anthropic request -> (internal messages, internal tool schemas)."""
+    messages: list[dict[str, Any]] = []
+    system = _block_text(request.get("system"))
+    if system:
+        messages.append({"role": "system", "content": system})
+    for message in request.get("messages") or []:
+        if not isinstance(message, dict):
+            continue
+        if message.get("role") == "assistant":
+            messages.append(normalize_assistant(message.get("content")))
+        else:
+            messages.extend(_normalize_user(message.get("content")))
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": tool.get("name", ""),
+                "description": tool.get("description", ""),
+                "parameters": tool.get("input_schema") or {},
+            },
+        }
+        for tool in request.get("tools") or []
+        if isinstance(tool, dict)
+    ]
+    return messages, tools
+
+
+def normalize_finish(stop_reason: str | None) -> str | None:
+    if stop_reason is None:
+        return None
+    return FINISH_MAP.get(stop_reason, stop_reason)
+
+
+# --- reconstruction ----------------------------------------------------------------------------
 
 MAIN, CONTINUATION, COMPACTION, SUBAGENT, AUX = "main", "continuation", "compaction", "subagent", "aux"
-USERSIM = "usersim"  # calls of the simulated user (trajevo sim): never trained on
+USERSIM = "usersim"  # calls of the simulated user (gateway kind "sim"): never trained on
 TRAINABLE_KINDS = frozenset({MAIN, CONTINUATION, COMPACTION, SUBAGENT})
 MODEL_PROTOCOLS = frozenset({"openai_chat", "anthropic"})
 UNSUPPORTED_PROTOCOLS = frozenset({"openai_responses"})
@@ -46,7 +271,9 @@ class Call:
     response: dict[str, Any] | None  # None when the call failed (upstream error, bad status)
     finish_reason: str | None = None
     streamed: bool = False
-    kind: str = "rollout"  # gateway registration kind: rollout / teacher / sim
+    kind: str = "agent"  # gateway kind: agent (the model being recorded) / sim (simulated user)
+    model: str | None = None  # the model that served the call (as sent upstream)
+    unsupported: tuple[str, ...] = ()  # content block types the internal shape cannot represent
 
 
 @dataclass
@@ -65,6 +292,7 @@ class Segment:
     last_seq: int
     n_calls: int
     issues: tuple[str, ...] = ()  # reasons this segment must not be trained on
+    model: str | None = None  # the model that served the segment's final call
 
 
 def text_of(content: Any) -> str:
@@ -185,6 +413,21 @@ def _normalize(entry: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[s
     return messages, list(request.get("tools") or ()), response.get("message"), response.get("finish_reason")
 
 
+KNOWN_BLOCKS = frozenset({"text", "tool_use", "tool_result", "thinking", "redacted_thinking", "image"})
+
+
+def _unsupported_blocks(entry: dict[str, Any]) -> tuple[str, ...]:
+    """Anthropic block types dropped by the normalisation (e.g. server-side web search): a
+    segment holding them would show answers without the steps that produced them."""
+    if entry.get("protocol") != "anthropic":
+        return ()
+    contents = [m.get("content") for m in (entry.get("request") or {}).get("messages") or [] if isinstance(m, dict)]
+    contents.append(((entry.get("response") or {}).get("message") or {}).get("content"))
+    found = {str(block.get("type")) for content in contents if isinstance(content, list)
+             for block in content if isinstance(block, dict) and block.get("type") not in KNOWN_BLOCKS}
+    return tuple(sorted(found))
+
+
 def load_calls(logs: LogPaths) -> list[Call]:
     calls = []
     for entry in load_entries(logs):
@@ -203,7 +446,9 @@ def load_calls(logs: LogPaths) -> list[Call]:
                 response=message if ok else None,
                 finish_reason=finish if ok else None,
                 streamed=bool(entry.get("stream")),
-                kind=str(entry.get("kind") or "rollout"),
+                kind=str(entry.get("kind") or "agent"),
+                model=(entry.get("request") or {}).get("model"),
+                unsupported=_unsupported_blocks(entry),
             )
         )
     return calls
@@ -219,14 +464,14 @@ def _infra_failure(entry: dict[str, Any]) -> bool:
     return status in _INFRA_STATUSES or status == 200  # 200 without a message: broken response
 
 
-def call_stats(logs: LogPaths, kinds: tuple[str, ...] = ("rollout",)) -> dict[str, Any]:
+def call_stats(logs: LogPaths, kinds: tuple[str, ...] = ("agent",)) -> dict[str, Any]:
     """Counts over the model calls of the given kinds, used to tell infra failures from agent ones.
 
     Only model calls count (``count_tokens`` and other side requests are ignored). 4xx responses
     (e.g. a prompt longer than --max-model-len) are request problems: failed calls of the agent,
     not infrastructure failures.
     """
-    entries = [e for e in load_entries(logs) if str(e.get("kind") or "rollout") in kinds]
+    entries = [e for e in load_entries(logs) if str(e.get("kind") or "agent") in kinds]
     model = [e for e in entries if e.get("protocol") in MODEL_PROTOCOLS]
     failed = [e for e in model if not _entry_ok(e)]
     completed = [e for e in model if not e.get("client_disconnected")]
@@ -244,31 +489,6 @@ def call_stats(logs: LogPaths, kinds: tuple[str, ...] = ("rollout",)) -> dict[st
         "last_error": next((e.get("error") or e.get("status") for e in reversed(failed)), None),
         "n_blocked": sum(e.get("protocol") == "blocked" for e in entries),
     }
-
-
-def dialogue_stats(logs: LogPaths, done_marker: str, dialogue: Path | None = None) -> dict[str, Any]:
-    """How many simulated-user turns there were and whether the user ended the dialogue.
-
-    ``dialogue.jsonl`` (what was actually recorded and delivered) is the source; the sim log
-    must back it: a reply that was logged but never recorded (e.g. lost to a crash) does not
-    count, and a recorded end without a logged reply carrying the marker is a problem.
-    """
-    sim = [c for c in load_calls(logs) if c.kind == "sim" and c.response is not None]
-    replies = [text_of(c.response.get("content")) for c in sim if c.response]
-    logged_done = any(done_marker in r for r in replies)
-    if dialogue is None or not dialogue.exists():
-        return {"n_sim_calls": len(sim), "done": logged_done, "problems": []}
-    rows = list(iter_jsonl(dialogue))
-    events = [row for row in rows if "event" in row]
-    n_calls = sum(e["event"] == "sim_call" for e in events)
-    done = any(e["event"] == "done" for e in events)
-    n_student_turns = sum(row.get("role") == "assistant" for row in rows)
-    problems = []
-    if done and not logged_done:
-        problems.append("dialogue.jsonl records an end the sim log does not show")
-    if n_calls > len(sim):
-        problems.append(f"dialogue.jsonl records {n_calls} simulated-user calls, the sim log only {len(sim)}")
-    return {"n_sim_calls": n_calls, "n_student_turns": n_student_turns, "done": done, "problems": problems}
 
 
 def _new_user_text(call: Call) -> str:
@@ -389,6 +609,9 @@ def response_issues(call: Call, unparsed: re.Pattern[str] | None = DEFAULT_UNPAR
 def segment_issues(chain: _Chain, final: Call, unparsed: re.Pattern[str] | None = DEFAULT_UNPARSED) -> tuple[str, ...]:
     """Issues of the final response plus every earlier assistant turn kept in its history."""
     issues = list(response_issues(final, unparsed))
+    unsupported = sorted({t for c in chain.calls for t in c.unsupported})
+    if unsupported:
+        issues.append(f"unsupported content blocks: {unsupported}")
     for message in final.messages:
         if message.get("role") == "assistant":
             issues.extend(f"history: {i}" for i in _message_issues(message, unparsed))
@@ -472,35 +695,39 @@ def build_segments(logs: LogPaths, compaction_markers: list[str],
                 last_seq=chain.calls[-1].seq,
                 n_calls=len(chain.calls),
                 issues=segment_issues(chain, final, unparsed),
+                model=final.model,
             )
         )
     return segments
 
 
-def rollout_issues(
-    segments: list[Segment], dialogue: dict[str, Any] | None = None, max_turns: int | None = None,
-    conversation: bool = False,
-) -> list[str]:
-    """Reasons a whole rollout must not be exported, beyond per-segment issues.
-
-    ``conversation``: the task has a simulated user, so the dialogue must have been ended by it.
-    """
+def rollout_issues(segments: list[Segment]) -> list[str]:
+    """Reasons a whole attempt must not be exported, beyond per-segment issues."""
     trainable = [s for s in segments if s.kind in TRAINABLE_KINDS]
     issues = sorted({f"segment {s.index}: {i}" for s in trainable for i in s.issues})
-    if dialogue and (dialogue["n_sim_calls"] or conversation) and not dialogue["done"]:
-        turns = dialogue.get("n_student_turns", dialogue["n_sim_calls"])
-        hit = max_turns is not None and turns >= max_turns
-        issues.append("dialogue_hit_turn_limit" if hit else "dialogue_not_finished")
-    if dialogue:
-        issues.extend(dialogue.get("problems") or [])
-    if not any(s.kind == MAIN for s in trainable):
+    main = next((s for s in trainable if s.kind == MAIN), None)
+    if main is None:
         issues.append("no main segment")
+    else:
+        issues += [f"segment {s.index}: served by {s.model!r}, not by the main model {main.model!r}"
+                   for s in trainable if s.model != main.model]
     if trainable:
         last = max(trainable, key=lambda s: s.last_seq)
         for s in trainable:
             if s.messages[-1].get("tool_calls") and (s is last or s.kind == SUBAGENT):
                 issues.append(f"segment {s.index}: ended mid-action (last turn is an unanswered tool call)")
     return issues
+
+
+def sim_replies(segments: list[Segment]) -> list[str]:
+    """What the simulated user said (residues of its responses), in order."""
+    out = []
+    for segment in segments:
+        if segment.kind == USERSIM:
+            for message in segment.messages:
+                if message.get("role") == "assistant" and (text := residue(text_of(message.get("content")))):
+                    out.append(text)
+    return list(dict.fromkeys(out))
 
 
 def summarize(segments: list[Segment]) -> dict[str, int]:
@@ -518,10 +745,14 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else f"{text[:limit]}\n…[{len(text) - limit} chars truncated]"
 
 
-def _blocks(content: Any) -> list[str]:
-    """The text blocks of a message (a plain string is one block). A harness may add its own
-    blocks (reminders …) next to the user's text, so labels match whole blocks."""
-    return [text_of([block]) for block in content] if isinstance(content, list) else [text_of(content)]
+# Context a harness adds to user turns (claude-code <system-reminder>, codex <environment_context> …)
+_WRAPPED = re.compile(r"<([A-Za-z][\w-]*)\b[^>]*>.*?</\1>", re.S)
+
+
+def residue(text: str) -> str:
+    """A user turn without harness-added, tag-wrapped context, whitespace-normalised: what the
+    user (instruction or simulated user) actually said."""
+    return _norm(_WRAPPED.sub(" ", text))
 
 
 def _render_message(message: dict[str, Any], limit: int, simulated: frozenset[str] = frozenset()) -> str:
@@ -530,7 +761,7 @@ def _render_message(message: dict[str, Any], limit: int, simulated: frozenset[st
         return f"**system**: [omitted, {len(text_of(message.get('content')))} chars]"
     lines = []
     body = text_of(message.get("content"))
-    from_sim = role == "user" and any(_norm(block) in simulated for block in _blocks(message.get("content")))
+    from_sim = role == "user" and residue(body) in simulated
     label = "user (simulated user)" if from_sim else role
     if body:
         lines.append(f"**{label}**: {_clip(body, limit)}")
@@ -546,10 +777,7 @@ def render_transcript(segments: list[Segment], limit: int = 3000) -> str:
     Auxiliary calls and the simulated user's own calls are left out; user turns that came from
     the simulator are labelled as such.
     """
-    simulated = frozenset(
-        text for s in segments if s.kind == USERSIM
-        if (text := _norm(text_of(s.messages[-1].get("content"))))
-    )
+    simulated = frozenset(sim_replies(segments))
     out = ["# Rollout transcript", ""]
     for segment in segments:
         if segment.kind in (AUX, USERSIM):
@@ -565,3 +793,142 @@ def render_transcript(segments: list[Segment], limit: int = 3000) -> str:
             out.append(_render_message(message, limit, simulated))
             out.append("")
     return "\n".join(out)
+
+
+# --- executor ----------------------------------------------------------------------------------
+
+GATEWAY_LOG, WORKSPACE, RESULT = "gateway.jsonl", "workspace", "result.json"
+STATUSES = ("ok", "timeout", "error")
+
+
+async def execute(config: Config, handoff_dir: Path, handoff_id: str, attempt_dir: Path, attempt: str
+                  ) -> dict[str, Any]:
+    """Run the executor for one attempt; ``attempt_dir/out`` is its result dir."""
+    out = attempt_dir / "out"
+    if out.exists() and not remove_tree(out):
+        raise OSError(f"cannot clear {out}")
+    out.mkdir(parents=True)
+    variables = {"python": sys.executable, **config.template_vars, "handoff": str(handoff_dir.resolve()),
+                 "out": str(out.resolve()), "harness": config.executor.harness, "model": config.model or "",
+                 "handoff_id": handoff_id, "attempt": attempt}
+    invocation = render_template(CliTemplate(argv=config.executor.command, stdin=False), variables, None)
+    started = time.time()
+    result = await run_process(invocation, attempt_dir, config.executor.timeout_s,
+                               attempt_dir / "exec.stdout.log", attempt_dir / "exec.stderr.log",
+                               minimal_env(config.executor.env_passthrough))
+    record = {"returncode": result.returncode, "timed_out": result.timed_out, "duration_s": result.duration_s,
+              "started": started, "ended": time.time(), "harness": config.executor.harness, "attempt": attempt}
+    write_json(attempt_dir / "exec.json", record)
+    return record
+
+
+# --- attempt status and turn checks ------------------------------------------------------------
+
+OK, TIMEOUT, AGENT_ERROR, INFRA_ERROR = "ok", "timeout", "agent_error", "infra_error"
+
+
+def _result(out: Path) -> tuple[dict[str, Any] | None, str]:
+    try:
+        data = read_json(out / RESULT)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        return None, f"no valid {RESULT}: {type(exc).__name__}"
+    if not isinstance(data, dict) or data.get("status") not in STATUSES:
+        return None, f"{RESULT} has no valid status"
+    return data, ""
+
+
+def _status(out: Path, process: dict[str, Any] | None, stats: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
+    """``infra_error`` (the run itself failed: re-run it), ``agent_error`` / ``timeout`` (a failed
+    attempt) or ``ok``."""
+    if process and process.get("timed_out"):
+        return INFRA_ERROR, "the executor itself timed out", {}
+    result, problem = _result(out)
+    if result is None:
+        return INFRA_ERROR, problem, {}
+    if result["status"] == "error":
+        if stats["last_failed"] and not stats["last_completed_infra_failed"]:
+            # the harness stopped because the model rejected the agent's own request (e.g. a
+            # prompt longer than the context): a failed attempt, not something to re-run
+            return AGENT_ERROR, f"the agent's request was rejected: {stats['last_error']}"[:300], result
+        return INFRA_ERROR, f"the executor reported an error: {result.get('error', '')}"[:300], result
+    if stats["unsupported_protocols"]:
+        return INFRA_ERROR, f"unsupported protocols {stats['unsupported_protocols']}", result
+    if not stats["n_model_calls"]:
+        return INFRA_ERROR, "the gateway log has no model call of the agent", result
+    if stats["last_completed_infra_failed"]:
+        return INFRA_ERROR, f"serving failure: {stats['last_error']}", result
+    if result["status"] == "timeout":
+        return TIMEOUT, "the agent ran out of time", result
+    return OK, "", result
+
+
+def _user_turns(segment: Segment, markers: list[str]) -> list[str]:
+    """Residues of the user turns of a segment that came from the user (not tool results,
+    not harness context, not a compaction request or the summary a continuation starts from)."""
+    out = []
+    users = [m for m in segment.messages if m.get("role") == "user"]
+    for i, message in enumerate(users):
+        text = text_of(message.get("content"))
+        if segment.kind == CONTINUATION and i == 0:
+            continue  # the summary carrier
+        if segment.compacted and i == len(users) - 1 and any(m.lower() in text.lower() for m in markers):
+            continue  # the compaction request
+        if said := residue(text):
+            out.append(said)
+    return out
+
+
+def turn_problems(spec: TaskSpec, instruction: str, segments: list[Segment], result: dict[str, Any],
+                  markers: list[str]) -> tuple[list[str], int]:
+    """(problems, number of turns) of the conversation against its sources."""
+    main = next((s for s in segments if s.kind == MAIN), None)
+    if main is None:
+        return ["no main segment"], 0
+    turns = _user_turns(main, markers)
+    if not turns or turns[0] != residue(instruction):
+        return ["the first user turn is not the task's instruction.md"], 0
+    later = turns[1:] + [t for s in segments if s.kind == CONTINUATION for t in _user_turns(s, markers)]
+    if spec.mode == "single":
+        return ([f"a single-turn task got {len(later)} more user turn(s)"] if later else []), 1
+    replies = sim_replies(segments)
+    injected = [t for t in later if t not in replies]
+    problems = [f"{len(injected)} user turn(s) did not come from the simulated user"] if injected else []
+    n_turns = 1 + len({t for t in later if t in replies})
+    if spec.max_turns is not None and n_turns > spec.max_turns:
+        problems.append(f"{n_turns} turns, more than max_turns={spec.max_turns}")
+    if not result.get("done"):
+        problems.append("the simulated user did not end the dialogue")
+    return problems, n_turns
+
+
+def analyse(task_dir: Path, spec: TaskSpec, out: Path, export: ExportConfig,
+            process: dict[str, Any] | None = None) -> tuple[dict[str, Any], list[Segment]]:
+    """(report, segments) of one attempt's result dir."""
+    log = out / GATEWAY_LOG
+    stats = call_stats(log)
+    status, reason, result = _status(out, process, stats)
+    segments = build_segments(log, export.compaction_markers, unparsed_pattern(export.unparsed_tool_call_patterns)) \
+        if log.exists() else []
+    issues: list[str] = []
+    n_turns = 0
+    if status == OK:
+        issues += rollout_issues(segments)
+        instruction = (task_dir / INSTRUCTION).read_text(encoding="utf-8-sig")
+        problems, n_turns = turn_problems(spec, instruction, segments, result, export.compaction_markers)
+        issues += problems
+        if (bad := corrupt_lines(log)):
+            issues.append(f"{bad} unreadable line(s) in {GATEWAY_LOG}")
+        if stats["n_blocked"]:
+            issues.append(f"{stats['n_blocked']} request(s) blocked by the gateway")
+    report = {
+        "status": status,
+        "reason": reason,
+        "clean": status == OK and not issues,
+        "issues": issues,
+        "turns": n_turns,
+        "result": result,
+        "calls": stats,
+        "segments": summarize(segments),
+        "n_trainable": sum(s.kind in TRAINABLE_KINDS for s in segments),
+    }
+    return report, segments

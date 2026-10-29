@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import socket
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -12,18 +12,18 @@ from aiohttp import web
 
 TESTS = Path(__file__).resolve().parent
 REPO = TESTS.parent
+EXEC_SCRIPTS = REPO / "skills" / "exec-local" / "scripts"
 sys.path.insert(0, str(TESTS / "fakes"))
+sys.path.insert(0, str(EXEC_SCRIPTS))
 
 import fake_upstream  # noqa: E402
 
-from trajevo.config import Config  # noqa: E402
-from trajevo.gateway import Gateway, RegistryResolver  # noqa: E402
+from trajevo.config import Config, load_config  # noqa: E402
 
 FIXTURES = TESTS / "fixtures"
 FAKE_CLI = TESTS / "fakes" / "fake_cli.py"
-ADMIN_TOKEN = "test-admin-token"
+RUN_PY = EXEC_SCRIPTS / "run.py"
 UPSTREAM_KEY = "real-upstream-secret"
-ROLES = ("feedback", "designer", "env_builder", "validator", "judge")
 
 
 def free_port() -> int:
@@ -34,8 +34,7 @@ def free_port() -> int:
 
 @pytest.fixture(autouse=True)
 def _secrets(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The operator's environment: admin token + the real upstream credential."""
-    monkeypatch.setenv("TRAJEVO_GATEWAY_TOKEN", ADMIN_TOKEN)
+    """The operator's environment holds the real upstream credential."""
     monkeypatch.setenv("FAKE_UPSTREAM_KEY", UPSTREAM_KEY)
 
 
@@ -52,79 +51,59 @@ async def upstream() -> AsyncIterator[tuple[str, web.Application]]:
         await runner.cleanup()
 
 
-def base_config(tmp_path: Path, upstream_url: str, gateway_port: int | None = None, **overrides: Any) -> dict[str, Any]:
-    fake = ["{python}", str(FAKE_CLI)]
+def fake_harness(*extra: str) -> list[str]:
+    return ["{python}", str(FAKE_CLI), "harness", "--settings", "{settings}", "--mcp-config", "{mcp_config}", *extra]
+
+
+def exec_config(tmp_path: Path, upstream_url: str, **overrides: Any) -> Path:
     endpoint = {"upstream": upstream_url, "api_key_env": "FAKE_UPSTREAM_KEY"}
     data: dict[str, Any] = {
-        "run_root": str(tmp_path / "runs"),
-        "pool_path": str(tmp_path / "pool" / "sft.jsonl"),
-        "sandbox_root": str(tmp_path / "sandbox"),
-        "sandbox_check": False,  # pytest temp dirs live under HOME; test_spawn covers the check
-        "seed_directions": str(FIXTURES / "seeds.json"),
-        "environment": {
-            "compaction_markers": ["summarize the conversation"],
-            "claude_config_dir_env": "CLAUDE_CONFIG_DIR",
-            "home_env_vars": ["HOME", "USERPROFILE"],
-            "compaction_env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "{compact_at_tokens}"},
-        },
-        "cli_templates": {
-            "claude": {"argv": [*fake, "teacher", "--role", "{role}", "--settings", "{settings_file}"]},
-            "student": {"argv": [*fake, "student", "--settings", "{settings_file}"]},
-            "student_resume": {"argv": [*fake, "student", "--settings", "{settings_file}", "--resume", "{session_id}"]},
-        },
-        "endpoints": {
-            "student": {**endpoint, "model": "fake-student"},
-            "strong": {**endpoint, "model": "fake-strong"},
-            "teacher": {**endpoint, "model": "fake-teacher"},
-        },
-        "roles": {r: {"cli": "claude", "timeout_s": 60} for r in ROLES},
-        "harnesses": {
-            "student": {"cli": "student", "resume_cli": "student_resume", "endpoint": "student", "timeout_s": 60},
-            "strong": {"cli": "student", "resume_cli": "student_resume", "endpoint": "strong", "timeout_s": 60},
-        },
-        "gateway": {"host": "127.0.0.1", "port": gateway_port or free_port()},
-        "external_eval": {"results_dir": str(FIXTURES / "results"), "task_texts_dir": str(FIXTURES / "task_texts")},
-        "skills": {"repo_dir": str(REPO / "skills"), "library_root": str(tmp_path / "skills_lib")},
-        "rollout": {"sim_system_file": str(FIXTURES / "sim_contract.md"), "max_turns": 3, "sim_endpoint": "teacher"},
-        "export": {"max_tokens": 131072},
+        "endpoints": {"main": endpoint, "sim": endpoint},
+        "harnesses": {"default": {"endpoint": "main", "timeout_s": 120, "argv": fake_harness(),
+                                  "resume_argv": fake_harness("--resume", "{session_id}")}},
+        "sim": {"endpoint": "sim", "done_marker": "[DONE]"},
+        "scratch_root": str(tmp_path / "exec-scratch"),
+        "scratch_check": False,  # pytest temp dirs live under HOME; test_exec_local covers the check
     }
     data.update(overrides)
-    return data
+    path = tmp_path / "exec.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    return path
 
 
-@pytest.fixture
-def write_config(tmp_path: Path) -> Callable[..., Path]:
-    def write(upstream_url: str, **overrides: Any) -> Path:
-        path = tmp_path / "config.yaml"
-        path.write_text(yaml.safe_dump(base_config(tmp_path, upstream_url, **overrides)), encoding="utf-8")
-        return path
-
-    return write
-
-
-class Env:
-    """A running gateway + config for one test."""
-
-    def __init__(self, config: Config, gateway: Gateway, resolver: RegistryResolver, upstream_app: web.Application):
-        self.config = config
-        self.gateway = gateway
-        self.resolver = resolver
-        self.upstream_app = upstream_app
-
-
-async def start_env(tmp_path: Path, upstream: tuple[str, web.Application], **overrides: Any) -> Env:
-    port = free_port()
-    config = Config.model_validate(base_config(tmp_path, upstream[0], gateway_port=port, **overrides))
-    resolver = RegistryResolver()
-    gateway = Gateway(config.endpoints, resolver, admin_token=ADMIN_TOKEN)
-    await gateway.start("127.0.0.1", port)
-    return Env(config, gateway, resolver, upstream[1])
-
-
-@pytest.fixture
-async def env(upstream, tmp_path: Path) -> AsyncIterator[Env]:
-    environment = await start_env(tmp_path, upstream)
-    try:
-        yield environment
-    finally:
-        await environment.gateway.stop()
+def make_config(tmp_path: Path, upstream_url: str, exec_overrides: dict[str, Any] | None = None,
+                **overrides: Any) -> Config:
+    exec_path = exec_config(tmp_path, upstream_url, **(exec_overrides or {}))
+    data: dict[str, Any] = {
+        "run_root": str(tmp_path / "runs"),
+        "prompts_dir": str(REPO / "prompts"),
+        "model": "fake-model",
+        "feedback": str(FIXTURES / "feedback.md"),
+        "materials_dir": str(FIXTURES / "materials"),
+        "results_dir": str(FIXTURES / "results"),
+        "benchmark_texts_dir": str(FIXTURES / "task_texts"),
+        "sandbox_root": str(tmp_path / "sandbox"),
+        "sandbox_check": False,  # pytest temp dirs live under HOME; test_agent covers the check
+        "agents": {
+            "cli": {"argv": ["{python}", str(FAKE_CLI), "agent", "--role", "{role}", "--settings", "{settings}"]},
+            "roles": {"builder": {"skills": [str(REPO / "skills" / "mcp-template")]}},
+        },
+        "executor": {
+            "command": ["{python}", str(RUN_PY), "--config", str(exec_path), "--harness", "{harness}",
+                        "--model", "{model}", "--run-id", "{handoff_id}-{attempt}", "{handoff}", "{out}"],
+            "env_passthrough": ["FAKE_UPSTREAM_KEY"],
+            "timeout_s": 300,
+        },
+        "generation": {"max_scenarios": 3, "variants_per_scenario": 3, "max_tasks": 8},
+        "pipeline": {"attempts": 2, "agent_retries": 1, "infra_retries": 1,
+                     "concurrency": {"refine": 3, "build": 4, "execute": 4, "judge": 4}},
+        "export": {"compaction_markers": ["summarize the conversation so far"], "max_tokens": None},
+    }
+    for key, value in overrides.items():
+        if isinstance(value, dict) and isinstance(data.get(key), dict):
+            data[key] = {**data[key], **value}
+        else:
+            data[key] = value
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    return load_config(path)

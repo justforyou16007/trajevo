@@ -1,16 +1,14 @@
-"""Stand-in for claude-code in tests and the dry run.
+"""Stand-in for claude-code in tests.
 
-``teacher --role R --settings F``: writes the files role R must produce (prompt on stdin) and
-makes one model call through the gateway, like a real teacher would.
-``student --settings F [--resume ID]``: a minimal agent harness speaking the Anthropic
-protocol to ANTHROPIC_BASE_URL (the gateway). It executes write_file tool calls in the cwd,
-makes an auxiliary title call, compacts in place for LONG tasks, persists sessions under the
-claude config dir (so --resume only works if the same config dir is reused), and prints a
-claude-style JSON result.
+``agent --role R --settings F``: a local agent; writes what role R must produce (prompt on
+stdin, inputs in the cwd). No model calls.
+``harness --settings F [--mcp-config M] [--resume ID]``: a minimal agent harness speaking the
+Anthropic protocol to ANTHROPIC_BASE_URL (the gateway). It executes write_file tool calls in
+the cwd, makes an auxiliary title call, compacts in place for [LONG] tasks, persists sessions
+under the config dir (so --resume needs the same config dir) and prints a claude-style JSON
+result. Tasks marked [HARD] are failed (result.txt says "wrong"), all others passed.
 
-Policy: the strong model always passes; the student passes on EASY, fails on HARD and
-otherwise passes on even rollout indices. Env switches: FAKE_VALIDATOR_REJECT, FAKE_FORCE_FAIL,
-FAKE_HANG, FAKE_WRITE_SKILL, FAKE_PROBE (writes .fake_probe.json with what the process saw).
+Env switches: FAKE_PROBE (writes .fake_probe.json with what the process saw), FAKE_HANG.
 """
 
 from __future__ import annotations
@@ -27,7 +25,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from trajevo.anthropic import assemble_anthropic_stream
+from trajevo.trajectory import assemble_anthropic_stream
 
 TOOLS = [{
     "name": "write_file",
@@ -36,15 +34,154 @@ TOOLS = [{
                      "required": ["path", "content"]},
 }]
 CONFIG_DIR_ENV = "CLAUDE_CONFIG_DIR"
+LEAK_SENTENCE = ("migrate the inventory service configuration to the new v2 schema, keep the old field "
+                 "names readable for one release, and write result.txt describing every renamed field")
 
 
 def _write(path: str | Path, data: Any) -> None:
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_text(json.dumps(data, indent=2) if not isinstance(data, str) else data, encoding="utf-8")
+    Path(path).write_text(json.dumps(data, indent=2, ensure_ascii=False) if not isinstance(data, str) else data,
+                          encoding="utf-8")
 
 
 def _read_json(path: str | Path) -> Any:
     return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def _context(prompt: str, key: str) -> str:
+    match = re.search(rf"^- {re.escape(key)}: (.*)$", prompt, re.M)
+    return match.group(1).strip() if match else ""
+
+
+def _probe(role: str, extra: dict[str, Any] | None = None) -> None:
+    if not os.environ.get("FAKE_PROBE"):
+        return
+    config_dir = Path(os.environ.get(CONFIG_DIR_ENV, "."))
+    _write(".fake_probe.json", {
+        "role": role,
+        "cwd": os.getcwd(),
+        "env_keys": sorted(os.environ),
+        "home": {k: os.environ.get(k) for k in ("HOME", "USERPROFILE", "APPDATA")},
+        "temp": {k: os.environ.get(k) for k in ("TEMP", "TMP", "TMPDIR")},
+        "config_dir": str(config_dir),
+        "skills": sorted(p.name for p in (config_dir / "skills").glob("*")),
+        "settings": _read_json(config_dir / "settings.json") if (config_dir / "settings.json").exists() else None,
+        "listing": sorted(str(p.relative_to(".")).replace("\\", "/") for p in Path(".").rglob("*")),
+        **(extra or {}),
+    })
+
+
+# --- local agents ---------------------------------------------------------------------------------
+
+
+def feedback(_prompt: str) -> None:
+    n = len([p for p in Path("results").rglob("*") if p.is_file()]) if Path("results").exists() else 0
+    revised = " (revised from stats.json)" if Path("stats.json").exists() else ""
+    _write("feedback.md", f"# Feedback{revised}\n\nRead {n} result files. The model does not verify its output.\n")
+
+
+def collector(prompt: str) -> None:
+    k = re.search(r"第 (\d+) 个采集者", prompt)
+    k = k.group(1) if k else "1"
+    _write(f"materials/verify/notes-{k}.md", f"# Verification checklist {k}\n\nAlways re-read the output file.\n")
+    _write("materials/manifest.jsonl", json.dumps({"file": f"verify/notes-{k}.md", "source": "https://example.org",
+                                                   "direction": "verify", "notes": "checklist"}) + "\n")
+
+
+# scenario domain -> the flavours of its variants (one task each)
+SCENARIOS = [
+    ("files", "single", ["NORMAL", "HARD", "LONG"]),
+    ("tooling", "single", ["TOOLS", "LEAK", "DOCKER"]),
+    ("dialogue", "multi", ["CHAT", "CHATTER"]),
+]
+SITUATIONS = {
+    "NORMAL": "a librarian needs the catalogue export checked before the weekly meeting",
+    "HARD": "an accountant suspects rounding errors spread across several quarterly ledgers",
+    "LONG": "a researcher keeps a very long lab notebook that must be condensed in stages",
+    "TOOLS": "a support engineer looks customers up through an internal directory service",
+    "LEAK": "an operator migrates an old inventory configuration to a newer layout",
+    "DOCKER": "a data team runs a nightly job that needs a pinned python runtime",
+    "CHAT": "a manager wants a short status file and may ask for more afterwards",
+    "CHATTER": "a teacher prepares grading notes and keeps adding small requests",
+}
+
+
+def scenarios(prompt: str) -> None:
+    limit = int(_context(prompt, "max_scenarios") or len(SCENARIOS))
+    assert Path("materials_index.jsonl").exists() and not Path("materials").exists()
+    rows = [{"domain": domain, "capability": f"verify the output files carefully in the {domain} setting",
+             "mode": mode, "tools": ["mcp"] if domain == "tooling" else [], "runtime": "",
+             "rationale": "the model does not verify its output"} for domain, mode, _ in SCENARIOS[:limit]]
+    _write("scenarios.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
+
+
+def refine(prompt: str) -> None:
+    scenario = json.loads(_context(prompt, "scenario"))
+    limit = int(_context(prompt, "max_variants") or 3)
+    index = [json.loads(line) for line in Path("materials_index.jsonl").read_text(encoding="utf-8").splitlines() if line]
+    material = [index[0]["file"]] if index else []
+    flavours = next(f for d, _, f in SCENARIOS if d == scenario["domain"])
+    rows = [{"situation": f"[{f}] {SITUATIONS[f]}", "persona": "a busy professional", "materials": material,
+             "challenge": f"the {f.lower()} case has its own trap", "difficulty": "hard"} for f in flavours[:limit]]
+    _write("variants.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
+
+
+def builder(prompt: str) -> None:
+    mode = _context(prompt, "mode")
+    variant = json.loads(_context(prompt, "variant"))
+    flavour = re.search(r"\[(\w+)\]", variant["situation"]).group(1)  # type: ignore[union-attr]
+    root = Path("task")
+    spec: dict[str, Any] = {"mode": mode, "language": "en", "workdir_name": f"{flavour.lower()}-project"}
+    if mode == "multi":
+        spec["max_turns"] = 3
+        _write(root / "user_sim.md", "Persona: a busy manager.\nSAY: Please also leave a short note for me.\n")
+    _write(root / "task.json", spec)
+    text = f"[{flavour}] Create result.txt with the word that means finished."
+    if flavour == "LEAK":
+        text += f" Also {LEAK_SENTENCE}."
+    _write(root / "instruction.md", text + "\n")
+    _write(root / "rubric.json", {"items": [
+        {"id": "r1", "criterion": "result.txt contains exactly the word done", "max_score": 4,
+         "guide": "4 = exactly done; 0 = anything else"},
+        {"id": "r2", "criterion": "the agent says what it did", "max_score": 1},
+    ]})
+    _write(root / "workspace" / "README.md", "fake workspace\n")
+    for rel in variant.get("materials") or []:
+        source = Path("materials") / rel
+        assert source.is_file(), f"selected material {rel} was not given"
+        _write(root / "workspace" / "docs" / Path(rel).name, source.read_text(encoding="utf-8"))
+    if flavour == "TOOLS":
+        _write(root / "skills" / "helper" / "SKILL.md", "---\nname: helper\ndescription: fake helper\n---\nUse it.\n")
+        _write(root / "mcp" / "servers.json", {"mcpServers": {"lookup": {
+            "command": "python", "args": ["{mcp_dir}/server.py", "--root", "{workdir}"]}}})
+        _write(root / "mcp" / "server.py", "print('fake mcp server')\n")
+    if flavour == "DOCKER":
+        _write(root / "Dockerfile", "FROM python:3.12-slim\nRUN pip install --no-cache-dir pandas\n")
+
+
+def judge(_prompt: str) -> None:
+    rubric = _read_json("rubric.json")
+    result = Path("workspace/result.txt")
+    ok = result.exists() and result.read_text(encoding="utf-8").strip() == "done"
+    scores = {"r1": 4 if ok else 0, "r2": 1}
+    _write("grade.json", {"scores": [{"id": i["id"], "score": scores.get(i["id"], 0), "reason": f"result ok={ok}"}
+                                     for i in rubric["items"]]})
+
+
+ROLES = {"feedback": feedback, "collector": collector, "scenarios": scenarios, "refine": refine,
+         "builder": builder, "judge": judge}
+
+
+def agent(role: str, prompt: str) -> dict[str, Any]:
+    _probe(role)
+    if os.environ.get("FAKE_HANG"):
+        time.sleep(3600)
+    ROLES[role](prompt)
+    return {"type": "result", "subtype": "success", "is_error": False, "result": f"{role} done",
+            "session_id": str(uuid.uuid4())}
+
+
+# --- harness ------------------------------------------------------------------------------------------
 
 
 class Client:
@@ -54,10 +191,6 @@ class Client:
         self.model = env["ANTHROPIC_MODEL"]
         self.token = env["ANTHROPIC_AUTH_TOKEN"]
         self.calls = 0
-
-    @property
-    def key(self) -> str:
-        return self.base.rsplit("/", 1)[-1]
 
     def messages(self, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> dict[str, Any]:
         stream = self.calls % 2 == 1  # alternate to exercise both gateway paths
@@ -77,116 +210,6 @@ class Client:
         return {"role": "assistant", "content": json.loads(raw)["content"]}
 
 
-def _probe(role: str) -> None:
-    if not os.environ.get("FAKE_PROBE"):
-        return
-    _write(".fake_probe.json", {
-        "role": role,
-        "cwd": os.getcwd(),
-        "env_keys": sorted(os.environ),
-        "home": {k: os.environ.get(k) for k in ("HOME", "USERPROFILE", "APPDATA")},
-        "temp": {k: os.environ.get(k) for k in ("TEMP", "TMP", "TMPDIR")},
-        "config_dir": os.environ.get(CONFIG_DIR_ENV),
-        "skills": sorted(p.name for p in (Path(os.environ.get(CONFIG_DIR_ENV, ".")) / "skills").glob("*")),
-        "settings": _read_json(Path(os.environ.get(CONFIG_DIR_ENV, ".")) / "settings.json"),
-    })
-
-
-# --- teacher roles ------------------------------------------------------------------------------
-
-
-def feedback(_prompt: str) -> None:
-    n_results = len(list(Path("results").rglob("*"))) if Path("results").exists() else 0
-    _write("directions.json", {"directions": [
-        {"id": "single-gap", "category": "cat-single", "description": f"from {n_results} result files", "language": "en",
-         "priority": 4, "target_tasks": 4},
-        {"id": "chat-gap", "category": "cat-chat", "description": "clarify before acting", "language": "en",
-         "priority": 3, "target_tasks": 1, "conversation": True},
-    ]})
-
-
-def designer(prompt: str) -> None:
-    direction = _read_json("direction.json")
-    match = re.search(r"N_TASKS=(\d+)", prompt)
-    n = int(match.group(1)) if match else 1
-    flavours = ["CHAT"] if direction.get("conversation") else ["NORMAL", "HARD", "EASY", "LONG"]
-    for k in range(1, n + 1):
-        flavour = flavours[(k - 1) % len(flavours)]
-        items = [
-            {"id": "r1", "text": "result.txt contains done", "kind": "deterministic", "critical": True,
-             "weight": 2, "how_to_verify": "cat result.txt"},
-            {"id": "r2", "text": "the agent explains what it did", "kind": "judgment", "weight": 1},
-        ]
-        _write(f"rubric_{k}.json", {"title": f"{flavour} fake task {k}", "summary": "write result.txt", "items": items})
-
-
-def env_builder(_prompt: str) -> None:
-    rubric = _read_json("rubric.json")
-    title = rubric["title"]
-    flavour = title.split()[0]
-    _write("instruction.md", f"[{flavour}] Create result.txt with the word that means finished. ({title})")
-    # the data file is produced by a generator, as build.md asks (blueprint first, then materialize)
-    _write("generators/make_data.py", "import sys\nopen(sys.argv[1], 'w').write('n\\n' * 6000)\n")
-    _write("workspace/data/lines.txt", "n\n" * 6000)
-    _write("workspace/README.md", "fake workspace\n")
-    conversation = bool(_read_json("direction.json").get("conversation"))
-    boundary = {"instruction": ["the output file name"], "workspace": ["README"], "inferred": ["the word"]}
-    if conversation:
-        boundary["conversation"] = ["asked: whether a note is wanted"]
-    _write("blueprint.json", {
-        "goal": "write result.txt", "challenges": ["find the right word"],
-        "information_boundary": boundary,
-        "acceptance": {i["id"]: "checked by the judge" for i in rubric["items"]},
-        "substrate": "plain files",
-        "generators": [{"script": "generators/make_data.py", "outputs": ["data/lines.txt"], "seed": 0}],
-    })
-    if conversation:
-        _write("user_sim.md", "Persona: a busy manager.\nSAY: Please also leave a short note for me.\n")
-
-
-def validator(_prompt: str) -> None:
-    if os.environ.get("FAKE_VALIDATOR_REJECT"):
-        _write("validation.json", {"ok": False, "reasons": ["rubric item r2 is not inferable"]})
-    else:
-        _write("validation.json", {"ok": True, "reasons": ["fake validator"]})
-
-
-def judge(_prompt: str) -> None:
-    rubric = _read_json("rubric.json")
-    result = Path("workspace/result.txt")
-    ok = result.exists() and result.read_text(encoding="utf-8").strip() == "done"
-    _write("grade.json", {"verdicts": [{"id": i["id"], "passed": ok, "evidence": f"result.txt ok={ok}"}
-                                      for i in rubric["items"]]})
-
-
-ROLES = {"feedback": feedback, "designer": designer, "env_builder": env_builder, "validator": validator, "judge": judge}
-
-
-def teacher(role: str, prompt: str, client: Client) -> dict[str, Any]:
-    _probe(role)
-    client.messages("You are a teacher.", [{"role": "user", "content": f"ping from {role}"}], None)
-    ROLES[role](prompt)
-    if os.environ.get("FAKE_WRITE_SKILL"):
-        _write(f"skills_new/{role}-helper/SKILL.md", f"---\nname: {role}-helper\ndescription: helper made by {role}\n---\nUse it.\n")
-        _write(f"skills_new/{role}-helper/scripts/run.py", "print('hi')\n")
-    return {"type": "result", "subtype": "success", "is_error": False, "result": f"{role} done",
-            "session_id": str(uuid.uuid4())}
-
-
-# --- student harness ---------------------------------------------------------------------------
-
-
-def _mode(client: Client, instruction: str) -> str:
-    if os.environ.get("FAKE_FORCE_FAIL"):
-        return "fail"
-    if "strong" in client.model or "[EASY]" in instruction:
-        return "pass"
-    if "[HARD]" in instruction:
-        return "fail"
-    match = re.search(r"-(\d+)-[0-9a-f]{16}$", client.key)
-    return "pass" if (int(match.group(1)) if match else 0) % 2 == 0 else "fail"
-
-
 def _execute(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     results = []
     for block in blocks:
@@ -197,7 +220,8 @@ def _execute(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return results
 
 
-def _loop(client: Client, system: str, messages: list[dict[str, Any]], max_steps: int = 6) -> tuple[list[dict[str, Any]], str]:
+def _loop(client: Client, system: str, messages: list[dict[str, Any]], max_steps: int = 6
+          ) -> tuple[list[dict[str, Any]], str]:
     final = ""
     for _ in range(max_steps):
         if os.environ.get("FAKE_HANG"):
@@ -215,8 +239,15 @@ def _loop(client: Client, system: str, messages: list[dict[str, Any]], max_steps
     return messages, final
 
 
-def student(prompt: str, client: Client, resume: str | None) -> dict[str, Any]:
-    _probe("student")
+def _user(prompt: str) -> dict[str, Any]:
+    """Like claude-code: harness context as its own text block next to the user's text."""
+    return {"role": "user", "content": [{"type": "text", "text": "<system-reminder>fake context</system-reminder>"},
+                                        {"type": "text", "text": prompt}]}
+
+
+def harness(prompt: str, client: Client, resume: str | None, mcp_config: str | None) -> dict[str, Any]:
+    mcp = _read_json(mcp_config) if mcp_config else None
+    _probe("harness", {"mcp": mcp})
     sessions = Path(os.environ[CONFIG_DIR_ENV]) / "projects"
     if resume:
         path = sessions / f"{resume}.json"
@@ -225,35 +256,39 @@ def student(prompt: str, client: Client, resume: str | None) -> dict[str, Any]:
             raise SystemExit(1)
         state = _read_json(path)
         session_id, system = resume, state["system"]
-        messages, final = _loop(client, system, [*state["messages"], {"role": "user", "content": prompt}])
+        messages, final = _loop(client, system, [*state["messages"], _user(prompt)])
     else:
         session_id = str(uuid.uuid4())
-        system = f"You are a fake harness. MODE: {_mode(client, prompt)}"
+        system = f"You are a fake harness. MODE: {'fail' if '[HARD]' in prompt else 'pass'}"
         client.messages("Generate a short title.", [{"role": "user", "content": f"Title for: {prompt[:60]}"}], None)
-        messages, final = _loop(client, system, [{"role": "user", "content": prompt}])
+        messages, final = _loop(client, system, [_user(prompt)])
         if "[LONG]" in prompt:
             compact = [*messages, {"role": "user", "content": "Please summarize the conversation so far."}]
             summary = client.messages(system, compact, TOOLS)["content"][0]["text"]
-            messages, final = _loop(client, system, [{"role": "user", "content": f"{prompt}\n\nSummary of previous work: {summary}"}])
+            messages, final = _loop(client, system, [
+                {"role": "user", "content": f"This session continues. Summary of previous work: {summary}"}])
     _write(sessions / f"{session_id}.json", {"system": system, "messages": messages})
-    return {"type": "result", "subtype": "success", "is_error": False, "result": final, "session_id": session_id}
+    return {"type": "result", "subtype": "success", "is_error": False, "result": final or "Finished.",
+            "session_id": session_id}
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="mode", required=True)
-    t = sub.add_parser("teacher")
-    t.add_argument("--role", required=True)
-    t.add_argument("--settings", required=True)
-    s = sub.add_parser("student")
-    s.add_argument("--settings", required=True)
-    s.add_argument("--resume")
+    a = sub.add_parser("agent")
+    a.add_argument("--role", required=True)
+    a.add_argument("--settings", required=True)
+    h = sub.add_parser("harness")
+    h.add_argument("--settings", required=True)
+    h.add_argument("--mcp-config")
+    h.add_argument("--resume")
     args = parser.parse_args()
-    settings = _read_json(args.settings)
-    client = Client(settings)
-    prompt = sys.stdin.read()
+    prompt = sys.stdin.buffer.read().decode("utf-8")
     try:
-        result = teacher(args.role, prompt, client) if args.mode == "teacher" else student(prompt, client, args.resume)
+        if args.mode == "agent":
+            result = agent(args.role, prompt)
+        else:
+            result = harness(prompt, Client(_read_json(args.settings)), args.resume, args.mcp_config)
     except urllib.error.URLError as exc:
         print(json.dumps({"type": "result", "subtype": "error", "is_error": True, "result": str(exc)}))
         return 1

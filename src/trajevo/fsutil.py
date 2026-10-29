@@ -1,0 +1,181 @@
+"""Small file helpers shared by every tool: JSON(L), link-aware walking, safe names."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import stat
+import sys
+import tempfile
+from collections.abc import Iterable, Iterator
+from pathlib import Path
+from typing import Any
+
+FILE, LINK, SPECIAL = "file", "link", "special"
+
+
+def read_json(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def write_json(path: Path, data: Any) -> None:
+    """Atomic: a crash never leaves a half-written record."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def iter_jsonl(path: Path) -> Iterator[Any]:
+    if not path.exists():
+        return
+    with path.open(encoding="utf-8-sig") as fh:
+        for line in fh:
+            if line.strip():
+                yield json.loads(line)
+
+
+def write_jsonl(path: Path, rows: Iterable[Any]) -> int:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    count = 0
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            for row in rows:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                count += 1
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    return count
+
+
+def file_digest(path: Path) -> str:
+    if not path.is_file():
+        return ""
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def is_link(path: Path) -> bool:
+    """Symlinks and, on Windows, junctions and other reparse points: never followed."""
+    if path.is_symlink():
+        return True
+    if sys.platform == "win32":
+        try:
+            return bool(os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        except OSError:
+            return False
+    return False
+
+
+def walk_tree(root: Path) -> list[tuple[str, Path, str]]:
+    """Sorted ``(relative posix path, path, kind)`` under ``root`` without following links;
+    kind is ``file``, ``link`` (not descended) or ``special``. Directories are not listed."""
+    out: list[tuple[str, Path, str]] = []
+    if not root.is_dir() or is_link(root):
+        return out
+    for current, dirs, names in os.walk(root, followlinks=False):
+        base = Path(current)
+        for name in list(dirs):
+            if is_link(base / name):
+                dirs.remove(name)
+                out.append(((base / name).relative_to(root).as_posix(), base / name, LINK))
+        for name in names:
+            path = base / name
+            kind = LINK if is_link(path) else FILE if path.is_file() else SPECIAL
+            out.append((path.relative_to(root).as_posix(), path, kind))
+    return sorted(out)
+
+
+def find_named(root: Path, names: Iterable[str]) -> list[str]:
+    """Entries under ``root`` named one of ``names`` (case-insensitive), reported up to that entry."""
+    wanted = {n.casefold() for n in names}
+    found = set()
+    for rel, _, _ in walk_tree(root):
+        parts = rel.split("/")
+        for i, part in enumerate(parts):
+            if part.casefold() in wanted:
+                found.add("/".join(parts[: i + 1]))
+                break
+    return sorted(found)
+
+
+def _make_writable(func: Any, path: str, _exc: Any) -> None:
+    for target in (os.path.dirname(path), path):
+        try:
+            os.chmod(target, stat.S_IRWXU)
+        except OSError:
+            pass
+    func(path)
+
+
+def remove_tree(path: Path) -> bool:
+    """Delete a tree, also read-only parts (git objects on Windows). True if it is gone."""
+    if not path.exists() and not path.is_symlink():
+        return True
+    try:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=_make_writable)
+        else:  # pragma: no cover - Python < 3.12
+            shutil.rmtree(path, onerror=_make_writable)
+    except OSError:
+        pass
+    return not path.exists()
+
+
+def copy_tree(src: Path, dst: Path, exclude: Iterable[str] = ()) -> None:
+    """Replace ``dst`` with a copy of ``src``; links, special files and ``exclude``d names
+    (case-insensitive) are left out."""
+    skip = {n.casefold() for n in exclude}
+
+    def ignore(directory: str, names: list[str]) -> set[str]:
+        out = set()
+        for name in names:
+            path = Path(directory) / name
+            if name.casefold() in skip or is_link(path) or not (path.is_dir() or path.is_file()):
+                out.add(name)
+        return out
+
+    if dst.exists() and not remove_tree(dst):
+        raise OSError(f"cannot remove {dst}")
+    shutil.copytree(src, dst, ignore=ignore)
+
+
+def copy_in(src: Path, dst: Path, exclude: Iterable[str] = ()) -> None:
+    if src.is_dir():
+        copy_tree(src, dst, exclude)
+    else:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+
+_RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(10)), *(f"lpt{i}" for i in range(10))}
+
+
+def safe_part(part: str) -> bool:
+    """A path segment that means the same thing on POSIX and Windows."""
+    if part in ("", ".", "..") or part != part.strip() or part.endswith("."):
+        return False
+    if any(ch in part for ch in ':\\<>"|?*') or any(ord(ch) < 32 for ch in part):
+        return False
+    return part.split(".")[0].lower() not in _RESERVED
+
+
+def safe_relative(name: str) -> str:
+    """A relative path that stays inside its parent on POSIX and Windows, or ValueError."""
+    parts = name.replace("\\", "/").split("/")
+    if not name or name.startswith(("/", "\\")) or not all(safe_part(p) for p in parts):
+        raise ValueError(f"{name!r} must be a plain relative path")
+    return "/".join(parts)

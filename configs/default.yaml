@@ -1,133 +1,71 @@
-# TrajEvo v2 configuration (local side). Keep this file ASCII-only: some Windows tools read
-# YAML as GBK. Relative paths are resolved against this file's directory. Real model names,
-# proxy address and keys are provided by the operator; the values below are placeholders.
+# TrajEvo v0.5 default config. Relative paths resolve against this file's directory.
+# Keep this file ASCII-only. Secrets never go here (use env_passthrough / api_key_env).
 
-# run_root, pool_path, external_eval, skills.library_root and rollout.sim_* are local-side
-# only; a generation-side config leaves them out (check with `check config --side generation`).
 run_root: ../runs
-pool_path: ../data/pool/sft.jsonl
-# sandbox_root defaults to <system temp>/trajevo-sandbox (must be outside run_root). No ancestor
-# directory may contain CLAUDE.md, CLAUDE.local.md, .claude/CLAUDE.md or .git (spawn refuses).
-seed_directions: seeds/directions.example.json
+prompts_dir: ../prompts
+model: claude-opus-5             # one model for the whole process (agents, executor, simulated user)
 
-# Written by skills/env-adapt after probing the target environment. Tools refuse to run
-# (spawn, trace, export) until it exists. Example shape:
-# environment:
-#   compaction_markers: ["<exact phrase from the harness's compaction request>"]
-#   claude_config_dir_env: CLAUDE_CONFIG_DIR
-#   home_env_vars: [HOME, USERPROFILE, APPDATA]
-#   compaction_env: {CLAUDE_CODE_AUTO_COMPACT_WINDOW: "{compact_at_tokens}"}
-#   notes: "date, claude-code version, findings"
+# inputs of the main flow (or --feedback / --materials); produce them with
+# `trajevo feedback` and `trajevo collect`, or prepare them by hand
+feedback: null
+materials_dir: null
+results_dir: null                # raw evaluation results, read by `trajevo feedback`
+benchmark_texts_dir: null        # benchmark task texts (*.txt), see skills/task-texts; outside run_root
+# sandbox_root: defaults to <temp>/trajevo-sandbox; must not lie below a git repo or CLAUDE.md
 
-external_eval:
-  results_dir: ../eval/results        # raw results of the external benchmark (any format)
-  task_texts_dir: ../eval/task_texts  # benchmark task texts (*.txt) for the leakage index only
+agents:
+  cli:
+    argv: [claude, -p, --output-format, json, --permission-mode, bypassPermissions, --settings, "{settings}"]
+  settings: {}                   # env with ANTHROPIC_BASE_URL for a proxy, permissions, ...
+  env_passthrough: [ANTHROPIC_API_KEY]
+  roles:
+    feedback:
+      skills: [../skills/feedback]
+    collector:
+      timeout_s: 3600
+      skills: [../skills/collect, ../skills/fetch-github, ../skills/fetch-hf, ../skills/fetch-arxiv]
+      env_passthrough: [HTTPS_PROXY, HTTP_PROXY, NO_PROXY, GITHUB_TOKEN, HF_TOKEN]
+    scenarios: {timeout_s: 1800}
+    refine: {timeout_s: 1800}
+    builder:
+      timeout_s: 3600
+      skills: [../skills/mcp-template]
+    judge:
+      timeout_s: 1800
+      # model: another-model     # a judge from another model family reduces self-grading bias
 
-corpus:
-  dir: ../data/corpus                 # local corpus filled by the collect stage (skills/corpus-ingest)
+executor:
+  # one command per attempt, run with the attempt dir as cwd: use {config_dir} for paths next
+  # to this file (copy skills/exec-local/exec.example.yaml to configs/exec.yaml and edit it)
+  command: ["{python}", "{config_dir}/../skills/exec-local/scripts/run.py", "--config", "{config_dir}/exec.yaml",
+            "--harness", "{harness}", "--model", "{model}", "--run-id", "{handoff_id}-{attempt}",
+            "{handoff}", "{out}"]
+  harness: default
+  timeout_s: 7200
+  env_passthrough: [ANTHROPIC_API_KEY, SIM_API_KEY]
 
-endpoints:
-  # All model traffic goes through the trajevo gateway, which injects the real key from
-  # api_key_env. Agents only ever see a placeholder token.
-  student: {upstream: "http://127.0.0.1:4000", model: "student-model", api_key_env: PROXY_API_KEY}
-  strong:  {upstream: "http://127.0.0.1:4000", model: "teacher-think-model", api_key_env: PROXY_API_KEY}
-  teacher: {upstream: "http://127.0.0.1:4000", model: "teacher-think-model", api_key_env: PROXY_API_KEY}
+generation:
+  max_scenarios: 5
+  variants_per_scenario: 4
+  max_tasks: 20
 
-gateway:
-  host: 127.0.0.1
-  port: 8100
-  read_timeout_s: 600
-  admin_token_env: TRAJEVO_GATEWAY_TOKEN   # only in the operator's env; never passed to sessions
-  # Only POSTs to these model-protocol paths are forwarded (everything else is refused and
-  # logged as blocked), so a session can never reach the proxy's admin / key routes.
-  allowed_paths: [v1/messages, v1/messages/count_tokens, v1/chat/completions]
-
-cli_templates:
-  claude:
-    argv: [claude, --settings, "{settings_file}", --permission-mode, bypassPermissions,
-           -p, --output-format, json]
-    stdin: true
-    protocol: anthropic
-  claude_resume:
-    argv: [claude, --settings, "{settings_file}", --permission-mode, bypassPermissions,
-           -p, --output-format, json, --resume, "{session_id}"]
-    stdin: true
-    protocol: anthropic
-
-# Teacher roles (any names). Each session gets a private claude config dir with only its
-# settings and these skills. Default ["@library"] = approved library skills (review decision
-# "approve" and unchanged sha256); repository skills under skills/ must be listed by name.
-roles:
-  feedback:    {endpoint: teacher, timeout_s: 1800, skills: ["@library", direction-ledger]}
-  collector:   {endpoint: teacher, timeout_s: 3600, skills: ["@library", corpus-ingest],
-                env_passthrough: [HTTP_PROXY, HTTPS_PROXY, NO_PROXY]}
-  designer:    {endpoint: teacher, timeout_s: 1800}
-  env_builder: {endpoint: teacher, timeout_s: 3600, skills: ["@library", corpus-ingest],
-                env_passthrough: [HTTP_PROXY, HTTPS_PROXY, NO_PROXY]}
-  validator:   {endpoint: teacher, timeout_s: 1800}
-  judge:       {endpoint: teacher, timeout_s: 1800}   # prefer a model family other than designer's
-  reviewer:    {endpoint: teacher, timeout_s: 1800, skills: [skill-review]}
-
-# Rollout harnesses: never get skills. timeout_s is the budget of the student's turns.
-# `settings` is merged into the session's settings.json. It is NOT a network control:
-# under --permission-mode bypassPermissions, permissions.deny is not enforced (verified with
-# claude-code 2.1.258). Offline rollouts need a generation side without network egress.
-harnesses:
-  student: {endpoint: student, timeout_s: 7200, context_window: 131072, compact_at_tokens: 100000}
-  strong:  {endpoint: strong, timeout_s: 7200, context_window: 131072, compact_at_tokens: 100000}
-
-skills:
-  repo_dir: ../skills
-  library_root: ../data/skills_library   # staging/ (awaiting review) and approved/
-  max_entries: 200
-
-rollout:
-  max_turns: 8
-  sim_endpoint: teacher
-  sim_system_file: ../prompts/sim_contract.md
-  sim_done_marker: "[DONE]"
+pipeline:
+  attempts: 4
+  agent_retries: 1
+  infra_retries: 2
+  concurrency: {refine: 4, build: 8, execute: 16, judge: 8}
 
 grading:
-  pass_threshold: 0.8
-  judge_role: judge   # export only accepts grades from spawn records of this role
-  n_judges: 1         # export requires exactly this many grades per rollout
-  # Locked, hand-graded anchor set the judge is checked against every iteration
-  # (trajevo audit lock / audit check). Keep it outside run_root.
-  audit:
-    anchors_dir: null       # e.g. ../data/anchors; null = no audit ("not configured" in export)
-    min_agreement: 0.9      # item-level agreement with the human verdicts
-    mode: refuse            # refuse: below min_agreement nothing is exported; warn: only recorded
-
-# build writes blueprint.json first; workspace files above inline_limit_bytes must come from
-# a generator script listed in the blueprint.
-build:
-  require_blueprint: true
-  inline_limit_bytes: 8192
-
-# Tasks the student always solves are hardened, tasks it never solves are eased, instead of
-# being dropped; one derivation chain goes at most max_rounds deep.
-lineage:
-  max_rounds: 3
-
-# What export requires of a task before any of its rollouts becomes training data: an "ok"
-# review from the one successful validator session that saw the task's current files, and
-# (require_strong_pass) a passing, provenanced grade of some strong-harness rollout.
-validation:
-  role: validator
-  output: validation/validation.json
-  require_strong_pass: true
-  strong_harnesses: [strong]
-
-# Harness instruction/config files: refused in task workspaces, never brought back from a
-# rollout (matched by name at any depth, case-insensitive).
-harness_files: [CLAUDE.md, CLAUDE.local.md, .claude, .mcp.json, AGENTS.md, .codex]
+  pass_ratio: 0.8                # sum(score) / sum(max_score)
+  n_judges: 1
 
 leakage:
   ngram: 8
   max_containment: 0.3
-  min_shared_file_bytes: 256
 
 export:
   max_tokens: 131072
-  tokenizer: null          # Hugging Face path of the student tokenizer (needs transformers)
-  max_pairs_per_task: 2
+  tokenizer: null                # HF path of the student tokenizer for exact lengths
+  compaction_markers:
+    - "Your task is to create a detailed summary of the conversation so far"
+  pairs: false

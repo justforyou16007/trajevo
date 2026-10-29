@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.5.0] - 2026-10-29
+
+重写。主流程只做"生成数据 → 获取轨迹 → 验收"，其余都交给 skills 和执行方。
+
+### Features
+- **主流程**：输入是 `feedback.md` 和材料目录；三个阶段 `generate` / `execute` / `accept`（`trajevo run --only` 可分阶段跑）。每道题一条串行链（build → 交接 → k 次执行 → 还原 → 判分），所有题并发，层与层之间不设屏障；每类调用有独立的并发上限；产物存在即跳过，中断后可续跑。
+- **分层生成**：场景（`scenarios.jsonl`）→ 细化（`variants/<场景>.jsonl`）→ 任务。每层只生成一部分字段，代码校验、近似重复检测、分配编号；数量由 `generation.{max_scenarios, variants_per_scenario, max_tasks}` 控制。出题人只拿到所选情境用到的材料。
+- **环境格式**：`task.json` / `instruction.md` / `rubric.json`（只留本地）/ 可选 `Dockerfile`（只描述运行环境，不得 COPY 任务文件）/ `workspace/`（映射到执行方的 `<prefix>/<workdir_name>/`）/ 可选 `skills/`、`mcp/` / 多轮必需的 `user_sim.md`。单轮或多轮必须事先声明。
+- **交接**：`handoff` 按组件生成交接目录和 `handoff.json`（组件的放置或启动方式、sha256）；不含 rubric，也不含内部编号（`workdir_name` 中性，`handoff_id` 不透明）。执行契约：`executor.command` 写回 `gateway.jsonl`、`workspace/`、`result.json`。
+- **rubric 改为分数范围**：每条 `max_score`（默认 5）和 `guide`；judge 逐条打分，多个 judge 取中位数，得分率 ≥ `grading.pass_ratio` 即通过。
+- **轨迹**：从记录网关的日志还原模型真正看到的上下文，按压缩切段；判定执行状态（infra_error 重跑、timeout 算失败）；核对轮次：第一轮必须是 instruction.md，多轮任务后续每轮都必须是模拟用户的原话（tag 包裹的 harness 上下文忽略），且对话由模拟用户结束。
+- **skills**：`feedback`、`collect`、`fetch-github`、`fetch-hf`、`fetch-arxiv`（标准库脚本，可离线测试）、`mcp-template`、`exec-local`（执行方示例，含记录网关 `scripts/gateway.py`）；`task-texts` 保留。命令 `trajevo feedback` / `trajevo collect` 用这些 skills 产出主流程的输入。
+- **同一个模型**：顶层 `model` 用于本地 agent、执行（`{model}`）和模拟用户；角色可单独覆盖。
+
+### Design Rationale
+- v0.4 有约 5800 行，复杂度主要来自"没有编排器、由 agent 担任 operator"：每一步都要证据链防止它出错，本地与生成侧之间的搬运也全由代码钉死。v0.5 由代码编排（确定性的地方用代码），只在需要判断的地方调模型，src 只剩 9 个模块（约 3400 行）。
+- 远端执行的方式（容器、Harbor 式沙箱、集群）因部署而异，交给执行方的 skill；代码只定义交接和回传的契约。
+- 轨迹用记录网关的日志而不是 harness 自己的轨迹，任何 harness 都能还原真实上下文；模拟用户放在执行侧，因为它要看到 agent 的结果才能决定下一句。
+- 分层生成让每一步都可检查、可并发、可去重，也让材料按需下发。
+
+### Notes & Caveats
+- **破坏性变更**：旧的 `spawn` / `bundle` / `sim` / `check` / `audit` 命令、`prompts/runbook.md`、`env-adapt` / `skill-review` / `corpus-ingest` / `direction-ledger` 等 skills、v0.4 的配置格式和目录结构全部删除（git 历史里还有）。v0.4 的运行目录不能在 v0.5 中续跑。
+- 记录网关从主代码移到 `skills/exec-local/scripts/gateway.py`（仍需要安装 trajevo 包）；`trajevo gateway` 命令删除。
+- 默认整个过程用同一个模型，judge 与执行者同源时有自评偏差的风险，可以用 `agents.roles.judge.model` 换成别的模型族。
+- 训练数据带有执行侧 harness 的系统提示与工具格式：执行用的 harness 应与学生模型部署时的 harness 一致。
+- `exec-local` 在本机运行、不构建 Dockerfile；需要容器的任务应使用基于容器的执行方 skill。
+- 只读 claude-code 审查后的修正：exec-local 拒绝位于 CLAUDE.md / git 仓库之下的 scratch 目录、网关日志与 agent 目录分开、网关 URL 不进进程环境、默认把 harness 端点固定到本次的模型；材料中的 git 仓库整体经 git 检查，清单可以指向目录；feedback.md 和清单说明文字过泄漏检查；材料改为白名单（只允许筛查时列入索引的条目）；模型拒绝 agent 请求记为 `agent_error`（不重跑、计入失败）；未能表示的内容块（如服务端 web search）和由其他模型服务的段不导出；`handoff` 拒绝覆盖非空且不是交接目录的目录；scenarios / variants 先写临时文件再落最终文件；judge 失败在续跑时重判，且不作为偏好对的反例；`_quotas` 不超过 `max_tasks`；泄漏检查移出事件循环；GB18030 测评题面；`trajevo feedback` 可读上一轮的 stats.json。
+- 已知限制：生成的任务之间（第三层）还没有做近似去重；`.git` 里除对象外的文本（hooks、config）不检查；网关不记录非 JSON 的 POST；隔离只靠目录与环境变量。
+
 ## [0.4.0] - 2026-10-28
 
 依据部署方的上游反馈（`trajevo-UPSTREAM_FEEDBACK.md`，F1–F12）。

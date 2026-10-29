@@ -8,35 +8,32 @@ import aiohttp
 import pytest
 from aiohttp import web
 
-from conftest import ADMIN_TOKEN, free_port
-from trajevo.config import EndpointConfig
-from trajevo.gateway import (
-    AdminError,
+import fake_upstream
+from conftest import free_port
+from gateway import (
+    EndpointConfig,
     Gateway,
-    GatewayAdmin,
-    RegistryResolver,
     assemble_openai_stream,
     detect_protocol,
+    load_gateway_config,
+    main,
+    wait_drained,
 )
-from trajevo.storage import iter_jsonl
+
+from trajevo.fsutil import iter_jsonl
 
 
-async def _start(upstream_url: str, resolver, api_key_env: str | None = None, token: str | None = ADMIN_TOKEN,
-                 extra: dict | None = None) -> tuple[Gateway, str]:
-    endpoints = {"student": EndpointConfig(upstream=upstream_url, model="m", api_key_env=api_key_env), **(extra or {})}
-    gateway = Gateway(endpoints, resolver, admin_token=token)
-    port = free_port()
-    await gateway.start("127.0.0.1", port)
-    return gateway, f"http://127.0.0.1:{port}"
+async def _start(log_dir: Path, upstream_url: str, api_key_env: str | None = None,
+                 model: str | None = None) -> tuple[Gateway, str]:
+    gateway = Gateway({"strong": EndpointConfig(upstream=upstream_url, model=model, api_key_env=api_key_env)}, log_dir)
+    await gateway.start("127.0.0.1", 0)
+    return gateway, f"http://127.0.0.1:{gateway.port}"
 
 
-def _body(stream: bool) -> dict:
-    return {
-        "model": "fake-student",
-        "stream": stream,
-        "messages": [{"role": "system", "content": "MODE: pass"}, {"role": "user", "content": "go"}],
-        "tools": [{"type": "function", "function": {"name": "write_file", "parameters": {}}}],
-    }
+def _body(stream: bool, model: str = "m") -> dict:
+    return {"model": model, "stream": stream,
+            "messages": [{"role": "system", "content": "MODE: pass"}, {"role": "user", "content": "go"}],
+            "tools": [{"type": "function", "function": {"name": "write_file", "parameters": {}}}]}
 
 
 def _anthropic_body(stream: bool) -> dict:
@@ -45,28 +42,30 @@ def _anthropic_body(stream: bool) -> dict:
             "tools": [{"name": "write_file", "input_schema": {"type": "object"}}]}
 
 
-async def test_logs_both_protocols_with_key_and_kind(upstream, tmp_path: Path) -> None:
+async def test_logs_both_protocols_per_run_and_kind(upstream, tmp_path: Path) -> None:
     url, _ = upstream
-    resolver = RegistryResolver()
-    log_path = tmp_path / "r1.jsonl"
-    resolver.register("r1", log_path, "student", "rollout")
-    gateway, gw = await _start(url, resolver)
+    gateway, gw = await _start(tmp_path, url)
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.post(f"{gw}/r/student/r1/v1/chat/completions", json=_body(False)) as resp:
+            async with session.post(f"{gw}/r/run1/agent/strong/v1/chat/completions", json=_body(False)) as resp:
                 plain = await resp.json()
-            async with session.post(f"{gw}/r/student/r1/v1/chat/completions", json=_body(True)) as resp:
+            async with session.post(f"{gw}/r/run1/agent/strong/v1/chat/completions", json=_body(True)) as resp:
                 raw = await resp.text()
-            async with session.post(f"{gw}/r/student/r1/v1/messages", json=_anthropic_body(True)) as resp:
+            async with session.post(f"{gw}/r/run1/agent/strong/v1/messages", json=_anthropic_body(True)) as resp:
                 assert resp.headers["Content-Type"].startswith("text/event-stream")
                 await resp.text()
-            async with session.post(f"{gw}/r/student/r1/v1/messages", json=_anthropic_body(False)) as resp:
+            async with session.post(f"{gw}/r/run1/sim/strong/v1/messages", json=_anthropic_body(False)) as resp:
                 native = await resp.json()
+            async with session.post(f"{gw}/r/run2/agent/strong/v1/chat/completions", json=_body(False)) as resp:
+                assert resp.status == 200
+            async with session.get(f"{gw}/_health") as resp:
+                assert (await resp.json())["endpoints"] == ["strong"]
     finally:
         await gateway.stop()
-    entries = list(iter_jsonl(log_path))
+    entries = list(iter_jsonl(tmp_path / "run1.jsonl"))
     assert [e["seq"] for e in entries] == [0, 1, 2, 3]
-    assert {(e["key"], e["endpoint"], e["kind"]) for e in entries} == {("r1", "student", "rollout")}
+    assert [e["kind"] for e in entries] == ["agent", "agent", "agent", "sim"]
+    assert {(e["run_id"], e["endpoint"]) for e in entries} == {("run1", "strong")}
     assert entries[0]["response"]["message"] == plain["choices"][0]["message"]
     assert entries[1]["response"]["message"] == assemble_openai_stream(raw)["message"]
     streamed = entries[2]["response"]
@@ -74,99 +73,42 @@ async def test_logs_both_protocols_with_key_and_kind(upstream, tmp_path: Path) -
     tool = next(b for b in streamed["message"]["content"] if b["type"] == "tool_use")
     assert tool["input"] == {"path": "result.txt", "content": "done"}
     assert entries[3]["response"]["message"]["content"] == native["content"]
+    assert len(list(iter_jsonl(tmp_path / "run2.jsonl"))) == 1
 
 
-async def test_unknown_key_endpoint_or_binding_is_404(upstream, tmp_path: Path) -> None:
+async def test_bad_routes_are_404(upstream, tmp_path: Path) -> None:
     url, _ = upstream
-    resolver = RegistryResolver()
-    resolver.register("r1", tmp_path / "r1.jsonl", "student", "rollout")
-    gateway, gw = await _start(url, resolver, extra={"strong": EndpointConfig(upstream=url, model="s")})
+    gateway, gw = await _start(tmp_path, url)
     try:
         async with aiohttp.ClientSession() as session:
-            for path in ("student/nobody", "other/r1", "strong/r1"):  # strong/r1: key bound to student
+            for path in ("run1/teacher/strong", "run1/agent/other", "..%2Fx/agent/strong", "-x/agent/strong"):
                 async with session.post(f"{gw}/r/{path}/v1/chat/completions", json=_body(False)) as resp:
                     assert resp.status == 404, path
     finally:
         await gateway.stop()
+    assert list(tmp_path.iterdir()) == []
 
 
-async def test_admin_api_requires_token_and_registers(upstream, tmp_path: Path) -> None:
-    url, _ = upstream
-    gateway, gw = await _start(url, RegistryResolver())
-    try:
-        with pytest.raises(AdminError, match="403"):
-            await GatewayAdmin(gw, "wrong").register("k", tmp_path / "k.jsonl", "student", "teacher")
-        with pytest.raises(AdminError, match="empty"):
-            GatewayAdmin(gw, "")
-        admin = GatewayAdmin(gw, ADMIN_TOKEN)
-        with pytest.raises(AdminError, match="unknown endpoint"):
-            await admin.register("k", tmp_path / "k.jsonl", "nope", "teacher")
-        await admin.register("k", tmp_path / "k.jsonl", "student", "teacher")
-        with pytest.raises(AdminError, match="409"):
-            await admin.register("k", tmp_path / "other.jsonl", "student", "teacher")
-        async with aiohttp.ClientSession() as session:
-            async with session.post(f"{gw}/r/student/k/v1/chat/completions", json=_body(False)) as resp:
-                assert resp.status == 200
-        assert await admin.drain("k")
-        assert (await admin.status("k")) == {"inflight": 0, "registered": True}
-        await admin.unregister("k")
-        assert (await admin.status("k"))["registered"] is False
-        async with aiohttp.ClientSession() as session:
-            async with session.post(f"{gw}/r/student/k/v1/chat/completions", json=_body(False)) as resp:
-                assert resp.status == 404
-            async with session.get(f"{gw}/_admin/health") as resp:
-                assert (await resp.json())["ok"]
-    finally:
-        await gateway.stop()
-    assert [e["kind"] for e in iter_jsonl(tmp_path / "k.jsonl")] == ["teacher"]
-
-
-async def test_admin_unreachable(tmp_path: Path) -> None:
-    with pytest.raises(AdminError, match="unreachable"):
-        await GatewayAdmin(f"http://127.0.0.1:{free_port()}", "t").register("k", tmp_path / "x", "student", "teacher")
-
-
-def test_gateway_refuses_to_start_without_credentials(monkeypatch) -> None:
+def test_gateway_refuses_to_start_without_credentials(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.delenv("MISSING_KEY", raising=False)
     with pytest.raises(ValueError, match="credential env var"):
-        Gateway({"student": EndpointConfig(upstream="http://x", model="m", api_key_env="MISSING_KEY")}, RegistryResolver())
+        Gateway({"strong": EndpointConfig(upstream="http://x", api_key_env="MISSING_KEY")}, tmp_path)
 
 
-async def test_api_key_replaces_client_credentials(tmp_path: Path, monkeypatch) -> None:
-    seen: dict[str, str] = {}
-
-    async def echo(request: web.Request) -> web.Response:
-        seen.update(request.headers)
-        return web.json_response({"choices": [{"message": {"role": "assistant", "content": "hi"}}]})
-
-    app = web.Application()
-    app.router.add_post("/v1/chat/completions", echo)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    port = free_port()
-    await web.TCPSite(runner, "127.0.0.1", port).start()
+async def test_api_key_replaces_client_credentials(upstream, tmp_path: Path, monkeypatch) -> None:
+    url, app = upstream
     monkeypatch.setenv("UPSTREAM_KEY", "secret")
-    resolver = RegistryResolver()
-    resolver.register("abc", tmp_path / "abc.jsonl", "student", "rollout")
-    gateway, gw = await _start(f"http://127.0.0.1:{port}", resolver, "UPSTREAM_KEY")
+    gateway, gw = await _start(tmp_path, url, "UPSTREAM_KEY")
     try:
         async with aiohttp.ClientSession() as session:
-            headers = {"Authorization": "Bearer trajevo-placeholder"}
-            async with session.post(f"{gw}/r/student/abc/v1/chat/completions", json=_body(False), headers=headers) as resp:
+            headers = {"Authorization": "Bearer trajevo-placeholder", "x-api-key": "trajevo-placeholder"}
+            async with session.post(f"{gw}/r/r1/agent/strong/v1/chat/completions", json=_body(False),
+                                    headers=headers) as resp:
                 assert resp.status == 200
     finally:
         await gateway.stop()
-        await runner.cleanup()
-    assert seen["Authorization"] == "Bearer secret" and seen["x-api-key"] == "secret"
-    assert (tmp_path / "abc.jsonl").exists()
-
-
-def test_registry_validation(tmp_path: Path) -> None:
-    resolver = RegistryResolver()
-    with pytest.raises(ValueError, match="absolute"):
-        resolver.register("k", Path("rel.jsonl"), "student", "rollout")
-    with pytest.raises(ValueError, match="kind"):
-        resolver.register("k", tmp_path / "a", "student", "nope")
+    (seen,) = app[fake_upstream.REQUESTS]
+    assert seen["headers"]["Authorization"] == "Bearer secret" and seen["headers"]["x-api-key"] == "secret"
 
 
 def test_detect_protocol() -> None:
@@ -194,12 +136,10 @@ def test_assemble_handles_multiple_tool_calls_and_noise() -> None:
 
 
 async def test_upstream_down_is_logged_as_502(tmp_path: Path) -> None:
-    resolver = RegistryResolver()
-    resolver.register("r1", tmp_path / "r1.jsonl", "student", "rollout")
-    gateway, gw = await _start(f"http://127.0.0.1:{free_port()}", resolver)
+    gateway, gw = await _start(tmp_path, f"http://127.0.0.1:{free_port()}")
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.post(f"{gw}/r/student/r1/v1/chat/completions", json=_body(False)) as resp:
+            async with session.post(f"{gw}/r/r1/agent/strong/v1/chat/completions", json=_body(False)) as resp:
                 assert resp.status == 502
                 assert "gateway" in (await resp.json())["error"]["message"]
     finally:
@@ -208,18 +148,7 @@ async def test_upstream_down_is_logged_as_502(tmp_path: Path) -> None:
     assert entry["status"] == 502 and entry["error"] and entry["response"]["message"] is None
 
 
-async def test_inflight_tracking(tmp_path: Path) -> None:
-    resolver = RegistryResolver()
-    resolver.register("r1", tmp_path / "a.jsonl", "student", "rollout")
-    with pytest.raises(ValueError, match="already registered"):
-        resolver.register("r1", tmp_path / "b.jsonl", "student", "rollout")
-    assert resolver.begin("r1", "student").path == tmp_path / "a.jsonl"
-    assert resolver.inflight("r1") == 1
-    resolver.end("r1")
-    assert resolver.inflight("r1") == 0 and resolver.begin("unknown", "student") is None
-
-
-async def test_stream_error_event_and_client_disconnect(tmp_path: Path) -> None:
+async def test_stream_error_event_client_disconnect_and_drain(tmp_path: Path) -> None:
     release = asyncio.Event()
 
     async def stream(request: web.Request) -> web.StreamResponse:
@@ -243,19 +172,19 @@ async def test_stream_error_event_and_client_disconnect(tmp_path: Path) -> None:
     await runner.setup()
     port = free_port()
     await web.TCPSite(runner, "127.0.0.1", port).start()
-    resolver = RegistryResolver()
-    resolver.register("r1", tmp_path / "r1.jsonl", "student", "rollout")
-    gateway, gw = await _start(f"http://127.0.0.1:{port}", resolver)
+    gateway, gw = await _start(tmp_path, f"http://127.0.0.1:{port}")
     try:
         async with aiohttp.ClientSession() as session:
-            headers = {"X-Mode": "error"}
-            async with session.post(f"{gw}/r/student/r1/v1/chat/completions", json=_body(True), headers=headers) as resp:
+            async with session.post(f"{gw}/r/r1/agent/strong/v1/chat/completions", json=_body(True),
+                                    headers={"X-Mode": "error"}) as resp:
                 await resp.text()
-            resp = await session.post(f"{gw}/r/student/r1/v1/chat/completions", json=_body(True))
+            resp = await session.post(f"{gw}/r/r1/agent/strong/v1/chat/completions", json=_body(True))
             await resp.content.readany()
+            async with session.get(f"{gw}/_inflight/r1") as status:
+                assert (await status.json())["inflight"] == 1
             resp.close()  # client goes away mid-stream
         release.set()
-        assert await GatewayAdmin(gw, ADMIN_TOKEN).drain("r1", timeout_s=10)
+        assert await wait_drained(gw, "r1", timeout_s=10)
     finally:
         await gateway.stop()
         await runner.cleanup()
@@ -266,53 +195,32 @@ async def test_stream_error_event_and_client_disconnect(tmp_path: Path) -> None:
 
 async def test_only_model_paths_are_forwarded_and_models_are_pinned(upstream, tmp_path: Path) -> None:
     url, _ = upstream
-    resolver = RegistryResolver()
-    log_path = tmp_path / "r1.jsonl"
-    resolver.register("r1", log_path, "student", "rollout", "fake-student")
-    gateway, gw = await _start(url, resolver)
+    gateway, gw = await _start(tmp_path, url, model="fake-strong")
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.post(f"{gw}/r/student/r1/key/generate", json={"models": ["*"]}) as resp:
+            async with session.post(f"{gw}/r/r1/agent/strong/key/generate", json={"models": ["*"]}) as resp:
                 assert resp.status == 403  # proxy admin routes never see the injected credential
-            async with session.get(f"{gw}/r/student/r1/v1/models") as resp:
+            async with session.get(f"{gw}/r/r1/agent/strong/v1/models") as resp:
                 assert resp.status == 403
-            other = {**_body(False), "model": "fake-strong"}  # e.g. a small/fast or sub-agent alias
-            async with session.post(f"{gw}/r/student/r1/v1/chat/completions", json=other) as resp:
+            async with session.head(f"{gw}/r/r1/agent/strong/api/hello") as resp:
+                assert resp.status == 200
+            other = _body(False, model="claude-haiku")  # e.g. a small/fast or sub-agent alias
+            async with session.post(f"{gw}/r/r1/agent/strong/v1/chat/completions", json=other) as resp:
                 assert resp.status == 200
     finally:
         await gateway.stop()
-    blocked, listed, pinned = list(iter_jsonl(log_path))
+    blocked, listed, probe, pinned = list(iter_jsonl(tmp_path / "r1.jsonl"))
     assert blocked["protocol"] == "blocked" and blocked["status"] == 403 and blocked["path"] == "key/generate"
     assert listed["protocol"] == "blocked" and listed["method"] == "GET"  # logged, not silently dropped
-    assert pinned["request"]["model"] == "fake-student" and pinned["requested_model"] == "fake-strong"
+    assert probe["protocol"] == "probe"
+    assert pinned["request"]["model"] == "fake-strong" and pinned["requested_model"] == "claude-haiku"
 
 
-async def test_late_records_never_recreate_a_deleted_rollout(upstream, tmp_path: Path) -> None:
-    url, _ = upstream
-    resolver = RegistryResolver()
-    log_path = tmp_path / "gone" / "gateway.jsonl"
-    resolver.register("r1", log_path, "student", "rollout")
-    gateway, gw = await _start(url, resolver)
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.post(f"{gw}/r/student/r1/v1/chat/completions", json=_body(False)) as resp:
-                assert resp.status == 200
-    finally:
-        await gateway.stop()
-    assert not (tmp_path / "gone").exists()  # registered directly (no admin call): nothing was created
-
-
-async def test_head_probes_are_answered_locally(upstream, tmp_path: Path) -> None:
-    url, app = upstream
-    resolver = RegistryResolver()
-    log_path = tmp_path / "r1.jsonl"
-    resolver.register("r1", log_path, "student", "rollout")
-    gateway, gw = await _start(url, resolver)
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.head(f"{gw}/r/student/r1/api/hello") as resp:
-                assert resp.status == 200
-    finally:
-        await gateway.stop()
-    (entry,) = list(iter_jsonl(log_path))
-    assert entry["protocol"] == "probe" and entry["status"] == 200
+def test_gateway_config_and_cli(tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "g.yaml").write_text(
+        "log_dir: logs\nendpoints:\n  main: {upstream: 'http://x', api_key_env: NOPE_KEY}\n", encoding="utf-8")
+    config = load_gateway_config(tmp_path / "g.yaml")
+    assert config.log_dir == (tmp_path / "logs").resolve() and config.port == 8100
+    monkeypatch.delenv("NOPE_KEY", raising=False)
+    with pytest.raises(ValueError, match="credential env var"):
+        main(["--config", str(tmp_path / "g.yaml")])

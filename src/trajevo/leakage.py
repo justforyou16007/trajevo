@@ -1,23 +1,17 @@
-"""Keep generated tasks away from the benchmark and keep judging material out of workspaces.
-
-``trajevo leakage`` writes ``<task>/leakage.json``. The record is bound to the task's content
-digest and to the index (benchmark texts + settings), so any later change invalidates it;
-``trajevo bundle`` and ``trajevo export`` refuse tasks without a current, passing record.
+"""Leakage scripts: keep generated tasks and collected material away from the benchmark, and
+keep the rubric out of everything the executing agent (or the simulated user) sees.
 
 Checks (code only; benchmark texts never enter an agent's input):
-- benchmark containment: the share of a benchmark text's shingles found anywhere in the task
-  (instruction, rubric prose, user_sim.md, workspace text). Padding cannot dilute it.
-- identical files: a benchmark text reused as a workspace file (line endings normalised).
-- judging material: the workspace and instruction.md (both shipped) and user_sim.md must not
-  carry most of the rubric's fields as whole token runs (survives re-serialisation); the
-  shipped files must not carry most of user_sim.md. Whether a single requirement may be
-  repeated in the instruction is the validate reviewer's call.
+- benchmark containment: the share of a benchmark text's shingles found in the task text
+  (instruction, user_sim.md, rubric, Dockerfile, workspace, skills, MCP definitions). Padding cannot dilute it.
+- identical files: a benchmark text reused as a file (line endings normalised).
+- judging material: instruction.md, the Dockerfile, workspace, skills and user_sim.md must not carry most
+  of the rubric's criteria as whole token runs; the agent's files must not carry most of
+  user_sim.md (the simulated user's script is for the simulator only).
 
-Tokens are latin/digit words and single CJK characters, so Chinese text is shingled per
-character. Office documents (docx/xlsx/pptx/od*) are read via all their XML parts; git
-repositories via git (every object, so history cannot hide anything); text files may be UTF-8
-or GB18030; other files (PDFs, archives, anything with NUL bytes) cannot be read and make the
-check fail unless ``leakage.allow_unchecked_binaries`` is set.
+Tokens are latin/digit words and single CJK characters. Office documents are read via all
+their XML parts, git repositories via git (every object), text as UTF-8 or GB18030; other
+files cannot be read and make the check fail unless ``leakage.allow_unchecked_binaries``.
 """
 
 from __future__ import annotations
@@ -36,9 +30,8 @@ from pathlib import Path
 from typing import Any
 
 from trajevo.config import LeakageConfig
-from trajevo.storage import FILE, file_digest, read_json, task_digest, walk_tree, write_json
+from trajevo.fsutil import FILE, file_digest, walk_tree
 
-RECORD = "leakage.json"
 _CJK = "぀-ヿ㐀-䶿一-鿿豈-﫿가-힯"
 _TOKEN = re.compile(rf"[{_CJK}]|[^\W_{_CJK}]+")
 _TAG = re.compile(r"<[^>]+>")
@@ -114,18 +107,6 @@ def file_text(path: Path, max_bytes: int) -> tuple[str | None, bool]:
     return text, text is not None
 
 
-def _rubric_values(raw: str) -> list[str]:
-    try:
-        data = json.loads(raw)
-        values = [data.get("title", ""), data.get("summary", "")]
-        for item in data.get("items") or []:
-            if isinstance(item, dict):
-                values += [item.get("text", ""), item.get("how_to_verify", "")]
-        return [str(v) for v in values if str(v).strip()]
-    except (json.JSONDecodeError, AttributeError):
-        return [line for line in raw.splitlines() if line.strip()]
-
-
 def git_text(git_dir: Path) -> str | None:
     """Every object of a git repository (all commits, trees and file versions, also ones no
     longer checked out), or None if git cannot read it. Nothing the agent could reach with
@@ -149,19 +130,18 @@ def _in_git(rel: str) -> str | None:
     return "/".join(parts[: parts.index(_VCS_DIR) + 1]) if _VCS_DIR in parts[:-1] else None
 
 
-def workspace_text(workspace: Path, max_bytes: int) -> tuple[str, list[str]]:
-    """Concatenated text of the workspace and the files that could not be checked.
-
-    Git repositories are read through git (their files are compressed objects)."""
+def dir_text(root: Path, max_bytes: int) -> tuple[str, list[str]]:
+    """Concatenated text of a directory and the files that could not be checked. Git
+    repositories are read through git (their files are compressed objects)."""
     parts, unchecked, total = [], [], 0
-    if not workspace.is_dir():
+    if not root.is_dir():
         return "", []
     repos: dict[str, str | None] = {}
-    for rel, path, kind in walk_tree(workspace):
+    for rel, path, kind in walk_tree(root):
         repo = _in_git(rel)
         if repo is not None:
             if repo not in repos:
-                repos[repo] = text = git_text(workspace / repo)
+                repos[repo] = text = git_text(root / repo)
                 if text is None:
                     unchecked.append(repo)
                 else:
@@ -177,19 +157,6 @@ def workspace_text(workspace: Path, max_bytes: int) -> tuple[str, list[str]]:
     return "\n".join(parts), unchecked
 
 
-def task_text(task_dir: Path, max_bytes: int) -> tuple[str, list[str]]:
-    """Instruction + rubric prose + user_sim.md + workspace text, and unchecked workspace files."""
-    parts = []
-    if (task_dir / "instruction.md").exists():
-        parts.append((task_dir / "instruction.md").read_text(encoding="utf-8", errors="replace"))
-    if (task_dir / "rubric.json").exists():
-        parts.append("\n".join(_rubric_values((task_dir / "rubric.json").read_text(encoding="utf-8", errors="replace"))))
-    if (task_dir / "user_sim.md").exists():
-        parts.append((task_dir / "user_sim.md").read_text(encoding="utf-8", errors="replace"))
-    text, unchecked = workspace_text(task_dir / "workspace", max_bytes)
-    return "\n".join([*parts, text]), unchecked
-
-
 def _canonical_bytes(data: bytes) -> bytes:
     if not _is_text(data):
         return data
@@ -197,26 +164,13 @@ def _canonical_bytes(data: bytes) -> bytes:
     return b"\n".join(line.rstrip() for line in lines).strip()
 
 
-def file_hashes(workspace: Path, min_bytes: int) -> dict[str, str]:
+def file_hashes(root: Path, min_bytes: int) -> dict[str, str]:
     """sha256 (of the canonical content) -> relative path for files of at least ``min_bytes``."""
     out: dict[str, str] = {}
-    for rel, path, kind in walk_tree(workspace):
+    for rel, path, kind in walk_tree(root):
         if kind == FILE and path.stat().st_size >= min_bytes:
-            digest = hashlib.sha256(_canonical_bytes(path.read_bytes())).hexdigest()
-            out[digest] = rel
+            out[hashlib.sha256(_canonical_bytes(path.read_bytes())).hexdigest()] = rel
     return out
-
-
-def _text_files(root: Path) -> list[Path]:
-    return sorted(root.rglob("*.txt"))
-
-
-def index_identity(root: Path, n: int, min_file_bytes: int) -> str:
-    """Identity of the index built from ``root`` (names and contents), without building it."""
-    identity = hashlib.sha256(f"n={n};min={min_file_bytes}\n".encode())
-    for path in _text_files(root):
-        identity.update(path.relative_to(root).as_posix().encode() + b"\0" + bytes.fromhex(file_digest(path)))
-    return identity.hexdigest()
 
 
 @dataclass(frozen=True)
@@ -226,26 +180,25 @@ class LeakageIndex:
     names: tuple[str, ...]
     grams: tuple[frozenset, ...]
     files: dict[str, str]  # sha256 -> name of the benchmark text
-    digest: str = ""  # identity of the index (texts + settings)
 
     @classmethod
     def build(cls, docs: Iterable[tuple[str, str]], n: int, files: dict[str, str] | None = None,
-              min_file_bytes: int = 256, digest: str = "") -> LeakageIndex:
+              min_file_bytes: int = 256) -> LeakageIndex:
         pairs = [(name, shingles(text, n)) for name, text in docs]
         return cls(n=n, min_file_bytes=min_file_bytes, names=tuple(p[0] for p in pairs),
-                   grams=tuple(p[1] for p in pairs), files=dict(files or {}), digest=digest)
+                   grams=tuple(p[1] for p in pairs), files=dict(files or {}))
 
     @classmethod
     def from_texts_dir(cls, root: Path, n: int, min_file_bytes: int) -> LeakageIndex:
         """Every *.txt under ``root`` is one benchmark task text."""
         docs, files = [], {}
-        for path in _text_files(root):
+        for path in sorted(root.rglob("*.txt")):
             name = path.relative_to(root).as_posix()
             data = path.read_bytes()
-            docs.append((name, data.decode("utf-8", errors="replace")))
+            docs.append((name, _decode(data) or data.decode("utf-8", errors="replace")))
             if len(data) >= min_file_bytes:
                 files[hashlib.sha256(_canonical_bytes(data)).hexdigest()] = name
-        return cls.build(docs, n, files, min_file_bytes, index_identity(root, n, min_file_bytes))
+        return cls.build(docs, n, files, min_file_bytes)
 
     def closest(self, text: str) -> tuple[float, str | None]:
         """Highest containment of any benchmark text in ``text``."""
@@ -268,131 +221,107 @@ def index_for(cfg: LeakageConfig, texts_dir: Path) -> LeakageIndex:
     return LeakageIndex.from_texts_dir(texts_dir, cfg.ngram, cfg.min_shared_file_bytes)
 
 
-def settings_digest(index: LeakageIndex, cfg: LeakageConfig) -> str:
-    """The index identity plus every setting that changes a verdict."""
-    return _settings_digest(index.digest, cfg)
+def _read(path: Path) -> str:
+    return path.read_text(encoding="utf-8-sig", errors="replace") if path.is_file() else ""
 
 
-def _settings_digest(identity: str, cfg: LeakageConfig) -> str:
-    return hashlib.sha256(f"{identity}|{cfg.model_dump_json()}".encode()).hexdigest()
+def _rubric_fields(task_dir: Path, min_tokens: int) -> list[str]:
+    try:
+        data = json.loads(_read(task_dir / "rubric.json") or "{}")
+    except json.JSONDecodeError:
+        return []
+    values = []
+    for item in data.get("items") or [] if isinstance(data, dict) else []:
+        if isinstance(item, dict):
+            values += [str(item.get("criterion", "")), str(item.get("guide", ""))]
+    return [" ".join(t) for v in values if len(t := tokens(v)) >= min_tokens]
 
 
-def _rubric_problems(label: str, text: str, fields: list[str], cfg: LeakageConfig) -> list[str]:
-    stream = f" {' '.join(tokens(text))} "
-    leaked = [f for f in fields if f" {f} " in stream]
-    if fields and len(leaked) / len(fields) > cfg.secret_containment:
-        return [f"{label} contains most of rubric.json ({len(leaked)}/{len(fields)} fields)"]
-    return []
-
-
-def secret_leaks(task_dir: Path, cfg: LeakageConfig) -> list[str]:
-    """Nothing that crosses to the generation side (workspace, instruction.md) may carry the
-    rubric or the simulated user's script; user_sim.md must not carry the rubric either."""
-    workspace, _ = workspace_text(task_dir / "workspace", cfg.max_text_file_bytes)
-    shipped = {"workspace": workspace}
-    if (task_dir / "instruction.md").exists():
-        shipped["instruction.md"] = (task_dir / "instruction.md").read_text(encoding="utf-8", errors="replace")
-    user_sim = task_dir / "user_sim.md"
-    sim_text = user_sim.read_text(encoding="utf-8", errors="replace") if user_sim.exists() else None
+def _secret_problems(task_dir: Path, agent_texts: dict[str, str], cfg: LeakageConfig) -> list[str]:
     problems = []
-    rubric = task_dir / "rubric.json"
-    if rubric.exists():
-        fields = [" ".join(t) for v in _rubric_values(rubric.read_text(encoding="utf-8", errors="replace"))
-                  if len(t := tokens(v)) >= cfg.secret_min_field_tokens]
-        targets = {**shipped, **({"user_sim.md": sim_text} if sim_text is not None else {})}
-        for label, text in targets.items():
-            problems.extend(_rubric_problems(label, text, fields, cfg))
-    if sim_text is not None:
-        grams = shingles(sim_text, cfg.secret_ngram)
-        for label, text in shipped.items():
+    sim = _read(task_dir / "user_sim.md")
+    fields = _rubric_fields(task_dir, cfg.secret_min_field_tokens)
+    for label, text in {**agent_texts, **({"user_sim.md": sim} if sim else {})}.items():
+        stream = f" {' '.join(tokens(text))} "
+        leaked = [f for f in fields if f" {f} " in stream]
+        if fields and len(leaked) / len(fields) > cfg.secret_containment:
+            problems.append(f"{label} contains most of rubric.json ({len(leaked)}/{len(fields)} criteria)")
+    if sim:
+        grams = shingles(sim, cfg.secret_ngram)
+        for label, text in agent_texts.items():
             if len(grams) > 1 and containment(grams, shingles(text, cfg.secret_ngram)) > cfg.secret_containment:
                 problems.append(f"{label} contains most of user_sim.md")
-    for secret in (rubric, user_sim):
-        if secret.exists():
-            digest = file_digest(secret)
-            for rel, path, kind in walk_tree(task_dir / "workspace"):
+    for secret in ("rubric.json", "user_sim.md"):
+        digest = file_digest(task_dir / secret)
+        if not digest:
+            continue
+        for top in ("workspace", "skills", "mcp"):
+            for rel, path, kind in walk_tree(task_dir / top):
                 if kind == FILE and file_digest(path) == digest:
-                    problems.append(f"workspace/{rel} is a copy of {secret.name}")
+                    problems.append(f"{top}/{rel} is a copy of {secret}")
     return problems
 
 
 def check_task(task_dir: Path, index: LeakageIndex, cfg: LeakageConfig) -> dict[str, Any]:
-    """Check one task and return the record (benchmark names are never written down)."""
-    text, unchecked = task_text(task_dir, cfg.max_text_file_bytes)
-    score, closest = index.closest(text)
-    shared = index.shared_files(task_dir / "workspace")
+    """Check one task; the record never names benchmark texts."""
+    agent_texts = {"instruction.md": _read(task_dir / "instruction.md")}
+    if (task_dir / "Dockerfile").is_file():
+        agent_texts["Dockerfile"] = _read(task_dir / "Dockerfile")
+    unchecked: list[str] = []
+    for top in ("workspace", "skills", "mcp"):
+        text, bad = dir_text(task_dir / top, cfg.max_text_file_bytes)
+        agent_texts[top] = text
+        unchecked += [f"{top}/{rel}" for rel in bad]
+    everything = "\n".join([*agent_texts.values(), _read(task_dir / "user_sim.md"), _read(task_dir / "rubric.json")])
+    score, _ = index.closest(everything)
+    shared = [f"{top}/{rel}" for top in ("workspace", "skills", "mcp") for rel in index.shared_files(task_dir / top)]
     reasons = []
     if score > cfg.max_containment:
         reasons.append(f"too similar to a benchmark task (containment {score} > {cfg.max_containment})")
     if shared:
-        reasons.append(f"workspace reuses benchmark text verbatim: {shared[:5]}")
+        reasons.append(f"reuses benchmark text verbatim: {shared[:5]}")
     if unchecked and not cfg.allow_unchecked_binaries:
-        reasons.append(f"workspace files that cannot be checked (provide a text version or allow it): {unchecked[:5]}")
-    reasons.extend(secret_leaks(task_dir, cfg))
-    return {
-        "passed": not reasons,
-        "reasons": reasons,
-        "max_containment": score,
-        "matched": closest is not None and score > 0,
-        "unchecked_files": unchecked,
-        "n_index_docs": len(index.names),
-        "index_sha256": settings_digest(index, cfg),
-        "task_sha256": task_digest(task_dir),
-    }
+        reasons.append(f"files that cannot be checked (provide a text version): {unchecked[:5]}")
+    reasons += _secret_problems(task_dir, agent_texts, cfg)
+    return {"passed": not reasons, "reasons": reasons, "max_containment": score, "unchecked_files": unchecked}
 
 
-CORPUS_RECORD = ".leakage.json"
-CORPUS_INDEX = "index.jsonl"  # corpus-ingest bookkeeping, not material
-
-
-def check_corpus(root: Path, index: LeakageIndex, cfg: LeakageConfig) -> dict[str, Any]:
-    """Screen collected material before build may use it: every file is checked on its own
-    against the benchmark (containment, identical text). Files that fail, or cannot be read,
-    are listed so the collector can quarantine them; benchmark names are never written down.
-    (Tasks built from the corpus are checked again as a whole by ``check_task``.)"""
-    files: dict[str, dict[str, Any]] = {}
+def screen_materials(root: Path, index: LeakageIndex, cfg: LeakageConfig,
+                     skip: Iterable[str] = ("manifest.jsonl",)) -> dict[str, list[str]]:
+    """Material, file by file (a git repository as one unit, read through git): path -> reasons
+    (only flagged entries are listed)."""
+    flagged: dict[str, list[str]] = {}
+    skipped = set(skip)
+    repos: set[str] = set()
     for rel, path, kind in walk_tree(root):
-        if rel in (CORPUS_RECORD, CORPUS_INDEX) or kind != FILE:
+        repo = _in_git(rel)
+        if repo is not None:
+            if repo not in repos:
+                repos.add(repo)
+                text = git_text(root / repo)
+                reasons = ["cannot be checked"] if text is None and not cfg.allow_unchecked_binaries else []
+                if text and index.closest(text)[0] > cfg.max_containment:
+                    reasons.append("too similar to a benchmark task")
+                if reasons:
+                    flagged[repo.rsplit("/", 1)[0] if "/" in repo else repo] = reasons
+            continue
+        if kind != FILE or rel.rsplit("/", 1)[-1] in skipped:
             continue
         text, checkable = file_text(path, cfg.max_text_file_bytes)
         reasons = []
         if not checkable and not cfg.allow_unchecked_binaries:
-            reasons.append("cannot be checked (provide a text version)")
-        if text:
-            score, _ = index.closest(text)
-            if score > cfg.max_containment:
-                reasons.append(f"too similar to a benchmark task (containment {score})")
+            reasons.append("cannot be checked")
+        if text and index.closest(text)[0] > cfg.max_containment:
+            reasons.append("too similar to a benchmark task")
         if hashlib.sha256(_canonical_bytes(path.read_bytes())).hexdigest() in index.files:
             reasons.append("is a benchmark text")
-        files[rel] = {"sha256": file_digest(path), "passed": not reasons, "reasons": reasons}
-    return {"passed": all(f["passed"] for f in files.values()), "index_sha256": settings_digest(index, cfg),
-            "flagged": sorted(rel for rel, f in files.items() if not f["passed"]), "files": files}
+        if reasons:
+            flagged[rel] = reasons
+    return flagged
 
 
-def write_record(task_dir: Path, record: dict[str, Any]) -> None:
-    write_json(task_dir / RECORD, record)
-
-
-def record_problem(task_dir: Path, index_digest: str | None = None) -> str | None:
-    """None if the task has a passing record for its current content (and index); else why not."""
-    path = task_dir / RECORD
-    if not path.exists():
-        return "no leakage record (run `trajevo leakage`)"
-    try:
-        record = read_json(path)
-    except (json.JSONDecodeError, OSError) as exc:
-        return f"unreadable leakage record: {exc}"
-    if not record.get("passed"):
-        return f"leakage check failed: {record.get('reasons')}"
-    if record.get("task_sha256") != task_digest(task_dir):
-        return "task changed after its leakage check (re-run `trajevo leakage`)"
-    if index_digest is not None and record.get("index_sha256") != index_digest:
-        return "the benchmark index or leakage settings changed since the check (re-run `trajevo leakage`)"
-    return None
-
-
-def current_digest(config: Any) -> str:
-    """Settings digest for the configured index (``config`` is a trajevo Config). Cheap: it
-    hashes the benchmark texts but does not build the index."""
-    cfg = config.leakage
-    return _settings_digest(index_identity(config.require_task_texts(), cfg.ngram, cfg.min_shared_file_bytes), cfg)
+def text_problem(text: str, index: LeakageIndex, cfg: LeakageConfig) -> str | None:
+    """Why a free text (feedback.md, a manifest note) must not reach an agent, or None."""
+    score = index.closest(text)[0]
+    return f"too similar to a benchmark task (containment {score} > {cfg.max_containment})" \
+        if score > cfg.max_containment else None

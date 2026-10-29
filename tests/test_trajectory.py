@@ -277,16 +277,16 @@ def _chat_entry(seq: int, ts: float, kind: str, messages: list, response: dict, 
 
 
 def test_sim_log_merges_into_usersim_chains(tmp_path: Path) -> None:
-    from trajevo.trajectory import USERSIM, dialogue_stats, rollout_issues
+    from trajevo.trajectory import USERSIM, rollout_issues, sim_replies
 
     a1, a2 = call("sh", {"cmd": "ls"}), say("report written")
     follow = "Please also add a summary table"
     a3 = say("table added")
     student = tmp_path / "gateway.jsonl"
     student.write_text("".join(json.dumps(e) + "\n" for e in [
-        _chat_entry(0, 1.0, "rollout", [SYS, user("task")], a1),
-        _chat_entry(1, 2.0, "rollout", [SYS, user("task"), a1, tool("x")], a2),
-        _chat_entry(2, 4.0, "rollout", [SYS, user("task"), a1, tool("x"), a2, user(follow)], a3),
+        _chat_entry(0, 1.0, "agent", [SYS, user("task")], a1),
+        _chat_entry(1, 2.0, "agent", [SYS, user("task"), a1, tool("x")], a2),
+        _chat_entry(2, 4.0, "agent", [SYS, user("task"), a1, tool("x"), a2, user(follow)], a3),
     ]), encoding="utf-8")
     sim_sys = {"role": "system", "content": "[[SIM]] persona"}
     sim = tmp_path / "sim.jsonl"
@@ -299,12 +299,8 @@ def test_sim_log_merges_into_usersim_chains(tmp_path: Path) -> None:
     assert segments[0].n_calls == 3 and segments[0].messages[-1]["content"] == "table added"
     transcript = render_transcript(segments)
     assert f"**user (simulated user)**: {follow}" in transcript and "[[SIM]]" not in transcript
-    dialogue = dialogue_stats([student, sim], "[DONE]")
-    assert dialogue == {"n_sim_calls": 2, "done": True, "problems": []}
-    assert rollout_issues(segments, dialogue, 3) == []
-    unfinished = {"n_sim_calls": 3, "done": False}
-    assert rollout_issues(segments, unfinished, 3) == ["dialogue_hit_turn_limit"]
-    assert rollout_issues(segments, {"n_sim_calls": 1, "done": False}, 3) == ["dialogue_not_finished"]
+    assert sim_replies(segments) == [follow, "great [DONE]"]
+    assert rollout_issues(segments) == []
 
 
 def test_call_stats_only_counts_requested_kinds(tmp_path: Path) -> None:
@@ -312,11 +308,36 @@ def test_call_stats_only_counts_requested_kinds(tmp_path: Path) -> None:
 
     log = tmp_path / "g.jsonl"
     log.write_text("".join(json.dumps(e) + "\n" for e in [
-        _chat_entry(0, 1.0, "rollout", [SYS, user("task")], say("ok")),
+        _chat_entry(0, 1.0, "agent", [SYS, user("task")], say("ok")),
         {**_chat_entry(1, 2.0, "sim", [user("x")], None, tools=False), "status": 502, "error": "boom"},
-        {"seq": 2, "ts": 3.0, "kind": "rollout", "protocol": "openai_responses", "request": {}, "response": {}},
+        {"seq": 2, "ts": 3.0, "kind": "agent", "protocol": "openai_responses", "request": {}, "response": {}},
     ]), encoding="utf-8")
     stats = call_stats(log)
     assert stats["n_ok"] == 1 and stats["n_failed"] == 0 and not stats["last_infra_failed"]
     assert stats["unsupported_protocols"] == ["openai_responses"]
     assert call_stats(log, kinds=("sim",))["n_infra_failed"] == 1
+
+
+def test_unsupported_blocks_and_foreign_models_are_not_trained(tmp_path: Path) -> None:
+    from trajevo.trajectory import rollout_issues
+
+    tools = [{"name": "sh", "input_schema": {"type": "object"}}]
+
+    def entry(seq: int, model: str, messages: list, content: list) -> dict:
+        return {"seq": seq, "ts": float(seq), "kind": "agent", "protocol": "anthropic", "status": 200,
+                "request": {"model": model, "messages": messages, "tools": tools},
+                "response": {"message": {"role": "assistant", "content": content}, "finish_reason": "end_turn"}}
+
+    search = [{"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {"query": "x"}},
+              {"type": "text", "text": "The answer is 42."}]
+    log = tmp_path / "g.jsonl"
+    log.write_text(json.dumps(entry(0, "big", [{"role": "user", "content": "task"}], search)) + "\n", encoding="utf-8")
+    (segment,) = build_segments(log, MARKERS)
+    assert segment.model == "big" and any("unsupported content blocks" in i for i in segment.issues)
+    sub = entry(1, "small", [{"role": "user", "content": "look around the repository please"}],
+                [{"type": "text", "text": "Found three files."}])
+    log.write_text(json.dumps(entry(0, "big", [{"role": "user", "content": "task"}],
+                                    [{"type": "text", "text": "done"}])) + "\n" + json.dumps(sub) + "\n",
+                   encoding="utf-8")
+    issues = rollout_issues(build_segments(log, MARKERS))
+    assert any("served by 'small', not by the main model 'big'" in i for i in issues)
