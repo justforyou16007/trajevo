@@ -341,3 +341,13 @@ def test_unsupported_blocks_and_foreign_models_are_not_trained(tmp_path: Path) -
                    encoding="utf-8")
     issues = rollout_issues(build_segments(log, MARKERS))
     assert any("served by 'small', not by the main model 'big'" in i for i in issues)
+
+
+def test_skill_bodies_are_harness_context() -> None:
+    from trajevo.trajectory import _user_messages
+
+    body = "Base directory for this skill: /home/agent/.trajevo/skills/fmt\n\n# Formats"
+    messages = [SYS, user("task"), call("Skill", {"skill": "fmt"}), tool("Launching skill: fmt"),
+                {"role": "user", "content": [{"type": "text", "text": body}]}, say("done"),
+                user(body)]  # the same text with no skill launched is something the user said
+    assert _user_messages(messages) == ["task", "", body]

@@ -865,13 +865,41 @@ def _status(out: Path, process: dict[str, Any] | None, stats: dict[str, Any]) ->
     return OK, "", result
 
 
+_SKILL_LAUNCHED = "Launching skill:"
+_SKILL_BODY = "Base directory for this skill:"
+
+
+def _user_messages(messages: list[dict[str, Any]]) -> list[str]:
+    """Text of each user message, without the skill bodies the harness adds: when the agent
+    calls the Skill tool, the result is "Launching skill: <name>" and the skill's body follows
+    as user text. Only as many bodies as skills were launched are dropped."""
+    out, launched = [], 0
+    for message in messages:
+        role, content = message.get("role"), message.get("content")
+        if role == "tool":
+            launched += text_of(content).startswith(_SKILL_LAUNCHED)
+            continue
+        if role != "user":
+            launched = 0 if role == "assistant" else launched
+            continue
+        parts = content if isinstance(content, list) else [{"type": "text", "text": text_of(content)}]
+        kept = []
+        for part in parts:
+            if launched and isinstance(part, dict) and str(part.get("text") or "").lstrip().startswith(_SKILL_BODY):
+                launched -= 1
+                continue
+            kept.append(part)
+        launched = 0
+        out.append(text_of(kept))
+    return out
+
+
 def _user_turns(segment: Segment, markers: list[str]) -> list[str]:
     """Residues of the user turns of a segment that came from the user (not tool results,
     not harness context, not a compaction request or the summary a continuation starts from)."""
     out = []
-    users = [m for m in segment.messages if m.get("role") == "user"]
-    for i, message in enumerate(users):
-        text = text_of(message.get("content"))
+    users = _user_messages(segment.messages)
+    for i, text in enumerate(users):
         if segment.kind == CONTINUATION and i == 0:
             continue  # the summary carrier
         if segment.compacted and i == len(users) - 1 and any(m.lower() in text.lower() for m in markers):

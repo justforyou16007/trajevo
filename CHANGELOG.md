@@ -14,6 +14,9 @@
 - **exec-docker 隔离 MCP 数据**：MCP 目录归 `mcp` 用户、权限 700，服务经 root 拥有的启动器 `trajevo-mcp` 以 `mcp` 身份启动（sudo 只放行这个启动器）；agent 只能通过工具访问数据。harness 镜像加装 sudo。
 - collect / feedback skills、scenarios / refine / builder 提示按"真实文件是工作对象"重写；明确不收 LLM 对话训练集和合成数据集。
 
+- **轨迹检查认得 skill 注入**：agent 调用 Skill 工具后，claude-code 把 skill 正文作为 user 文本放在 "Launching skill: …" 结果后面；这是 harness 上下文，不再算作"多出来的用户轮次"（只按实际启动的 skill 数量剔除）。
+- **只缺分析报告时重新分析，不重跑**：`trace.json` 缺失而 `exec.json` 和 `out/` 都在时，从 `out/` 重新分析；已判分的 outcome 同步新的 clean 结果。分析逻辑改了之后，删掉 trace.json 再跑一次 execute,accept 即可。
+
 ### Notes & Caveats
 - 破坏性：Scenario、Variant 的字段变了（`materials` 改为 `{file, use}` 列表），旧的 scenarios / variants / manifest 需要重新生成。
 - `tools` 型场景仍可只把材料当参考；文件型比例由 `min_file_share` 控制。

@@ -123,6 +123,10 @@ async def test_stages_and_resume(tmp_path: Path, upstream) -> None:
     before = exec_record.stat().st_mtime_ns
     result = await Pipeline(config, 1).run()
     assert exec_record.stat().st_mtime_ns == before  # nothing executed twice
+    # a missing trace report is analysed again from out/, not executed again
+    (lay.attempts("s01-v1") / "a0" / "trace.json").unlink()
+    await Pipeline(config, 1).run(("execute", "accept"))
+    assert exec_record.stat().st_mtime_ns == before and (lay.attempts("s01-v1") / "a0" / "trace.json").exists()
     assert result["scenarios"] == {"skipped": "scenarios exist"} and result["export"]["n_sft"] == 1
 
 

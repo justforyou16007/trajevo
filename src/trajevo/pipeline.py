@@ -499,14 +499,20 @@ class Pipeline:
         return result
 
     async def trace(self, task_id: str, attempt: str, attempt_dir: Path, run: bool) -> dict[str, Any] | None:
+        """The attempt's trace report: kept if written; analysed again from ``out/`` when only the
+        report is missing (exec.json is written once the execution side has finished);
+        otherwise the attempt is executed (with ``run``)."""
         if (attempt_dir / "trace.json").exists():
             return read_json(attempt_dir / "trace.json")
-        if not run:
-            return None
         task_dir = self.lay.task(task_id)
-        async with self._execute:
-            process = await execute(self.config, self.lay.work(task_id) / "handoff", self.handoff_id(task_id),
-                                    attempt_dir, attempt)
+        if (attempt_dir / "exec.json").is_file() and (attempt_dir / "out").is_dir():
+            process = read_json(attempt_dir / "exec.json")
+        elif not run:
+            return None
+        else:
+            async with self._execute:
+                process = await execute(self.config, self.lay.work(task_id) / "handoff", self.handoff_id(task_id),
+                                        attempt_dir, attempt)
         report, segments = await asyncio.to_thread(analyse, task_dir, load_spec(task_dir), attempt_dir / "out",
                                                    self.config.export, process)
         (attempt_dir / "transcript.md").write_text(render_transcript(segments), encoding="utf-8")
@@ -518,6 +524,9 @@ class Pipeline:
         if (attempt_dir / OUTCOME).exists():
             previous = read_json(attempt_dir / OUTCOME)
             if previous.get("graded") is not False:  # judges that failed are tried again
+                if previous.get("clean") != report["clean"]:  # the trace was analysed again
+                    previous = {**previous, "clean": report["clean"]}
+                    write_json(attempt_dir / OUTCOME, previous)
                 return previous
         outcome: dict[str, Any] = {"attempt": attempt, "status": report["status"], "clean": report["clean"],
                                    "passed": False, "ratio": 0.0}
