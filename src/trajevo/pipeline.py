@@ -30,16 +30,18 @@ import logging
 import math
 import re
 import shutil
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from trajevo.accept import OUTCOME, check_grade, outcome_from_files, run_export
-from trajevo.agent import run_agent
+from trajevo.agent import fill, run_agent
 from trajevo.config import STAGES, Config, ConfigError
 from trajevo.fsutil import FILE, iter_jsonl, read_json, walk_tree, write_json, write_jsonl
 from trajevo.generate import (
+    DOCKERFILE,
     INSTRUCTION,
     MCP,
     RUBRIC,
@@ -537,6 +539,10 @@ class Pipeline:
             inputs["initial_mcp"] = task_dir / MCP
             if (attempt_dir / "out" / "mcp_state").is_dir():
                 inputs["final_mcp"] = attempt_dir / "out" / "mcp_state"
+        if self.config.grading.runtime_command:
+            if (task_dir / DOCKERFILE).is_file():
+                inputs[DOCKERFILE] = task_dir / DOCKERFILE
+            inputs[RUNTIME_WRAPPER] = write_runtime_wrapper(self.config, attempt_dir / RUNTIME_WRAPPER)
 
         async def one(j: int) -> dict[str, Any]:
             async with self._judge:
@@ -557,6 +563,39 @@ class Pipeline:
             return {"graded": False, "problems": problems}
         return {"graded": True, "passed": result.passed, "ratio": result.ratio, "scores": result.scores,
                 "weak_items": list(result.weak_items)}
+
+
+RUNTIME_WRAPPER = "run_in_runtime.py"
+_WRAPPER = '''"""Run a command in the task's runtime (the environment its Dockerfile describes, offline),
+with this directory as the working directory:
+
+    python run_in_runtime.py <command> [args...]
+"""
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+here = Path(__file__).resolve().parent
+dockerfile = here / "Dockerfile"
+values = {{"{{dir}}": str(here), "{{dockerfile}}": str(dockerfile) if dockerfile.is_file() else ""}}
+argv = json.loads({argv!r})
+for key, value in values.items():
+    argv = [arg.replace(key, value) for arg in argv]
+if len(sys.argv) < 2:
+    sys.exit(__doc__)
+sys.exit(subprocess.run([*argv, "--", *sys.argv[1:]]).returncode)
+'''
+
+
+def write_runtime_wrapper(config: Config, path: Path) -> Path:
+    """The judge's ``run_in_runtime.py``: grading.runtime_command with this machine's values
+    filled in; ``{dir}`` / ``{dockerfile}`` are filled where the judge runs it."""
+    variables = {"python": sys.executable, **config.template_vars, "dir": "{dir}", "dockerfile": "{dockerfile}"}
+    argv = [fill(arg, variables) for arg in config.grading.runtime_command]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(_WRAPPER.format(argv=json.dumps(argv)), encoding="utf-8")
+    return path
 
 
 # --- producing the inputs on demand ----------------------------------------------------------------

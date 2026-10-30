@@ -39,6 +39,19 @@ exec-local's gateway, simulated user and result handling and replaces only the a
    containers and the network are removed (`docker.keep_failed: true` keeps them after a failed
    turn for inspection).
 
+## Checks for judges
+
+`run_docker.py check --config exec.yaml --dir DIR [--dockerfile F] -- COMMAND …` runs COMMAND in
+the task's runtime image (built as above), offline, with DIR mounted as the working directory.
+Point TrajEvo's `grading.runtime_command` at it so judges can verify in the task's own
+environment (LibreOffice recalculation, the task's tools and tests):
+
+```yaml
+grading:
+  runtime_command: ["{python}", "<skills>/exec-docker/scripts/run_docker.py", "check",
+                    "--config", "{config_dir}/exec.yaml", "--dir", "{dir}", "--dockerfile", "{dockerfile}"]
+```
+
 ## Config
 
 `exec.example.yaml` next to this file; the `docker:` section:

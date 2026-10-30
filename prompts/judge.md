@@ -11,6 +11,7 @@
 - `transcript.md`：执行过程（agent 的回复、工具调用、多轮任务里标为 "user (simulated user)" 的用户轮次）。
 - `initial_mcp/`、`final_mcp/`（任务有 MCP 工具时）：MCP 服务的目录在执行前后的状态（服务把数据库、账户等状态存在这里），用来核验 agent 通过工具做的修改。
 - `workspace/`：执行结束时 agent 工作目录的**最终**副本（instruction 里的相对路径都相对于它）；`initial_workspace/`：开始时的工作目录，用来对比 agent 改了什么。
+- `run_in_runtime.py`（有时提供）：在任务的运行环境里执行命令——`python run_in_runtime.py <命令> [参数…]`，当前目录就是命令的工作目录，不联网；`Dockerfile` 是这个环境的说明。rubric 要求用任务环境里的软件核验（例如 LibreOffice 重算、跑任务自带的工具或测试）时，用它实际执行，不要因为本机缺软件就跳过或凭推测打分。
 
 ## 产物
 

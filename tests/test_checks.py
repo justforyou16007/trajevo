@@ -164,3 +164,22 @@ def test_feedback_states_task_types() -> None:
     problems = task_type_problems(one_table)
     assert len(problems) == 4 and "given 1 time(s) for 2 direction(s)" in problems[0]
     assert len(task_type_problems("# Feedback" + NL + "free text only")) == 4
+
+
+def test_runtime_wrapper_for_judges(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    from conftest import make_config
+
+    from trajevo.pipeline import write_runtime_wrapper
+
+    config = make_config(tmp_path, "http://unused", grading={
+        "runtime_command": ["{python}", "-c", "import sys; print(sys.argv[1:])", "{dir}", "{dockerfile}"]})
+    judge_dir = tmp_path / "judge"
+    wrapper = write_runtime_wrapper(config, judge_dir / "run_in_runtime.py")
+    run = lambda: subprocess.run([sys.executable, str(wrapper), "soffice", "--headless"],  # noqa: E731
+                                 capture_output=True, text=True, check=True).stdout
+    assert run().strip() == str([str(judge_dir.resolve()), "", "--", "soffice", "--headless"])
+    (judge_dir / "Dockerfile").write_text("FROM ubuntu:24.04", encoding="utf-8")
+    assert repr(str(judge_dir.resolve() / "Dockerfile")) in run()

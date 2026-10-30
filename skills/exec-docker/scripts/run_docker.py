@@ -2,6 +2,10 @@
 cannot reach the network, only the recording gateway.
 
     python run_docker.py --config exec.yaml [--harness default] [--model M] [--run-id ID] HANDOFF OUT
+    python run_docker.py check --config exec.yaml --dir DIR [--dockerfile F] -- COMMAND ...
+
+``check`` is for judges (TrajEvo's grading.runtime_command): COMMAND runs in the task's runtime
+image, offline, with DIR mounted as its working directory.
 
 Per attempt:
 - image: the harness image of the task's base (``ubuntu:24.04`` default, ``ubuntu:22.04``),
@@ -21,7 +25,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path, PurePosixPath
@@ -259,7 +265,45 @@ class DockerAttempt(Attempt):
         await super().teardown()
 
 
+def check(argv: list[str]) -> int:
+    """Run a command in the task's runtime image (harness + task Dockerfile), offline, with
+    ``--dir`` mounted as ``/check`` and as the working directory; returns its exit code."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="run_docker.py check", description=check.__doc__)
+    parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--dir", required=True, type=Path)
+    parser.add_argument("--dockerfile", default="")
+    parser.add_argument("--timeout", type=float, default=1800)
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args(argv)
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if not command:
+        parser.error("give the command after --")
+    cfg = load_exec_config(args.config, DockerExecConfig)
+    assert isinstance(cfg, DockerExecConfig)
+    dockerfile = Path(args.dockerfile).read_text(encoding="utf-8") if args.dockerfile else None
+    # the build context sits next to DIR: a minimal environment has no usable TEMP for docker
+    scratch = args.dir.resolve().parent / f".trajevo-check-{os.getpid()}"
+    try:
+        image = task_image(cfg.docker, dockerfile, scratch / "context")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    limits = [*(["--cpus", str(cfg.docker.cpus)] if cfg.docker.cpus else []),
+              *(["--memory", cfg.docker.memory] if cfg.docker.memory else [])]
+    mount = f"type=bind,source={args.dir.resolve()},target=/check"
+    try:
+        return subprocess.run(["docker", "run", "--rm", "--network", "none", *limits, "--mount", mount,
+                               "-w", "/check", image, *command], timeout=args.timeout).returncode
+    except subprocess.TimeoutExpired:
+        print(f"timed out after {args.timeout:.0f}s", file=sys.stderr)
+        return 124
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["check"]:
+        return check(argv[1:])
     args = parse_args(argv, "TrajEvo Docker execution side")
     cfg = load_exec_config(args.config, DockerExecConfig)
     assert isinstance(cfg, DockerExecConfig)

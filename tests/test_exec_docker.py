@@ -117,3 +117,19 @@ async def test_multi_turn_in_container(tmp_path: Path, upstream) -> None:
     assert (out / "workspace" / "followup_2.txt").exists()
     report, _ = analyse(task, load_spec(task), out, ExportConfig(max_tokens=None))
     assert report["clean"] and report["turns"] == 2, report
+
+
+def test_check_runs_in_the_task_runtime_offline(tmp_path: Path) -> None:
+    judge_dir = tmp_path / "judge"
+    judge_dir.mkdir()
+    (judge_dir / "Dockerfile").write_text("FROM ubuntu:24.04\nRUN echo runtime-tool > /opt/tool.txt\n", encoding="utf-8")
+    script = ("import socket, pathlib\n"
+              "tool = pathlib.Path('/opt/tool.txt').read_text().strip()\n"
+              "try:\n    socket.create_connection(('1.1.1.1', 80), 3); net = 'ONLINE'\n"
+              "except OSError:\n    net = 'OFFLINE'\n"
+              "pathlib.Path('checked.txt').write_text(tool + ' ' + net)\n")
+    proc = subprocess.run([sys.executable, str(RUN_DOCKER), "check", "--config", str(exec_config(tmp_path, "http://x")),
+                           "--dir", str(judge_dir), "--dockerfile", str(judge_dir / "Dockerfile"), "--",
+                           "python3", "-c", script], env=_executor_env(), capture_output=True, text=True, timeout=900)
+    assert proc.returncode == 0, proc.stderr
+    assert (judge_dir / "checked.txt").read_text() == "runtime-tool OFFLINE"

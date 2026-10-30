@@ -107,6 +107,11 @@ class PipelineConfig(_Cfg):
 class GradingConfig(_Cfg):
     pass_ratio: float = Field(default=0.8, ge=0, le=1)  # sum(score) / sum(max_score) needed to pass
     n_judges: int = Field(default=1, ge=1)  # per attempt; scores are combined item by item (median)
+    # how a judge runs a command in the task's runtime (the execution side's job), e.g. exec-docker's
+    # ``run_docker.py check``: ``{python}``, ``{config_dir}``, and ``{dir}`` (the judge's directory,
+    # mounted as the working directory) / ``{dockerfile}`` (the task's Dockerfile or ""); the
+    # judge's command follows after ``--``. Empty: judges check with what this machine has.
+    runtime_command: list[str] = Field(default_factory=list)
 
 
 class LeakageConfig(_Cfg):
