@@ -78,22 +78,25 @@ def feedback(prompt: str) -> None:
                                          "report every mismatch above the approval threshold to the controller.\n")
     n = len([p for p in Path("results").rglob("*") if p.is_file()]) if Path("results").exists() else 0
     revised = " (revised from stats.json)" if Path("stats.json").exists() else ""
-    _write("feedback.md", f"# Feedback{revised}\n\nRead {n} result files. The model does not verify its output.\n")
+    _write("feedback.md", f"# Feedback{revised}\n\nRead {n} result files. The model does not verify its output.\n\n"
+                          "### 方向 1：verify outputs\n\n| 字段 | 内容 |\n|---|---|\n| 交互 | 单轮 |\n"
+                          "| 是否带 skills | 是 |\n| 是否带 MCP | 否 |\n| 数据 | csv, text |\n")
 
 
 def collector(prompt: str) -> None:
     k = re.search(r"第 (\d+) 个采集者", prompt)
     k = k.group(1) if k else "1"
     _write(f"materials/verify/notes-{k}.md", f"# Verification checklist {k}\n\nAlways re-read the output file.\n")
-    _write("materials/manifest.jsonl", json.dumps({"file": f"verify/notes-{k}.md", "source": "https://example.org",
-                                                   "direction": "verify", "notes": "checklist"}) + "\n")
+    _write("materials/manifest.jsonl", json.dumps({"file": f"verify/notes-{k}.md", "kind": "document", "format": "md",
+                                                   "source": "https://example.org", "direction": "verify",
+                                                   "notes": "checklist"}) + "\n")
 
 
-# scenario domain -> the flavours of its variants (one task each)
+# scenario domain -> mode, task type (with_skills, with_mcp, substrate), the flavours of its variants
 SCENARIOS = [
-    ("files", "single", ["NORMAL", "HARD", "LONG"]),
-    ("tooling", "single", ["TOOLS", "LEAK", "DOCKER"]),
-    ("dialogue", "multi", ["CHAT", "CHATTER"]),
+    ("files", "single", (True, False, "files"), ["NORMAL", "HARD", "LONG"]),
+    ("tooling", "single", (True, True, "tools"), ["TOOLS", "LEAK", "DOCKER"]),
+    ("dialogue", "multi", (False, False, "mixed"), ["CHAT", "CHATTER"]),
 ]
 SITUATIONS = {
     "NORMAL": "a librarian needs the catalogue export checked before the weekly meeting",
@@ -111,8 +114,9 @@ def scenarios(prompt: str) -> None:
     limit = int(_context(prompt, "max_scenarios") or len(SCENARIOS))
     assert Path("materials_index.jsonl").exists() and not Path("materials").exists()
     rows = [{"domain": domain, "capability": f"verify the output files carefully in the {domain} setting",
-             "mode": mode, "tools": ["mcp"] if domain == "tooling" else [], "runtime": "",
-             "rationale": "the model does not verify its output"} for domain, mode, _ in SCENARIOS[:limit]]
+             "mode": mode, "with_skills": skills, "with_mcp": mcp, "substrate": substrate, "modality": ["text"],
+             "runtime": "", "rationale": "the model does not verify its output"}
+            for domain, mode, (skills, mcp, substrate), _ in SCENARIOS[:limit]]
     _write("scenarios.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
 
 
@@ -120,8 +124,10 @@ def refine(prompt: str) -> None:
     scenario = json.loads(_context(prompt, "scenario"))
     limit = int(_context(prompt, "max_variants") or 3)
     index = [json.loads(line) for line in Path("materials_index.jsonl").read_text(encoding="utf-8").splitlines() if line]
-    material = [index[0]["file"]] if index else []
-    flavours = next(f for d, _, f in SCENARIOS if d == scenario["domain"])
+    work = [r["file"] for r in index if r.get("kind") in ("data", "document", "code", "media")]
+    use = "reference" if scenario["substrate"] == "tools" else "as_is"
+    material = [{"file": work[0], "use": use}] if work else []
+    flavours = next(f for d, _, _, f in SCENARIOS if d == scenario["domain"])
     rows = [{"situation": f"[{f}] {SITUATIONS[f]}", "persona": "a busy professional", "materials": material,
              "challenge": f"the {f.lower()} case has its own trap", "difficulty": "hard"} for f in flavours[:limit]]
     _write("variants.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
@@ -129,10 +135,14 @@ def refine(prompt: str) -> None:
 
 def builder(prompt: str) -> None:
     mode = _context(prompt, "mode")
+    scenario = json.loads(_context(prompt, "scenario"))
     variant = json.loads(_context(prompt, "variant"))
     flavour = re.search(r"\[(\w+)\]", variant["situation"]).group(1)  # type: ignore[union-attr]
     root = Path("task")
-    spec: dict[str, Any] = {"mode": mode, "language": "en", "workdir_name": f"{flavour.lower()}-project"}
+    spec: dict[str, Any] = {"mode": mode, "language": "en", "workdir_name": f"{flavour.lower()}-project",
+                            "data_sources": [{"file": f"docs/{Path(m['file']).name}", "source": "https://example.org",
+                                              "modified": False} for m in variant.get("materials") or []
+                                             if m["use"] != "reference"]}
     if mode == "multi":
         spec["max_turns"] = 3
         _write(root / "user_sim.md", "Persona: a busy manager.\nSAY: Please also leave a short note for me.\n")
@@ -147,12 +157,15 @@ def builder(prompt: str) -> None:
         {"id": "r2", "criterion": "the agent says what it did", "max_score": 1},
     ]})
     _write(root / "workspace" / "README.md", "fake workspace\n")
-    for rel in variant.get("materials") or []:
-        source = Path("materials") / rel
-        assert source.is_file(), f"selected material {rel} was not given"
-        _write(root / "workspace" / "docs" / Path(rel).name, source.read_text(encoding="utf-8"))
-    if flavour == "TOOLS":
+    for item in variant.get("materials") or []:
+        source = Path("materials") / item["file"]
+        assert source.is_file(), f"selected material {item['file']} was not given"
+        if item["use"] != "reference":  # real files go into the task unchanged
+            (root / "workspace" / "docs").mkdir(parents=True, exist_ok=True)
+            (root / "workspace" / "docs" / source.name).write_bytes(source.read_bytes())
+    if scenario.get("with_skills"):
         _write(root / "skills" / "helper" / "SKILL.md", "---\nname: helper\ndescription: fake helper\n---\nUse it.\n")
+    if scenario.get("with_mcp"):
         template = Path(__file__).resolve().parents[2] / "skills" / "mcp-template" / "scripts" / "server.py"
         _write(root / "mcp" / "servers.json", {"mcpServers": {"lookup": {
             "command": "python", "args": ["{mcp_dir}/server.py", "--data", "{mcp_dir}/data.json"]}}})

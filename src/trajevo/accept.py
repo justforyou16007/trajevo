@@ -191,6 +191,9 @@ def _task_stats(lay: Layout, item: dict[str, Any], graded: list[dict[str, Any]])
     if not built:
         stats["build_problems"] = read_json(build).get("problems", [])[:5] if build.exists() else ["not built"]
         return stats
+    used = read_json(build).get("materials") or []
+    stats["real_files"] = sorted({name for u in used for name in u.get("matched", [])})
+    stats["materials_used"] = [{"file": u["file"], "use": u["use"]} for u in used if u.get("ok")]
     ratios = [o.get("ratio", 0.0) for o in graded]
     passed = sum(bool(o.get("passed")) for o in graded)
     weak: dict[str, int] = {}
@@ -220,7 +223,11 @@ def _scenario_stats(scenarios: list[dict[str, Any]], tasks: list[dict[str, Any]]
         attempts = sum(t.get("n_attempts") or 0 for t in mine)
         passed = sum(t.get("n_passed") or 0 for t in mine)
         out.append({"id": scenario["id"], "domain": scenario.get("domain"), "capability": scenario.get("capability"),
-                    "mode": scenario.get("mode"), "n_tasks": len(mine), "n_built": sum(bool(t["built"]) for t in mine),
+                    "mode": scenario.get("mode"), "with_skills": scenario.get("with_skills"),
+                    "with_mcp": scenario.get("with_mcp"), "substrate": scenario.get("substrate"),
+                    "modality": scenario.get("modality"),
+                    "n_tasks": len(mine), "n_built": sum(bool(t["built"]) for t in mine),
+                    "real_files": sum(len(t.get("real_files") or []) for t in mine),
                     "pass_rate": round(passed / attempts, 4) if attempts else None})
     return out
 

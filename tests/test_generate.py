@@ -14,8 +14,10 @@ from trajevo.generate import (
     check_scenarios,
     check_variants,
     handoff,
+    material_usage,
     mcp_smoke,
     near_duplicates,
+    usage_problems,
 )
 
 
@@ -41,20 +43,28 @@ def task(root: Path, task_id: str = "t1", mode: str = "single", **extra: object)
 # --- layers -----------------------------------------------------------------------------------------
 
 SCENARIO = {"domain": "finance", "capability": "reconcile ledgers and explain every difference", "mode": "single",
+            "with_skills": True, "with_mcp": False, "substrate": "files", "modality": ["spreadsheet"],
             "rationale": "feedback section 2"}
 VARIANT = {"situation": "month-end close at a retail chain with two exports", "persona": "a terse controller",
-           "materials": ["fin/ledger.csv"], "challenge": "dates use two formats", "difficulty": "hard"}
+           "materials": [{"file": "fin/ledger.csv", "use": "as_is"}], "challenge": "dates use two formats",
+           "difficulty": "hard"}
 
 
 def test_scenarios_layer(tmp_path: Path) -> None:
-    good = jsonl(tmp_path / "a.jsonl", [SCENARIO, {**SCENARIO, "domain": "operations",
-                                                   "capability": "find the failing service from monitoring data"}])
+    other = {**SCENARIO, "domain": "operations", "capability": "find the failing service from monitoring data"}
+    good = jsonl(tmp_path / "a.jsonl", [SCENARIO, other])
     assert check_scenarios(good, 5) == []
     assert "at most 1" in check_scenarios(good, 1)[0]
+    tools = jsonl(tmp_path / "t.jsonl", [{**SCENARIO, "substrate": "tools"}, {**other, "substrate": "tools"}])
+    assert "work on real files" in check_scenarios(tools, 5, 0.5)[0]
+    mixed = jsonl(tmp_path / "m.jsonl", [{**SCENARIO, "substrate": "tools"}, {**other, "substrate": "mixed"}])
+    assert check_scenarios(mixed, 5, 0.5) == []
     dup = jsonl(tmp_path / "b.jsonl", [SCENARIO, dict(SCENARIO)])
     assert "nearly the same scenario" in check_scenarios(dup, 5)[0]
     bad = jsonl(tmp_path / "c.jsonl", [{**SCENARIO, "mode": "both"}])
     assert "mode" in check_scenarios(bad, 5)[0]
+    untyped = jsonl(tmp_path / "u.jsonl", [{k: v for k, v in SCENARIO.items() if k != "with_mcp"}])
+    assert "with_mcp" in check_scenarios(untyped, 5)[0]
     assert "lists no scenario" in check_scenarios(jsonl(tmp_path / "d.jsonl", []), 5)[0]
     assert "not JSON lines" in check_scenarios(write(tmp_path / "e.jsonl", "{nope"), 5)[0]
 
@@ -63,22 +73,53 @@ def test_variants_layer(tmp_path: Path) -> None:
     materials = tmp_path / "m"
     write(materials / "fin" / "ledger.csv", "a,b\n")
     write(materials / "web" / "copied.txt", "x")
-    allowed = ["fin/ledger.csv", "repo"]
     write(materials / "repo" / "src" / "x.py", "x = 1\n")
+    write(materials / "spec" / "rfc.md", "a spec")
+    allowed = {"fin/ledger.csv": "data", "repo": "code", "spec/rfc.md": "reference"}
     other = {**VARIANT, "situation": "an auditor samples invoices from a supplier dispute",
-             "materials": ["repo/src/x.py"]}
-    assert check_variants(jsonl(tmp_path / "a.jsonl", [VARIANT, other]), 3, materials, allowed) == []
-    missing = jsonl(tmp_path / "b.jsonl", [{**VARIANT, "materials": ["fin/nope.csv"]}])
-    assert "not available" in check_variants(missing, 3, materials, ["fin/nope.csv"])[0]
-    unscreened = jsonl(tmp_path / "c.jsonl", [{**VARIANT, "materials": ["web/copied.txt"]}])
+             "materials": [{"file": "repo/src/x.py", "use": "excerpt"}, {"file": "spec/rfc.md", "use": "reference"}]}
+    assert check_variants(jsonl(tmp_path / "a.jsonl", [VARIANT, other]), 3, materials, allowed, "files") == []
+    missing = jsonl(tmp_path / "b.jsonl", [{**VARIANT, "materials": [{"file": "fin/nope.csv", "use": "as_is"}]}])
+    assert "not available" in check_variants(missing, 3, materials, {"fin/nope.csv": "data"})[0]
+    unscreened = jsonl(tmp_path / "c.jsonl", [{**VARIANT, "materials": [{"file": "web/copied.txt", "use": "as_is"}]}])
     assert "not available" in check_variants(unscreened, 3, materials, allowed)[0]
-    whole_dir = jsonl(tmp_path / "d.jsonl", [{**VARIANT, "materials": ["fin"]}])
-    assert "not available" in check_variants(whole_dir, 3, materials, allowed)[0]
-    escape = jsonl(tmp_path / "e.jsonl", [{**VARIANT, "materials": ["../secret"]}])
+    as_ref = jsonl(tmp_path / "r.jsonl", [{**VARIANT, "materials": [{"file": "spec/rfc.md", "use": "as_is"}]}])
+    assert "only be used as reference" in check_variants(as_ref, 3, materials, allowed)[0]
+    only_ref = jsonl(tmp_path / "o.jsonl", [{**VARIANT, "materials": [{"file": "spec/rfc.md", "use": "reference"}]}])
+    assert "needs at least one real file" in check_variants(only_ref, 3, materials, allowed, "mixed")[0]
+    assert check_variants(only_ref, 3, materials, allowed, "tools") == []
+    old_style = jsonl(tmp_path / "s.jsonl", [{**VARIANT, "materials": ["fin/ledger.csv"]}])
+    assert check_variants(old_style, 3, materials, allowed)
+    escape = jsonl(tmp_path / "e.jsonl", [{**VARIANT, "materials": [{"file": "../secret", "use": "as_is"}]}])
     assert "not a relative path" in check_variants(escape, 3, materials, allowed)[0]
     dup = jsonl(tmp_path / "f.jsonl", [VARIANT, VARIANT])
     assert "nearly the same variant" in check_variants(dup, 3, materials, allowed)[0]
     assert near_duplicates(["completely different words here now", "something else entirely is written"]) == []
+
+
+def test_material_usage(tmp_path: Path) -> None:
+    materials = tmp_path / "m"
+    report = "\n".join(f"Line {i}: the district reported {i * 37} units shipped to warehouse {i % 7}." for i in range(80))
+    write(materials / "fin" / "report.txt", report)
+    (materials / "media").mkdir(parents=True)
+    (materials / "media" / "clip.bin").write_bytes(bytes(range(256)) * 40)
+    uses = [{"file": "fin/report.txt", "use": "as_is"}, {"file": "media/clip.bin", "use": "excerpt"},
+            {"file": "fin/report.txt", "use": "reference"}]
+    t = task(tmp_path / "tasks", "t1")
+    write(t / "workspace" / "data" / "q3.txt", report.replace("\n", "\r\n") + "\n")  # line endings do not count
+    (t / "workspace" / "media").mkdir(parents=True)
+    (t / "workspace" / "media" / "part.bin").write_bytes((bytes(range(256)) * 40)[1000:5000])
+    usage = material_usage(t, materials, uses)
+    assert [(u["file"], u["use"], u["ok"]) for u in usage] == [("fin/report.txt", "as_is", True),
+                                                                ("media/clip.bin", "excerpt", True)]
+    assert usage[0]["matched"] == ["workspace/data/q3.txt"] and usage_problems(usage) == []
+    excerpt = task(tmp_path / "tasks", "t2")
+    write(excerpt / "workspace" / "part.txt", "\n".join(report.splitlines()[10:40]))
+    assert material_usage(excerpt, materials, [{"file": "fin/report.txt", "use": "excerpt"}])[0]["ok"]
+    rewritten = task(tmp_path / "tasks", "t3")
+    write(rewritten / "workspace" / "data.json", '{"rows": [{"district": 1, "units": 37}]}')
+    usage = material_usage(rewritten, materials, [{"file": "fin/report.txt", "use": "as_is"}])
+    assert not usage[0]["ok"] and "put the real file in the task" in usage_problems(usage)[0]
 
 
 # --- environment format --------------------------------------------------------------------------------

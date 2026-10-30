@@ -123,8 +123,8 @@ def harness_image(cfg: DockerSection, base: str) -> str:
     if base not in cfg.bases:
         raise ExecError(f"unsupported base image {base!r}: choose from {sorted(cfg.bases)}")
     path = IMAGES / cfg.bases[base]
-    text = path.read_text(encoding="utf-8")
-    tag = f"trajevo-harness:{base.split(':')[-1]}-{hashlib.sha256(text.encode()).hexdigest()[:10]}"
+    content = path.read_bytes() + (IMAGES / "trajevo-mcp").read_bytes()  # the launcher is copied in
+    tag = f"trajevo-harness:{base.split(':')[-1]}-{hashlib.sha256(content).hexdigest()[:10]}"
     return _build(tag, path, IMAGES)
 
 
@@ -159,7 +159,8 @@ class DockerAttempt(Attempt):
         name = re.sub(r"[^a-z0-9_.-]+", "-", self.run_id.lower())[:60]
         self.network, self.relay, self.container = f"trajevo-net-{name}", f"trajevo-relay-{name}", f"trajevo-task-{name}"
         self.config_home = PurePosixPath(self.dcfg.home) / ".trajevo"
-        self.mcp_home = PurePosixPath("/opt/trajevo/mcp")
+        self.mcp_home = PurePosixPath("/opt/trajevo/mcp")  # owned by the mcp user: tools only
+        self.launch_home = PurePosixPath("/opt/trajevo/launch")  # root-owned launch specs
         self.created: list[tuple[str, str]] = []
         self.failed = False
 
@@ -191,9 +192,16 @@ class DockerAttempt(Attempt):
         (stage / "config").mkdir(parents=True)
         write_json(stage / "config" / "settings.json", self.settings(base))
         servers = self.mcp_servers()
-        write_json(stage / "mcp.json", mcp_config(servers, str(self.mcp_home), self.workdir))
+        resolved = mcp_config(servers, str(self.mcp_home), self.workdir)["mcpServers"]
+        # the harness starts each server through the launcher as the mcp user; it never sees the data
+        write_json(stage / "mcp.json", {"mcpServers": {
+            name: {"command": "sudo", "args": ["-n", "-u", "mcp", "/usr/local/bin/trajevo-mcp", name]}
+            for name in resolved}})
+        for name, spec in resolved.items():
+            write_json(stage / "launch" / f"{name}.json", {"command": spec.get("command"), "args": spec.get("args", []),
+                                                          "env": spec.get("env", {}), "cwd": str(self.mcp_home)})
         _docker("exec", "-u", "root", self.container, "mkdir", "-p", self.workdir, f"{self.config_home}/skills",
-                str(self.mcp_home))
+                str(self.mcp_home), str(self.launch_home))
         _docker("cp", f"{self.handoff / 'workspace'}/.", f"{self.container}:{self.workdir}/")
         _docker("cp", f"{stage / 'config'}/.", f"{self.container}:{self.config_home}/")
         _docker("cp", str(stage / "mcp.json"), f"{self.container}:{self.config_home}/mcp.json")
@@ -201,12 +209,15 @@ class DockerAttempt(Attempt):
             _docker("cp", str(self.handoff / "skills" / name), f"{self.container}:{self.config_home}/skills/{name}")
         if servers:
             _docker("cp", f"{self.handoff / 'mcp'}/.", f"{self.container}:{self.mcp_home}/")
+            _docker("cp", f"{stage / 'launch'}/.", f"{self.container}:{self.launch_home}/")
+            _docker("exec", "-u", "root", self.container, "sh", "-c",
+                    f"chown -R root:root {self.launch_home} && chmod 644 {self.launch_home}/*.json && "
+                    f"chown -R mcp:mcp {self.mcp_home} && chmod 700 {self.mcp_home}")
         for src, dst in d.copy_in.items():
             _docker("exec", "-u", "root", self.container, "mkdir", "-p", str(PurePosixPath(dst).parent))
             _docker("cp", src, f"{self.container}:{dst}")
         owner = f"{d.user}:{d.user}"
-        _docker("exec", "-u", "root", self.container, "chown", "-R", owner, self.workdir, str(self.config_home),
-                str(self.mcp_home))
+        _docker("exec", "-u", "root", self.container, "chown", "-R", owner, self.workdir, str(self.config_home))
         return {"settings": f"{self.config_home}/settings.json", "mcp_config": f"{self.config_home}/mcp.json",
                 "cwd": self.workdir, "config_dir": str(self.config_home), "python": "python3", "model": self.model}
 

@@ -8,7 +8,7 @@ from pathlib import Path
 from trajevo.accept import _estimator, _fits
 from trajevo.config import ExportConfig
 from trajevo.generate import TaskSpec
-from trajevo.pipeline import _quotas, materials_index
+from trajevo.pipeline import _quotas, materials_index, task_type_problems
 from trajevo.trajectory import (
     CONTINUATION,
     MAIN,
@@ -21,6 +21,7 @@ from trajevo.trajectory import (
     turn_problems,
 )
 
+NL = chr(10)
 SINGLE = TaskSpec(id="t", mode="single")
 MULTI = TaskSpec(id="t", mode="multi", max_turns=2)
 INSTRUCTION = "Create result.txt with the word that means finished."
@@ -153,3 +154,13 @@ def test_harness_leaks_and_missing_mcp_tools(tmp_path: Path) -> None:
                          first_seq=0, last_seq=0, n_calls=1)
     assert missing_mcp_tools(tmp_path, [with_tools]) == []
     assert "never reached the agent" in missing_mcp_tools(tmp_path, [clean])[0]
+
+
+def test_feedback_states_task_types() -> None:
+    table = ("| 交互 | 多轮 |" + NL + "| 是否带 skills | 否 |" + NL + "| 是否带 MCP | 是 |" + NL + "| 数据 | csv |" + NL)
+    two = "### 方向 1：a" + NL + table + "### 方向 2：b" + NL + table
+    assert task_type_problems(two) == []
+    one_table = "### 方向 1：a" + NL + table + "### 方向 2：b" + NL + "no table here" + NL
+    problems = task_type_problems(one_table)
+    assert len(problems) == 4 and "given 1 time(s) for 2 direction(s)" in problems[0]
+    assert len(task_type_problems("# Feedback" + NL + "free text only")) == 4

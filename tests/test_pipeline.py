@@ -40,8 +40,15 @@ async def test_full_iteration(tmp_path: Path, upstream) -> None:
 
     # the builder only got the material its variant selected; the task id never reaches it
     spec = read_json(lay.task(normal) / "task.json")
-    assert spec["id"] == normal and spec["workdir_name"] == "normal-project"
-    assert (lay.task(normal) / "workspace" / "docs" / "checklist.md").exists()
+    assert spec["id"] == normal and spec["workdir_name"] == "normal-project" and spec["data_sources"]
+    real = lay.task(normal) / "workspace" / "docs" / "checklist.md"
+    assert real.read_bytes() == (FIXTURES / "materials" / "verify" / "checklist.md").read_bytes()
+    used = read_json(lay.work(normal) / "build.json")["materials"]
+    assert used == [{"file": "verify/checklist.md", "use": "as_is", "ok": True, "matched": ["workspace/docs/checklist.md"]}]
+    # task types: skills / MCP exactly where the scenario asks for them
+    assert (lay.task(normal) / "skills").is_dir() and not (lay.task(normal) / "mcp").exists()
+    assert (lay.task(tools) / "skills").is_dir() and (lay.task(tools) / "mcp").is_dir()
+    assert not (lay.task(chat) / "skills").exists() and not (lay.task(chat) / "mcp").exists()
 
     # the leaky task never passes the leakage check, however often it is rebuilt
     build = read_json(lay.work(leak) / "build.json")
@@ -92,6 +99,8 @@ async def test_full_iteration(tmp_path: Path, upstream) -> None:
     assert by_id[normal]["flag"] == "too_easy" and by_id[hard]["flag"] == "unsolved"
     assert by_id[hard]["weak_items"][0]["id"] == "r1" and not by_id[leak]["built"]
     assert [s["n_built"] for s in stats["scenarios"]] == [3, 2, 2]
+    assert [s["substrate"] for s in stats["scenarios"]] == ["files", "tools", "mixed"]
+    assert by_id[normal]["real_files"] == ["workspace/docs/checklist.md"]
     summary = read_json(lay.export / "summary.json")
     assert summary["n_built"] == 7 and summary["n_sft"] == len(sft)
 

@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.6.0] - 2026-10-30
+
+第一轮实跑发现：任务数据全部由出题 agent 用脚本合成，采集的真实材料一份都没进入任务（任务文件与材料的 8-gram 重合为 0），workspace 只有政策或 README；采集到的多是参考文本和 LLM 对话训练集。本版让"采集真实文件 → 原样放进 workspace"成为可核验的流程。
+
+### Features
+- **feedback 写明任务类型**：每个方向一张任务类型表（交互、是否带 skills、是否带 MCP、数据），只定类型，具体 skills / MCP 由出题时设计；代码检查每个方向都写了。
+- **场景带任务类型**：`with_skills`、`with_mcp`、`substrate`（files / tools / mixed）、`modality`；`generation.min_file_share`（默认 0.5）保证文件型场景的比例；出题结果要与场景类型一致（要求带的 skills / MCP 必须有，不要求的不能有）。
+- **材料用法与核验**：采集的 manifest 必须写 `kind`（data / document / code / media / reference）和 `format`，reference 不超过一半（`collect.max_reference_share`）；细化为每份材料标 `as_is` / `excerpt` / `reference`；出题后代码核对 `as_is`（与原文件一致，忽略换行差异）和 `excerpt`（大部分内容来自原文件，二进制按字节片段），没用上就打回；结果写进 `build.json`、`stats.json`（`real_files`）。`task.json` 新增 `data_sources`。
+- **泄漏检查**：PDF 用可选依赖 `pypdf` 读取；数组、音视频、3D 模型等二进制数据直接允许。
+- **exec-docker 隔离 MCP 数据**：MCP 目录归 `mcp` 用户、权限 700，服务经 root 拥有的启动器 `trajevo-mcp` 以 `mcp` 身份启动（sudo 只放行这个启动器）；agent 只能通过工具访问数据。harness 镜像加装 sudo。
+- collect / feedback skills、scenarios / refine / builder 提示按"真实文件是工作对象"重写；明确不收 LLM 对话训练集和合成数据集。
+
+### Notes & Caveats
+- 破坏性：Scenario、Variant 的字段变了（`materials` 改为 `{file, use}` 列表），旧的 scenarios / variants / manifest 需要重新生成。
+- `tools` 型场景仍可只把材料当参考；文件型比例由 `min_file_share` 控制。
+
 ## [0.5.1] - 2026-10-30
 
 第一次用真实模型跑通（tau2-bench / AutomationBench 方向，执行在不联网的 Docker 容器里）时补上和修正的部分。

@@ -101,17 +101,23 @@ def near_duplicates(texts: list[str], n: int = 5, threshold: float = DUPLICATE_C
 
 # --- layer 1: scenarios ------------------------------------------------------------------------------
 
+MATERIAL_KINDS = ("data", "document", "code", "media", "reference")
+WORK_KINDS = frozenset({"data", "document", "code", "media"})  # real files a task can work on
+
 
 class Scenario(_File):
     domain: str = Field(min_length=1)
     capability: str = Field(min_length=1)  # what the model must learn to do (from the feedback)
     mode: Literal["single", "multi"]
-    tools: list[str] = Field(default_factory=list)  # skills / MCP tools the agent needs, if any
-    runtime: str = ""  # what the runtime needs beyond plain files (packages, services): a Dockerfile
+    with_skills: bool  # tasks of this scenario come with skills (which ones: the builder decides)
+    with_mcp: bool  # tasks of this scenario come with MCP tools (which ones: the builder decides)
+    substrate: Literal["files", "tools", "mixed"]  # does the agent work on real files, tools, or both
+    modality: list[str] = Field(min_length=1)  # data types, e.g. ["spreadsheet", "pdf", "source-code"]
+    runtime: str = ""  # what the runtime needs beyond the base image (packages, services)
     rationale: str = Field(min_length=1)  # which part of the feedback this answers
 
 
-def check_scenarios(path: Path, limit: int) -> list[str]:
+def check_scenarios(path: Path, limit: int, min_file_share: float = 0.0) -> list[str]:
     rows, problems = _read_rows(path)
     if problems:
         return problems
@@ -121,6 +127,10 @@ def check_scenarios(path: Path, limit: int) -> list[str]:
     if len(rows) > limit:
         problems.append(f"{path.name} lists {len(rows)} scenarios, at most {limit} allowed")
     if not problems:
+        file_based = sum(r["substrate"] in ("files", "mixed") for r in rows)
+        if file_based < min_file_share * len(rows) - 1e-9:
+            problems.append(f"{path.name}: {file_based} of {len(rows)} scenarios work on real files (substrate files "
+                            f"or mixed); at least {min_file_share:.0%} must")
         texts = [f"{r['domain']} {r['capability']}" for r in rows]
         problems += [f"{path.name}: lines {i + 1} and {j + 1} describe nearly the same scenario"
                      for i, j in near_duplicates(texts)]
@@ -134,17 +144,34 @@ def scenario_ids(rows: list[Any]) -> list[str]:
 # --- layer 2: variants --------------------------------------------------------------------------------
 
 
+class MaterialUse(_File):
+    file: str = Field(min_length=1)  # path relative to the materials dir (file or directory)
+    use: Literal["as_is", "excerpt", "reference"]  # copied whole / an unchanged part / only read
+
+
 class Variant(_File):
     situation: str = Field(min_length=1)  # the concrete situation the request comes from
     persona: str = Field(min_length=1)  # who asks, and how
-    materials: list[str] = Field(default_factory=list)  # paths relative to the materials dir
+    materials: list[MaterialUse] = Field(default_factory=list)
     challenge: str = Field(min_length=1)  # what makes it hard
     difficulty: str = Field(min_length=1)
 
 
-def check_variants(path: Path, limit: int, materials: Path, allowed: Iterable[str]) -> list[str]:
-    """``allowed``: the screened materials (files or directories, relative paths); a variant may
-    select one of them or anything below one."""
+def _listed(rel: str, allowed: dict[str, str]) -> str | None:
+    """The kind of the screened entry ``rel`` is (or lies below), or None."""
+    parts = rel.split("/")
+    for k in range(len(parts), 0, -1):
+        kind = allowed.get("/".join(parts[:k]))
+        if kind is not None:
+            return kind
+    return None
+
+
+def check_variants(path: Path, limit: int, materials: Path, allowed: dict[str, str],
+                   substrate: str = "tools") -> list[str]:
+    """``allowed``: screened materials (relative path -> kind). A variant may select one of them or
+    anything below one; in a files / mixed scenario it must use at least one real file whole or in
+    part (``as_is`` / ``excerpt``), and only data / document / code / media can be used that way."""
     rows, problems = _read_rows(path)
     if problems:
         return problems
@@ -155,18 +182,26 @@ def check_variants(path: Path, limit: int, materials: Path, allowed: Iterable[st
         problems.append(f"{path.name} lists {len(rows)} variants, at most {limit} allowed")
     if problems:
         return problems
-    allowed_set = set(allowed)
+    work_available = any(kind in WORK_KINDS for kind in allowed.values())
     for n, row in enumerate(rows, 1):
-        for rel in row.get("materials") or []:
+        used = 0
+        for item in row.get("materials") or []:
+            rel, use = item["file"], item["use"]
             try:
                 rel = safe_relative(rel)
             except ValueError:
                 problems.append(f"{path.name} line {n}: material {rel!r} is not a relative path")
                 continue
-            parts = rel.split("/")
-            listed = any("/".join(parts[:k]) in allowed_set for k in range(1, len(parts) + 1))
-            if not listed or not (materials / rel).exists():
+            kind = _listed(rel, allowed)
+            if kind is None or not (materials / rel).exists():
                 problems.append(f"{path.name} line {n}: material {rel!r} is not available")
+            elif use != "reference" and kind not in WORK_KINDS:
+                problems.append(f"{path.name} line {n}: material {rel!r} is {kind!r}, it can only be used as reference")
+            elif use != "reference":
+                used += 1
+        if substrate in ("files", "mixed") and not used and work_available:
+            problems.append(f"{path.name} line {n}: a {substrate} scenario needs at least one real file used as_is or "
+                            "excerpt (kind data / document / code / media)")
     texts = [f"{r['situation']} {r['challenge']}" for r in rows]
     problems += [f"{path.name}: lines {i + 1} and {j + 1} describe nearly the same variant"
                  for i, j in near_duplicates(texts)]
@@ -216,6 +251,8 @@ class TaskSpec(BaseModel):
     scenario_id: str | None = None
     variant_id: str | None = None
     workdir_name: str | None = Field(default=None, pattern=WORKDIR_NAME)  # what the agent sees
+    # where each workspace file comes from: {"file", "source", "license"?, "modified"?}
+    data_sources: list[dict[str, Any]] = Field(default_factory=list)
     notes: str = ""
 
     @model_validator(mode="after")
@@ -408,6 +445,81 @@ def mcp_smoke(task_dir: Path, timeout_s: float = 30) -> list[str]:
                 problems.append(f"MCP server {name!r} did not answer initialize + tools/list with its tools "
                                 f"(stderr: {(proc.stderr or '').strip()[-300:]!r})")
     return problems
+
+
+# --- materials in the task ------------------------------------------------------------------------------
+
+
+def _task_files(task_dir: Path) -> list[tuple[str, Path]]:
+    out = [(f"{WORKSPACE}/{rel}", path) for rel, path, kind in walk_tree(task_dir / WORKSPACE) if kind == FILE]
+    out += [(f"{MCP}/files/{rel}", path) for rel, path, kind in walk_tree(task_dir / MCP / "files") if kind == FILE]
+    return out
+
+
+def _source_files(path: Path) -> list[Path]:
+    if path.is_file():
+        return [path]
+    return [p for _, p, kind in walk_tree(path) if kind == FILE]
+
+
+def _canonical(data: bytes) -> bytes:
+    """Line endings and trailing whitespace do not count (git / editors change them)."""
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data
+    return "\n".join(line.rstrip() for line in text.replace("\r\n", "\n").split("\n")).strip().encode("utf-8")
+
+
+def material_usage(task_dir: Path, materials: Path, uses: list[dict[str, Any]], excerpt_share: float = 0.5,
+                   max_bytes: int = 64 * 1024 * 1024) -> list[dict[str, Any]]:
+    """For each material used ``as_is`` / ``excerpt``: whether it really is in the task.
+
+    as_is: a task file (workspace/ or mcp/files/) equal to a file of the material (line endings
+    aside). excerpt: a task file at least ``excerpt_share`` of whose 8-grams come from the material
+    (text), or whose bytes are a part of a material file (binary)."""
+    files = _task_files(task_dir)
+    digests = {name: hashlib.sha256(_canonical(path.read_bytes())).hexdigest()
+               for name, path in files if path.stat().st_size <= max_bytes}
+    out = []
+    for item in uses:
+        use, rel = item["use"], item["file"]
+        if use == "reference":
+            continue
+        sources = [p for p in _source_files(materials / rel) if p.stat().st_size <= max_bytes]
+        record: dict[str, Any] = {"file": rel, "use": use, "ok": False, "matched": []}
+        source_digests = {hashlib.sha256(_canonical(p.read_bytes())).hexdigest() for p in sources}
+        record["matched"] = sorted(name for name, d in digests.items() if d in source_digests)
+        if not record["matched"] and use == "excerpt":
+            texts = [file_text_of(p) for p in sources]
+            source_grams = set().union(*(shingles(t, 8) for t in texts if t)) if any(texts) else set()
+            for name, path in files:
+                text = file_text_of(path)
+                if text and source_grams:
+                    share = containment(shingles(text, 8), source_grams)
+                    if share >= excerpt_share:
+                        record["matched"].append(name)
+                        record["share"] = round(max(share, record.get("share", 0)), 3)
+                elif not text and path.stat().st_size <= max_bytes:
+                    data = path.read_bytes()
+                    if len(data) >= 64 and any(data in p.read_bytes() for p in sources):
+                        record["matched"].append(name)
+        record["ok"] = bool(record["matched"])
+        out.append(record)
+    return out
+
+
+def file_text_of(path: Path) -> str:
+    from trajevo.leakage import file_text
+
+    text, _ = file_text(path, 64 * 1024 * 1024)
+    return text or ""
+
+
+def usage_problems(usage: list[dict[str, Any]]) -> list[str]:
+    return [f"material {u['file']!r} was selected as {u['use']} but no task file (workspace/ or mcp/files/) "
+            f"{'is a copy of it' if u['use'] == 'as_is' else 'is an unchanged part of it'}: put the real file in "
+            "the task instead of rewriting or regenerating it" for u in usage if not u["ok"]]
 
 
 # --- handoff -------------------------------------------------------------------------------------------

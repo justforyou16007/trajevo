@@ -26,21 +26,24 @@ feedback.md + materials/  ──►  生成数据  ──►  获取轨迹  ─�
 
 | 层 | 产物 | 字段 |
 |---|---|---|
-| 场景 | `scenarios.jsonl` | `domain, capability, mode(single/multi), tools, runtime, rationale` |
-| 细化 | `variants/<场景>.jsonl` | `situation, persona, materials, challenge, difficulty` |
+| 场景 | `scenarios.jsonl` | `domain, capability, mode(single/multi), with_skills, with_mcp, substrate(files/tools/mixed), modality, runtime, rationale` |
+| 细化 | `variants/<场景>.jsonl` | `situation, persona, materials[{file, use: as_is/excerpt/reference}], challenge, difficulty` |
 | 任务 | `tasks/<任务>/` | 完整环境（下节） |
 
-编号由代码分配（`s01`、`s01-v2`）。场景层只看材料索引；细化层选定材料；出题人只拿到它那条情境选中的材料。
+编号由代码分配（`s01`、`s01-v2`）。场景层只看材料索引；细化层选定材料及用法；出题人只拿到它那条情境选中的材料。
+
+**任务的工作对象是采集来的真实文件。** feedback 为每个方向写明任务类型（单轮/多轮、是否带 skills、是否带 MCP、数据类型）；场景继承这些类型，至少一半场景以真实文件为工作对象（`generation.min_file_share`）；细化时标为 `as_is` / `excerpt` 的材料必须原样（或原样截取）进入任务，代码逐份核对（字节一致 / 大部分内容来自原文件），没进入就打回重做，结果记在 `build.json` 和 `stats.json`。具体的 skills 和 MCP 工具由出题人按任务设计；场景要求带的必须有，不要求的不能有。
 
 ### 环境格式
 
 ```
 tasks/<任务>/
-  task.json        {"id", "mode": "single"|"multi", "max_turns"(multi), "language", "workdir_name", ...}
+  task.json        {"id", "mode": "single"|"multi", "max_turns"(multi), "language", "workdir_name",
+                    "data_sources": [{"file", "source", "license", "modified"}], "notes"}
   instruction.md   用户的请求（多轮时是第一轮）；路径相对于工作目录
   rubric.json      {"items": [{"id", "criterion", "max_score": 5, "guide"}]}  只留本地
   Dockerfile       可选：只描述运行环境，不 COPY 任务文件
-  workspace/       要拷进执行环境的全部内容 → <prefix>/<workdir_name>/
+  workspace/       采集来的真实文件（原样或截取）及其它工作文件 → <prefix>/<workdir_name>/
   skills/<名字>/    可选：装到 harness 的 skills 目录
   mcp/servers.json 可选：执行方先启动服务（{mcp_dir} / {workdir} 占位符）
   user_sim.md      多轮必需：模拟用户的剧本，只给模拟用户
@@ -76,7 +79,7 @@ tasks/<任务>/
 
 - 测评题面的 n-gram 包含率（拉丁词 + 中日韩单字）、相同文件，覆盖 instruction、user_sim、rubric、Dockerfile、workspace、skills、MCP，以及输入的材料。
 - rubric 大部分条目、user_sim 大部分内容出现在交给 agent 的文件里，判为泄漏。
-- 能读 Office 文档和 git 历史（材料里的 git 仓库作为一个整体检查）；读不了的二进制默认判为不通过（图片除外）。
+- 能读 Office 文档、PDF（安装 `pypdf` 时）和 git 历史（材料里的 git 仓库作为一个整体检查）；图片和数组、音视频、3D 模型等二进制数据直接允许；其他读不了的二进制默认判为不通过。
 - feedback.md 和材料清单里的说明文字也要过检查：它们由读过原始测评结果的 agent 写成。
 
 ## 使用

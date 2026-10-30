@@ -33,7 +33,12 @@ def _docker_ready() -> bool:
 pytestmark = pytest.mark.skipif(not _docker_ready(), reason="needs docker and skillsbench-ubuntu-base:cc")
 
 # first record whether the container can reach the internet, then run the fake harness
-HARNESS = ["sh", "-c", "(curl -s -m 4 -o /dev/null https://pypi.org && echo ONLINE || echo OFFLINE) > net.txt; "
+MCP_PROBE = ("(cat /opt/trajevo/mcp/data.json >/dev/null 2>&1 && echo READABLE || echo DENIED) > mcp_read.txt; "
+             "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}' "
+             "'{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}' "
+             "| sudo -n -u mcp /usr/local/bin/trajevo-mcp db > mcp_tools.txt 2>&1; "
+             "(sudo -n -u mcp /usr/bin/python3 -c 1 >/dev/null 2>&1 && echo ANY || echo LAUNCHER-ONLY) > mcp_sudo.txt; ")
+HARNESS = ["sh", "-c", MCP_PROBE + "(curl -s -m 4 -o /dev/null https://pypi.org && echo ONLINE || echo OFFLINE) > net.txt; "
            "s=\"$0\"; m=\"$1\"; shift; exec python3 /opt/fake/fake_cli.py harness --settings \"$s\" "
            "--mcp-config \"$m\" \"$@\"",
            "{settings}", "{mcp_config}"]
@@ -87,7 +92,13 @@ async def test_single_turn_offline_container(tmp_path: Path, upstream) -> None:
     assert (out / "mcp_state" / "server.py").exists()  # the MCP dir comes back for the judge
     probe = json.loads((out / "workspace" / ".fake_probe.json").read_text(encoding="utf-8"))
     assert probe["cwd"] == "/workspace/ledger-review" and probe["skills"] == ["helper"]
-    assert probe["mcp"]["mcpServers"]["db"]["args"] == ["/opt/trajevo/mcp/server.py", "/workspace/ledger-review"]
+    # the agent starts the server only through the launcher, as the mcp user, and cannot read its data
+    assert probe["mcp"]["mcpServers"]["db"] == {"command": "sudo",
+                                                "args": ["-n", "-u", "mcp", "/usr/local/bin/trajevo-mcp", "db"]}
+    assert (out / "workspace" / "mcp_read.txt").read_text().strip() == "DENIED"
+    assert '"name": "lookup"' in (out / "workspace" / "mcp_tools.txt").read_text()
+    assert (out / "workspace" / "mcp_sudo.txt").read_text().strip() == "LAUNCHER-ONLY"
+    assert (out / "mcp_state" / "data.json").exists()
     assert "FAKE_UPSTREAM_KEY" not in probe["env_keys"]
     assert probe["settings"]["env"]["ANTHROPIC_BASE_URL"].startswith("http://gateway:8080/r/")
     assert {e["kind"] for e in iter_jsonl(out / "gateway.jsonl")} == {"agent"}

@@ -26,8 +26,12 @@ exec-local's gateway, simulated user and result handling and replaces only the a
 3. **Container.** `docker run -d --init --network <internal> --cpus/--memory … sleep infinity`;
    `workspace/` is copied to `<workdir_prefix>/<workdir_name>/` (default `/workspace/...`) and
    owned by `agent`; settings.json (gateway URL + placeholder key) and the task's skills go to a
-   fresh config dir `/home/agent/.trajevo`; MCP files to `/opt/trajevo/mcp`, with `{mcp_dir}` /
-   `{workdir}` resolved in `--mcp-config`.
+   fresh config dir `/home/agent/.trajevo`; MCP files to `/opt/trajevo/mcp`, owned by the user
+   `mcp` with mode 700. Each server's launch spec (with `{mcp_dir}` / `{workdir}` resolved) is
+   written by root to `/opt/trajevo/launch/<name>.json`, and the harness gets
+   `sudo -n -u mcp /usr/local/bin/trajevo-mcp <name>` as the server command: sudo allows the
+   agent only that launcher, which only starts declared servers. The agent reaches the servers'
+   data through their tools, never by reading the files.
 4. **Turns.** `docker exec -i -u agent -w <workdir> … claude -p …`, prompt on stdin; multi-turn
    tasks continue with `--resume` in the same container. The simulated user runs on this
    machine and is logged through the same gateway (kind `sim`).

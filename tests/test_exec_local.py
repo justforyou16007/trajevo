@@ -33,8 +33,11 @@ def make_task(root: Path, task_id: str, mode: str = "single", tools: bool = Fals
         (task / "skills" / "helper" / "SKILL.md").write_text("---\nname: helper\n---\n", encoding="utf-8")
         (task / "mcp").mkdir()
         (task / "mcp" / "servers.json").write_text(json.dumps({"mcpServers": {"db": {
-            "command": "python", "args": ["{mcp_dir}/server.py", "{workdir}"]}}}), encoding="utf-8")
-        (task / "mcp" / "server.py").write_text("print(1)\n", encoding="utf-8")
+            "command": "python3", "args": ["{mcp_dir}/server.py", "--data", "{mcp_dir}/data.json"],
+            "env": {"WORKDIR": "{workdir}"}}}}), encoding="utf-8")
+        template = Path(__file__).resolve().parents[1] / "skills" / "mcp-template" / "scripts" / "server.py"
+        (task / "mcp" / "server.py").write_text(template.read_text(encoding="utf-8"), encoding="utf-8")
+        (task / "mcp" / "data.json").write_text(json.dumps({"k1": "secret-row"}), encoding="utf-8")
     return task
 
 
@@ -69,8 +72,9 @@ async def test_single_turn_with_skills_and_mcp(tmp_path: Path, upstream) -> None
     assert Path(probe["cwd"]).name == "ledger-review" and "s01-v1" not in probe["cwd"]
     # the task's skills are installed, MCP placeholders resolved, the key never reaches the agent
     assert probe["skills"] == ["helper"]
-    args = probe["mcp"]["mcpServers"]["db"]["args"]
-    assert Path(args[0]).is_absolute() and args[0].endswith("server.py") and Path(args[1]).name == "ledger-review"
+    server = probe["mcp"]["mcpServers"]["db"]
+    assert Path(server["args"][0]).is_absolute() and server["args"][0].endswith("server.py")
+    assert Path(server["env"]["WORKDIR"]).name == "ledger-review"
     assert "FAKE_UPSTREAM_KEY" not in probe["env_keys"]
     assert probe["settings"]["env"]["ANTHROPIC_AUTH_TOKEN"] == "trajevo-placeholder"
     assert probe["settings"]["model"] == "fake-model"

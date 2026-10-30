@@ -83,6 +83,11 @@ class GenerationConfig(_Cfg):
     # the execution environment, told to the scenario / refine / builder agents (base images,
     # network, installed tools); e.g. "ubuntu:24.04 or ubuntu:22.04, no network at run time"
     runtime: str = ""
+    min_file_share: float = Field(default=0.5, ge=0, le=1)  # scenarios working on real files (files / mixed)
+
+
+class CollectConfig(_Cfg):
+    max_reference_share: float = Field(default=0.5, ge=0, le=1)  # reference-only materials at most
 
 
 class Concurrency(_Cfg):
@@ -142,6 +147,7 @@ class Config(_Cfg):
     agents: AgentsConfig
     executor: ExecutorConfig
     generation: GenerationConfig = GenerationConfig()
+    collect: CollectConfig = CollectConfig()
     pipeline: PipelineConfig = PipelineConfig()
     grading: GradingConfig = GradingConfig()
     leakage: LeakageConfig = LeakageConfig()

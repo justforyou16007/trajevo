@@ -36,7 +36,12 @@ _CJK = "぀-ヿ㐀-䶿一-鿿豈-﫿가-힯"
 _TOKEN = re.compile(rf"[{_CJK}]|[^\W_{_CJK}]+")
 _TAG = re.compile(r"<[^>]+>")
 _BREAK_TAG = re.compile(r"</?(?:w:p|w:br|w:tab|w:tc|a:p|a:br|text:p|text:h|text:line-break|text:tab|si|c|row)\b[^>]*>")
-_KNOWN_BINARIES = {".pdf", ".zip", ".gz", ".tar", ".7z", ".rar", ".doc", ".xls", ".ppt", ".exe", ".dll", ".so"}
+_KNOWN_BINARIES = {".zip", ".gz", ".tar", ".7z", ".rar", ".doc", ".xls", ".ppt", ".exe", ".dll", ".so"}
+# binary data that carries no benchmark wording (arrays, tables, media, meshes): allowed without
+# a text comparison, like images
+OPAQUE_DATA = {".npz", ".npy", ".parquet", ".feather", ".arrow", ".h5", ".hdf5", ".nc", ".fits", ".mat",
+               ".mp4", ".mov", ".avi", ".mkv", ".webm", ".mp3", ".wav", ".flac", ".ogg", ".m4a",
+               ".stl", ".ply", ".glb", ".fbx", ".3ds"}
 # Office documents are zip archives of XML parts; every part is read (body, comments, notes,
 # charts, document properties …), so nothing in the document escapes the check.
 _OFFICE = {".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp"}
@@ -97,11 +102,28 @@ def _office_text(path: Path) -> str | None:
     return html.unescape(_TAG.sub("", _BREAK_TAG.sub(" ", xml)))
 
 
+def _pdf_text(path: Path) -> str | None:
+    """Text of a PDF with the optional ``pypdf`` package; None without it or for scans."""
+    try:
+        from pypdf import PdfReader  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    try:
+        text = "\n".join(page.extract_text() or "" for page in PdfReader(str(path)).pages)
+    except Exception:  # noqa: BLE001 - a broken PDF is simply unreadable
+        return None
+    return text if text.strip() else None
+
+
 def file_text(path: Path, max_bytes: int) -> tuple[str | None, bool]:
-    """(text, checkable). Images are skipped as checkable; unreadable files are not checkable."""
+    """(text, checkable). Images and opaque binary data are skipped as checkable; PDFs are read
+    with pypdf when it is installed; other unreadable files are not checkable."""
     suffix = path.suffix.lower()
-    if suffix in _IMAGES:
+    if suffix in _IMAGES or suffix in OPAQUE_DATA:
         return None, True
+    if suffix == ".pdf":
+        text = _pdf_text(path) if path.stat().st_size <= max_bytes else None
+        return text, text is not None
     if suffix in _OFFICE:
         text = _office_text(path)
         return text, text is not None

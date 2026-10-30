@@ -137,8 +137,9 @@ def test_materials_are_screened_and_quarantined(tmp_path: Path) -> None:
     (root / "d" / "ok.md").write_text("A checklist for verifying outputs.", encoding="utf-8")
     (root / "d" / "bench.md").write_text(f"Found online: {EVAL_TEXT}", encoding="utf-8")
     (root / "d" / "scan.pdf").write_bytes(b"%PDF-1.7\x00\x01")
-    (root / "manifest.jsonl").write_text("".join(json.dumps({"file": f"d/{n}"}) + "\n"
-                                                 for n in ("ok.md", "bench.md", "scan.pdf")), encoding="utf-8")
+    (root / "manifest.jsonl").write_text("".join(json.dumps({"file": f"d/{n}", "kind": "document", "format": n[-3:]})
+                                                 + "\n" for n in ("ok.md", "bench.md", "scan.pdf")),
+                                         encoding="utf-8")
     assert check_materials(root) == []
     flagged = screen_materials(root, index, CFG)
     assert sorted(flagged) == ["d/bench.md", "d/scan.pdf"]
@@ -198,3 +199,30 @@ def test_latin1_text_is_readable(tmp_path: Path) -> None:
     assert ok and "2015 Example" in (text or "")
     (tmp_path / "blob.dat").write_bytes(bytes(range(1, 32)) * 50 + b"\xa9")
     assert file_text(tmp_path / "blob.dat", 10**6) == (None, False)
+
+
+
+def test_material_kinds_and_reference_share(tmp_path: Path) -> None:
+    root = tmp_path / "c0"
+    (root / "d").mkdir(parents=True)
+    for name in ("a.csv", "b.md", "c.md"):
+        (root / "d" / name).write_text("x", encoding="utf-8")
+    rows = [{"file": "d/a.csv", "kind": "data", "format": "csv"}, {"file": "d/b.md", "kind": "reference", "format": "md"},
+            {"file": "d/c.md", "kind": "reference", "format": "md"}]
+    (root / "manifest.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    assert check_materials(root) == []
+    assert "reference-only" in check_materials(root, 0.5)[0]
+    (root / "manifest.jsonl").write_text(json.dumps({"file": "d/a.csv", "kind": "dialogues"}) + "\n",
+                                         encoding="utf-8")
+    assert "needs kind" in check_materials(root)[0]
+
+
+def test_pdf_text_and_opaque_data(tmp_path: Path) -> None:
+    pypdf = pytest.importorskip("pypdf")
+    writer = pypdf.PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    with (tmp_path / "blank.pdf").open("wb") as fh:
+        writer.write(fh)
+    assert file_text(tmp_path / "blank.pdf", 10**6) == (None, False)  # no text layer: still not checkable
+    (tmp_path / "arr.npz").write_bytes(b"PK" + bytes(range(256)))
+    assert file_text(tmp_path / "arr.npz", 10**6) == (None, True)

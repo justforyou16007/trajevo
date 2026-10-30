@@ -1,2 +1,2 @@
-{"file": "verify/checklist.md", "source": "https://example.org/checklist", "direction": "verify"}
-{"file": "web/forum-post.txt", "source": "https://example.org/forum", "direction": "finance"}
+{"file": "verify/checklist.md", "kind": "document", "format": "md", "source": "https://example.org/checklist", "direction": "verify"}
+{"file": "web/forum-post.txt", "kind": "reference", "format": "txt", "source": "https://example.org/forum", "direction": "finance"}

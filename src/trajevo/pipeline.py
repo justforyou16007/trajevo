@@ -28,6 +28,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -49,8 +50,12 @@ from trajevo.generate import (
     check_scenarios,
     check_variants,
     handoff,
+    MATERIAL_KINDS,
+    SKILLS,
     load_spec,
+    material_usage,
     mcp_smoke,
+    usage_problems,
     scenario_ids,
     variant_ids,
 )
@@ -143,7 +148,9 @@ def _quarantine(src: Path, quarantine: Path, flagged: dict[str, list[str]]) -> N
         write_jsonl(manifest, [r for r in iter_jsonl(manifest) if str(r.get("file", "")) not in flagged])
 
 
-def check_materials(root: Path) -> list[str]:
+def check_materials(root: Path, max_reference_share: float = 1.0) -> list[str]:
+    """manifest.jsonl lists existing files, each with a kind (data / document / code / media /
+    reference) and a format; at most ``max_reference_share`` of them are reference-only."""
     manifest = root / MANIFEST
     if not manifest.is_file():
         return [f"materials/{MANIFEST} is missing"]
@@ -151,8 +158,22 @@ def check_materials(root: Path) -> list[str]:
         rows = list(iter_jsonl(manifest))
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         return [f"materials/{MANIFEST} is not JSON lines: {exc}"]
+    if not rows:
+        return [f"materials/{MANIFEST} lists nothing"]
+    problems = []
     missing = [r.get("file") for r in rows if not isinstance(r, dict) or not (root / str(r.get("file", ""))).exists()]
-    return [f"materials/{MANIFEST} lists files that do not exist: {missing[:5]}"] if missing else []
+    if missing:
+        problems.append(f"materials/{MANIFEST} lists files that do not exist: {missing[:5]}")
+    bad = [r.get("file") for r in rows if isinstance(r, dict) and
+           (r.get("kind") not in MATERIAL_KINDS or not str(r.get("format", "")).strip())]
+    if bad:
+        problems.append(f"materials/{MANIFEST}: every row needs kind (one of {list(MATERIAL_KINDS)}) and format; "
+                        f"missing or invalid for {bad[:5]}")
+    reference = sum(isinstance(r, dict) and r.get("kind") == "reference" for r in rows)
+    if reference > max_reference_share * len(rows):
+        problems.append(f"materials/{MANIFEST}: {reference} of {len(rows)} entries are reference-only (at most "
+                        f"{max_reference_share:.0%}): collect real data, documents, code or media files")
+    return problems
 
 
 # --- agents -------------------------------------------------------------------------------------------
@@ -285,7 +306,9 @@ class Pipeline:
                 else:
                     rows.append(row)
         record = {"feedback": str(self.feedback), "materials": str(self.materials) if self.materials else None,
-                  "excluded": excluded, "allowed": [r["file"] for r in rows]}
+                  "excluded": excluded,
+                  "allowed": {r["file"]: (r.get("kind") if r.get("kind") in MATERIAL_KINDS else "reference")
+                              for r in rows}}
         write_jsonl(self.lay.materials_index, rows)
         write_json(self.lay.inputs, record)
         return {**record, "excluded": len(excluded), "allowed": len(rows)}
@@ -308,7 +331,8 @@ class Pipeline:
         record = await self.agents.run("scenarios", self._runtime({"iteration": self.iteration,
                                                                    "max_scenarios": limit}),
                                        self._inputs(), {"scenarios.jsonl": raw},
-                                       lambda cwd: check_scenarios(cwd / "scenarios.jsonl", limit))
+                                       lambda cwd: check_scenarios(cwd / "scenarios.jsonl", limit,
+                                                                   self.config.generation.min_file_share))
         if not record["ok"]:
             raise RuntimeError(f"scenario generation failed: {record['problems']}")
         rows = _with_ids(raw, path, scenario_ids(list(iter_jsonl(raw))))
@@ -320,13 +344,16 @@ class Pipeline:
             return list(iter_jsonl(path))
         inputs = read_json(self.lay.inputs)
         materials = Path(inputs.get("materials") or self.lay.root / "no-materials")
-        allowed = inputs.get("allowed") or []
+        allowed = inputs.get("allowed") or {}
+        if isinstance(allowed, list):  # inputs screened before material kinds existed
+            allowed = {rel: "reference" for rel in allowed}
         raw = path.with_suffix(".raw.jsonl")
         async with self._refine:
             context = self._runtime({"scenario": json.dumps(scenario, ensure_ascii=False), "max_variants": quota})
             record = await self.agents.run(
                 "refine", context, self._inputs(), {"variants.jsonl": raw},
-                lambda cwd: check_variants(cwd / "variants.jsonl", quota, materials, allowed),
+                lambda cwd: check_variants(cwd / "variants.jsonl", quota, materials, allowed,
+                                           scenario.get("substrate", "tools")),
                 hint=scenario["id"])
         if not record["ok"]:
             log.warning("scenario %s could not be refined: %s", scenario["id"], record["problems"][:3])
@@ -359,10 +386,36 @@ class Pipeline:
             return problems
         if load_spec(task_dir).mode != scenario["mode"]:
             return [f"the scenario is {scenario['mode']}-turn, {TASK_JSON} says {spec.get('mode')}"]
+        problems = self.type_problems(task_dir, scenario)
+        problems += usage_problems(self.usage(task_dir, variant))
+        if problems:
+            return problems
         problems = mcp_smoke(task_dir)
         if problems:
             return problems
         return check_task(task_dir, self.index(), self.config.leakage)["reasons"]
+
+    @staticmethod
+    def type_problems(task_dir: Path, scenario: dict[str, Any]) -> list[str]:
+        """The task is of the scenario's type: skills / MCP present exactly when asked for, and
+        where its files come from is written down when it works on files."""
+        problems = []
+        has_skills = (task_dir / SKILLS).is_dir() and any((task_dir / SKILLS).iterdir())
+        has_mcp = (task_dir / MCP).is_dir()
+        for name, wanted, present in (("skills", scenario.get("with_skills"), has_skills),
+                                      ("MCP tools", scenario.get("with_mcp"), has_mcp)):
+            if wanted is True and not present:
+                problems.append(f"the scenario's tasks come with {name}: create them for this task")
+            if wanted is False and present:
+                problems.append(f"the scenario's tasks come without {name}: remove them")
+        if scenario.get("substrate") in ("files", "mixed") and not load_spec(task_dir).data_sources:
+            problems.append(f"{TASK_JSON} needs data_sources: where each workspace file comes from "
+                            '([{"file", "source", "license", "modified"}])')
+        return problems
+
+    def usage(self, task_dir: Path, variant: dict[str, Any]) -> list[dict[str, Any]]:
+        materials = Path(read_json(self.lay.inputs).get("materials") or ".")
+        return material_usage(task_dir, materials, variant.get("materials") or [])
 
     async def build(self, scenario: dict[str, Any], variant: dict[str, Any]) -> dict[str, Any]:
         task_id = variant["id"]
@@ -371,7 +424,7 @@ class Pipeline:
             return read_json(record_path)
         materials = Path(read_json(self.lay.inputs).get("materials") or ".")
         inputs = {"feedback.md": self._inputs()["feedback.md"],
-                  **{f"materials/{rel}": materials / rel for rel in variant.get("materials") or []}}
+                  **{f"materials/{m['file']}": materials / m["file"] for m in variant.get("materials") or []}}
         context = {"scenario": json.dumps({k: v for k, v in scenario.items() if k != "id"}, ensure_ascii=False),
                    "variant": json.dumps({k: v for k, v in variant.items() if k not in ("id", "scenario_id")},
                                          ensure_ascii=False),
@@ -381,8 +434,9 @@ class Pipeline:
             record = await self.agents.run("builder", context, inputs, {"task": self.lay.task(task_id)},
                                            lambda cwd: self.check_built(cwd / "task", scenario, variant),
                                            hint=task_id)
-        result = {"ok": record["ok"], "problems": record["problems"]}
+        result: dict[str, Any] = {"ok": record["ok"], "problems": record["problems"]}
         if record["ok"]:
+            result["materials"] = await asyncio.to_thread(self.usage, self.lay.task(task_id), variant)
             leak = await asyncio.to_thread(check_task, self.lay.task(task_id), self.index(), self.config.leakage)
             write_json(self.lay.work(task_id) / "leakage.json", leak)
             await asyncio.to_thread(handoff, self.lay.task(task_id), self.lay.work(task_id) / "handoff",
@@ -508,13 +562,29 @@ class Pipeline:
 TASK_TEXTS = "task_texts"
 
 
+TASK_TYPE_FIELDS = ("交互", "是否带 skills", "是否带 MCP", "数据")
+
+
+def task_type_problems(feedback: str) -> list[str]:
+    """Every environment direction states its task type: interaction, skills, MCP, data."""
+    directions = len(re.findall(r"^#{2,4}\s*方向", feedback, re.M))
+    problems = []
+    for field in TASK_TYPE_FIELDS:
+        found = len(re.findall(rf"{re.escape(field)}\s*[:：|]", feedback))
+        if found < max(1, directions):
+            problems.append(f"feedback.md: each environment direction needs its task type, '{field}' is given "
+                            f"{found} time(s) for {max(1, directions)} direction(s) (see the feedback skill)")
+    return problems
+
+
 def check_feedback(cwd: Path, cfg: Config, with_texts: bool) -> list[str]:
     """feedback.md exists; with benchmark texts: they exist and feedback.md does not quote them."""
     text = (cwd / "feedback.md").read_text(encoding="utf-8", errors="replace") if (cwd / "feedback.md").is_file() else ""
     if not text.strip():
         return ["feedback.md is empty"]
-    if not with_texts:
-        return []
+    problems = task_type_problems(text)
+    if problems or not with_texts:
+        return problems
     texts = [p for p in (cwd / TASK_TEXTS).glob("*.txt") if p.read_text(encoding="utf-8", errors="replace").strip()]
     if not texts:
         return [f"{TASK_TEXTS}/ holds no benchmark task text (*.txt): write them with the task-texts skill"]
@@ -565,7 +635,8 @@ async def run_collect(config: Config, feedback: Path, out: Path, n: int) -> dict
         prompt = (f"按 collect skill 的说明，围绕 feedback.md 采集材料，写到 materials/（含 manifest.jsonl）。"
                   f"你是第 {k + 1} 个采集者（共 {n} 个），按编号分工，避免与他人重复。\n")
         record = await run_agent(config, "collector", prompt, {"feedback.md": feedback}, {"materials": staging},
-                                 out.parent / "logs", lambda cwd: check_materials(cwd / "materials"), hint=dest.name)
+                                 out.parent / "logs", lambda cwd: check_materials(cwd / "materials", config.collect.max_reference_share),
+                                 hint=dest.name)
         if not record["ok"]:
             return {"collector": dest.name, "ok": False, "problems": record["problems"]}
         flagged = await asyncio.to_thread(screen_materials, staging, index, config.leakage)
