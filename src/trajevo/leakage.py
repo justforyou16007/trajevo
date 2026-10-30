@@ -10,19 +10,28 @@ Checks (code only; benchmark texts never enter an agent's input):
   user_sim.md (the simulated user's script is for the simulator only).
 
 Tokens are latin/digit words and single CJK characters. Office documents are read via all
-their XML parts, git repositories via git (every object), text as UTF-8 or GB18030; other
-files cannot be read and make the check fail unless ``leakage.allow_unchecked_binaries``.
+their XML parts, PDFs via pypdf, git repositories via git (every object), text as UTF-8,
+GB18030 or Latin-1; gzip / bz2 / xz streams and zip / tar archives are read member by member.
+Other binaries (packet captures, legacy Office files, waveforms, fonts, compiled code …) are
+read for their printable runs (ASCII and UTF-16LE, like ``strings``): wording placed in a binary
+shows there unless it is compressed. Files that cannot be read (sealed archives, a PDF without
+pypdf, oversized files) make the check fail unless ``leakage.allow_unchecked_binaries``.
 """
 
 from __future__ import annotations
 
 import hashlib
+import bz2
+import gzip
 import html
+import io
 import json
+import lzma
 import os
 import re
 import shutil
 import subprocess
+import tarfile
 import zipfile
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -34,16 +43,20 @@ from trajevo.fsutil import FILE, file_digest, walk_tree
 
 _CJK = "぀-ヿ㐀-䶿一-鿿豈-﫿가-힯"
 _TOKEN = re.compile(rf"[{_CJK}]|[^\W_{_CJK}]+")
+_PRINTABLE = re.compile(rb"[\x20-\x7e\t]{4,}")
+_PRINTABLE_UTF16 = re.compile(rb"(?:[\x20-\x7e]\x00){4,}")
 _TAG = re.compile(r"<[^>]+>")
 _BREAK_TAG = re.compile(r"</?(?:w:p|w:br|w:tab|w:tc|a:p|a:br|text:p|text:h|text:line-break|text:tab|si|c|row)\b[^>]*>")
-_KNOWN_BINARIES = {".zip", ".gz", ".tar", ".7z", ".rar", ".doc", ".xls", ".ppt", ".exe", ".dll", ".so"}
-# binary data that carries no benchmark wording (arrays, tables, media, meshes): allowed without
-# a text comparison, like images
+# compressed containers that cannot be opened here (wording inside them stays hidden)
+_SEALED = {".7z", ".rar", ".zst", ".lz4", ".exe", ".dll", ".so"}
+# compressed streams and archives: read member by member, as if unpacked
+_STREAMS = {".gz": "gzip", ".tgz": "gzip", ".bz2": "bz2", ".xz": "lzma"}
+_ARCHIVES = {".zip", ".tar", ".3mf", ".whl"}
+_MAX_DEPTH = 3
+# media and array data: compressed or numeric, no wording to compare; skipped like images
 OPAQUE_DATA = {".npz", ".npy", ".parquet", ".feather", ".arrow", ".h5", ".hdf5", ".nc", ".fits", ".mat",
-               ".mp4", ".mov", ".avi", ".mkv", ".webm", ".mp3", ".wav", ".flac", ".ogg", ".m4a",
-               ".stl", ".ply", ".glb", ".fbx", ".3ds"}
-# Office documents are zip archives of XML parts; every part is read (body, comments, notes,
-# charts, document properties …), so nothing in the document escapes the check.
+               ".mp4", ".mov", ".avi", ".mkv", ".webm", ".ogv", ".mp3", ".wav", ".flac", ".ogg", ".oga", ".opus",
+               ".m4a", ".aac", ".stl", ".ply", ".glb", ".fbx", ".3ds"}
 _OFFICE = {".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp"}
 _VCS_DIR = ".git"
 _IMAGES = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".tif", ".tiff"}
@@ -90,9 +103,9 @@ def _decode(data: bytes) -> str | None:
     return text if controls <= len(text) / 100 else None
 
 
-def _office_text(path: Path) -> str | None:
+def _office_text(data: bytes) -> str | None:
     try:
-        with zipfile.ZipFile(path) as archive:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
             parts = sorted(name for name in archive.namelist() if name.lower().endswith((".xml", ".rels")))
             xml = " ".join(archive.read(name).decode("utf-8", errors="replace") for name in parts)
     except (zipfile.BadZipFile, OSError, KeyError):
@@ -102,35 +115,84 @@ def _office_text(path: Path) -> str | None:
     return html.unescape(_TAG.sub("", _BREAK_TAG.sub(" ", xml)))
 
 
-def _pdf_text(path: Path) -> str | None:
-    """Text of a PDF with the optional ``pypdf`` package; None without it or for scans."""
+def _pdf_text(data: bytes) -> tuple[str | None, bool]:
+    """Text of a PDF with the optional ``pypdf`` package. Without pypdf, or for a broken PDF,
+    it cannot be checked; a PDF without a text layer (a scan) is images only, skipped like images."""
     try:
         from pypdf import PdfReader  # type: ignore[import-not-found]
     except ImportError:
-        return None
+        return None, False
     try:
-        text = "\n".join(page.extract_text() or "" for page in PdfReader(str(path)).pages)
+        text = "\n".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(data)).pages)
     except Exception:  # noqa: BLE001 - a broken PDF is simply unreadable
+        return None, False
+    return (text if text.strip() else None), True
+
+
+def _strings(data: bytes) -> str:
+    """Printable runs of a binary, ASCII and UTF-16LE (what ``strings`` shows)."""
+    runs = [m.decode("ascii") for m in _PRINTABLE.findall(data)]
+    runs += [m.decode("utf-16-le") for m in _PRINTABLE_UTF16.findall(data)]
+    return "\n".join(runs)
+
+
+def _unpack(name: str, data: bytes, max_bytes: int) -> list[tuple[str, bytes]] | None:
+    """Members of a compressed stream or an archive (name, bytes), None if it cannot be read or
+    unpacks to more than ``max_bytes``."""
+    suffix = Path(name).suffix.lower()
+    try:
+        if suffix in _STREAMS:
+            module = {"gzip": gzip, "bz2": bz2, "lzma": lzma}[_STREAMS[suffix]]
+            with module.open(io.BytesIO(data)) as stream:
+                inner = stream.read(max_bytes + 1)
+            inner_name = name[: -len(suffix)] + (".tar" if suffix == ".tgz" else "")
+            return None if len(inner) > max_bytes else [(inner_name, inner)]
+        if zipfile.is_zipfile(io.BytesIO(data)):
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                infos = [i for i in archive.infolist() if not i.is_dir()]
+                if sum(i.file_size for i in infos) > max_bytes:
+                    return None
+                return [(i.filename, archive.read(i)) for i in infos]
+        with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+            members = [m for m in archive.getmembers() if m.isfile()]
+            if sum(m.size for m in members) > max_bytes:
+                return None
+            return [(m.name, archive.extractfile(m).read()) for m in members]  # type: ignore[union-attr]
+    except (OSError, EOFError, ValueError, zipfile.BadZipFile, tarfile.TarError, KeyError):
         return None
-    return text if text.strip() else None
 
 
-def file_text(path: Path, max_bytes: int) -> tuple[str | None, bool]:
-    """(text, checkable). Images and opaque binary data are skipped as checkable; PDFs are read
-    with pypdf when it is installed; other unreadable files are not checkable."""
-    suffix = path.suffix.lower()
+def data_text(name: str, data: bytes, max_bytes: int, depth: int = 0) -> tuple[str | None, bool]:
+    """(text, checkable) of a file's content; ``name`` gives its format."""
+    suffix = Path(name).suffix.lower()
     if suffix in _IMAGES or suffix in OPAQUE_DATA:
         return None, True
     if suffix == ".pdf":
-        text = _pdf_text(path) if path.stat().st_size <= max_bytes else None
-        return text, text is not None
+        return _pdf_text(data)
     if suffix in _OFFICE:
-        text = _office_text(path)
+        text = _office_text(data)
         return text, text is not None
-    if suffix in _KNOWN_BINARIES or path.stat().st_size > max_bytes:
+    if suffix in _STREAMS or suffix in _ARCHIVES:
+        members = _unpack(name, data, max_bytes) if depth < _MAX_DEPTH else None
+        if members is None:
+            return None, False
+        read = [data_text(member, content, max_bytes, depth + 1) for member, content in members]
+        texts = [text for text, _ in read if text]
+        return ("\n".join(texts) or None), all(ok for _, ok in read)
+    if suffix in _SEALED:
         return None, False
-    text = _decode(path.read_bytes())
-    return text, text is not None
+    text = _decode(data)
+    return (text, True) if text is not None else ((_strings(data) or None), True)
+
+
+def file_text(path: Path, max_bytes: int) -> tuple[str | None, bool]:
+    """(text, checkable) of a file: see the module docstring for what is read how."""
+    suffix = path.suffix.lower()
+    if suffix in _IMAGES or suffix in OPAQUE_DATA:
+        return None, True
+    if path.stat().st_size > max_bytes:
+        return None, False
+    return data_text(path.name, path.read_bytes(), max_bytes)
 
 
 def git_text(git_dir: Path) -> str | None:

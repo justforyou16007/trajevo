@@ -137,7 +137,8 @@ def materials_index(materials: Path, excluded: set[str]) -> list[dict[str, Any]]
 
 
 def _quarantine(src: Path, quarantine: Path, flagged: dict[str, list[str]]) -> None:
-    """Move flagged collected material out of a dir we produced and drop it from its manifest."""
+    """Move flagged collected material out of a dir we produced and drop it from its manifest;
+    the dropped rows go to the quarantine's manifest, so the material can be put back."""
     for rel in flagged:
         dst = quarantine / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -145,7 +146,9 @@ def _quarantine(src: Path, quarantine: Path, flagged: dict[str, list[str]]) -> N
     write_json(quarantine / "flagged.json", flagged)
     manifest = src / MANIFEST
     if manifest.exists():
-        write_jsonl(manifest, [r for r in iter_jsonl(manifest) if str(r.get("file", "")) not in flagged])
+        rows = list(iter_jsonl(manifest))
+        write_jsonl(manifest, [r for r in rows if str(r.get("file", "")) not in flagged])
+        write_jsonl(quarantine / MANIFEST, [r for r in rows if str(r.get("file", "")) in flagged])
 
 
 def check_materials(root: Path, max_reference_share: float = 1.0) -> list[str]:

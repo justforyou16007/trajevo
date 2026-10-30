@@ -147,6 +147,8 @@ def test_materials_are_screened_and_quarantined(tmp_path: Path) -> None:
     assert sorted(p.name for p in (root / "d").iterdir()) == ["ok.md"]
     assert (tmp_path / "q" / "d" / "bench.md").exists()
     assert check_materials(root) == []  # the manifest no longer lists the moved files
+    kept = [json.loads(line)["file"] for line in (tmp_path / "q" / "manifest.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert kept == ["d/bench.md", "d/scan.pdf"]  # their rows are kept with them
     (root / "manifest.jsonl").write_text(json.dumps({"file": "nope.md"}) + "\n", encoding="utf-8")
     assert "do not exist" in check_materials(root)[0]
 
@@ -198,7 +200,42 @@ def test_latin1_text_is_readable(tmp_path: Path) -> None:
     text, ok = file_text(tmp_path / "LICENSE.txt", 10**6)
     assert ok and "2015 Example" in (text or "")
     (tmp_path / "blob.dat").write_bytes(bytes(range(1, 32)) * 50 + b"\xa9")
-    assert file_text(tmp_path / "blob.dat", 10**6) == (None, False)
+    assert file_text(tmp_path / "blob.dat", 10**6) == (None, True)  # binary without printable runs
+
+
+def test_binaries_and_archives_are_read(tmp_path: Path) -> None:
+    import gzip
+    import io
+    import tarfile
+    import zipfile
+
+    wording = EVAL_TEXT.encode("utf-8")
+    # a packet capture / legacy xls: wording in a binary shows in its printable runs
+    (tmp_path / "trace.pcap").write_bytes(b"\xd4\xc3\xb2\xa1\x00\x00" + wording + b"\x00\x01")
+    (tmp_path / "old.xls").write_bytes(b"\xd0\xcf\x11\xe0\x00" + EVAL_TEXT.encode("utf-16-le") + b"\x00\x00")
+    for name in ("trace.pcap", "old.xls"):
+        text, ok = file_text(tmp_path / name, 10**6)
+        assert ok and EVAL_TEXT.split()[3] in (text or "")
+    # compressed streams and archives are read member by member, nested ones too
+    (tmp_path / "log.txt.gz").write_bytes(gzip.compress(wording))
+    inner = io.BytesIO()
+    with tarfile.open(fileobj=inner, mode="w") as tar:
+        info = tarfile.TarInfo("notes/a.md")
+        info.size = len(wording)
+        tar.addfile(info, io.BytesIO(wording))
+    with zipfile.ZipFile(tmp_path / "bundle.zip", "w") as archive:
+        archive.writestr("data/rows.csv", "a,b\n1,2\n")
+        archive.writestr("inner.tar.gz", gzip.compress(inner.getvalue()))
+    for name in ("log.txt.gz", "bundle.zip"):
+        text, ok = file_text(tmp_path / name, 10**6)
+        assert ok and EVAL_TEXT.split()[3] in (text or ""), name
+    index = LeakageIndex.build([("bench", EVAL_TEXT)], 8)
+    assert screen_materials(tmp_path, index, LeakageConfig(), skip=()).keys() >= {"bundle.zip", "log.txt.gz", "trace.pcap"}
+    # sealed or oversized containers cannot be checked
+    (tmp_path / "x.7z").write_bytes(b"7z\xbc\xaf" + bytes(64))
+    assert file_text(tmp_path / "x.7z", 10**6) == (None, False)
+    (tmp_path / "big.gz").write_bytes(gzip.compress(bytes(4096)))
+    assert file_text(tmp_path / "big.gz", 2048) == (None, False)
 
 
 
@@ -223,6 +260,6 @@ def test_pdf_text_and_opaque_data(tmp_path: Path) -> None:
     writer.add_blank_page(width=200, height=200)
     with (tmp_path / "blank.pdf").open("wb") as fh:
         writer.write(fh)
-    assert file_text(tmp_path / "blank.pdf", 10**6) == (None, False)  # no text layer: still not checkable
+    assert file_text(tmp_path / "blank.pdf", 10**6) == (None, True)  # no text layer: images only
     (tmp_path / "arr.npz").write_bytes(b"PK" + bytes(range(256)))
     assert file_text(tmp_path / "arr.npz", 10**6) == (None, True)
