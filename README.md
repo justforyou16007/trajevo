@@ -1,18 +1,52 @@
 # TrajEvo
 
-从测评反馈到训练轨迹的数据生产流水线：**生成数据 → 获取轨迹 → 验收**。
+从测评反馈到训练轨迹的数据生产流水线。主流程分两个阶段，一条命令跑完：
 
 ```
-feedback.md + materials/  ──►  生成数据  ──►  获取轨迹  ──►  验收  ──►  sft.jsonl / stats.json
- （skills 产出或人工准备）   场景→细化→任务   执行方的 skill   rubric 判分
+阶段一（可选）            阶段二：trajevo data
+feedback  ──►  feedback.md ──►  每个方向一个环境（并行）                         ──►  sft.jsonl / rollouts.jsonl
+（测评题/结果）  （方向 + 任务类型）   采集真实文件 → 写题 → 送检 → 校准 → 按报告改题      tasks/（Harbor 格式）
 ```
 
-- **主流程只做三件事**，输入是一份 `feedback.md` 和一个材料目录。
-- **feedback 和采集材料是 skills**，按需调用：`skills/feedback`、`skills/collect`，以及按来源取材的 `fetch-github` / `fetch-hf` / `fetch-arxiv`。另有两条命令可以直接产出主流程的输入。
-- **执行交给执行方**：代码只把任务按组件整理成交接目录、调用一条配置好的命令、读回结果。构建容器、传输、启动 MCP 由执行方的 skill 负责：`skills/exec-local` 在本机运行，`skills/exec-docker` 每次执行起一个不联网的容器（Ubuntu 24.04 / 22.04）。
-- **全程同一个模型**（参考 RSR 的做法）：顶层 `model` 用于本地 agent、执行和模拟用户；角色可单独覆盖（例如 judge 换一个模型族以减少自评偏差）。
+- **阶段一 `trajevo feedback`**：基于测评题目（`--benchmarks`）或测评结果写出 feedback.md，每个方向一张任务类型表（单轮/多轮、是否带 skills、是否带 MCP、数据）。`trajevo data` 发现没有 feedback.md 时会先跑它。
+- **阶段二 `trajevo data`**：每个方向一个**方向环境**——一个长时间运行的 agent 会话（`prompts/direction.md`，默认 1M 上下文、不压缩），自己实时采集真实文件、按 Harbor 格式写题，通过 `trajevo-env` 命令请求送检和**校准**，再按校准报告改题、补材料，直到这个方向有足够多通过校准的题。会话拿不到 Docker：容器都由 hub 启动。
+- **校准**（参考 AutoEnvScaling 的准入）：参考解（`solution/solve.sh`）在任务的运行环境里跑，judge 得分要 ≥ `calibrate.oracle_min`；原样的工作目录要 ≤ `calibrate.nop_max`；被训练的模型做 `calibrate.attempts` 次，通过率要落在 `[low, high]`。不满足就把报告（分数、judge 逐条理由、每次的 transcript）交回方向环境。
+- **并发**：方向之间并行（`hub.directions_in_parallel`），每个方向同时最多 `calibrate.parallel` 个执行容器，全局最多 `hub.max_containers` 个。
+- **执行交给执行方**：容器、网络隔离、MCP 隔离由执行方的 skill 负责（`exec-docker`：不联网的容器；`exec-env`：方向环境的容器与共享镜像）。
+- **轨迹是完整上下文**：从记录网关的日志还原模型真正看到的请求（系统提示、工具、压缩、子 agent），不是 harness 自己的日志格式。
+- **全程同一个模型**：顶层 `model`；`harness.direction_model`（例如 `xxx[1M]`）用于方向环境，`harness.solve_model` 用于做题（做题的压缩窗口在执行方的 harness 设置里，例如 claude-code 的 `autoCompactWindow: 128000`）。
 
-## 三个阶段
+旧的场景流水线（`trajevo run`：场景 → 细化 → 任务，材料先由 `trajevo collect` 采好）仍保留，见下文。
+
+## trajevo data
+
+```
+<run_root>/iter-NNN/
+  data.json                  用了哪份 feedback、跑了哪些方向、每个方向的结果
+  directions/<d>/
+    work/                    方向环境的工作目录：materials/、tasks/<题>/（Harbor 格式）、reports/
+    rounds/<题>/r<k>/        每轮校准的快照、内部格式、交接目录、cal/（oracle、nop、attempts、calibration.json）
+    state.json  session/
+  export/
+    sft.jsonl                通过校准的题里，得分达标且干净的执行轨迹（按段切开的完整上下文）
+    rollouts.jsonl           所有判过分的校准执行（主对话），带得分，便于分析与偏好数据
+    tasks/<d>-<题>/          通过校准的题，Harbor 格式（tests/ 里是 rubric 转成的 Reward Kit judge）
+    stats.json  summary.json
+```
+
+题目格式（Harbor 布局 + TrajEvo 的 rubric / 模拟用户剧本），见 `skills/author-task/SKILL.md`：
+
+```
+tasks/<题>/
+  task.toml        [metadata] mode / max_turns / language / workdir_name / [[data_sources]]（真实文件来自哪份材料、as_is/excerpt）
+  instruction.md   rubric.json   user_sim.md（仅多轮）
+  environment/     Dockerfile（可选，只装运行环境）、workspace/（真实文件）、skills/、mcp/
+  solution/solve.sh  tests/（可选）
+```
+
+送检（`trajevo-env check`）会检查：Harbor 布局、内部格式、任务类型与方向一致、`data_sources` 声明的真实文件确实在题里（字节一致或大部分内容来自原文件）、MCP 能启动、与测评题面不雷同。校准在送检通过的快照上进行，方向环境改动工作目录不影响正在进行的校准。
+
+## trajevo run（场景流水线）
 
 | 阶段 | 调模型的部分（并行） | 代码处理 |
 |---|---|---|
@@ -95,7 +129,10 @@ trajevo feedback --config configs/default.yaml --benchmarks benchmarks.md --text
     [--previous-stats runs/iter-001/export/stats.json --previous-feedback inputs/feedback-1.md]
 trajevo collect  --config configs/default.yaml --feedback inputs/feedback.md --out inputs/materials --n 4
 
-# 2. 主流程（可以分阶段：--only generate / execute / accept）
+# 2a. 主流程：每个方向一个环境，实时采集、写题、校准（--directions 1,3 只跑部分方向）
+trajevo data --config configs/default.yaml --iter 1 --feedback inputs/feedback.md
+
+# 2b. 旧的场景流水线（材料先采好；可以分阶段：--only generate / execute / accept）
 trajevo run --config configs/default.yaml --iter 1 --feedback inputs/feedback.md --materials inputs/materials
 ```
 
@@ -117,13 +154,21 @@ trajevo run --config configs/default.yaml --iter 1 --feedback inputs/feedback.md
 | `task-texts` | 整理测评题面，供泄漏检查 |
 | `mcp-template` | 只依赖标准库的 MCP stdio 服务模板，出题人写 MCP 工具时参考 |
 | `exec-local` | 执行方示例：本机 claude-code + 记录网关 + 模拟用户；也是写其他执行方 skill 的模板 |
-| `exec-docker` | 执行方：每次执行一个容器，`--internal` 网络不联网，经中转容器只能访问记录网关；任务的 Dockerfile 叠在 harness 镜像上 |
+| `exec-docker` | 执行方：每次执行一个容器，`--internal` 网络不联网，经中转容器只能访问记录网关；任务的 Dockerfile 叠在 harness 镜像上 ；`run_docker.py solve` 在任务环境里跑参考解（校准） |
+| `exec-env` | 方向环境：共享镜像（办公 / PDF / 媒体工具、Python 数据栈、claude-code、codex）、在容器里启动方向会话的脚本、`trajevo-env` 命令 |
+| `author-task` | Harbor 格式出题指南：布局、data_sources、参考解、rubric（空工作区必须 0 分）、校准报告怎么读 |
 
 ## 代码结构
 
 ```
 src/trajevo/
-  pipeline.py    三个阶段的编排：并发、断点续跑、目录约定；feedback / collect 两条命令
+  hub.py         trajevo data：方向并行、方向会话、导出
+  service.py     方向环境的宿主服务（trajevo-env 的另一端）：送检、快照、校准任务、报告
+  calibrate.py   校准：参考解、空工作区、做题 N 次，判定与报告
+  directions.py  feedback.md → 方向与任务类型
+  harbor.py      Harbor 布局的题 ↔ 内部格式；导出（task.toml、Dockerfile、Reward Kit judge）
+  judging.py     本地 agent 的提示与重试、judge
+  pipeline.py    trajevo run（场景流水线）：并发、断点续跑、目录约定；feedback / collect 两条命令
   generate.py    生成数据：三层校验与去重、环境格式、交接
   trajectory.py  获取轨迹：调用执行命令、协议归一化、还原与切段、状态与轮次核对
   accept.py      验收：判分与得分率、导出与长度过滤、统计

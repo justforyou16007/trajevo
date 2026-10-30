@@ -804,15 +804,16 @@ GATEWAY_LOG, WORKSPACE, RESULT = "gateway.jsonl", "workspace", "result.json"
 STATUSES = ("ok", "timeout", "error")
 
 
-async def execute(config: Config, handoff_dir: Path, handoff_id: str, attempt_dir: Path, attempt: str
-                  ) -> dict[str, Any]:
-    """Run the executor for one attempt; ``attempt_dir/out`` is its result dir."""
+async def execute(config: Config, handoff_dir: Path, handoff_id: str, attempt_dir: Path, attempt: str,
+                  model: str | None = None) -> dict[str, Any]:
+    """Run the executor for one attempt; ``attempt_dir/out`` is its result dir. ``model``
+    overrides config.model (e.g. harness.solve_model)."""
     out = attempt_dir / "out"
     if out.exists() and not remove_tree(out):
         raise OSError(f"cannot clear {out}")
     out.mkdir(parents=True)
     variables = {"python": sys.executable, **config.template_vars, "handoff": str(handoff_dir.resolve()),
-                 "out": str(out.resolve()), "harness": config.executor.harness, "model": config.model or "",
+                 "out": str(out.resolve()), "harness": config.executor.harness, "model": model or config.model or "",
                  "handoff_id": handoff_id, "attempt": attempt}
     invocation = render_template(CliTemplate(argv=config.executor.command, stdin=False), variables, None)
     started = time.time()

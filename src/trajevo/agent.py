@@ -240,10 +240,16 @@ def safe_id(text: str, limit: int = 40) -> str:
 def sandbox_problems(config: Config) -> list[str]:
     if not config.sandbox_check:
         return []
-    path = config.sandbox_root.resolve()
+    return memory_problems(config.sandbox_root, "sandbox_root")
+
+
+def memory_problems(path: Path, label: str) -> list[str]:
+    """claude reads CLAUDE.md and git context from its cwd upwards: a session's cwd must not lie
+    below either, or the operator's instructions end up in the agent's context."""
+    path = path.resolve()
     found = [directory / name for directory in (path, *path.parents) for name in _PROJECT_MEMORY
              if (directory / name).exists()]
-    return [f"sandbox_root is below {f}; move it outside any git repo / CLAUDE.md tree" for f in found]
+    return [f"{label} is below {f}; move it outside any git repo / CLAUDE.md tree" for f in found]
 
 
 def _scratch(config: Config, role: str, hint: str) -> Path:
@@ -258,14 +264,48 @@ def _scratch(config: Config, role: str, hint: str) -> Path:
     return work
 
 
-def _settings(config: Config, role: str) -> dict[str, Any]:
+def _settings(config: Config, role: str, model: str | None = None) -> dict[str, Any]:
     settings = json.loads(json.dumps(config.agents.settings))  # deep copy
     settings["env"] = {**_QUIET_ENV, **(settings.get("env") or {})}
-    model = config.model_for(role)
+    model = model or config.model_for(role)
     if model:
         settings["model"] = model
         settings["env"].setdefault("ANTHROPIC_MODEL", model)
     return settings
+
+
+async def run_session(config: Config, role: str, prompt: str, cwd: Path, log_dir: Path, timeout_s: float,
+                      env_extra: Mapping[str, str], model: str | None = None,
+                      settings_extra: Mapping[str, Any] | None = None, hint: str = "") -> dict[str, Any]:
+    """A long session working *in place* in ``cwd`` (a direction environment's work dir), with a
+    private config dir, HOME and TMP like ``run_agent``; nothing is copied in or out."""
+    role_cfg = config.agents.role(role)
+    work = await asyncio.to_thread(_scratch, config, role, hint)
+    config_dir = work / "config"
+    stamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
+    try:
+        settings = {**_settings(config, role, model), **dict(settings_extra or {})}
+        write_json(config_dir / "settings.json", settings)
+        for skill in role_cfg.skills:
+            if not (skill / "SKILL.md").is_file():
+                raise ConfigError(f"role {role}: {skill} is not a skill directory (no SKILL.md)")
+            await asyncio.to_thread(copy_tree, skill, config_dir / "skills" / skill.name)
+        env = minimal_env([*config.agents.env_passthrough, *role_cfg.env_passthrough])
+        env.update({name: str(work / "home") for name in config.agents.home_env_vars})
+        env.update({name: str(work / "tmp") for name in ("TEMP", "TMP", "TMPDIR")})
+        env[config.agents.config_dir_env] = str(config_dir)
+        env.update(env_extra)
+        variables = {"python": sys.executable, **config.template_vars, "cwd": str(cwd),
+                     "settings": str(config_dir / "settings.json"), "role": role, "model": settings.get("model", "")}
+        invocation = render_template(config.agents.cli, variables, prompt)
+        result = await run_process(invocation, cwd, timeout_s, log_dir / f"{role}-{hint}-{stamp}.stdout.json",
+                                   log_dir / f"{role}-{hint}-{stamp}.stderr.log", env)
+        cli = parse_cli_result(result.stdout_path)
+    finally:
+        await asyncio.to_thread(remove_tree, work)
+    return {"returncode": result.returncode, "timed_out": result.timed_out, "duration_s": result.duration_s,
+            "session_id": cli.get("session_id"), "cost_usd": cli.get("total_cost_usd"),
+            "result": str(cli.get("result") or "")[-2000:], "stamp": stamp}
 
 
 def parse_cli_result(stdout_path: Path) -> dict[str, Any]:

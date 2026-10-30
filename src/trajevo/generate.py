@@ -36,7 +36,7 @@ import json
 import re
 import secrets
 import shutil
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -360,6 +360,28 @@ def _skills_problems(root: Path) -> list[str]:
     return problems
 
 
+def type_problems(task_dir: Path, wanted: dict[str, Any]) -> list[str]:
+    """The task is of the wanted type (a scenario or a feedback direction): single/multi turn,
+    skills / MCP present exactly when asked for (None: either is fine), and where its files come
+    from written down when it works on files."""
+    problems = []
+    spec = load_spec(task_dir)
+    if wanted.get("mode") in ("single", "multi") and spec.mode != wanted["mode"]:
+        problems.append(f"the tasks here are {wanted['mode']}-turn, {TASK_JSON} says {spec.mode}")
+    has_skills = (task_dir / SKILLS).is_dir() and any((task_dir / SKILLS).iterdir())
+    has_mcp = (task_dir / MCP).is_dir()
+    for name, flag, present in (("skills", wanted.get("with_skills"), has_skills),
+                                ("MCP tools", wanted.get("with_mcp"), has_mcp)):
+        if flag is True and not present:
+            problems.append(f"the tasks here come with {name}: create them for this task")
+        if flag is False and present:
+            problems.append(f"the tasks here come without {name}: remove them")
+    if wanted.get("substrate") in ("files", "mixed") and not spec.data_sources:
+        problems.append(f"{TASK_JSON} needs data_sources: where each workspace file comes from "
+                        '([{"file", "source", "license", "modified"}])')
+    return problems
+
+
 def mcp_servers(task_dir: Path) -> dict[str, Any]:
     data = json.loads((task_dir / MCP_SERVERS).read_bytes().decode("utf-8-sig"))
     return data.get("mcpServers", data) if isinstance(data, dict) else {}
@@ -388,62 +410,97 @@ def _mcp_problems(task_dir: Path) -> list[str]:
     return problems
 
 
-def _fill(value: Any, values: dict[str, str]) -> Any:
-    if isinstance(value, str):
-        return re.sub(r"\{(mcp_dir|workdir)\}", lambda m: values[m.group(1)], value)
-    if isinstance(value, list):
-        return [_fill(v, values) for v in value]
-    if isinstance(value, dict):
-        return {k: _fill(v, values) for k, v in value.items()}
-    return value
+SMOKE_SCRIPT = r'''"""MCP smoke check (TrajEvo): start each server of servers.json, ask initialize + tools/list."""
+import json, os, re, subprocess, sys
+root = os.path.dirname(os.path.abspath(__file__))
+mcp_dir, workdir = os.path.join(root, "mcp"), os.path.join(root, "work")
+values = {"mcp_dir": mcp_dir, "workdir": workdir}
+def fill(v):
+    if isinstance(v, str):
+        return re.sub(r"\{(mcp_dir|workdir)\}", lambda m: values[m.group(1)], v)
+    if isinstance(v, list):
+        return [fill(x) for x in v]
+    if isinstance(v, dict):
+        return {k: fill(x) for k, x in v.items()}
+    return v
+data = json.load(open(os.path.join(mcp_dir, "servers.json"), encoding="utf-8-sig"))
+servers = data.get("mcpServers", data)
+stdin = "".join(json.dumps(r) + "\n" for r in json.loads(sys.argv[1]))
+out = {}
+for name, server in servers.items():
+    spec = fill(server)
+    command = sys.executable if spec.get("command") in ("python", "python3") else spec.get("command")
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": root, **{str(k): str(v) for k, v in (spec.get("env") or {}).items()}}
+    for key in ("SYSTEMROOT", "TEMP", "TMP"):
+        if key in os.environ:
+            env.setdefault(key, os.environ[key])
+    try:
+        proc = subprocess.run([command, *spec.get("args", [])], input=stdin, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=float(sys.argv[2]),
+                              cwd=workdir if os.path.isdir(workdir) else root, env=env)
+        stdout, stderr = proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired as exc:
+        stdout = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", "replace")
+        stderr = ""
+    except OSError as exc:
+        out[name] = {"error": f"could not be started: {exc}"}
+        continue
+    tools = None
+    for line in stdout.splitlines():
+        try:
+            reply = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(reply, dict) and reply.get("id") == 2:
+            tools = (reply.get("result") or {}).get("tools")
+    out[name] = {"tools": len(tools or []), "stderr": (stderr or "").strip()[-300:]}
+open(os.path.join(root, "smoke.json"), "w", encoding="utf-8").write(json.dumps(out))
+'''
+_SMOKE_REQUESTS = [{"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                               "clientInfo": {"name": "trajevo-check", "version": "1"}}},
+                   {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                   {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}]
+
+# runs ``argv`` (the smoke script and its arguments) with the given directory as cwd; returns the exit code
+SmokeRunner = Callable[[Path, list[str]], int]
 
 
-def mcp_smoke(task_dir: Path, timeout_s: float = 30) -> list[str]:
+def mcp_smoke(task_dir: Path, timeout_s: float = 30, runner: SmokeRunner | None = None) -> list[str]:
     """Start every MCP server on a copy of the task and ask it for its tools (MCP initialize +
-    tools/list over stdio). ``python`` / ``python3`` run with this interpreter."""
+    tools/list over stdio). The servers are code from the task's author: ``runner`` runs the
+    check in the task's runtime (e.g. offline in its container); without it the check runs on
+    this machine with a minimal environment (PATH only, no credentials)."""
     if not (task_dir / MCP_SERVERS).is_file():
         return []
     import subprocess
     import sys
     import tempfile
 
-    problems = []
     with tempfile.TemporaryDirectory(prefix="trajevo-mcp-") as tmp:
-        mcp_dir, workdir = Path(tmp) / "mcp", Path(tmp) / "work"
-        copy_tree(task_dir / MCP, mcp_dir)
+        root = Path(tmp)
+        copy_tree(task_dir / MCP, root / "mcp")
         if (task_dir / WORKSPACE).is_dir():
-            copy_tree(task_dir / WORKSPACE, workdir)
-        values = {"mcp_dir": str(mcp_dir), "workdir": str(workdir)}
-        requests = [{"jsonrpc": "2.0", "id": 1, "method": "initialize",
-                     "params": {"protocolVersion": "2025-06-18", "capabilities": {},
-                                "clientInfo": {"name": "trajevo-check", "version": "1"}}},
-                    {"jsonrpc": "2.0", "method": "notifications/initialized"},
-                    {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}]
-        stdin = "".join(json.dumps(r) + "\n" for r in requests)
-        for name, server in mcp_servers(task_dir).items():
-            spec = _fill(server, values)
-            command = sys.executable if spec.get("command") in ("python", "python3") else spec.get("command")
-            try:
-                proc = subprocess.run([command, *spec.get("args", [])], input=stdin, capture_output=True, text=True,
-                                      encoding="utf-8", errors="replace", timeout=timeout_s, cwd=workdir if
-                                      workdir.is_dir() else tmp, env={**__import__("os").environ, **spec.get("env", {})})
-            except subprocess.TimeoutExpired as exc:  # servers that keep reading stdin are fine once it closes
-                out = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", "replace")
-                proc = subprocess.CompletedProcess([], 0, out, "")
-            except OSError as exc:
-                problems.append(f"MCP server {name!r} could not be started: {exc}")
-                continue
-            tools = None
-            for line in proc.stdout.splitlines():
-                try:
-                    reply = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(reply, dict) and reply.get("id") == 2:
-                    tools = (reply.get("result") or {}).get("tools")
-            if not tools:
-                problems.append(f"MCP server {name!r} did not answer initialize + tools/list with its tools "
-                                f"(stderr: {(proc.stderr or '').strip()[-300:]!r})")
+            copy_tree(task_dir / WORKSPACE, root / "work")
+        (root / "smoke.py").write_text(SMOKE_SCRIPT, encoding="utf-8")
+        argv = ["smoke.py", json.dumps(_SMOKE_REQUESTS), str(timeout_s)]
+        if runner is not None:
+            code = runner(root, ["python3", *argv])
+        else:
+            env = {k: v for k, v in __import__("os").environ.items() if k.upper() in ("PATH", "SYSTEMROOT", "TEMP", "TMP")}
+            code = subprocess.run([sys.executable, *argv], cwd=root, env=env, capture_output=True,
+                                  timeout=timeout_s * 4 + 30).returncode
+        try:
+            result = json.loads((root / "smoke.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return [f"the MCP check did not run (exit code {code})"]
+    problems = []
+    for name, record in result.items():
+        if record.get("error"):
+            problems.append(f"MCP server {name!r} {record['error']}")
+        elif not record.get("tools"):
+            problems.append(f"MCP server {name!r} did not answer initialize + tools/list with its tools "
+                            f"(stderr: {record.get('stderr', '')!r})")
     return problems
 
 

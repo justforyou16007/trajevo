@@ -1,4 +1,4 @@
-# TrajEvo v0.5 default config. Relative paths resolve against this file's directory.
+# TrajEvo default config. Relative paths resolve against this file's directory.
 # Keep this file ASCII-only. Secrets never go here (use env_passthrough / api_key_env).
 
 run_root: ../runs
@@ -35,6 +35,11 @@ agents:
     judge:
       timeout_s: 1800
       # model: another-model     # a judge from another model family reduces self-grading bias
+    direction:                   # trajevo data: one long session per feedback direction
+      timeout_s: 21600
+      skills: [../skills/author-task, ../skills/collect, ../skills/fetch-github, ../skills/fetch-hf,
+               ../skills/fetch-arxiv, ../skills/mcp-template]
+      env_passthrough: [HTTPS_PROXY, HTTP_PROXY, NO_PROXY, GITHUB_TOKEN, HF_TOKEN]
 
 executor:
   # one command per attempt, run with the attempt dir as cwd: use {config_dir} for paths next
@@ -45,6 +50,36 @@ executor:
   harness: default
   timeout_s: 7200
   env_passthrough: [ANTHROPIC_API_KEY, SIM_API_KEY]
+  # trajevo data: how a task's reference solution runs (calibration); exec-docker's is
+  # [..., run_docker.py, solve, --config, ..., --solution, "{solution}", "{handoff}", "{out}"]
+  solve_command: ["{python}", "{config_dir}/../skills/exec-local/scripts/run.py", "solve", "--config",
+                  "{config_dir}/exec.yaml", "--solution", "{solution}", "{handoff}", "{out}"]
+
+# --- trajevo data -------------------------------------------------------------------------------
+harness:
+  direction_model: null          # e.g. "<model>[1M]": the direction session never compacts
+  solve_model: null              # the model attempts run with (default: model)
+
+hub:
+  env_command: []                # how a session starts in its container (skills/exec-env/scripts/run_env.py)
+  local_session: false           # true: run sessions here with agents.cli (no isolation; tests / trusted runs)
+  bind_host: 127.0.0.1           # trajevo-env service; native Linux docker: the bridge address (172.17.0.1)
+  directions_in_parallel: 2
+  max_containers: 4              # attempt / solution containers at once over all directions
+  direction_timeout_s: 21600
+  bootstrap_tasks: 2             # tasks to calibrate before collecting more
+  tasks_per_direction: 4         # accepted tasks a direction aims for
+  max_tasks_per_direction: 8
+  max_rounds: 2                  # rework rounds per task after its first calibration
+
+calibrate:
+  attempts: 4
+  metric: pass_rate              # or mean_ratio (then std_min applies)
+  low: 0.25
+  high: 0.75
+  oracle_min: 0.8                # the reference solution
+  nop_max: 0.0                   # the untouched workspace
+  parallel: 4                    # containers per direction
 
 generation:
   max_scenarios: 5

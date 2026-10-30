@@ -2,8 +2,10 @@
 on this machine, behind the recording gateway, with the simulated user for multi-turn tasks.
 
     python run.py --config exec.yaml [--harness default] [--model M] [--run-id ID] HANDOFF OUT
+    python run.py solve --config exec.yaml --solution DIR HANDOFF OUT
 
-Fills OUT with gateway.jsonl, workspace/ and result.json (the TrajEvo executor contract).
+Fills OUT with gateway.jsonl, workspace/ and result.json (the TrajEvo executor contract);
+``solve`` runs a task's reference solution instead of an agent (calibration).
 A Dockerfile in the handoff is not built here (this example runs on the host); a container- or
 cluster-based execution side builds it and copies workspace/ to <prefix>/<workdir_name>/.
 Needs the ``trajevo`` package and PyYAML.
@@ -397,7 +399,56 @@ def make_run_id(value: str | None) -> str:
     return f"{run_id}-{secrets.token_hex(4)}"
 
 
+def solve(argv: list[str]) -> int:
+    """Run a task's reference solution on this machine: the handoff's workspace in a scratch
+    working directory (``$WORKDIR``), its MCP files at ``$MCP_DIR``, the solution at
+    ``$SOLUTION_DIR``; ``OUT/workspace``, ``OUT/mcp_state`` and ``OUT/solve.log`` afterwards.
+    ``bash`` must be on PATH. Exit code: the script's."""
+    import subprocess
+
+    parser = argparse.ArgumentParser(prog="run.py solve", description=solve.__doc__)
+    parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--solution", required=True, type=Path)
+    parser.add_argument("--timeout", type=float, default=1800)
+    parser.add_argument("handoff", type=Path)
+    parser.add_argument("out", type=Path)
+    args = parser.parse_args(argv)
+    cfg = load_exec_config(args.config)
+    cfg.scratch_root.mkdir(parents=True, exist_ok=True)
+    scratch = Path(tempfile.mkdtemp(dir=cfg.scratch_root))
+    try:
+        manifest = load_handoff(args.handoff)
+        workdir, mcp_dir, solution = scratch / "w" / manifest["workdir_name"], scratch / "mcp", scratch / "solution"
+        copy_tree(args.handoff / "workspace", workdir)
+        if (args.handoff / "mcp").is_dir():
+            copy_tree(args.handoff / "mcp", mcp_dir)
+        copy_tree(args.solution, solution)
+        bash = shutil.which("bash")
+        if bash is None:
+            raise ExecError("bash is not on PATH")
+        env = {**minimal_env(), "WORKDIR": str(workdir), "MCP_DIR": str(mcp_dir), "SOLUTION_DIR": str(solution),
+               "HOME": str(scratch), "PYTHON": sys.executable}
+        try:
+            proc = subprocess.run([bash, str(solution / "solve.sh")], cwd=workdir, env=env, capture_output=True,
+                                  text=True, encoding="utf-8", errors="replace", timeout=args.timeout)
+            code, output = proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+        except subprocess.TimeoutExpired:
+            code, output = 124, f"timed out after {args.timeout:.0f}s"
+        args.out.mkdir(parents=True, exist_ok=True)
+        (args.out / "solve.log").write_text(output[-200_000:], encoding="utf-8")
+        copy_tree(workdir, args.out / "workspace")
+        if mcp_dir.is_dir():
+            copy_tree(mcp_dir, args.out / "mcp_state")
+    finally:
+        remove_tree(scratch)
+    print(json.dumps({"returncode": code, "log": str(args.out / "solve.log")}))
+    return code
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["solve"]:
+        return solve(argv[1:])
     args = parse_args(argv, "TrajEvo example execution side")
     cfg = load_exec_config(args.config)
     attempt = Attempt(cfg, args.harness, args.model, args.handoff, args.out, make_run_id(args.run_id))

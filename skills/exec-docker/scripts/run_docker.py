@@ -3,9 +3,11 @@ cannot reach the network, only the recording gateway.
 
     python run_docker.py --config exec.yaml [--harness default] [--model M] [--run-id ID] HANDOFF OUT
     python run_docker.py check --config exec.yaml --dir DIR [--dockerfile F] -- COMMAND ...
+    python run_docker.py solve --config exec.yaml --solution DIR HANDOFF OUT
 
 ``check`` is for judges (TrajEvo's grading.runtime_command): COMMAND runs in the task's runtime
-image, offline, with DIR mounted as its working directory.
+image, offline, with DIR mounted as its working directory. ``solve`` runs a task's reference
+solution (``solve.sh``) the same way an attempt would see the task, for calibration.
 
 Per attempt:
 - image: the harness image of the task's base (``ubuntu:24.04`` default, ``ubuntu:22.04``),
@@ -300,10 +302,73 @@ def check(argv: list[str]) -> int:
         return 124
 
 
+def solve(argv: list[str]) -> int:
+    """Run a task's reference solution in its runtime, offline: the handoff's workspace at the
+    working directory (``$WORKDIR``), its MCP files at ``$MCP_DIR``, the solution at
+    ``$SOLUTION_DIR``; afterwards ``OUT/workspace`` and ``OUT/mcp_state`` hold the final state
+    (like an attempt), ``OUT/solve.log`` the script's output. Exit code: the script's."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="run_docker.py solve", description=solve.__doc__)
+    parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--solution", required=True, type=Path)
+    parser.add_argument("--timeout", type=float, default=1800)
+    parser.add_argument("handoff", type=Path)
+    parser.add_argument("out", type=Path)
+    args = parser.parse_args(argv)
+    cfg = load_exec_config(args.config, DockerExecConfig)
+    assert isinstance(cfg, DockerExecConfig)
+    d = cfg.docker
+    manifest = json.loads((args.handoff / "handoff.json").read_text(encoding="utf-8"))
+    workdir = str(PurePosixPath(d.workdir_prefix) / manifest["workdir_name"])
+    dockerfile = (args.handoff / "Dockerfile").read_text(encoding="utf-8") \
+        if (args.handoff / "Dockerfile").is_file() else None
+    args.out.mkdir(parents=True, exist_ok=True)
+    scratch = args.out.resolve().parent / f".trajevo-solve-{os.getpid()}"
+    try:
+        image = task_image(d, dockerfile, scratch / "context")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    name = f"trajevo-solve-{os.getpid()}-{hashlib.sha256(str(args.out).encode()).hexdigest()[:8]}"
+    limits = [*(["--cpus", str(d.cpus)] if d.cpus else []), *(["--memory", d.memory] if d.memory else [])]
+    mcp_home = "/opt/trajevo/mcp"
+    log_path = args.out / "solve.log"
+    _docker("run", "-d", "--init", "--name", name, "--network", "none", *limits, image, "sleep", "infinity")
+    try:
+        _docker("exec", "-u", "root", name, "mkdir", "-p", workdir, mcp_home, "/opt/trajevo/solution")
+        _docker("cp", f"{args.handoff / 'workspace'}/.", f"{name}:{workdir}/")
+        if (args.handoff / "mcp").is_dir():
+            _docker("cp", f"{args.handoff / 'mcp'}/.", f"{name}:{mcp_home}/")
+        _docker("cp", f"{args.solution}/.", f"{name}:/opt/trajevo/solution/")
+        _docker("exec", "-u", "root", name, "chown", "-R", f"{d.user}:{d.user}", workdir, mcp_home,
+                "/opt/trajevo/solution")
+        env = ["-e", f"WORKDIR={workdir}", "-e", f"MCP_DIR={mcp_home}", "-e", "SOLUTION_DIR=/opt/trajevo/solution",
+               "-e", f"HOME={d.home}"]
+        try:
+            proc = subprocess.run(["docker", "exec", "-u", d.user, "-w", workdir, *env, name, "bash",
+                                   "/opt/trajevo/solution/solve.sh"], capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", timeout=args.timeout)
+            code, output = proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+        except subprocess.TimeoutExpired:
+            code, output = 124, f"timed out after {args.timeout:.0f}s"
+        log_path.write_text(output[-200_000:], encoding="utf-8")
+        (args.out / "workspace").mkdir(parents=True, exist_ok=True)
+        _docker("cp", f"{name}:{workdir}/.", str(args.out / "workspace"))
+        if (args.handoff / "mcp").is_dir():
+            (args.out / "mcp_state").mkdir(parents=True, exist_ok=True)
+            _docker("cp", f"{name}:{mcp_home}/.", str(args.out / "mcp_state"))
+    finally:
+        _docker("rm", "-f", name, check=False)
+    print(json.dumps({"returncode": code, "log": str(log_path)}))
+    return code
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["check"]:
         return check(argv[1:])
+    if argv[:1] == ["solve"]:
+        return solve(argv[1:])
     args = parse_args(argv, "TrajEvo Docker execution side")
     cfg = load_exec_config(args.config, DockerExecConfig)
     assert isinstance(cfg, DockerExecConfig)

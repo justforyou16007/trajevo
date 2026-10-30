@@ -242,16 +242,18 @@ class _Collector:
         self.pairs: list[dict[str, Any]] = []
         self.dropped: dict[str, int] = {}
 
-    def add_task(self, task_dir: Path, outcomes: list[tuple[Path, dict[str, Any]]]) -> None:
+    def add_task(self, task_dir: Path, outcomes: list[tuple[Path, dict[str, Any]]], task_id: str | None = None,
+                 extra: dict[str, Any] | None = None) -> None:
         spec = load_spec(task_dir)
+        task_id = task_id or task_dir.name
         chosen, rejected = [], []
         for attempt_dir, outcome in outcomes:
             if outcome.get("status") == INFRA_ERROR:
                 continue
             report, segments = analyse(task_dir, spec, attempt_dir / "out", self.config.export)
-            meta = {"iter": self.iteration, "task_id": task_dir.name, "scenario_id": spec.scenario_id,
+            meta = {"iter": self.iteration, "task_id": task_id, "scenario_id": spec.scenario_id,
                     "attempt": attempt_dir.name, "mode": spec.mode, "ratio": outcome.get("ratio"),
-                    "turns": report["turns"]}
+                    "turns": report["turns"], **(extra or {})}
             main = next((s for s in segments if s.kind == MAIN), None)
             if outcome.get("passed") and report["clean"]:
                 for segment in (s for s in segments if s.kind in TRAINABLE_KINDS):
@@ -265,7 +267,7 @@ class _Collector:
             elif main is not None and outcome.get("graded") is not False:
                 rejected.append((outcome, main, meta))
         if self.config.export.pairs:
-            self._pair(task_dir.name, chosen, rejected)
+            self._pair(task_id, chosen, rejected)
 
     def _pair(self, task_id: str, chosen: list, rejected: list) -> None:
         chosen.sort(key=lambda c: -c[0].get("ratio", 0))

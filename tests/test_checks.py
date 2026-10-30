@@ -172,7 +172,7 @@ def test_runtime_wrapper_for_judges(tmp_path: Path) -> None:
 
     from conftest import make_config
 
-    from trajevo.pipeline import write_runtime_wrapper
+    from trajevo.judging import write_runtime_wrapper
 
     config = make_config(tmp_path, "http://unused", grading={
         "runtime_command": ["{python}", "-c", "import sys; print(sys.argv[1:])", "{dir}", "{dockerfile}"]})

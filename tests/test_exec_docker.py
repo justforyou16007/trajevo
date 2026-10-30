@@ -133,3 +133,29 @@ def test_check_runs_in_the_task_runtime_offline(tmp_path: Path) -> None:
                            "python3", "-c", script], env=_executor_env(), capture_output=True, text=True, timeout=900)
     assert proc.returncode == 0, proc.stderr
     assert (judge_dir / "checked.txt").read_text() == "runtime-tool OFFLINE"
+
+
+def test_solve_runs_the_reference_solution_offline(tmp_path: Path, upstream) -> None:
+    """run_docker.py solve: the reference solution sees the workspace and MCP files where an
+    attempt would, has no network, and its final state comes back like an attempt's."""
+    url, _ = upstream
+    task = make_task(tmp_path / "tasks", "s01-v1", tools=True)
+    handoff(task, tmp_path / "handoff", "d1")
+    solution = tmp_path / "solution"
+    solution.mkdir()
+    (solution / "solve.sh").write_text(
+        "set -e\nprintf done > result.txt\npwd > where.txt\n"
+        "test -f \"$MCP_DIR/data.json\" && echo MCP >> where.txt\n"
+        "(curl -s -m 4 -o /dev/null https://pypi.org && echo ONLINE || echo OFFLINE) >> where.txt\n"
+        "echo changed > \"$MCP_DIR/state.txt\"\n", encoding="utf-8", newline="\n")
+    out = tmp_path / "out"
+    proc = subprocess.run([sys.executable, str(RUN_DOCKER), "solve", "--config", str(_config(tmp_path, url)),
+                           "--solution", str(solution), str(tmp_path / "handoff"), str(out)],
+                          capture_output=True, text=True, env=_executor_env(), timeout=600)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert (out / "workspace" / "result.txt").read_text(encoding="utf-8") == "done"
+    assert (out / "workspace" / "data" / "abc.csv").is_file()
+    assert (out / "workspace" / "where.txt").read_text(encoding="utf-8").split() == ["/workspace/ledger-review",
+                                                                                      "MCP", "OFFLINE"]
+    assert (out / "mcp_state" / "state.txt").read_text(encoding="utf-8").strip() == "changed"
+    assert not _leftovers("trajevo-solve-")

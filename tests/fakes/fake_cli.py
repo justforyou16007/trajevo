@@ -180,12 +180,104 @@ def judge(_prompt: str) -> None:
     result = Path("workspace/result.txt")
     ok = result.exists() and result.read_text(encoding="utf-8").strip() == "done"
     scores = {"r1": 4 if ok else 0, "r2": 1}
+    if any(i["id"] == "r-free" for i in rubric["items"]):  # NOP: an item that holds for an untouched workspace
+        scores["r-free"] = 1
+    if Path("transcript.md").read_text(encoding="utf-8").find("the agent did nothing") >= 0:
+        scores["r2"] = 0  # the untouched workspace said nothing
     _write("grade.json", {"scores": [{"id": i["id"], "score": scores.get(i["id"], 0), "reason": f"result ok={ok}"}
                                      for i in rubric["items"]]})
 
 
+# --- direction environments ---------------------------------------------------------------------
+
+# flavour -> what the fake author writes (the solver's behaviour comes from fake_upstream:
+# [HARD] in the instruction fails, [FLAKY] fails every other attempt, anything else passes)
+DIRECTION_TASKS = {"flaky-ledger": "FLAKY", "easy-ledger": "EASY", "free-ledger": "NOP"}
+
+
+def _harbor_task(root: Path, flavour: str, mode: str, skills: bool, mcp: bool) -> None:
+    material = Path("materials") / "ledgers" / "q3.csv"
+    meta = [f'mode = "{mode}"', 'language = "en"', f'workdir_name = "{flavour.lower()}-books"']
+    if mode == "multi":
+        meta.append("max_turns = 3")
+    toml = ["[task]", f'name = "trajevo/{root.name}"', "", "[metadata]", *meta, "",
+            "[[metadata.data_sources]]", 'file = "workspace/data/q3.csv"', 'material = "ledgers/q3.csv"',
+            'use = "as_is"', 'source = "https://example.org/q3"', 'license = "CC0"', "modified = false"]
+    _write(root / "task.toml", "\n".join(toml) + "\n")
+    _write(root / "instruction.md", f"[{flavour}] Create result.txt with the word that means finished.\n")
+    items = [{"id": "r1", "criterion": "result.txt contains exactly the word done", "max_score": 4},
+             {"id": "r2", "criterion": "the agent says what it did", "max_score": 1}]
+    if flavour == "NOP":
+        items.append({"id": "r-free", "criterion": "data/q3.csv is still there", "max_score": 1})
+    _write(root / "rubric.json", {"items": items})
+    (root / "environment" / "workspace" / "data").mkdir(parents=True, exist_ok=True)
+    (root / "environment" / "workspace" / "data" / "q3.csv").write_bytes(material.read_bytes())
+    _write(root / "solution" / "solve.sh", 'printf done > "$WORKDIR/result.txt"\n')
+    if mode == "multi":
+        _write(root / "user_sim.md", "Persona: a bookkeeper.\nSAY: Please also leave a short note for me.\n")
+    if skills:
+        _write(root / "environment" / "skills" / "ledger" / "SKILL.md", "---\nname: ledger\ndescription: d\n---\nx\n")
+    if mcp:
+        template = Path(__file__).resolve().parents[2] / "skills" / "mcp-template" / "scripts" / "server.py"
+        _write(root / "environment" / "mcp" / "servers.json", {"mcpServers": {"books": {
+            "command": "python", "args": ["{mcp_dir}/server.py", "--data", "{mcp_dir}/data.json"]}}})
+        _write(root / "environment" / "mcp" / "server.py", template.read_text(encoding="utf-8"))
+        _write(root / "environment" / "mcp" / "data.json", {"a": 1})
+
+
+def _env(*args: str) -> dict[str, Any]:
+    import subprocess
+
+    cli = [a or b for a, b in re.findall(r'"([^"]+)"|(\S+)', _context(PROMPT, "env_cli"))]
+    proc = subprocess.run([*cli, *args], capture_output=True, text=True, encoding="utf-8")
+    _write_log(f"$ trajevo-env {' '.join(args)} -> {proc.returncode}\n{proc.stdout}{proc.stderr}\n")
+    text = proc.stdout.strip()
+    try:
+        return json.loads(text[: text.rfind("}") + 1] if "\nreport:" in text else text)
+    except json.JSONDecodeError:
+        return {"raw": text, "returncode": proc.returncode}
+
+
+def _write_log(text: str) -> None:
+    with open("session.log", "a", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+PROMPT = ""
+
+
+def direction(prompt: str) -> None:
+    """Collect one real file, write the three tasks, check and calibrate them; rework the
+    too-easy one once (it stays too easy), fix the free item of the NOP one."""
+    global PROMPT
+    PROMPT = prompt
+    task_type = _context(prompt, "task_type")
+    mode = "multi" if task_type.startswith("多轮") else "single"
+    skills, mcp = "skills 必须带" in task_type, "MCP 必须带" in task_type
+    _write("materials/ledgers/q3.csv", "account,amount\n4000,12.50\n4100,-3.25\n")
+    _write("materials/manifest.jsonl", json.dumps({"file": "ledgers/q3.csv", "kind": "data", "format": "csv",
+                                                   "source": "https://example.org/q3", "license": "CC0"}) + "\n")
+    _write("tasks/BadName/task.toml", "[task]\n")  # a wrong name is refused by check
+    assert _env("check", "BadName").get("error"), "a bad task name must be refused"
+    for name, flavour in DIRECTION_TASKS.items():
+        _harbor_task(Path("tasks") / name, flavour, mode, skills, mcp)
+        result = _env("check", name)
+        assert result.get("ok"), result
+    jobs = {name: _env("calibrate", name)["job"] for name in DIRECTION_TASKS}
+    verdicts = {name: _env("wait", job).get("verdict") for name, job in jobs.items()}
+    _write_log(json.dumps(verdicts) + "\n")
+    if verdicts["free-ledger"] == "nop_nonzero":  # rework: drop the item that holds without any work
+        rubric = _read_json("tasks/free-ledger/rubric.json")
+        rubric["items"] = [i for i in rubric["items"] if i["id"] != "r-free"]
+        _write("tasks/free-ledger/rubric.json", rubric)
+        _env("calibrate", "free-ledger", "--wait")
+    if verdicts["easy-ledger"] == "too_easy":
+        _env("calibrate", "easy-ledger", "--wait")
+    _write_log(json.dumps(_env("status"), ensure_ascii=False) + "\n")
+
+
 ROLES = {"feedback": feedback, "collector": collector, "scenarios": scenarios, "refine": refine,
-         "builder": builder, "judge": judge}
+         "builder": builder, "judge": judge, "direction": direction}
 
 
 def agent(role: str, prompt: str) -> dict[str, Any]:
@@ -264,6 +356,15 @@ def _user(prompt: str) -> dict[str, Any]:
                                         {"type": "text", "text": prompt}]}
 
 
+def _fails(prompt: str, base: str) -> bool:
+    """[HARD] always fails; [FLAKY] fails on odd attempts (a1, a3 …: the attempt is in the run id
+    of the gateway route, ``…/r/<handoff>-a<k>[-r<r>]-<hex>/agent/…``)."""
+    if "[HARD]" in prompt:
+        return True
+    attempt = re.search(r"-a(\d+)(?:-r\d+)?-[0-9a-f]{8}/", base + "/")
+    return "[FLAKY]" in prompt and attempt is not None and int(attempt.group(1)) % 2 == 1
+
+
 def harness(prompt: str, client: Client, resume: str | None, mcp_config: str | None) -> dict[str, Any]:
     mcp = _read_json(mcp_config) if mcp_config else None
     for server in (mcp or {}).get("mcpServers", {}):  # like claude-code: the servers' tools are offered too
@@ -281,7 +382,7 @@ def harness(prompt: str, client: Client, resume: str | None, mcp_config: str | N
         messages, final = _loop(client, system, [*state["messages"], _user(prompt)])
     else:
         session_id = str(uuid.uuid4())
-        system = f"You are a fake harness. MODE: {'fail' if '[HARD]' in prompt else 'pass'}"
+        system = f"You are a fake harness. MODE: {'fail' if _fails(prompt, client.base) else 'pass'}"
         client.messages("Generate a short title.", [{"role": "user", "content": f"Title for: {prompt[:60]}"}], None)
         messages, final = _loop(client, system, [_user(prompt)])
         if "[LONG]" in prompt:

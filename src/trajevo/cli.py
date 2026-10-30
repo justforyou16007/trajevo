@@ -1,4 +1,4 @@
-"""Command line: ``trajevo run|feedback|collect|check-env|leakage|trace|handoff``.
+"""Command line: ``trajevo data|feedback|run|collect|check-env|leakage|trace|handoff``.
 
 Every command prints JSON. Exit codes: 0 ok, 1 a check said no (reasons in the output),
 2 usage / configuration / tool error (anything unexpected also exits 2, never 1).
@@ -40,6 +40,33 @@ def _cmd_run(args: argparse.Namespace) -> int:
     stages = tuple(s.strip() for s in args.only.split(",") if s.strip()) if args.only else STAGES
     pipeline = Pipeline(config, args.iter, _path(args.feedback), _path(args.materials))
     _emit({"ok": True, **asyncio.run(pipeline.run(stages))})
+    return EXIT_OK
+
+
+def _cmd_data(args: argparse.Namespace) -> int:
+    """Stage 1 (feedback, only when feedback.md is missing and sources are given) then stage 2."""
+    from trajevo.hub import Hub
+    from trajevo.pipeline import run_feedback
+
+    config = load_config(args.config)
+    feedback = _path(args.feedback) or config.feedback
+    if feedback is None:
+        raise ConfigError("give --feedback or set feedback in the config")
+    out: dict[str, Any] = {}
+    if not feedback.is_file():
+        sources = [_path(args.results), _path(args.benchmarks), _path(args.previous_stats)]
+        if not any(sources):
+            raise ConfigError(f"{feedback} does not exist: give --benchmarks / --results / --previous-stats to write it "
+                              "first (stage 1), or run trajevo feedback")
+        texts = config.benchmark_texts_dir if args.benchmarks else None
+        record = asyncio.run(run_feedback(config, feedback, sources[0], sources[2], None, sources[1], texts))
+        out["feedback"] = {k: record[k] for k in ("ok", "problems", "duration_s", "cost_usd")}
+        if not record["ok"]:
+            return _verdict(record["problems"], out)
+        config = load_config(args.config)  # benchmark texts may have just been written
+    only = [d for d in args.directions.split(",") if d.strip()] if args.directions else None
+    out.update(asyncio.run(Hub(config, args.iter, feedback, only).run()))
+    _emit({"ok": True, **out})
     return EXIT_OK
 
 
@@ -110,7 +137,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-v", "--verbose", action="store_true")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("run", help="the main flow of one iteration")
+    p = sub.add_parser("data", help="feedback (if missing) -> one environment per direction -> calibrated tasks "
+                                    "and their trajectories")
+    p.add_argument("--config", required=True)
+    p.add_argument("--iter", type=int, required=True)
+    p.add_argument("--feedback", help="feedback.md (default: config feedback); written first when missing")
+    p.add_argument("--directions", help="comma-separated directions to run (numbers or d01 …; default: all)")
+    p.add_argument("--benchmarks", help="stage 1 input when feedback.md is missing: the target benchmarks")
+    p.add_argument("--results", help="stage 1 input when feedback.md is missing: evaluation results")
+    p.add_argument("--previous-stats", help="stage 1 input when feedback.md is missing: the last export/stats.json")
+    p.set_defaults(func=_cmd_data)
+
+    p = sub.add_parser("run", help="the scenario pipeline of one iteration (materials collected beforehand)")
     p.add_argument("--config", required=True)
     p.add_argument("--iter", type=int, required=True)
     p.add_argument("--feedback", help="feedback.md (default: config feedback)")

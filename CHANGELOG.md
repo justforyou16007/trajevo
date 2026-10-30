@@ -1,5 +1,43 @@
 # Changelog
 
+## [0.7.0] - 2026-10-31
+
+第二轮实跑（3 个方向、6 道题、11 条轨迹）全部 `too_easy`：出题后没有任何环节会因为太简单把题打回，rubric 是否区分得开好坏解也没被验证过；流程由人逐段驱动，材料一次性采齐。本版把主流程改成两个阶段、自动衔接，每个方向在自己的环境里闭环。
+
+### Features
+- **`trajevo data`**：读 feedback.md 的每个方向（`### 方向 N`，任务类型表必须写明单轮/多轮、skills、MCP），每个方向一个长时间的 agent 会话，自己实时采集真实文件、按 Harbor 格式写题、送检、校准、按报告改题，直到 `hub.tasks_per_direction` 道题通过校准；方向之间并行（`hub.directions_in_parallel`）。没有 feedback.md 时先跑阶段一（`--benchmarks` / `--results` / `--previous-stats`）。
+- **`trajevo-env`**（方向环境唯一的出口，只依赖标准库）：`status`、`check`、`calibrate [--wait]`、`wait`。宿主服务（`service.py`）只接受本方向工作目录里的题；校准在快照上进行；报告写回 `reports/<题>/r<k>.md`（参考解与空工作区得分、每次执行的得分与 transcript、judge 逐条理由、薄弱条目）。
+- **校准**（`calibrate.py`，参考 AutoEnvScaling 的准入）：参考解 `solution/solve.sh` 在任务运行环境里跑（`executor.solve_command`，exec-docker 新增 `run_docker.py solve`：不联网、`$WORKDIR` / `$MCP_DIR` / `$SOLUTION_DIR`），judge 得分 ≥ `oracle_min`；原样工作目录 ≤ `nop_max`；做题 `attempts` 次的通过率（或平均得分 + 标准差）落在 `[low, high]`。判定 accepted / too_easy / too_hard / oracle_failed / nop_nonzero / broken；每题最多 `hub.max_rounds + 1` 轮。
+- **并发**：每个方向最多 `calibrate.parallel` 个执行（默认 4），全局最多 `hub.max_containers` 个；judge 共用 `pipeline.concurrency.judge`。
+- **Harbor 格式**（`harbor.py`）：题目用 `task.toml` + `environment/{Dockerfile, workspace, skills, mcp}` + `solution/` + `tests/`；`[[metadata.data_sources]]` 声明真实文件来自哪份材料，代码逐份核对。导出的 `export/tasks/` 能被 Harbor 直接读取（已用 harbor 0.25 的 `Task` 和 harbor-rewardkit 0.2 的 judge 模型验证），rubric 转成 Reward Kit 的 agent judge（numeric 0..max_score，按 max_score 加权）。
+- **导出**：`sft.jsonl` 只收通过校准的题里得分达标且干净的执行，仍是网关还原的完整上下文（不转 ATIF）；新增 `rollouts.jsonl`（所有判过分的校准执行，带得分）。
+- **方向环境镜像**（`skills/exec-env`）：skillsbench 基础镜像 + LibreOffice、poppler、tesseract、ffmpeg、Python 数据栈、claude-code、codex、`trajevo-env`；`run_env.py` 在容器里启动方向会话（工作目录挂载到 /work，经本机记录网关调用模型，密钥只在网关）。
+- **模型与上下文**：`harness.direction_model`（例如 `deepseek-v4.1-flash-1017[1M]`，方向会话按 1M 计算、不压缩）、`harness.solve_model`；上游只收到去掉后缀的模型名。做题的压缩窗口在执行方的 harness 设置里（claude-code `autoCompactWindow: 128000`；codex `model_context_window` / `model_auto_compact_token_limit`）。
+- 新 skills：`author-task`（出题指南）、`exec-env`；新提示 `prompts/direction.md`。
+
+### Review fixes（对抗式评审，codex）
+- MCP 冒烟检查执行的是出题人的代码：配置了 `grading.runtime_command` 时在任务的运行环境里离线执行；否则在本机只给最小环境（不带凭据）。场景流水线同样受益。
+- 有执行没能完成或没能判分（基础设施失败用完重试、judge 失败）时，这一轮不出判定、不算用掉（`IncompleteRound`），不再用剩下的几次算通过率。
+- 一轮失败时先等所有并行的检查结束再释放这一轮，避免旧执行写进下一轮的目录。
+- 报告目录里出题人放的链接会被删掉而不是顺着写；带链接的题、链接形式的题目录直接拒绝。
+- 导出的 Harbor 题始终用校准过的 rubric 评分，出题人自己的 tests/ 移到 tests/checks/ 作为辅助。
+- hub 重启后，已完成的校准任务仍能被 `trajevo-env wait` 查到。
+
+### Design Rationale
+- 方向会话不拿 Docker 权限：材料来自不可信来源、会话有 bypassPermissions，挂 docker socket 等于交出宿主机。会话只能发请求，构建、执行、判分都在宿主上；参考 Harbor 模拟用户的 `chat` 命令，用一个薄 CLI 连接。
+- 先小批量出题再按报告补采材料，而不是一次采齐：第二轮采了 195 份材料，真正进题的只有十几份。
+- 校准在快照上做：会话在等待结果时可以继续改题，不会改到正在校准的版本；每轮的快照、内部格式和交接目录都留在 `rounds/` 里，可复查。
+- 通过率默认按"得分率 ≥ pass_ratio 的次数"算，与训练数据的筛选标准一致；平均得分加标准差作为备选，用于 rubric 粒度较粗的方向。
+- judge 的共享代码从 `pipeline.py` 移到 `judging.py`，`trajevo run` 和 `trajevo data` 共用；`type_problems` 移到 `generate.py`，场景和方向共用。
+
+### Notes & Caveats
+- `trajevo run`（场景流水线）保留，行为不变。
+- 方向会话在容器里运行（`hub.env_command` → `skills/exec-env/scripts/run_env.py`）。在本机运行（`agents.cli`）没有文件系统隔离，会话能读到校准记录、改 state.json，所以必须显式打开 `hub.local_session: true`（测试或可信运行），工作目录也不能位于 git 仓库或含 CLAUDE.md 的目录之下。
+- trajevo-env 的服务默认监听 127.0.0.1（Docker Desktop 下容器经 host.docker.internal 能访问到）；原生 Linux 的 Docker 要把 `hub.bind_host` 设成 docker 网桥地址。
+- `nop_max` 默认 0：rubric 里"文件存在""原文件未被改坏"这类本来就成立的条目会让校准失败，`author-task` 里写明了；试点中过于苛刻可调高。
+- 判分、出题、做题用同一个模型时，校准拦得住"太简单"，拦不住 judge 自身的偏差；`agents.roles.judge.model` 可以单独换 judge。
+- Harbor 导出里的 Reward Kit judge 需要在 `[verifier.env]` 里配置 judge 的 API key 才能在 Harbor 里实际评分。
+
 ## [0.6.0] - 2026-10-30
 
 第一轮实跑发现：任务数据全部由出题 agent 用脚本合成，采集的真实材料一份都没进入任务（任务文件与材料的 8-gram 重合为 0），workspace 只有政策或 README；采集到的多是参考文本和 LLM 对话训练集。本版让"采集真实文件 → 原样放进 workspace"成为可核验的流程。

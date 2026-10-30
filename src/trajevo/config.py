@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -74,6 +75,9 @@ class ExecutorConfig(_Cfg):
     harness: str = "default"
     timeout_s: float = Field(default=7200, gt=0)
     env_passthrough: list[str] = Field(default_factory=list)
+    # how a reference solution runs in the task's runtime (calibration): {handoff} {out} {solution}
+    # {python} {config_dir}; e.g. exec-docker's ``run_docker.py solve``. Empty: tasks are not calibrated.
+    solve_command: list[str] = Field(default_factory=list)
 
 
 class GenerationConfig(_Cfg):
@@ -88,6 +92,69 @@ class GenerationConfig(_Cfg):
 
 class CollectConfig(_Cfg):
     max_reference_share: float = Field(default=0.5, ge=0, le=1)  # reference-only materials at most
+
+
+class HarnessConfig(_Cfg):
+    """Model names of the two kinds of session. The direction environment collects material
+    and writes tasks in one long session: a 1M window (``…[1M]``), so it never compacts.
+    Solving a task uses the plain name; its compaction window is the execution side's harness
+    setting (claude-code ``autoCompactWindow`` in exec.yaml). Upstream never sees the suffix."""
+
+    direction_model: str | None = None  # e.g. "deepseek-v4.1-flash-1017[1M]"; default: model
+    solve_model: str | None = None  # e.g. "deepseek-v4.1-flash-1017"; default: model
+    direction_settings: dict = Field(default_factory=dict)  # merged into the direction session's settings.json
+
+    def direction(self, model: str | None) -> str:
+        return self.direction_model or model or ""
+
+    def solve(self, model: str | None) -> str:
+        return self.solve_model or model or ""
+
+
+class HubConfig(_Cfg):
+    """The per-direction environments of ``trajevo data``. Each direction gets one long agent
+    session (collect -> write tasks -> calibrate -> rework) that drives itself through the
+    ``trajevo-env`` command; the hub serves those requests and runs every container."""
+
+    # how a direction session is started (the execution side's job, e.g. skills/exec-env/scripts/run_env.py):
+    # {python} {config_dir} {work} {prompt} {model} {service_port} {token} {direction} {skills} {out}
+    env_command: list[str] = Field(default_factory=list)
+    env_passthrough: list[str] = Field(default_factory=list)  # e.g. the API key the env's gateway injects
+    # without env_command the session runs on this machine with agents.cli: no filesystem isolation
+    # (it can read the calibration rounds and edit state.json). Only for tests or trusted runs.
+    local_session: bool = False
+    # where trajevo-env's service listens: 127.0.0.1 works with Docker Desktop (host.docker.internal
+    # reaches the host's loopback); on native Linux use the docker bridge address (e.g. 172.17.0.1)
+    bind_host: str = "127.0.0.1"
+    directions_in_parallel: int = Field(default=2, ge=1)
+    max_containers: int = Field(default=4, ge=1)  # executions at once over all directions
+    direction_timeout_s: float = Field(default=21600, gt=0)
+    session_restarts: int = Field(default=1, ge=0)  # new sessions while the target is not met
+    max_rounds: int = Field(default=2, ge=0)  # rework rounds of a task after its first calibration
+    bootstrap_tasks: int = Field(default=2, ge=1)  # tasks to calibrate before collecting more
+    tasks_per_direction: int = Field(default=4, ge=1)  # accepted tasks a direction aims for
+    max_tasks_per_direction: int = Field(default=8, ge=1)  # distinct tasks a direction may calibrate
+
+
+class CalibrateConfig(_Cfg):
+    """A task is kept when its reference solution scores high, an untouched workspace scores
+    nothing, and the solver passes some but not all of its runs."""
+
+    attempts: int = Field(default=4, ge=1)  # solver runs per calibration round
+    # "pass_rate": share of passed runs (ratio >= grading.pass_ratio); "mean_ratio": mean score
+    metric: Literal["pass_rate", "mean_ratio"] = "pass_rate"
+    low: float = Field(default=0.25, ge=0, le=1)  # the metric must lie in [low, high]
+    high: float = Field(default=0.75, ge=0, le=1)
+    std_min: float = Field(default=0.1, ge=0)  # mean_ratio only: spread needed between runs
+    oracle_min: float = Field(default=0.8, ge=0, le=1)  # the reference solution must reach this
+    nop_max: float = Field(default=0.0, ge=0, le=1)  # an untouched workspace must stay at or below this
+    parallel: int = Field(default=4, ge=1)  # executions at once per direction
+
+    @model_validator(mode="after")
+    def _range(self) -> CalibrateConfig:
+        if self.low > self.high:
+            raise ValueError("calibrate.low must not exceed calibrate.high")
+        return self
 
 
 class Concurrency(_Cfg):
@@ -153,6 +220,9 @@ class Config(_Cfg):
     executor: ExecutorConfig
     generation: GenerationConfig = GenerationConfig()
     collect: CollectConfig = CollectConfig()
+    harness: HarnessConfig = HarnessConfig()
+    hub: HubConfig = HubConfig()
+    calibrate: CalibrateConfig = CalibrateConfig()
     pipeline: PipelineConfig = PipelineConfig()
     grading: GradingConfig = GradingConfig()
     leakage: LeakageConfig = LeakageConfig()
