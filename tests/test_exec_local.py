@@ -120,6 +120,26 @@ async def test_turn_limit_and_broken_handoff(tmp_path: Path, upstream) -> None:
     assert report["status"] == "infra_error"
 
 
+async def test_empty_sim_reply_is_asked_again_then_fails(tmp_path: Path, upstream) -> None:
+    url, _ = upstream
+    task = make_task(tmp_path / "tasks", "s01-v2", mode="multi")
+    script = (task / "user_sim.md").read_text(encoding="utf-8")
+    (task / "user_sim.md").write_text(script + "\nFILTERED: once\n", encoding="utf-8")
+    handoff(task, tmp_path / "handoff", "h4")
+    result = await run_exec(exec_config(tmp_path, url), tmp_path / "handoff", tmp_path / "out")
+    assert result["status"] == "ok" and result["turns"] == 2 and result["done"], result
+    report, _ = analyse(task, load_spec(task), tmp_path / "out", ExportConfig(max_tokens=None))
+    assert report["clean"], report
+
+    (task / "user_sim.md").write_text(script + "\nFILTERED: always\n", encoding="utf-8")
+    handoff(task, tmp_path / "handoff2", "h5")
+    result = await run_exec(exec_config(tmp_path, url, sim={"endpoint": "sim", "retries": 1}),
+                            tmp_path / "handoff2", tmp_path / "out2")
+    assert result["status"] == "error" and "no reply in 2 tries" in result["error"], result
+    report, _ = analyse(task, load_spec(task), tmp_path / "out2", ExportConfig(max_tokens=None))
+    assert report["status"] == "infra_error"  # re-run, not counted against the agent
+
+
 def test_scratch_below_claude_md_is_refused(tmp_path: Path) -> None:
     from run import scratch_problems
 

@@ -16,6 +16,7 @@
 
 - **轨迹检查认得 skill 注入**：agent 调用 Skill 工具后，claude-code 把 skill 正文作为 user 文本放在 "Launching skill: …" 结果后面；这是 harness 上下文，不再算作"多出来的用户轮次"（只按实际启动的 skill 数量剔除）。
 - **只缺分析报告时重新分析，不重跑**：`trace.json` 缺失而 `exec.json` 和 `out/` 都在时，从 `out/` 重新分析；已判分的 outcome 同步新的 clean 结果。分析逻辑改了之后，删掉 trace.json 再跑一次 execute,accept 即可。
+- **模拟用户的空回复不再当作结束对话**：上游内容过滤会让模拟用户返回空内容（finish_reason=content_filter），以前被当成用户结束对话，attempt 记为"正常结束但没完成"并被判低分；现在空回复会重试（`sim.retries`，默认 2），仍然为空就报错，trajevo 记为 infra_error 并重跑，不算到 agent 头上。只有结束标记才结束对话。
 
 ### Notes & Caveats
 - 破坏性：Scenario、Variant 的字段变了（`materials` 改为 `{file, use}` 列表），旧的 scenarios / variants / manifest 需要重新生成。

@@ -62,6 +62,8 @@ class SimConfig(_Cfg):
     model: str | None = None  # default: the same model as the harness
     done_marker: str = "[DONE]"
     timeout_s: float = Field(default=300, gt=0)
+    # an empty reply (e.g. the upstream's content filter) is not the user ending the dialogue: ask again
+    retries: int = Field(default=2, ge=0)
 
 
 class ExecConfig(_Cfg):
@@ -142,6 +144,21 @@ def render_dialogue(turns: list[tuple[str, str]]) -> str:
 
 
 async def sim_reply(base: str, sim: SimConfig, model: str, system: str, turns: list[tuple[str, str]]) -> str:
+    """The simulated user's next message. Only the done marker ends a dialogue: an empty reply
+    is asked for again, and after ``sim.retries`` more tries the attempt fails (a serving problem,
+    not something the agent did)."""
+    finish = ""
+    for k in range(sim.retries + 1):
+        if k:
+            await asyncio.sleep(2 * k)
+        reply, finish = await _sim_call(base, sim, model, system, turns)
+        if reply:
+            return reply
+    raise ExecError(f"the simulated user gave no reply in {sim.retries + 1} tries (finish_reason {finish or 'none'})")
+
+
+async def _sim_call(base: str, sim: SimConfig, model: str, system: str, turns: list[tuple[str, str]]
+                    ) -> tuple[str, str]:
     body = {"model": model, "stream": False,
             "messages": [{"role": "system", "content": system},
                          {"role": "user", "content": render_dialogue(turns) + "\n\n（请只输出用户的下一句话）"}]}
@@ -155,7 +172,8 @@ async def sim_reply(base: str, sim: SimConfig, model: str, system: str, turns: l
     except (ClientError, asyncio.TimeoutError) as exc:
         raise ExecError(f"sim call failed: {type(exc).__name__}: {exc}") from exc
     try:
-        return (json.loads(text)["choices"][0]["message"]["content"] or "").strip()
+        choice = json.loads(text)["choices"][0]
+        return (choice["message"]["content"] or "").strip(), str(choice.get("finish_reason") or "")
     except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
         raise ExecError(f"unexpected sim response: {text[:300]}") from exc
 
@@ -320,7 +338,7 @@ class Attempt:
             if self.cfg.sim.done_marker in reply:
                 done = True
                 break
-            if n >= max_turns or not reply:
+            if n >= max_turns:
                 break
             prompt = reply  # sent verbatim: TrajEvo checks every user turn against the simulator's replies
         return {"status": "ok", "turns": n, "done": done}

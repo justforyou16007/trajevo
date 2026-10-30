@@ -38,7 +38,16 @@ def _text(content: Any) -> str:
 # --- policy over a protocol-neutral view --------------------------------------------------
 
 
+_FILTERED: set[str] = set()
+
+
 def _sim_reply(system: str, transcript: str) -> str:
+    """``FILTERED: once`` in the script: the first request for each reply comes back empty, as
+    from a content filter; ``FILTERED: always``: every one does."""
+    filtered = re.search(r"^FILTERED: (once|always)$", system, re.M)
+    if filtered and (filtered.group(1) == "always" or transcript not in _FILTERED):
+        _FILTERED.add(transcript)
+        return ""
     student_replies = transcript.count("### assistant")
     repeat = re.search(r"^REPEAT: (.+)$", system, re.M)
     if repeat:
@@ -125,7 +134,7 @@ async def chat(request: web.Request) -> web.StreamResponse:
         await response.write(b"data: [DONE]\n\n")
         await response.write_eof()
         return response
-    finish = "tool_calls" if message.get("tool_calls") else "stop"
+    finish = "tool_calls" if message.get("tool_calls") else "stop" if message.get("content") != "" else "content_filter"
     return web.json_response({
         "id": "chatcmpl-fake", "object": "chat.completion", "model": model,
         "choices": [{"index": 0, "message": message, "finish_reason": finish}],
