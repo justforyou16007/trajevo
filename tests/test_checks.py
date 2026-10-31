@@ -7,8 +7,8 @@ from pathlib import Path
 
 from trajevo.accept import _estimator, _fits
 from trajevo.config import ExportConfig
-from trajevo.generate import TaskSpec
-from trajevo.pipeline import _quotas, materials_index, task_type_problems
+from trajevo.tasks import TaskSpec
+from trajevo.scenarios import feedback_problems
 from trajevo.trajectory import (
     CONTINUATION,
     MAIN,
@@ -115,29 +115,6 @@ def test_too_long_segments_are_dropped() -> None:
     assert count([user("汉字" * 10)], None) > count([user("ab" * 10)], None)
 
 
-def test_quotas_share_max_tasks() -> None:
-    assert _quotas(3, 3, 8) == [3, 3, 2]
-    assert _quotas(2, 4, 20) == [4, 4]
-    assert _quotas(5, 4, 3) == [1, 1, 1, 0, 0]  # never more than max_tasks
-    assert _quotas(3, 4, 3) == [1, 1, 1]
-    assert _quotas(0, 4, 3) == []
-
-
-def test_materials_index(tmp_path: Path) -> None:
-    (tmp_path / "c0" / "d").mkdir(parents=True)
-    (tmp_path / "c0" / "d" / "a.md").write_text("a", encoding="utf-8")
-    (tmp_path / "c0" / "d" / "b.md").write_text("b", encoding="utf-8")
-    (tmp_path / "c0" / "manifest.jsonl").write_text(
-        json.dumps({"file": "d/a.md", "source": "s"}) + "\n" + json.dumps({"file": "d/b.md"}) + "\n" +
-        json.dumps({"file": "d/gone.md"}) + "\n", encoding="utf-8")
-    rows = materials_index(tmp_path, {"c0/d/b.md"})
-    assert rows == [{"file": "c0/d/a.md", "source": "s"}]
-    plain = tmp_path / "plain"
-    (plain / "x").mkdir(parents=True)
-    (plain / "x" / "f.txt").write_text("hi", encoding="utf-8")
-    assert materials_index(plain, set()) == [{"file": "x/f.txt", "bytes": 2}]
-
-
 def test_harness_leaks_and_missing_mcp_tools(tmp_path: Path) -> None:
     patterns = ExportConfig().harness_patterns
     clean = seg(MAIN, user(INSTRUCTION), say("done"))
@@ -146,8 +123,8 @@ def test_harness_leaks_and_missing_mcp_tools(tmp_path: Path) -> None:
     routed = seg(MAIN, user(INSTRUCTION), say("the URL is http://gateway:8080/r/abc-a0-1f/agent/main"))
     assert harness_leaks([clean], patterns) == []
     assert harness_leaks([leaky], patterns) and harness_leaks([routed], patterns)
-    (tmp_path / "mcp").mkdir()
-    (tmp_path / "mcp" / "servers.json").write_text(json.dumps({"mcpServers": {"crm": {"command": "python"}}}),
+    (tmp_path / "environment/mcp").mkdir(parents=True)
+    (tmp_path / "environment/mcp" / "servers.json").write_text(json.dumps({"mcpServers": {"crm": {"command": "python"}}}),
                                                    encoding="utf-8")
     with_tools = Segment(index=0, kind=MAIN, compacted=False, messages=(user("x"), say("y")),
                          tools=({"type": "function", "function": {"name": "mcp__crm__lookup"}},),
@@ -157,29 +134,12 @@ def test_harness_leaks_and_missing_mcp_tools(tmp_path: Path) -> None:
 
 
 def test_feedback_states_task_types() -> None:
-    table = ("| 交互 | 多轮 |" + NL + "| 是否带 skills | 否 |" + NL + "| 是否带 MCP | 是 |" + NL + "| 数据 | csv |" + NL)
-    two = "### 方向 1：a" + NL + table + "### 方向 2：b" + NL + table
-    assert task_type_problems(two) == []
-    one_table = "### 方向 1：a" + NL + table + "### 方向 2：b" + NL + "no table here" + NL
-    problems = task_type_problems(one_table)
-    assert len(problems) == 4 and "given 1 time(s) for 2 direction(s)" in problems[0]
-    assert len(task_type_problems("# Feedback" + NL + "free text only")) == 4
-
-
-def test_runtime_wrapper_for_judges(tmp_path: Path) -> None:
-    import subprocess
-    import sys
-
-    from conftest import make_config
-
-    from trajevo.judging import write_runtime_wrapper
-
-    config = make_config(tmp_path, "http://unused", grading={
-        "runtime_command": ["{python}", "-c", "import sys; print(sys.argv[1:])", "{dir}", "{dockerfile}"]})
-    judge_dir = tmp_path / "judge"
-    wrapper = write_runtime_wrapper(config, judge_dir / "run_in_runtime.py")
-    run = lambda: subprocess.run([sys.executable, str(wrapper), "soffice", "--headless"],  # noqa: E731
-                                 capture_output=True, text=True, check=True).stdout
-    assert run().strip() == str([str(judge_dir.resolve()), "", "--", "soffice", "--headless"])
-    (judge_dir / "Dockerfile").write_text("FROM ubuntu:24.04", encoding="utf-8")
-    assert repr(str(judge_dir.resolve() / "Dockerfile")) in run()
+    table = ("| 领域 | 客户服务 |\n| 能力缺口 | 澄清并应用约束 |\n| 场景 | 信息逐步披露的请求 |\n"
+             "| 验收目标 | 合规完成且正确沟通 |\n| 变化维度 | 领域、条件、披露顺序 |\n| 证据类型 | 假设 |\n"
+             "| 交互 | 多轮 |\n| 是否带 skills | 否 |\n| 是否带 MCP | 是 |\n| 数据 | csv |\n")
+    two = "### 场景 1：a" + NL + table + "### 场景 2：b" + NL + table
+    assert feedback_problems(two) == []
+    one_table = "### 场景 1：a" + NL + table + "### 场景 2：b" + NL + "no table here" + NL
+    problems = feedback_problems(one_table)
+    assert problems == []  # Delivery tables are optional; business prose is sufficient.
+    assert len(feedback_problems("# Feedback" + NL + "free text only")) == 1

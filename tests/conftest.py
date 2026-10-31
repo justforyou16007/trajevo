@@ -79,14 +79,13 @@ def make_config(tmp_path: Path, upstream_url: str, exec_overrides: dict[str, Any
         "prompts_dir": str(REPO / "prompts"),
         "model": "fake-model",
         "feedback": str(FIXTURES / "feedback.md"),
-        "materials_dir": str(FIXTURES / "materials"),
         "results_dir": str(FIXTURES / "results"),
         "benchmark_texts_dir": str(FIXTURES / "task_texts"),
         "sandbox_root": str(tmp_path / "sandbox"),
         "sandbox_check": False,  # pytest temp dirs live under HOME; test_agent covers the check
         "agents": {
             "cli": {"argv": ["{python}", str(FAKE_CLI), "agent", "--role", "{role}", "--settings", "{settings}"]},
-            "roles": {"builder": {"skills": [str(REPO / "skills" / "mcp-template")]}},
+            "roles": {"feedback": {"skills": [str(REPO / "skills/feedback")]}},
         },
         "executor": {
             "command": ["{python}", str(RUN_PY), "--config", str(exec_path), "--harness", "{harness}",
@@ -94,9 +93,7 @@ def make_config(tmp_path: Path, upstream_url: str, exec_overrides: dict[str, Any
             "env_passthrough": ["FAKE_UPSTREAM_KEY"],
             "timeout_s": 300,
         },
-        "generation": {"max_scenarios": 3, "variants_per_scenario": 3, "max_tasks": 8},
-        "pipeline": {"attempts": 2, "agent_retries": 1, "infra_retries": 1,
-                     "concurrency": {"refine": 3, "build": 4, "execute": 4, "judge": 4}},
+        "execution": {"infra_retries": 1, "verify_parallel": 4, "local_verifier": True},
         "export": {"compaction_markers": ["summarize the conversation so far"], "max_tokens": None},
     }
     for key, value in overrides.items():

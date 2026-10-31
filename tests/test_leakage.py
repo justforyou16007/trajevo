@@ -12,7 +12,7 @@ import pytest
 from conftest import FIXTURES
 from trajevo.config import LeakageConfig
 from trajevo.leakage import LeakageIndex, check_task, file_text, screen_materials, tokens
-from trajevo.pipeline import _quarantine, check_materials
+from trajevo.inputs import _quarantine, check_materials
 
 CFG = LeakageConfig()
 EVAL_TEXT = "Migrate the inventory service config to schema v2 and write a short report of what changed"
@@ -22,12 +22,13 @@ UNRELATED = LeakageIndex.build([("x.txt", "unrelated benchmark text about someth
 
 def _task(root: Path, instruction: str, files: dict[str, str | bytes] | None = None,
           rubric: list[dict] | None = None) -> Path:
-    (root / "workspace").mkdir(parents=True)
+    (root / "environment/workspace").mkdir(parents=True)
     (root / "instruction.md").write_text(instruction, encoding="utf-8")
-    (root / "rubric.json").write_text(json.dumps({"items": rubric or [{"id": "r1", "criterion": "done"}]},
+    (root / "tests").mkdir()
+    (root / "tests/criteria.json").write_text(json.dumps({"items": rubric or [{"id": "r1", "criterion": "done"}]},
                                                  ensure_ascii=False), encoding="utf-8")
     for name, data in (files or {}).items():
-        path = root / "workspace" / name
+        path = root / "environment/workspace" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
     return root
@@ -42,6 +43,31 @@ def test_containment_survives_padding(tmp_path: Path) -> None:
     clean = check_task(_task(tmp_path / "b", "Summarise the meeting notes into three action items."), index, CFG)
     assert clean["passed"] and clean["max_containment"] < 0.3
     assert "a.txt" not in json.dumps(leaked)  # benchmark names are never written down
+
+
+def test_task_metadata_is_scanned_for_copied_content_and_benchmark_labels(tmp_path):
+    task = _task(tmp_path, "Process the fresh records according to their policy.")
+    metadata = task / "task.toml"
+    metadata.write_text('[task]\nname="fresh-task"\nkeywords=["automationbench"]\n')
+    report = check_task(task, UNRELATED, CFG)
+    assert any("task.toml" in reason and "benchmark labels" in reason for reason in report["reasons"])
+    metadata.write_text('[task]\nname="fresh-task"\ndescription=' + json.dumps(EVAL_TEXT) + '\n')
+    report = check_task(task, LeakageIndex.build([("source", EVAL_TEXT)], 8), CFG)
+    assert any("too similar" in reason for reason in report["reasons"])
+
+
+@pytest.mark.parametrize('location', ['instruction.md', 'task.toml', 'solution/solve.sh'])
+def test_final_task_detects_partial_copy_from_a_long_source(tmp_path, location):
+    original=' '.join(f'caseword{i}' for i in range(250))
+    excerpt=' '.join(f'caseword{i}' for i in range(30,55))
+    index=LeakageIndex.build([('source',original)],8)
+    assert index.closest(excerpt)[0] < CFG.max_containment
+    task = _task(tmp_path, 'Process the new records.')
+    path = task / location
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(excerpt, encoding='utf-8')
+    report = check_task(task, index, CFG)
+    assert not report['passed'] and any('verbatim span' in reason for reason in report['reasons'])
 
 
 def test_identical_benchmark_file(tmp_path: Path) -> None:
@@ -72,11 +98,11 @@ def test_office_files_are_read_and_unknown_binaries_fail_closed(tmp_path: Path) 
     index = LeakageIndex.build([("zh.txt", ZH_BENCH)], 8)
     leaked = check_task(_task(tmp_path / "a", "请完成任务。", {"guide.docx": _docx(ZH_BENCH)}), index, CFG)
     assert not leaked["passed"] and "too similar" in leaked["reasons"][0]
-    text, ok = file_text(tmp_path / "a" / "workspace" / "guide.docx", 10**6)
+    text, ok = file_text(tmp_path / "a" / "environment/workspace" / "guide.docx", 10**6)
     assert ok and "secret comment" in (text or "")
     binary = _task(tmp_path / "b", "请完成任务。", {"spec.pdf": b"%PDF-1.7\x00\x01binary", "chart.png": b"\x89PNG\x00"})
     record = check_task(binary, index, CFG)
-    assert not record["passed"] and record["unchecked_files"] == ["workspace/spec.pdf"]  # images are fine
+    assert not record["passed"] and record["unchecked_files"] == ["environment/workspace/spec.pdf"]  # images are fine
     assert check_task(binary, index, LeakageConfig(allow_unchecked_binaries=True))["passed"]
 
 
@@ -87,17 +113,14 @@ RUBRIC = [{"id": "r1", "criterion": "报告按地区汇总上季度收入", "gui
 def test_rubric_copied_into_shipped_files(tmp_path: Path) -> None:
     copy = json.dumps({"items": RUBRIC}, ensure_ascii=False)
     task = _task(tmp_path / "a", "写季度报告。", {"copy.json": copy}, RUBRIC)
-    assert any("workspace contains most of rubric.json" in r for r in check_task(task, UNRELATED, CFG)["reasons"])
+    assert any("environment contains most of tests/criteria.json" in r for r in check_task(task, UNRELATED, CFG)["reasons"])
     skill = _task(tmp_path / "b", "写季度报告。", rubric=RUBRIC)
-    (skill / "skills" / "s").mkdir(parents=True)
-    (skill / "skills" / "s" / "SKILL.md").write_text(copy, encoding="utf-8")
-    assert any("skills contains most of rubric.json" in r for r in check_task(skill, UNRELATED, CFG)["reasons"])
-    sim = _task(tmp_path / "c", "写季度报告。", rubric=RUBRIC)
-    (sim / "user_sim.md").write_text("你是财务。" + " ".join(i["criterion"] for i in RUBRIC), encoding="utf-8")
-    assert any("user_sim.md contains most" in r for r in check_task(sim, UNRELATED, CFG)["reasons"])
+    (skill / "environment/skills" / "s").mkdir(parents=True)
+    (skill / "environment/skills" / "s" / "SKILL.md").write_text(copy, encoding="utf-8")
+    assert any("environment contains most of tests/criteria.json" in r for r in check_task(skill, UNRELATED, CFG)["reasons"])
     exact = _task(tmp_path / "d", "写季度报告。", rubric=RUBRIC)
-    shutil.copyfile(exact / "rubric.json", exact / "workspace" / "r.json")
-    assert any("is a copy of rubric.json" in r for r in check_task(exact, UNRELATED, CFG)["reasons"])
+    shutil.copyfile(exact / "tests/criteria.json", exact / "environment/workspace" / "r.json")
+    assert any("is a copy of tests/criteria.json" in r for r in check_task(exact, UNRELATED, CFG)["reasons"])
 
 
 def test_user_sim_copied_into_the_instruction(tmp_path: Path) -> None:
@@ -113,7 +136,7 @@ def test_git_history_is_read_through_git(tmp_path: Path) -> None:
     rubric = [{"id": "r1", "criterion": "the parser handles quoted commas inside every field"},
               {"id": "r2", "criterion": "the tests cover empty input and a trailing newline"}]
     task = _task(tmp_path, "Fix the parser.", {"parser.py": "def parse(line):\n    return line.split(',')\n"}, rubric)
-    ws = task / "workspace"
+    ws = task / "environment/workspace"
 
     def git(*args: str) -> None:
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=ws, check=True,
@@ -127,7 +150,7 @@ def test_git_history_is_read_through_git(tmp_path: Path) -> None:
     git("commit", "-qam", "cleanup")
     record = check_task(task, UNRELATED, CFG)
     assert record["unchecked_files"] == []
-    assert any("workspace contains most of rubric.json" in r for r in record["reasons"])
+    assert any("environment contains most of tests/criteria.json" in r for r in record["reasons"])
 
 
 def test_materials_are_screened_and_quarantined(tmp_path: Path) -> None:
@@ -155,18 +178,14 @@ def test_materials_are_screened_and_quarantined(tmp_path: Path) -> None:
 
 def test_dockerfile_is_checked(tmp_path: Path) -> None:
     task = _task(tmp_path, "Run the nightly job.", rubric=RUBRIC)
-    (task / "Dockerfile").write_text("FROM python:3.12\n# " + " ".join(i["criterion"] for i in RUBRIC), encoding="utf-8")
-    assert any("Dockerfile contains most of rubric.json" in r for r in check_task(task, UNRELATED, CFG)["reasons"])
-    index = LeakageIndex.build([("a.txt", EVAL_TEXT)], 8)
-    (task / "Dockerfile").write_text(f"FROM python:3.12\n# {EVAL_TEXT}\n", encoding="utf-8")
-    assert not check_task(task, index, CFG)["passed"]
+    private = (task / "tests/criteria.json").read_text(encoding="utf-8")
+    (task / "environment/Dockerfile").write_text("FROM python:3.12\n# " + private, encoding="utf-8")
+    assert any("contains most of tests/criteria.json" in r for r in check_task(task, UNRELATED, CFG)["reasons"])
 
 
 def test_git_materials_are_screened_through_git(tmp_path: Path) -> None:
     if shutil.which("git") is None:
         pytest.skip("git is not installed")
-    from trajevo.leakage import text_problem
-
     index = LeakageIndex.build([("a.txt", EVAL_TEXT)], 8)
     repo = tmp_path / "m" / "repos" / "tool"
     repo.mkdir(parents=True)
@@ -186,7 +205,6 @@ def test_git_materials_are_screened_through_git(tmp_path: Path) -> None:
     (repo / "old.md").unlink()
     git("commit", "-qam", "remove")
     assert screen_materials(tmp_path / "m", index, CFG) == {"repos/tool": ["too similar to a benchmark task"]}
-    assert text_problem(f"notes: {EVAL_TEXT}", index, CFG) and text_problem("a short note", index, CFG) is None
 
 
 def test_gb18030_benchmark_texts(tmp_path: Path) -> None:
@@ -248,7 +266,6 @@ def test_material_kinds_and_reference_share(tmp_path: Path) -> None:
             {"file": "d/c.md", "kind": "reference", "format": "md"}]
     (root / "manifest.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
     assert check_materials(root) == []
-    assert "reference-only" in check_materials(root, 0.5)[0]
     (root / "manifest.jsonl").write_text(json.dumps({"file": "d/a.csv", "kind": "dialogues"}) + "\n",
                                          encoding="utf-8")
     assert "needs kind" in check_materials(root)[0]

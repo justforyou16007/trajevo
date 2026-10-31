@@ -1,0 +1,14 @@
+.gitattributes text eol=lf
+.gitignore text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.yaml text eol=lf
+*.toml text eol=lf
+*.Dockerfile text eol=lf
+skills/**/images/trajevo-mcp text eol=lf
+skills/harbor-upstream.json text eol=lf
+skills/*/LICENSE text eol=lf
+
+# Preserve pinned upstream skill text, including its original trailing spaces.
+skills/create-task/SKILL.md whitespace=-blank-at-eol
+skills/rewardkit/SKILL.md whitespace=-blank-at-eol

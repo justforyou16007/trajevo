@@ -8,3 +8,9 @@ runs_dryrun/
 data/pool/
 phase0_logs/
 .docker/
+
+.codegraph/
+.scratch/
+research-results.tsv
+autoresearch-state.json
+autoresearch-lessons.md

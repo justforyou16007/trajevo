@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.9.0] - 2026-10-31
+
+- Centralize pipeline/execution examples in configs, add a skills catalog and document current paths versus the proposed independent-run layout. Data's automatic feedback now honors configured results_dir.
+- Use one exploratory feedback session organized by business scenarios. Allow source names, links and detailed evidence in its body; delivery hints are optional. Retain per-run timing/cost records.
+- Remove the separate feedback extractor and rigid capability tables. Check final tasks for benchmark copying (including long excerpts), benchmark labels and private-answer leakage.
+- Rename direction roles/configuration/API/outputs to author/scenario; no legacy aliases are supported.
+- Build an explicit shared runtime with pinned Claude Code/Codex versions and common dependencies; author, solver, oracle and verifier reuse it.
+- Require approved task base images, reject external COPY --from pulls, and add an image prewarming command. No legacy base-image aliases are supported.
+
+## [0.8.0] - 2026-10-31
+
+- Target tau2-bench / AutomationBench; optional material collection and pure tool tasks.
+- Skill-driven authoring via pinned Harbor create-task and rewardkit.
+- Native Harbor snapshots and verbatim verifier export; strict success is separate from partial credit.
+- Shared isolated verifier for oracle and solver; untouched baseline is diagnostic.
+- Removed legacy scenario pipeline and configs; Python >=3.11 required.
+
+
 ## [0.7.0] - 2026-10-31
 
 第二轮实跑（3 个方向、6 道题、11 条轨迹）全部 `too_easy`：出题后没有任何环节会因为太简单把题打回，rubric 是否区分得开好坏解也没被验证过；流程由人逐段驱动，材料一次性采齐。本版把主流程改成两个阶段、自动衔接，每个方向在自己的环境里闭环。

@@ -1,11 +1,11 @@
 ---
 name: task-texts
-description: 换基准或基准版本更新后，从外部测评结果中提取每道题的题面，写成 benchmark_texts_dir 下的 .txt 文件，供 TrajEvo 的泄漏脚本做 n-gram 查重。题面只进索引，永远不进任何 agent 的输入目录。
+description: 从目标 benchmark 源文件或测评输入提取逐题文本，供宿主建立 n-gram 查重索引；用于首次准备或更新 benchmark 版本。
 ---
 
 # task-texts：整理泄漏索引的题面
 
-TrajEvo 的泄漏脚本把 `benchmark_texts_dir` 下的每个 `*.txt` 文件当作一道"测评题"，计算采集的材料和生成的任务对它的包含率。这个目录缺失时，`trajevo run`（generate 阶段）和 `trajevo collect` 会直接报错。
+TrajEvo 的泄漏脚本把 `benchmark_texts_dir` 下的每个 `*.txt` 文件当作一道"测评题"，计算采集的材料和生成的任务对它的包含率。`trajevo data` 和 `trajevo collect` 要求可用索引；单独生成 feedback 不要求先有索引。
 
 ## 做什么
 
@@ -16,11 +16,11 @@ TrajEvo 的泄漏脚本把 `benchmark_texts_dir` 下的每个 `*.txt` 文件当�
    ```bash
    python scripts/write_texts.py tasks.jsonl <benchmark_texts_dir>     # scripts/ 指本 skill 目录下的脚本
    ```
-   脚本会把 id 清洗成安全的文件名，并拒绝覆盖已有的不同内容（换版本时先清空目录）。
+   脚本会把 id 清洗成安全的文件名，并拒绝覆盖已有的不同内容。更新 benchmark 时使用新的版本目录，保留旧版以便追溯。
 
 ## 底线
 
-- `benchmark_texts_dir` 必须在 `run_root` 之外（配置校验会拒绝重叠），也不要放在 `sandbox_root` 下，并且**不作为任何 agent 的输入**。
+- `benchmark_texts_dir` 必须在 `run_root` 之外（配置校验会拒绝重叠），也不要放在 `sandbox_root` 下。宿主索引目录不挂载给出题或做题会话；反馈探索和本 skill 可以读取原始 benchmark 来源。
 - 分词：拉丁字母/数字按词，中日韩文字按单字。不足一个 shingle（默认 8 个 token）的题面太短，不参与判断；多段素材可以合并成一个 txt。
 
 ## 完成标准

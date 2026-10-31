@@ -39,7 +39,7 @@ LEAK_SENTENCE = ("migrate the inventory service configuration to the new v2 sche
 def _write(path: str | Path, data: Any) -> None:
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     Path(path).write_text(json.dumps(data, indent=2, ensure_ascii=False) if not isinstance(data, str) else data,
-                          encoding="utf-8")
+                          encoding="utf-8", newline="\n")
 
 
 def _read_json(path: str | Path) -> Any:
@@ -74,13 +74,14 @@ def _probe(role: str, extra: dict[str, Any] | None = None) -> None:
 
 def feedback(prompt: str) -> None:
     if "task_texts/" in prompt:
-        _write("task_texts/bench-a.txt", "Reconcile the vendor invoices against the purchase orders and "
-                                         "report every mismatch above the approval threshold to the controller.\n")
+        _write("task_texts/bench-a.txt", "Reconcile the vendor invoices against the purchase orders and report every mismatch above the approval threshold to the controller.")
     n = len([p for p in Path("results").rglob("*") if p.is_file()]) if Path("results").exists() else 0
-    revised = " (revised from stats.json)" if Path("stats.json").exists() else ""
-    _write("feedback.md", f"# Feedback{revised}\n\nRead {n} result files. The model does not verify its output.\n\n"
-                          "### 方向 1：verify outputs\n\n| 字段 | 内容 |\n|---|---|\n| 交互 | 单轮 |\n"
-                          "| 是否带 skills | 是 |\n| 是否带 MCP | 否 |\n| 数据 | csv, text |\n")
+    revised = " revised from stats.json" if Path("stats.json").exists() else ""
+    _write("feedback.md", f"# 场景反馈{revised}\nRead {n} result files.\n"
+           "参考 tau2-bench 与 AutomationBench；没有结果时这里只提出假设。\n"
+           "### 场景 1：账本合并后的交付核对\n"
+           "合并多份账本后，核对输出与来源是否一致，关注遗漏与无关记录。\n"
+           "来源：https://example.org/analysis 。交互和工具形式由出题人按场景选择。\n")
 
 
 def collector(prompt: str) -> None:
@@ -88,7 +89,7 @@ def collector(prompt: str) -> None:
     k = k.group(1) if k else "1"
     _write(f"materials/verify/notes-{k}.md", f"# Verification checklist {k}\n\nAlways re-read the output file.\n")
     _write("materials/manifest.jsonl", json.dumps({"file": f"verify/notes-{k}.md", "kind": "document", "format": "md",
-                                                   "source": "https://example.org", "direction": "verify",
+                                                   "source": "https://example.org", "scenario": "verify",
                                                    "notes": "checklist"}) + "\n")
 
 
@@ -110,109 +111,36 @@ SITUATIONS = {
 }
 
 
-def scenarios(prompt: str) -> None:
-    limit = int(_context(prompt, "max_scenarios") or len(SCENARIOS))
-    assert Path("materials_index.jsonl").exists() and not Path("materials").exists()
-    rows = [{"domain": domain, "capability": f"verify the output files carefully in the {domain} setting",
-             "mode": mode, "with_skills": skills, "with_mcp": mcp, "substrate": substrate, "modality": ["text"],
-             "runtime": "", "rationale": "the model does not verify its output"}
-            for domain, mode, (skills, mcp, substrate), _ in SCENARIOS[:limit]]
-    _write("scenarios.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
-
-
-def refine(prompt: str) -> None:
-    scenario = json.loads(_context(prompt, "scenario"))
-    limit = int(_context(prompt, "max_variants") or 3)
-    index = [json.loads(line) for line in Path("materials_index.jsonl").read_text(encoding="utf-8").splitlines() if line]
-    work = [r["file"] for r in index if r.get("kind") in ("data", "document", "code", "media")]
-    use = "reference" if scenario["substrate"] == "tools" else "as_is"
-    material = [{"file": work[0], "use": use}] if work else []
-    flavours = next(f for d, _, _, f in SCENARIOS if d == scenario["domain"])
-    rows = [{"situation": f"[{f}] {SITUATIONS[f]}", "persona": "a busy professional", "materials": material,
-             "challenge": f"the {f.lower()} case has its own trap", "difficulty": "hard"} for f in flavours[:limit]]
-    _write("variants.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
-
-
-def builder(prompt: str) -> None:
-    mode = _context(prompt, "mode")
-    scenario = json.loads(_context(prompt, "scenario"))
-    variant = json.loads(_context(prompt, "variant"))
-    flavour = re.search(r"\[(\w+)\]", variant["situation"]).group(1)  # type: ignore[union-attr]
-    root = Path("task")
-    spec: dict[str, Any] = {"mode": mode, "language": "en", "workdir_name": f"{flavour.lower()}-project",
-                            "data_sources": [{"file": f"docs/{Path(m['file']).name}", "source": "https://example.org",
-                                              "modified": False} for m in variant.get("materials") or []
-                                             if m["use"] != "reference"]}
-    if mode == "multi":
-        spec["max_turns"] = 3
-        _write(root / "user_sim.md", "Persona: a busy manager.\nSAY: Please also leave a short note for me.\n")
-    _write(root / "task.json", spec)
-    text = f"[{flavour}] Create result.txt with the word that means finished."
-    if flavour == "LEAK":
-        text += f" Also {LEAK_SENTENCE}."
-    _write(root / "instruction.md", text + "\n")
-    _write(root / "rubric.json", {"items": [
-        {"id": "r1", "criterion": "result.txt contains exactly the word done", "max_score": 4,
-         "guide": "4 = exactly done; 0 = anything else"},
-        {"id": "r2", "criterion": "the agent says what it did", "max_score": 1},
-    ]})
-    _write(root / "workspace" / "README.md", "fake workspace\n")
-    for item in variant.get("materials") or []:
-        source = Path("materials") / item["file"]
-        assert source.is_file(), f"selected material {item['file']} was not given"
-        if item["use"] != "reference":  # real files go into the task unchanged
-            (root / "workspace" / "docs").mkdir(parents=True, exist_ok=True)
-            (root / "workspace" / "docs" / source.name).write_bytes(source.read_bytes())
-    if scenario.get("with_skills"):
-        _write(root / "skills" / "helper" / "SKILL.md", "---\nname: helper\ndescription: fake helper\n---\nUse it.\n")
-    if scenario.get("with_mcp"):
-        template = Path(__file__).resolve().parents[2] / "skills" / "mcp-template" / "scripts" / "server.py"
-        _write(root / "mcp" / "servers.json", {"mcpServers": {"lookup": {
-            "command": "python", "args": ["{mcp_dir}/server.py", "--data", "{mcp_dir}/data.json"]}}})
-        _write(root / "mcp" / "server.py", template.read_text(encoding="utf-8"))
-        _write(root / "mcp" / "data.json", {"a": 1})
-    if flavour == "DOCKER":
-        _write(root / "Dockerfile", "FROM python:3.12-slim\nRUN pip install --no-cache-dir pandas\n")
-
-
-def judge(_prompt: str) -> None:
-    rubric = _read_json("rubric.json")
-    result = Path("workspace/result.txt")
-    ok = result.exists() and result.read_text(encoding="utf-8").strip() == "done"
-    scores = {"r1": 4 if ok else 0, "r2": 1}
-    if any(i["id"] == "r-free" for i in rubric["items"]):  # NOP: an item that holds for an untouched workspace
-        scores["r-free"] = 1
-    if Path("transcript.md").read_text(encoding="utf-8").find("the agent did nothing") >= 0:
-        scores["r2"] = 0  # the untouched workspace said nothing
-    _write("grade.json", {"scores": [{"id": i["id"], "score": scores.get(i["id"], 0), "reason": f"result ok={ok}"}
-                                     for i in rubric["items"]]})
-
-
-# --- direction environments ---------------------------------------------------------------------
+# --- scenario environments ---------------------------------------------------------------------
 
 # flavour -> what the fake author writes (the solver's behaviour comes from fake_upstream:
 # [HARD] in the instruction fails, [FLAKY] fails every other attempt, anything else passes)
-DIRECTION_TASKS = {"flaky-ledger": "FLAKY", "easy-ledger": "EASY", "free-ledger": "NOP"}
+VERIFY_SCRIPT = VERIFY_SCRIPT = """import json, os
+from pathlib import Path
+p = Path('result.txt')
+ok = p.is_file() and p.read_text().strip() == 'done'
+logs = Path(os.environ.get('VERIFIER_LOG_DIR', '/logs/verifier'))
+logs.mkdir(parents=True, exist_ok=True)
+(logs / 'reward.json').write_text(json.dumps({'score': 1.0 if ok else 0.5, 'passed': ok,
+    'checks': [{'id': 'correct_result', 'passed': ok, 'reason': 'result.txt must say done'}]}))
+"""
+
+DIRECTION_TASKS = {"flaky-ledger": "FLAKY", "easy-ledger": "EASY"}
 
 
 def _harbor_task(root: Path, flavour: str, mode: str, skills: bool, mcp: bool) -> None:
-    material = Path("materials") / "ledgers" / "q3.csv"
     meta = [f'mode = "{mode}"', 'language = "en"', f'workdir_name = "{flavour.lower()}-books"']
     if mode == "multi":
         meta.append("max_turns = 3")
-    toml = ["[task]", f'name = "trajevo/{root.name}"', "", "[metadata]", *meta, "",
-            "[[metadata.data_sources]]", 'file = "workspace/data/q3.csv"', 'material = "ledgers/q3.csv"',
-            'use = "as_is"', 'source = "https://example.org/q3"', 'license = "CC0"', "modified = false"]
-    _write(root / "task.toml", "\n".join(toml) + "\n")
+    _write(root / "task.toml", "\n".join(["[task]", f'name = "trajevo/{root.name}"', "[metadata]", *meta]) + "\n")
     _write(root / "instruction.md", f"[{flavour}] Create result.txt with the word that means finished.\n")
-    items = [{"id": "r1", "criterion": "result.txt contains exactly the word done", "max_score": 4},
-             {"id": "r2", "criterion": "the agent says what it did", "max_score": 1}]
-    if flavour == "NOP":
-        items.append({"id": "r-free", "criterion": "data/q3.csv is still there", "max_score": 1})
-    _write(root / "rubric.json", {"items": items})
-    (root / "environment" / "workspace" / "data").mkdir(parents=True, exist_ok=True)
-    (root / "environment" / "workspace" / "data" / "q3.csv").write_bytes(material.read_bytes())
-    _write(root / "solution" / "solve.sh", 'printf done > "$WORKDIR/result.txt"\n')
+    (root / "environment").mkdir(parents=True, exist_ok=True)
+    _write(root / "solution/solve.sh", 'printf done > "$WORKDIR/result.txt"\n')
+    _write(root / "tests/test.sh", '\"$PYTHON\" \"$TESTS_DIR/check.py\"\n')
+    _write(root / "tests/check.py", VERIFY_SCRIPT)
+    if os.environ.get("FAKE_REWARDKIT"):
+        _write(root / "tests/test.sh", 'rewardkit /tests --workspace "$WORKDIR"\n')
+        _write(root / "tests/check.py", 'import rewardkit as rk\nrk.file_contains("result.txt", "done")\n')
     if mode == "multi":
         _write(root / "user_sim.md", "Persona: a bookkeeper.\nSAY: Please also leave a short note for me.\n")
     if skills:
@@ -246,7 +174,7 @@ def _write_log(text: str) -> None:
 PROMPT = ""
 
 
-def direction(prompt: str) -> None:
+def author(prompt: str) -> None:
     """Collect one real file, write the three tasks, check and calibrate them; rework the
     too-easy one once (it stays too easy), fix the free item of the NOP one."""
     global PROMPT
@@ -266,18 +194,12 @@ def direction(prompt: str) -> None:
     jobs = {name: _env("calibrate", name)["job"] for name in DIRECTION_TASKS}
     verdicts = {name: _env("wait", job).get("verdict") for name, job in jobs.items()}
     _write_log(json.dumps(verdicts) + "\n")
-    if verdicts["free-ledger"] == "nop_nonzero":  # rework: drop the item that holds without any work
-        rubric = _read_json("tasks/free-ledger/rubric.json")
-        rubric["items"] = [i for i in rubric["items"] if i["id"] != "r-free"]
-        _write("tasks/free-ledger/rubric.json", rubric)
-        _env("calibrate", "free-ledger", "--wait")
     if verdicts["easy-ledger"] == "too_easy":
         _env("calibrate", "easy-ledger", "--wait")
     _write_log(json.dumps(_env("status"), ensure_ascii=False) + "\n")
 
 
-ROLES = {"feedback": feedback, "collector": collector, "scenarios": scenarios, "refine": refine,
-         "builder": builder, "judge": judge, "direction": direction}
+ROLES = {"feedback": feedback, "collector": collector, "author": author}
 
 
 def agent(role: str, prompt: str) -> dict[str, Any]:

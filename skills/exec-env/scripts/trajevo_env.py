@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""trajevo-env: the direction environment's only way to the hub (standard library only).
+"""trajevo-env: the scenario environment's only way to the hub (standard library only).
 
     trajevo-env status                 targets, every task's rounds and verdicts
     trajevo-env check TASK             every check of tasks/TASK (layout, format, task type,
@@ -10,7 +10,7 @@
                                        until the verdict and print where the report is
     trajevo-env wait JOB [--timeout S] block until a calibration job is done
 
-TRAJEVO_ENV_URL, TRAJEVO_ENV_TOKEN and TRAJEVO_ENV_DIRECTION are set by the hub. Reports are
+TRAJEVO_ENV_URL, TRAJEVO_ENV_TOKEN and TRAJEVO_ENV_SCENARIO are set by the hub. Reports are
 written to reports/<task>/r<round>.md in the working directory. Exit codes: 0 ok, 1 the check
 or calibration said no, 2 usage or service error.
 """
@@ -29,11 +29,11 @@ from typing import Any
 
 def _call(method: str, path: str, body: dict[str, Any] | None = None, timeout: float = 600) -> dict[str, Any]:
     base = os.environ.get("TRAJEVO_ENV_URL", "").rstrip("/")
-    token, direction = os.environ.get("TRAJEVO_ENV_TOKEN", ""), os.environ.get("TRAJEVO_ENV_DIRECTION", "")
-    if not base or not token or not direction:
-        raise SystemExit("trajevo-env: TRAJEVO_ENV_URL / TRAJEVO_ENV_TOKEN / TRAJEVO_ENV_DIRECTION are not set")
+    token, scenario = os.environ.get("TRAJEVO_ENV_TOKEN", ""), os.environ.get("TRAJEVO_ENV_SCENARIO", "")
+    if not base or not token or not scenario:
+        raise SystemExit("trajevo-env: TRAJEVO_ENV_URL / TRAJEVO_ENV_TOKEN / TRAJEVO_ENV_SCENARIO are not set")
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    request = urllib.request.Request(f"{base}/d/{direction}/{path}", data=data, method=method,
+    request = urllib.request.Request(f"{base}/s/{scenario}/{path}", data=data, method=method,
                                      headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:

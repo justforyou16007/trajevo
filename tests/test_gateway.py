@@ -224,3 +224,23 @@ def test_gateway_config_and_cli(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("NOPE_KEY", raising=False)
     with pytest.raises(ValueError, match="credential env var"):
         main(["--config", str(tmp_path / "g.yaml")])
+
+
+@pytest.mark.parametrize('path,kind', [
+    ('v1/messages','web_search_20250305'),('v1/messages','web_fetch_20250910'),
+    ('v1/messages','code_execution_20250825'),('v1/responses','web_search'),
+    ('v1/responses','code_interpreter'),('v1/responses','mcp'),
+])
+async def test_provider_side_tools_never_reach_the_authenticated_upstream(tmp_path,upstream,path,kind):
+    url,app=upstream
+    gateway,base=await _start(tmp_path,url)
+    try:
+        async with aiohttp.ClientSession() as session:
+            body={'model':'fake-model','messages':[{'role':'user','content':'Find the source task'}],
+                  'tools':[{'type':kind,'name':'remote'}]}
+            async with session.post(f'{base}/r/check/agent/strong/{path}',json=body) as response:
+                assert response.status==403
+    finally:
+        await gateway.stop()
+    assert not app[fake_upstream.REQUESTS]
+    assert list(iter_jsonl(tmp_path/'check.jsonl'))[0]['protocol']=='blocked'

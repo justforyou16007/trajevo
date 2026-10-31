@@ -28,7 +28,7 @@ from typing import Any
 
 from trajevo.agent import minimal_env, render_template, run_process
 from trajevo.config import CliTemplate, Config, DEFAULT_UNPARSED_TOOL_CALL_PATTERNS, ExportConfig
-from trajevo.generate import INSTRUCTION, MCP_SERVERS, TaskSpec, mcp_servers
+from trajevo.tasks import INSTRUCTION, MCP_SERVERS, TaskSpec, mcp_servers
 from trajevo.fsutil import read_json, remove_tree, write_json
 
 # --- Anthropic protocol -----------------------------------------------------------------------------

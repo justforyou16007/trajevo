@@ -1,0 +1,81 @@
+from pathlib import Path
+import json
+from conftest import FIXTURES, make_config
+from trajevo.inputs import check_feedback, run_collect, run_feedback
+from trajevo.scenarios import feedback_problems, parse_scenarios
+
+
+async def test_feedback_and_collect_commands(tmp_path: Path, upstream) -> None:
+    url, _ = upstream
+    config = make_config(tmp_path, url)
+    out = tmp_path / 'inputs' / 'feedback.md'
+    record = await run_feedback(config, out, FIXTURES / 'results')
+    text = out.read_text(encoding='utf-8')
+    assert record['ok'] and 'Read 1 result files' in text
+    assert 'AutomationBench' in text and 'https://' in text
+    assert 'stages' not in record and not (Path(record['run_dir']) / 'exploration.md').exists()
+    materials = tmp_path / 'inputs' / 'materials'
+    result = await run_collect(config, out, materials, 2)
+    assert [c['ok'] for c in result['collectors']] == [True, True]
+    assert sorted(p.name for p in materials.iterdir()) == ['c0', 'c1']
+    assert (materials / 'c1' / 'verify' / 'notes-2.md').exists()
+    resumed = await run_collect(config, out, materials, 2)
+    assert all(c['ok'] and c['skipped'] for c in resumed['collectors'])
+
+
+async def test_feedback_from_benchmarks_writes_task_texts(tmp_path: Path, upstream) -> None:
+    url, _ = upstream
+    config = make_config(tmp_path, url)
+    benchmarks = tmp_path / 'benchmarks.md'
+    benchmarks.write_text('Targets: tau2-bench and AutomationBench\n', encoding='utf-8')
+    out, texts = tmp_path / 'in' / 'feedback.md', tmp_path / 'texts'
+    record = await run_feedback(config, out, benchmarks=benchmarks, texts_out=texts)
+    assert record['ok'] and (texts / 'bench-a.txt').exists() and out.exists()
+
+
+async def test_feedback_reads_previous_stats(tmp_path: Path, upstream) -> None:
+    url, _ = upstream
+    config = make_config(tmp_path, url)
+    stats = tmp_path / 'stats.json'
+    stats.write_text('{}', encoding='utf-8')
+    out = tmp_path / 'f.md'
+    record = await run_feedback(config, out, previous_stats=stats)
+    assert record['ok'] and 'revised from stats.json' in out.read_text(encoding='utf-8')
+
+
+async def test_feedback_needs_no_corpus_and_retains_each_run(tmp_path, upstream):
+    url, _ = upstream
+    config = make_config(tmp_path, url, benchmark_texts_dir=None)
+    out = tmp_path / 'feedback.md'
+    first = await run_feedback(config, out, results=FIXTURES / 'results')
+    second = await run_feedback(config, out, results=FIXTURES / 'results')
+    assert first['ok'] and second['ok'] and first['run_dir'] != second['run_dir']
+    for record in (first, second):
+        saved = json.loads((Path(record['run_dir']) / 'result.json').read_text(encoding='utf-8'))
+        assert saved['ok'] and saved['published'] and 'stages' not in saved
+
+
+def test_free_scenario_prose_and_sources_are_allowed():
+    text = '### 场景 1：缺货订单的替换与退款\n参考 tau2-bench 和 AutomationBench，https://example.org。\n先核实库存，再按用户选择处理。\n'
+    assert not feedback_problems(text)
+    scene, = parse_scenarios(text)
+    assert scene.mode is None and scene.with_skills is None and scene.with_mcp is None
+    assert feedback_problems(text.replace('缺货订单的替换与退款', 'AutomationBench 式任务'))
+    assert any('unique' in p for p in feedback_problems(text + text))
+    malformed = text + '\n场景 2：账单差异的复核\n需要交叉检查记录。\n'
+    assert any('heading' in p for p in feedback_problems(malformed))
+
+
+def test_optional_delivery_hints_do_not_restrict_free_prose():
+    text = '### 场景 1：改签时的信息核实\n用户逐步提供信息。\n| 交互 | 多轮 |\n| 是否带 MCP | 是 |\n'
+    scene, = parse_scenarios(text)
+    assert scene.mode == 'multi' and scene.with_mcp is True
+    ambiguous = text.replace('多轮 |', '单轮或多轮 |').replace('是 |', '视情况 |')
+    assert not feedback_problems(ambiguous)
+    scene, = parse_scenarios(ambiguous)
+    assert scene.mode is None and scene.with_mcp is None
+
+
+def test_feedback_rejects_invalid_utf8(tmp_path):
+    (tmp_path / 'feedback.md').write_bytes(b'### \xff')
+    assert check_feedback(tmp_path) == ['feedback.md must exist and be valid UTF-8']

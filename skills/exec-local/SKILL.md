@@ -34,7 +34,7 @@ re-run. `timeout` means the agent ran out of its time budget: a failed attempt. 
 | `mcp/` + launch specs (optional) | start the servers (`{mcp_dir}` / `{workdir}` → absolute paths), give the agent the connection config |
 | `user_sim.md` (multi only) | give to the simulated user only; never put it where the agent can read it |
 
-`files` holds a sha256 per file; rubric.json is never in a handoff. Internal task ids are not
+`files` holds a sha256 per file; tests/ and solution/ are never in a handoff. Internal task ids are not
 either: `workdir_name` is a neutral name and `handoff_id` is opaque.
 
 ## The rules every execution side must keep

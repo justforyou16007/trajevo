@@ -1,6 +1,6 @@
 ---
 name: exec-docker
-description: Docker execution side for TrajEvo handoffs - every attempt runs in its own container with no network access (only the recording gateway is reachable through a relay), on an Ubuntu 24.04 / 22.04 harness image with claude-code, the task's Dockerfile layered on top, skills and MCP placed in the container, and the simulated user driven from this machine. Use as executor.command when tasks must run isolated and offline.
+description: Docker execution side for TrajEvo handoffs using an approved cached runtime with pinned Claude Code, Codex CLI and common tools; each attempt is isolated and offline except for its recording model gateway.
 ---
 
 # exec-docker
@@ -11,14 +11,16 @@ exec-local's gateway, simulated user and result handling and replaces only the a
 
 ## Per attempt
 
-1. **Image.** The harness image of the base (`docker.default_base`, or the `FROM` of the task's
-   Dockerfile): `images/harness-24.04.Dockerfile` (from `skillsbench-ubuntu-base:cc`: Ubuntu
-   24.04 with python3, pip, git, build tools and claude-code) or `images/harness-22.04.Dockerfile`
-   (plain Ubuntu 22.04 + python3, pip, git, curl, and the claude-code binary copied from the
-   skillsbench image). Both add a non-root user `agent` (claude-code refuses bypassPermissions as
-   root). A task Dockerfile is built on top: its `FROM ubuntu:24.04|22.04` is rewritten to the
-   harness image; other bases are refused. Images are tagged by content hash and built once;
-   building may use the network.
+1. **Image.** `images/runtime.Dockerfile` explicitly installs Claude Code 2.1.201 and Codex
+   CLI 0.164.0 through pinned npm packages, alongside Python, Node.js, Git, build tools and
+   Reward Kit. It creates the non-root agent and MCP users once. Prewarm with
+   `python scripts/run_docker.py images --config exec.yaml`. A task must use the configured
+   approved base (`FROM trajevo-runtime:24.04` by default); it resolves to the cached
+   content-hashed runtime. Other FROM images and external COPY --from images are rejected.
+   The author image derives from the same runtime. Only task-specific additions build
+   per task; attempts reuse the image. Installing a CLI does not implement its adapter:
+   Claude Code is currently the verified harness; Codex still needs native configuration
+   and event/session adaptation.
 2. **Network.** An `--internal` docker network (no route out, not even DNS). A relay container
    (stdlib TCP forwarder) joins it under the alias `gateway` and also sits on the default
    network, forwarding to the gateway on this machine (`host.docker.internal`). The harness
@@ -43,23 +45,23 @@ exec-local's gateway, simulated user and result handling and replaces only the a
 
 `run_docker.py check --config exec.yaml --dir DIR [--dockerfile F] -- COMMAND …` runs COMMAND in
 the task's runtime image (built as above), offline, with DIR mounted as the working directory.
-Point TrajEvo's `grading.runtime_command` at it so judges can verify in the task's own
+Point TrajEvo's `execution.runtime_command` at it so judges can verify in the task's own
 environment (LibreOffice recalculation, the task's tools and tests):
 
 ```yaml
-grading:
+execution:
   runtime_command: ["{python}", "<skills>/exec-docker/scripts/run_docker.py", "check",
                     "--config", "{config_dir}/exec.yaml", "--dir", "{dir}", "--dockerfile", "{dockerfile}"]
 ```
 
 ## Config
 
-`exec.example.yaml` next to this file; the `docker:` section:
+`configs/exec.example.yaml` at the repository root; the `docker:` section:
 
 | key | default | |
 |---|---|---|
-| `default_base` | `ubuntu:24.04` | base when the task has no Dockerfile |
-| `bases` | 24.04 / 22.04 → `images/*.Dockerfile` | supported bases |
+| `default_base` | `trajevo-runtime:24.04` | base when the task has no Dockerfile |
+| `bases` | approved name → `images/runtime.Dockerfile` | host-owned allowlist of prepared runtimes |
 | `workdir_prefix` | `/workspace` | `<prefix>/<workdir_name>` is the agent's cwd |
 | `user`, `home` | `agent`, `/home/agent` | the non-root user of the harness images |
 | `cpus`, `memory` | `2`, `2g` | per task container |
@@ -67,12 +69,31 @@ grading:
 | `copy_in` | `{}` | extra host files to copy in (custom harnesses) |
 | `keep_failed` | `false` | keep containers of failed turns |
 
-Tell the generation side about the environment with `generation.runtime` in the TrajEvo
+Tell the generation side about the environment with `runtime` in the TrajEvo
 config (bases, offline at run time, preinstalled tools), so builders write Dockerfiles that
 only use supported bases and install what they need at build time.
 
 ## Requirements
 
-Docker (Linux containers), the `skillsbench-ubuntu-base:cc` image (or edit `images/`), the
-`trajevo` package on this machine. Verified on Docker Desktop for Windows: a container reaches
+Docker (Linux containers), a prebuilt approved runtime and the `trajevo` package on this machine.
+First preparation requires download access; no model credentials are baked into images.
+Verified on Docker Desktop for Windows: a container reaches
 a service bound to 127.0.0.1 on the host through `host.docker.internal`.
+
+## Native verifier
+
+The host calls `check --verifier --workdir /workspace/NAME -- bash /tests/test.sh` with a private bundle.
+The final workspace, authored tests and verifier logs are mounted at their native paths; final MCP state
+is mounted at /opt/trajevo/mcp. `WORKDIR`, `TESTS_DIR`, `VERIFIER_LOG_DIR`, `PYTHON`, `MCP_DIR`,
+`INITIAL_WORKSPACE`, `INITIAL_MCP`, `TRANSCRIPT` are provided. The process must finish successfully;
+reward.json uses separate score/passed fields, or reward.txt passes strictly at 1.
+Native Docker COPY inputs come from environment/ with MCP's private data excluded. The same public
+context is used for solver, reference and verifier; tests and solutions are never Docker build inputs.
+`check --environment DIR` supplies that context for MCP smoke checks.
+
+The 24.04 harness includes Reward Kit 0.2.0. A model-using verifier gets a model-only gateway with
+placeholder keys, while the real credential stays in the host. `check --cleanup` is part of the runtime
+adapter contract and is invoked even after the outer verifier wrapper times out. Reference execution
+must return `out/solve.result.json` with the script's returncode only after collecting outputs successfully;
+wrapper failures without this record are infrastructure errors. For native Linux set
+`docker.gateway_bind_host` (and exec-env's `env.gateway_bind_host`) to a Docker-reachable bridge address.

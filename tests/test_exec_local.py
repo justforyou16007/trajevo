@@ -12,32 +12,47 @@ from conftest import RUN_PY, exec_config, fake_harness
 
 from trajevo.config import ExportConfig
 from trajevo.fsutil import iter_jsonl, read_json
-from trajevo.generate import handoff, load_spec
+from trajevo.tasks import handoff, load_spec
 from trajevo.trajectory import analyse
+
+
+VERIFY_SCRIPT = """import json, os
+from pathlib import Path
+p = Path('result.txt')
+ok = p.is_file() and p.read_text().strip() == 'done'
+logs = Path(os.environ.get('VERIFIER_LOG_DIR', '/logs/verifier'))
+logs.mkdir(parents=True, exist_ok=True)
+(logs / 'reward.json').write_text(json.dumps({'score': 1.0 if ok else 0.5, 'passed': ok,
+    'checks': [{'id': 'correct_result', 'passed': ok, 'reason': 'result.txt must say done'}]}))
+"""
 
 
 def make_task(root: Path, task_id: str, mode: str = "single", tools: bool = False) -> Path:
     task = root / task_id
-    (task / "workspace" / "data").mkdir(parents=True)
+    (task / "environment/workspace" / "data").mkdir(parents=True)
     spec = {"id": task_id, "mode": mode, "workdir_name": "ledger-review", **({"max_turns": 3} if mode == "multi" else {})}
-    (task / "task.json").write_text(json.dumps(spec), encoding="utf-8")
+    (task / "task.toml").write_text('[task]\nname = "trajevo/' + task_id + '"\n[metadata]\nmode = "' + mode +
+                                   '"\nworkdir_name = "ledger-review"\n' + ('max_turns = 3\n' if mode == 'multi' else ''), encoding="utf-8")
     (task / "instruction.md").write_text("Create result.txt with the word that means finished.\n", encoding="utf-8")
-    (task / "rubric.json").write_text(json.dumps({"items": [{"id": "r1", "criterion": "result.txt says done"}]}),
-                                      encoding="utf-8")
-    (task / "workspace" / "data" / "abc.csv").write_text("a,b\n", encoding="utf-8")
+    (task / "solution").mkdir()
+    (task / "solution/solve.sh").write_text('printf done > "$WORKDIR/result.txt"\n', encoding="utf-8")
+    (task / "tests").mkdir()
+    (task / "tests/test.sh").write_text('"$PYTHON" "$TESTS_DIR/check.py"\n', encoding="utf-8", newline="\n")
+    (task / "tests/check.py").write_text(VERIFY_SCRIPT, encoding="utf-8")
+    (task / "environment/workspace" / "data" / "abc.csv").write_text("a,b\n", encoding="utf-8")
     if mode == "multi":
         (task / "user_sim.md").write_text("SAY: Please also leave a short note for me.\nSECRET-PERSONA\n",
                                           encoding="utf-8")
     if tools:
-        (task / "skills" / "helper").mkdir(parents=True)
-        (task / "skills" / "helper" / "SKILL.md").write_text("---\nname: helper\n---\n", encoding="utf-8")
-        (task / "mcp").mkdir()
-        (task / "mcp" / "servers.json").write_text(json.dumps({"mcpServers": {"db": {
+        (task / "environment/skills" / "helper").mkdir(parents=True)
+        (task / "environment/skills" / "helper" / "SKILL.md").write_text("---\nname: helper\n---\n", encoding="utf-8")
+        (task / "environment/mcp").mkdir()
+        (task / "environment/mcp" / "servers.json").write_text(json.dumps({"mcpServers": {"db": {
             "command": "python3", "args": ["{mcp_dir}/server.py", "--data", "{mcp_dir}/data.json"],
             "env": {"WORKDIR": "{workdir}"}}}}), encoding="utf-8")
         template = Path(__file__).resolve().parents[1] / "skills" / "mcp-template" / "scripts" / "server.py"
-        (task / "mcp" / "server.py").write_text(template.read_text(encoding="utf-8"), encoding="utf-8")
-        (task / "mcp" / "data.json").write_text(json.dumps({"k1": "secret-row"}), encoding="utf-8")
+        (task / "environment/mcp" / "server.py").write_text(template.read_text(encoding="utf-8"), encoding="utf-8")
+        (task / "environment/mcp" / "data.json").write_text(json.dumps({"k1": "secret-row"}), encoding="utf-8")
     return task
 
 

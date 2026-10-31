@@ -307,6 +307,16 @@ class Gateway:
             request_json = json.loads(body) if body else None
         except json.JSONDecodeError:
             request_json = None
+        if isinstance(request_json, dict):
+            tools = request_json.get("tools") or []
+            if not isinstance(tools, list) or any(
+                not isinstance(tool, dict) or tool.get("type", "function") not in {"function", "custom"}
+                for tool in tools
+            ):
+                error = "only client-executed tools are allowed; provider-side tools are blocked"
+                await self._append(run_id, {**base, "ts": time.time(), "path": tail, "protocol": "blocked",
+                                            "status": 403, "error": error, "request": request_json})
+                return web.json_response({"error": {"message": error}}, status=403)
         requested_model = None
         if endpoint.model and isinstance(request_json, dict) and request_json.get("model") not in (None, endpoint.model):
             requested_model = request_json["model"]

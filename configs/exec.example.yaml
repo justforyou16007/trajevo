@@ -1,4 +1,4 @@
-# Docker execution side (scripts/run_docker.py). ASCII only.
+# Execution configuration template for skills/exec-docker/scripts/run_docker.py.
 # Secrets never go here: api_key_env names an environment variable the gateway reads.
 
 endpoints:
@@ -25,7 +25,7 @@ sim:
 # scratch_root: /srv/trajevo-exec
 
 docker:
-  default_base: "ubuntu:24.04"
+  default_base: "trajevo-runtime:24.04"
   workdir_prefix: /workspace
   cpus: 2
   memory: 2g

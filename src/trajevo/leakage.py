@@ -1,23 +1,4 @@
-"""Leakage scripts: keep generated tasks and collected material away from the benchmark, and
-keep the rubric out of everything the executing agent (or the simulated user) sees.
-
-Checks (code only; benchmark texts never enter an agent's input):
-- benchmark containment: the share of a benchmark text's shingles found in the task text
-  (instruction, user_sim.md, rubric, Dockerfile, workspace, skills, MCP definitions). Padding cannot dilute it.
-- identical files: a benchmark text reused as a file (line endings normalised).
-- judging material: instruction.md, the Dockerfile, workspace, skills and user_sim.md must not carry most
-  of the rubric's criteria as whole token runs; the agent's files must not carry most of
-  user_sim.md (the simulated user's script is for the simulator only).
-
-Tokens are latin/digit words and single CJK characters. Office documents are read via all
-their XML parts, PDFs via pypdf, git repositories via git (every object), text as UTF-8,
-GB18030 or Latin-1; gzip / bz2 / xz streams and zip / tar archives are read member by member.
-Other binaries (packet captures, legacy Office files, waveforms, fonts, compiled code …) are
-read for their printable runs (ASCII and UTF-16LE, like ``strings``): wording placed in a binary
-shows there unless it is compressed. Files that cannot be read (sealed archives, a PDF without
-pypdf, oversized files) make the check fail unless ``leakage.allow_unchecked_binaries``.
-"""
-
+"""Check benchmark contamination and private verifier/solution/simulator content in public inputs."""
 from __future__ import annotations
 
 import hashlib
@@ -38,7 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from trajevo.config import LeakageConfig
+from trajevo.config import ConfigError, LeakageConfig
+from trajevo.scenarios import BENCHMARK_LABEL
 from trajevo.fsutil import FILE, file_digest, walk_tree
 
 _CJK = "぀-ヿ㐀-䶿一-鿿豈-﫿가-힯"
@@ -304,74 +286,101 @@ class LeakageIndex:
         mine = file_hashes(workspace, self.min_file_bytes)
         return [rel for d, rel in mine.items() if d in self.files]
 
+    def copied_span(self, text: str, min_tokens: int = 20) -> bool:
+        """Catch a long copied phrase even when it is a small fraction of a large source task."""
+        words = tokens(text)
+        ordered = [tuple(words[i:i + self.n]) for i in range(len(words) - self.n + 1)]
+        query, needed = set(ordered), max(min_tokens, self.n) - self.n + 1
+        for source in self.grams:
+            shared = query & source
+            if len(shared) < needed:
+                continue
+            consecutive = 0
+            for gram in ordered:
+                consecutive = consecutive + 1 if gram in shared else 0
+                if consecutive >= needed:
+                    return True
+        return False
+
 
 def index_for(cfg: LeakageConfig, texts_dir: Path) -> LeakageIndex:
-    return LeakageIndex.from_texts_dir(texts_dir, cfg.ngram, cfg.min_shared_file_bytes)
+    index = LeakageIndex.from_texts_dir(texts_dir, cfg.ngram, cfg.min_shared_file_bytes)
+    if not any(grams and len(next(iter(grams))) >= cfg.ngram for grams in index.grams):
+        raise ConfigError("benchmark_texts_dir has no checkable task texts; the leakage guard cannot run")
+    return index
 
 
 def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8-sig", errors="replace") if path.is_file() else ""
 
 
-def _rubric_fields(task_dir: Path, min_tokens: int) -> list[str]:
-    try:
-        data = json.loads(_read(task_dir / "rubric.json") or "{}")
-    except json.JSONDecodeError:
-        return []
-    values = []
-    for item in data.get("items") or [] if isinstance(data, dict) else []:
-        if isinstance(item, dict):
-            values += [str(item.get("criterion", "")), str(item.get("guide", ""))]
-    return [" ".join(t) for v in values if len(t := tokens(v)) >= min_tokens]
+def _private_texts(task: Path, cfg: LeakageConfig) -> dict[str, str]:
+    private = {"user_sim.md": _read(task / "user_sim.md")}
+    for top in ("tests", "solution"):
+        for rel, path, kind in walk_tree(task / top):
+            if kind == FILE:
+                text, _ = file_text(path, cfg.max_text_file_bytes)
+                if text:
+                    private[f"{top}/{rel}"] = text
+    return {name: text for name, text in private.items() if text.strip()}
 
 
 def _secret_problems(task_dir: Path, agent_texts: dict[str, str], cfg: LeakageConfig) -> list[str]:
     problems = []
-    sim = _read(task_dir / "user_sim.md")
-    fields = _rubric_fields(task_dir, cfg.secret_min_field_tokens)
-    for label, text in {**agent_texts, **({"user_sim.md": sim} if sim else {})}.items():
-        stream = f" {' '.join(tokens(text))} "
-        leaked = [f for f in fields if f" {f} " in stream]
-        if fields and len(leaked) / len(fields) > cfg.secret_containment:
-            problems.append(f"{label} contains most of rubric.json ({len(leaked)}/{len(fields)} criteria)")
-    if sim:
-        grams = shingles(sim, cfg.secret_ngram)
-        for label, text in agent_texts.items():
-            if len(grams) > 1 and containment(grams, shingles(text, cfg.secret_ngram)) > cfg.secret_containment:
-                problems.append(f"{label} contains most of user_sim.md")
-    for secret in ("rubric.json", "user_sim.md"):
-        digest = file_digest(task_dir / secret)
-        if not digest:
+    def strings(value: object) -> list[str]:
+        if isinstance(value, str):
+            return [value] if len(tokens(value)) >= cfg.secret_min_field_tokens else []
+        if isinstance(value, dict):
+            return [s for v in value.values() for s in strings(v)]
+        if isinstance(value, list):
+            return [s for v in value for s in strings(v)]
+        return []
+    for name, text in _private_texts(task_dir, cfg).items():
+        grams = shingles(text, cfg.secret_ngram)
+        if len(tokens(text)) < cfg.secret_min_field_tokens:
             continue
-        for top in ("workspace", "skills", "mcp"):
-            for rel, path, kind in walk_tree(task_dir / top):
-                if kind == FILE and file_digest(path) == digest:
-                    problems.append(f"{top}/{rel} is a copy of {secret}")
+        for label, public in agent_texts.items():
+            copied = len(grams) > 1 and containment(grams, shingles(public, cfg.secret_ngram)) > cfg.secret_containment
+            try:
+                fields = strings(json.loads(text))
+            except (ValueError, TypeError):
+                fields = []
+            stream = " " + " ".join(tokens(public)) + " "
+            if fields and sum(" " + " ".join(tokens(f)) + " " in stream for f in fields) / len(fields) > cfg.secret_containment:
+                copied = True
+            if copied:
+                problems.append(f"{label} contains most of {name}")
+        digest = file_digest(task_dir / name)
+        for rel, path, kind in walk_tree(task_dir / "environment"):
+            if kind == FILE and file_digest(path) == digest:
+                problems.append(f"environment/{rel} is a copy of {name}")
     return problems
 
 
 def check_task(task_dir: Path, index: LeakageIndex, cfg: LeakageConfig) -> dict[str, Any]:
-    """Check one task; the record never names benchmark texts."""
-    agent_texts = {"instruction.md": _read(task_dir / "instruction.md")}
-    if (task_dir / "Dockerfile").is_file():
-        agent_texts["Dockerfile"] = _read(task_dir / "Dockerfile")
-    unchecked: list[str] = []
-    for top in ("workspace", "skills", "mcp"):
-        text, bad = dir_text(task_dir / top, cfg.max_text_file_bytes)
-        agent_texts[top] = text
-        unchecked += [f"{top}/{rel}" for rel in bad]
-    everything = "\n".join([*agent_texts.values(), _read(task_dir / "user_sim.md"), _read(task_dir / "rubric.json")])
-    score, _ = index.closest(everything)
-    shared = [f"{top}/{rel}" for top in ("workspace", "skills", "mcp") for rel in index.shared_files(task_dir / top)]
+    agent_texts = {"instruction.md": _read(task_dir / "instruction.md"),
+                   "task.toml": _read(task_dir / "task.toml")}
+    public, unchecked = dir_text(task_dir / "environment", cfg.max_text_file_bytes)
+    agent_texts["environment"] = public
+    private = _private_texts(task_dir, cfg)
+    all_text = "\n".join([*agent_texts.values(), *private.values()])
+    score, _ = index.closest(all_text)
+    shared = index.shared_files(task_dir / "environment")
     reasons = []
+    for name, text in {**agent_texts, **private}.items():
+        if BENCHMARK_LABEL.search(text):
+            reasons.append(f"{name}: benchmark labels belong in host provenance, not authored task content")
     if score > cfg.max_containment:
         reasons.append(f"too similar to a benchmark task (containment {score} > {cfg.max_containment})")
+    elif index.copied_span(all_text):
+        reasons.append("copies a long verbatim span from a benchmark task")
     if shared:
         reasons.append(f"reuses benchmark text verbatim: {shared[:5]}")
     if unchecked and not cfg.allow_unchecked_binaries:
         reasons.append(f"files that cannot be checked (provide a text version): {unchecked[:5]}")
     reasons += _secret_problems(task_dir, agent_texts, cfg)
-    return {"passed": not reasons, "reasons": reasons, "max_containment": score, "unchecked_files": unchecked}
+    return {"passed": not reasons, "reasons": reasons, "max_containment": score,
+            "unchecked_files": [f"environment/{p}" for p in unchecked]}
 
 
 def screen_materials(root: Path, index: LeakageIndex, cfg: LeakageConfig,
@@ -406,10 +415,3 @@ def screen_materials(root: Path, index: LeakageIndex, cfg: LeakageConfig,
         if reasons:
             flagged[rel] = reasons
     return flagged
-
-
-def text_problem(text: str, index: LeakageIndex, cfg: LeakageConfig) -> str | None:
-    """Why a free text (feedback.md, a manifest note) must not reach an agent, or None."""
-    score = index.closest(text)[0]
-    return f"too similar to a benchmark task (containment {score} > {cfg.max_containment})" \
-        if score > cfg.max_containment else None

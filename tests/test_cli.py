@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from conftest import FIXTURES, make_config
-from test_generate import task
+from test_tasks import task
 
 from trajevo.cli import EXIT_CHECK, EXIT_ERROR, EXIT_OK, main
 
@@ -43,12 +43,6 @@ def test_trace_and_run_errors(tmp_path: Path, capsys) -> None:
     assert (tmp_path / "t.md").read_text(encoding="utf-8").startswith("# Rollout transcript")
     config = make_config(tmp_path, "http://unused", feedback=None)
     cfg_path = tmp_path / "config.yaml"
-    code, out = run(capsys, "run", "--config", str(cfg_path), "--iter", "1", "--only", "accept")
-    assert code == EXIT_ERROR and "run the generate stage first" in out["error"]
-    code, out = run(capsys, "run", "--config", str(cfg_path), "--iter", "1", "--only", "generate,bogus")
-    assert code == EXIT_ERROR and "unknown stages" in out["error"]
-    code, out = run(capsys, "run", "--config", str(cfg_path), "--iter", "1", "--only", "generate")
-    assert code == EXIT_ERROR and "needs a feedback.md" in out["error"]
     code, out = run(capsys, "feedback", "--config", str(cfg_path), "--results", str(tmp_path / "nope"),
                     "--out", str(tmp_path / "f.md"))
     assert code == EXIT_ERROR and "do not exist" in out["error"]

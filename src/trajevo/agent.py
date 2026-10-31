@@ -277,7 +277,7 @@ def _settings(config: Config, role: str, model: str | None = None) -> dict[str, 
 async def run_session(config: Config, role: str, prompt: str, cwd: Path, log_dir: Path, timeout_s: float,
                       env_extra: Mapping[str, str], model: str | None = None,
                       settings_extra: Mapping[str, Any] | None = None, hint: str = "") -> dict[str, Any]:
-    """A long session working *in place* in ``cwd`` (a direction environment's work dir), with a
+    """A long session working *in place* in ``cwd`` (a scenario environment's work dir), with a
     private config dir, HOME and TMP like ``run_agent``; nothing is copied in or out."""
     role_cfg = config.agents.role(role)
     work = await asyncio.to_thread(_scratch, config, role, hint)

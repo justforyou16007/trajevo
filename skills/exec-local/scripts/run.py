@@ -28,7 +28,7 @@ from typing import Any
 
 import yaml
 from aiohttp import ClientError, ClientSession, ClientTimeout
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gateway import DEFAULT_ALLOWED_PATHS, EndpointConfig, Gateway, wait_drained  # noqa: E402
@@ -57,6 +57,12 @@ class HarnessConfig(_Cfg):
     config_dir_env: str = "CLAUDE_CONFIG_DIR"
     home_env_vars: list[str] = Field(default_factory=lambda: ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"])
     env_passthrough: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _adapter(self):
+        if Path(self.argv[0]).stem.lower() == "codex":
+            raise ValueError("native Codex harness adapter is not implemented; installing its CLI is not sufficient")
+        return self
 
 
 class SimConfig(_Cfg):
@@ -347,7 +353,7 @@ class Attempt:
 
     async def run(self) -> dict[str, Any]:
         result: dict[str, Any] = {"status": "error", "agent": self.name, "turns": 0, "done": False}
-        await self.gateway.start("127.0.0.1", 0)
+        await self.gateway.start(getattr(self, "gateway_bind_host", "127.0.0.1"), 0)
         local = f"http://127.0.0.1:{self.gateway.port}"
         try:
             self.load()
@@ -423,13 +429,14 @@ def solve(argv: list[str]) -> int:
         if (args.handoff / "mcp").is_dir():
             copy_tree(args.handoff / "mcp", mcp_dir)
         copy_tree(args.solution, solution)
-        bash = shutil.which("bash")
+        from trajevo.verify import bash_path
+        bash = bash_path()
         if bash is None:
             raise ExecError("bash is not on PATH")
-        env = {**minimal_env(), "WORKDIR": str(workdir), "MCP_DIR": str(mcp_dir), "SOLUTION_DIR": str(solution),
-               "HOME": str(scratch), "PYTHON": sys.executable}
+        env = {**minimal_env(), "WORKDIR": workdir.as_posix(), "MCP_DIR": mcp_dir.as_posix(), "SOLUTION_DIR": solution.as_posix(),
+               "HOME": str(scratch), "PYTHON": Path(sys.executable).as_posix()}
         try:
-            proc = subprocess.run([bash, str(solution / "solve.sh")], cwd=workdir, env=env, capture_output=True,
+            proc = subprocess.run([bash], input=(solution / "solve.sh").read_text(encoding="utf-8"), cwd=workdir, env=env, capture_output=True,
                                   text=True, encoding="utf-8", errors="replace", timeout=args.timeout)
             code, output = proc.returncode, (proc.stdout or "") + (proc.stderr or "")
         except subprocess.TimeoutExpired:
@@ -441,6 +448,7 @@ def solve(argv: list[str]) -> int:
             copy_tree(mcp_dir, args.out / "mcp_state")
     finally:
         remove_tree(scratch)
+    write_json(args.out / "solve.result.json", {"returncode": code})
     print(json.dumps({"returncode": code, "log": str(args.out / "solve.log")}))
     return code
 

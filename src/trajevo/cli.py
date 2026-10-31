@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from trajevo.config import STAGES, ConfigError, ExportConfig, LeakageConfig, load_config
+from trajevo.config import ConfigError, ExportConfig, LeakageConfig, load_config
 
 EXIT_OK, EXIT_CHECK, EXIT_ERROR = 0, 1, 2
 
@@ -33,20 +33,10 @@ def _path(value: str | None) -> Path | None:
     return Path(value).resolve() if value else None
 
 
-def _cmd_run(args: argparse.Namespace) -> int:
-    from trajevo.pipeline import Pipeline
-
-    config = load_config(args.config)
-    stages = tuple(s.strip() for s in args.only.split(",") if s.strip()) if args.only else STAGES
-    pipeline = Pipeline(config, args.iter, _path(args.feedback), _path(args.materials))
-    _emit({"ok": True, **asyncio.run(pipeline.run(stages))})
-    return EXIT_OK
-
-
 def _cmd_data(args: argparse.Namespace) -> int:
-    """Stage 1 (feedback, only when feedback.md is missing and sources are given) then stage 2."""
+    """Generate feedback if missing, then author and calibrate tasks by business scenario."""
     from trajevo.hub import Hub
-    from trajevo.pipeline import run_feedback
+    from trajevo.inputs import run_feedback
 
     config = load_config(args.config)
     feedback = _path(args.feedback) or config.feedback
@@ -54,34 +44,35 @@ def _cmd_data(args: argparse.Namespace) -> int:
         raise ConfigError("give --feedback or set feedback in the config")
     out: dict[str, Any] = {}
     if not feedback.is_file():
-        sources = [_path(args.results), _path(args.benchmarks), _path(args.previous_stats)]
+        sources = [_path(args.results) or config.results_dir, _path(args.benchmarks), _path(args.previous_stats)]
         if not any(sources):
             raise ConfigError(f"{feedback} does not exist: give --benchmarks / --results / --previous-stats to write it "
-                              "first (stage 1), or run trajevo feedback")
+                              "first, or run trajevo feedback")
         texts = config.benchmark_texts_dir if args.benchmarks else None
         record = asyncio.run(run_feedback(config, feedback, sources[0], sources[2], None, sources[1], texts))
         out["feedback"] = {k: record[k] for k in ("ok", "problems", "duration_s", "cost_usd")}
         if not record["ok"]:
             return _verdict(record["problems"], out)
         config = load_config(args.config)  # benchmark texts may have just been written
-    only = [d for d in args.directions.split(",") if d.strip()] if args.directions else None
+    only = [d for d in args.scenarios.split(",") if d.strip()] if args.scenarios else None
     out.update(asyncio.run(Hub(config, args.iter, feedback, only).run()))
     _emit({"ok": True, **out})
     return EXIT_OK
 
 
 def _cmd_feedback(args: argparse.Namespace) -> int:
-    from trajevo.pipeline import run_feedback
+    from trajevo.inputs import run_feedback
 
     config = load_config(args.config)
     results = _path(args.results) or config.results_dir
     record = asyncio.run(run_feedback(config, Path(args.out).resolve(), results, _path(args.previous_stats),
                                       _path(args.previous_feedback), _path(args.benchmarks), _path(args.texts_out)))
-    return _verdict(record["problems"], {"out": args.out, "texts_out": args.texts_out})
+    _emit({**record, "texts_out": args.texts_out})
+    return EXIT_OK if record["ok"] else EXIT_CHECK
 
 
 def _cmd_collect(args: argparse.Namespace) -> int:
-    from trajevo.pipeline import run_collect
+    from trajevo.inputs import run_collect
 
     config = load_config(args.config)
     result = asyncio.run(run_collect(config, Path(args.feedback).resolve(), Path(args.out).resolve(), args.n))
@@ -90,7 +81,7 @@ def _cmd_collect(args: argparse.Namespace) -> int:
 
 
 def _cmd_check_env(args: argparse.Namespace) -> int:
-    from trajevo.generate import check_env
+    from trajevo.tasks import check_env
 
     return _verdict(check_env(Path(args.task)))
 
@@ -110,7 +101,7 @@ def _cmd_leakage(args: argparse.Namespace) -> int:
 
 
 def _cmd_trace(args: argparse.Namespace) -> int:
-    from trajevo.generate import load_spec
+    from trajevo.tasks import load_spec
     from trajevo.trajectory import analyse, render_transcript
 
     export = load_config(args.config).export if args.config else ExportConfig()
@@ -123,7 +114,7 @@ def _cmd_trace(args: argparse.Namespace) -> int:
 
 
 def _cmd_handoff(args: argparse.Namespace) -> int:
-    from trajevo.generate import check_env, handoff
+    from trajevo.tasks import check_env, handoff
 
     problems = check_env(Path(args.task))
     if problems:
@@ -137,26 +128,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-v", "--verbose", action="store_true")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("data", help="feedback (if missing) -> one environment per direction -> calibrated tasks "
+    p = sub.add_parser("data", help="feedback (if missing) -> one environment per scenario -> calibrated tasks "
                                     "and their trajectories")
     p.add_argument("--config", required=True)
     p.add_argument("--iter", type=int, required=True)
     p.add_argument("--feedback", help="feedback.md (default: config feedback); written first when missing")
-    p.add_argument("--directions", help="comma-separated directions to run (numbers or d01 …; default: all)")
-    p.add_argument("--benchmarks", help="stage 1 input when feedback.md is missing: the target benchmarks")
-    p.add_argument("--results", help="stage 1 input when feedback.md is missing: evaluation results")
-    p.add_argument("--previous-stats", help="stage 1 input when feedback.md is missing: the last export/stats.json")
+    p.add_argument("--scenarios", help="comma-separated scenarios to run (numbers or s01 …; default: all)")
+    p.add_argument("--benchmarks", help="feedback input when feedback.md is missing: the target benchmarks")
+    p.add_argument("--results", help="feedback input when feedback.md is missing: evaluation results")
+    p.add_argument("--previous-stats", help="feedback input when feedback.md is missing: the last export/stats.json")
     p.set_defaults(func=_cmd_data)
 
-    p = sub.add_parser("run", help="the scenario pipeline of one iteration (materials collected beforehand)")
-    p.add_argument("--config", required=True)
-    p.add_argument("--iter", type=int, required=True)
-    p.add_argument("--feedback", help="feedback.md (default: config feedback)")
-    p.add_argument("--materials", help="materials dir (default: config materials_dir)")
-    p.add_argument("--only", help=f"comma-separated stages out of {','.join(STAGES)}")
-    p.set_defaults(func=_cmd_run)
-
-    p = sub.add_parser("feedback", help="evaluation results and/or benchmark tasks -> feedback.md (feedback skill)")
+    p = sub.add_parser("feedback", help="one exploratory skill session -> business-scenario feedback")
     p.add_argument("--config", required=True)
     p.add_argument("--results", help="evaluation results (default: config results_dir)")
     p.add_argument("--previous-stats", help="the previous iteration's export/stats.json")
@@ -190,7 +173,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--transcript", help="write the judge transcript here")
     p.set_defaults(func=_cmd_trace)
 
-    p = sub.add_parser("handoff", help="write the handoff dir of a task (everything but rubric.json)")
+    p = sub.add_parser("handoff", help="write the handoff dir of a task (public execution inputs; hides tests and reference solutions)")
     p.add_argument("task")
     p.add_argument("out")
     p.add_argument("--id", help="handoff id (opaque; default 'manual')")
