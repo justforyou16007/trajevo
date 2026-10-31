@@ -59,7 +59,7 @@ read -rsp "API token: " ANTHROPIC_AUTH_TOKEN
 export ANTHROPIC_AUTH_TOKEN
 ```
 
-**All host paths resolve against the command's initial working directory.** The default `run_root: runs` writes to runs/ under that directory;
+**All host paths resolve against the command's initial working directory.** CLI `--out runs/demo` writes to runs/demo/ under that directory;
 `prompts_dir: prompts` reads author templates from its prompts/ directory. The YAML file's location does not change this base.
 The default configuration assumes the repository root as cwd. See the [configuration reference](configs/README.md) (Chinese) for every field.
 
@@ -79,53 +79,52 @@ Local image reuse uses Docker's `docker` builder driver. On Linux, configure hos
 After configuring credentials and preparing images, provide a dataset file or directory. The agent follows the feedback skill to identify its format and scope:
 
 ```bash
-trajevo data --config configs/default.yaml --source datasets/
+trajevo data --config configs/default.yaml --source datasets/ --out runs/demo
 ```
 
 This generates feedback and reference texts, starts scenario authors, checks and calibrates tasks, revises them, and exports tasks and qualifying trajectories.
 `--source` accepts raw files such as JSON, JSONL, and CSV, or a directory containing multiple datasets. Existing source documentation is read alongside the data; no separate description file is needed.
 Configure provenance names in `leakage.benchmark_labels` in default.yaml. Raw inputs are supplied only to feedback, not to authors or solvers.
 
-The default target is 16 qualifying SFT records, with outputs in runs/ and newly extracted reference texts in benchmark_texts/.
-If feedback already exists, data reuses it. To repeat the full chain, use a fresh checkout or assign new paths to run_root, feedback, and benchmark_texts_dir separately.
+The default target is 16 qualifying SFT records. Feedback, reference texts, logs, and generated data all live under the --out directory, runs/demo/ here.
+If both feedback and reference texts already exist, data reuses them. To start from scratch, choose a new --out directory.
 
 ### Prepare feedback and reference texts before authoring
 
 Alternatively, run the stages separately to inspect feedback before authoring. Supply existing evaluation results with --results:
 
 ```bash
-trajevo feedback --config configs/default.yaml --source datasets/
+trajevo feedback --config configs/default.yaml --source datasets/ --out runs/demo
 ```
 
-One session prepares both feedback and reference texts, saving them to configured feedback and benchmark_texts_dir paths without output arguments.
+One session prepares both feedback and reference texts, saving them to runs/demo/feedback.md and runs/demo/benchmark_texts/.
 The CLI reports actual paths and extracted task-text counts. Both outputs must pass checks before publication. Supply evaluations with --results or configured results_dir.
-No existing corpus is required. benchmark_texts_dir must stay outside run_root and separate from raw inputs.
+No existing corpus is required. Reference texts share the feedback output directory but stay host-only, outside author and solver mounts. Keep outputs separate from raw inputs.
 Dataset names are not built into the code. Empty benchmark_labels disables only name checks; reference-text similarity and private-content checks still run.
 
 ### Author, calibrate, and export
 
 ```bash
-trajevo data --config configs/default.yaml
+trajevo data --config configs/default.yaml --out runs/demo
 ```
 
 One author session per scenario uses create-task/rewardkit and other skills to generate tasks, environments, reference solutions, and verifiers, then revises from reports.
 The target counts final qualifying sft.jsonl records: accepted task, strictly successful attempt, clean trajectory, and valid length.
 Task, revision, and time budgets remain hard limits. If a budget is exhausted first, existing results are kept and the shortfall is reported.
 
-One `run_root` holds one generation run. To continue it, explicitly run `trajevo data --config configs/default.yaml --resume`; completed tasks, snapshots and calibration results are reused.
-Use a new run_root when feedback, models, or dataset versions change, and update feedback separately: these paths are independent.
+One --out directory holds one generation run. To continue it, explicitly run `trajevo data --config configs/default.yaml --out runs/demo --resume`; completed tasks, snapshots and calibration results are reused.
+Use a new output directory when feedback, models, or dataset versions change.
 Select scenarios with `--scenarios 1,3`; resume requires the same feedback content and scenario selection.
 
 ## Outputs and reuse
 
-With the default configuration, persistent outputs are relative to the invocation directory:
+All persistent outputs below live under the CLI --out directory; YAML does not select their location:
 
 ```text
-benchmark_texts/                      Host reference index
-runs/
-  feedback/
-    feedback.md                      Current feedback
-    feedback.runs/<attempt>/          Per-attempt feedback and logs
+runs/demo/
+  feedback.md                      Current feedback
+  benchmark_texts/                 Host reference index
+  feedback.runs/<attempt>/          Per-attempt feedback and logs
   data.json                        Run record
   scenarios/sNN/                   Author workspace, revision snapshots, state, calibration evidence
   export/

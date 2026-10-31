@@ -196,12 +196,10 @@ class ExportConfig(_Cfg):
 
 
 class Config(_Cfg):
-    run_root: Path
+    _output_dir: Path | None = PrivateAttr(default=None)
     prompts_dir: Path
     model: str | None = DEFAULT_MODEL  # one model for the whole process (local agents, executor, simulated user)
-    feedback: Path | None = None  # input of the main flow (or --feedback)
     results_dir: Path | None = None  # raw evaluation results, for `trajevo feedback`
-    benchmark_texts_dir: Path | None = None  # benchmark task texts (*.txt) for the leakage check
     sandbox_root: Path = Field(default_factory=lambda: Path(tempfile.gettempdir()) / "trajevo-sandbox")
     sandbox_check: bool = True  # refuse a sandbox below a git repo / CLAUDE.md (claude reads them upwards)
     template_vars: dict[str, str] = Field(default_factory=dict)
@@ -216,25 +214,42 @@ class Config(_Cfg):
     export: ExportConfig = ExportConfig()
 
     @model_validator(mode="after")
-    def _isolation(self) -> Config:
-        def overlap(a: Path, b: Path) -> bool:
-            a, b = a.resolve(), b.resolve()
-            return a == b or a in b.parents or b in a.parents
-
-        if overlap(self.sandbox_root, self.run_root):
-            raise ValueError("sandbox_root must not overlap run_root")
-        if self.benchmark_texts_dir is not None and overlap(self.benchmark_texts_dir, self.run_root):
-            raise ValueError("benchmark_texts_dir must not overlap run_root (agents read run_root)")
+    def _backend_commands(self) -> Config:
         self.execution._runtime_command = (executor_command(self.executor.backend, self.executor.config, 'check')
                                            if self.executor.backend == 'docker' and not self.execution.local_verifier else [])
         self.hub._env_command = (author_command(self.executor.config)
                                  if self.executor.backend == 'docker' and not self.hub.local_session else [])
         return self
 
+    def with_output(self, path: str | Path) -> Config:
+        root = Path(path).expanduser().resolve()
+        if root.exists() and not root.is_dir():
+            raise ConfigError('--out must be a directory')
+        scratch = self.sandbox_root.resolve()
+        if root == scratch or root in scratch.parents or scratch in root.parents:
+            raise ConfigError('sandbox_root must not overlap the --out directory')
+        bound = self.model_copy()
+        bound._output_dir = root
+        return bound
+
+    @property
+    def run_root(self) -> Path:
+        if self._output_dir is None:
+            raise ConfigError('output directory required: pass --out DIR')
+        return self._output_dir
+
+    @property
+    def feedback(self) -> Path:
+        return self.run_root / 'feedback.md'
+
+    @property
+    def benchmark_texts_dir(self) -> Path:
+        return self.run_root / 'benchmark_texts'
+
     def require_benchmark_texts(self) -> Path:
         path = self.benchmark_texts_dir
-        if path is None or not path.is_dir():
-            raise ConfigError("benchmark_texts_dir is missing: the leakage check needs it (skills/task-texts)")
+        if not path.is_dir():
+            raise ConfigError(f"{path} is missing: prepare inputs with feedback and the same --out directory")
         return path
 
     def model_for(self, role: str) -> str | None:
@@ -248,10 +263,10 @@ def _resolve(base: Path, value: object) -> object:
     return path if path.is_absolute() else (base / path).resolve()
 
 
-_PATHS = ("run_root", "prompts_dir", "feedback", "results_dir", "benchmark_texts_dir", "sandbox_root")
+_PATHS = ("prompts_dir", "results_dir", "sandbox_root")
 
 
-def load_config(path: str | Path) -> Config:
+def load_config(path: str | Path, *, out: str | Path | None = None) -> Config:
     path = Path(path).expanduser().resolve()
     data = dict(yaml.safe_load(path.read_text(encoding="utf-8")) or {})
     base = Path.cwd().resolve()
@@ -270,4 +285,5 @@ def load_config(path: str | Path) -> Config:
                       or (base / str(tokenizer)).exists()):
         export["tokenizer"] = str(_resolve(base, tokenizer))
     data["template_vars"] = {**data.get("template_vars", {}), "invocation_dir": str(base)}
-    return Config.model_validate(data)
+    config = Config.model_validate(data)
+    return config.with_output(out) if out is not None else config

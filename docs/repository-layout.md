@@ -9,11 +9,10 @@ configs/
   exec.yaml                  从模板复制的本地配置，Git 忽略
 prompts/author.md             作者会话模板
 skills/                      角色技能与执行组件
-benchmark_texts/              宿主查重文本，Git 忽略
-runs/
-  feedback/
-    feedback.md              默认使用的反馈
-    feedback.runs/<attempt>/  分次反馈副本、日志与结果
+runs/demo/                   CLI --out 指定的输出目录
+  feedback.md                当前反馈
+  benchmark_texts/            宿主查重文本
+  feedback.runs/<attempt>/    分次反馈副本、日志与结果
   data.json                  本次生成记录与反馈摘要
   scenarios/sNN/
     work/                    持久作者工作区：tasks、materials、reports
@@ -31,30 +30,31 @@ runs/
 
 ## 一次生成与恢复
 
-一个 `run_root` 对应一次“场景→出题→校准→导出”，没有额外的迭代目录或编号。
+一个 `--out` 目录对应一次“场景→出题→校准→导出”，没有额外的迭代目录或编号。
 
 ```bash
-trajevo data --config configs/default.yaml
-trajevo data --config configs/default.yaml --resume
+trajevo feedback --config configs/default.yaml --source datasets/ --out runs/demo
+trajevo data --config configs/default.yaml --out runs/demo
+trajevo data --config configs/default.yaml --out runs/demo --resume
 ```
 
 首次启动允许已有反馈和预先复制到 work/tasks 的任务；有运行记录或生成状态时不会隐式续跑。
 恢复必须存在有效 data.json，反馈内容和场景选择须与原记录一致；保留此前的 --scenarios 参数。
 缺少反馈时，恢复不会重新生成它。原有任务、校准结果及执行缓存会复用，达到轨迹目标的工作不会重新购买求解。
 
-启动新工作时设置新的 run_root，并同步设置 feedback 的路径（路径字段独立解析，不自动拼接）。
+启动新工作时指定新的 --out 目录，反馈、查重库和生成产物自动保存在该目录内；配置文件不指定这些输出路径。
 更换模型、原题库或数据版本时也应使用新目录；恢复只核对反馈与场景，尚不校验所有配置和外部输入。
 不提供旧迭代目录的自动迁移。任务里的 r0/r1 仍表示同一道题的校准/修订轮次。
 
 ## 反馈与原题
 
-feedback 命令同时准备配置中 feedback 指定的反馈和 benchmark_texts_dir 指定的查重库。
-CLI 结果中的 out、texts_out、n_task_texts 分别表示反馈路径、查重库路径和本次提取的题面数量；两项检查通过才发布。
-成功时更新指定反馈文件，逐次记录保存在同级 `<文件名去扩展名>.runs/<attempt>/`；失败不替换已有反馈。
+feedback 命令同时准备 --out 目录下的 feedback.md 和 benchmark_texts/ 查重库。
+CLI 结果中的 out、feedback、benchmark_texts、n_task_texts 分别表示输出根目录、反馈路径、查重库路径和本次提取的题面数量；两项检查通过才发布。
+成功时更新反馈和查重库，逐次记录保存在 feedback.runs/<attempt>/；检查失败不替换已有产物。
 评测结果来自 --results 或 results_dir；它们是输入，不是本项目的导出。
 
-benchmark_texts_dir 每个 txt 视为一个原题文本，递归扫描目录。若该目录含多个数据集或版本，都会参与检查。
-不在程序中固定数据集名称，也不根据文件数推断官方任务数或覆盖范围。原题库必须位于 run_root 之外，且不挂载给作者或做题模型。
+benchmark_texts/ 每个 txt 视为一个原题文本，递归扫描目录。若该目录含多个数据集或版本，都会参与检查。
+不在程序中固定数据集名称，也不根据文件数推断官方任务数或覆盖范围。原题库与反馈放在同一输出目录，但仅供宿主使用：作者只挂载本场景 work/，做题模型只接收任务公开文件，不挂载整个输出目录。
 
 ## 目标、统计与保存
 

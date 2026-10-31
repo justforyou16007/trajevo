@@ -204,7 +204,7 @@ async def test_hub_with_real_rewardkit_and_docker(tmp_path, upstream, monkeypatc
     f = tmp_path / "feedback.md"
     f.write_text(FEEDBACK, encoding="utf-8")
     cfgpath = tmp_path / "exec.yaml"
-    config = make_config(tmp_path, url, feedback=str(f),
+    config = make_config(tmp_path, url, feedback_source=f,
         agents={"roles": {"author": {"env_passthrough": ["FAKE_REWARDKIT"]}}},
         executor={"command": ["{python}", str(RUN_DOCKER), "--config", str(cfgpath), "--model", "{model}",
                               "--run-id", "{handoff_id}-{attempt}", "{handoff}", "{out}"],
@@ -237,6 +237,10 @@ async def test_author_container_with_minimal_host_environment(tmp_path, upstream
 from pathlib import Path
 assert Path(os.environ['CLAUDE_CONFIG_DIR'], 'skills/author-task/SKILL.md').is_file()
 assert Path('/work/reports/marker').read_text() == 'host-owned'
+assert {p.name for p in Path('/work').iterdir()} == {'tasks', 'materials', 'reports'}
+assert not Path('/benchmark_texts').exists()
+assert not Path('/feedback.md').exists()
+assert not Path('/work/../benchmark_texts').exists()
 try:
     Path('/work/reports/marker').write_text('changed')
 except OSError:
@@ -247,13 +251,17 @@ Path('/work/tasks/created').write_text('ok')
 print(json.dumps({'ok': True}))
 """]}
     cfgpath.write_text(yaml.safe_dump(cfg))
-    work = tmp_path / "work"
+    bundle = tmp_path / "bundle"
+    (bundle / "benchmark_texts").mkdir(parents=True)
+    (bundle / "benchmark_texts/private.txt").write_text("private source task")
+    (bundle / "feedback.md").write_text("host feedback")
+    work = bundle / "scenarios/s03/work"
     for sub in ("tasks", "materials", "reports"):
         (work / sub).mkdir(parents=True)
     (work / "reports/marker").write_text("host-owned")
     prompt = tmp_path / "prompt.md"
     prompt.write_text("test scenario startup")
-    out = tmp_path / "session"
+    out = bundle / "scenarios/s03/session"
     proc = await asyncio.create_subprocess_exec(
         sys.executable, str(REPO / "skills/exec-env/scripts/run_env.py"), "--config", str(cfgpath),
         "--work", str(work), "--prompt", str(prompt), "--model", "fake-model", "--port", "1",

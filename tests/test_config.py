@@ -2,11 +2,37 @@ from pathlib import Path
 import json
 import sys
 import yaml
+import pytest
 
 from conftest import REPO, make_config, exec_config
 from trajevo.agent import host_env
-from trajevo.config import INVOCATION_DIR_ENV, load_config
+from trajevo.config import ConfigError, INVOCATION_DIR_ENV, load_config
 from trajevo.trajectory import execute
+
+
+def test_cli_owns_output_paths_and_keeps_sandbox_separate(tmp_path):
+    make_config(tmp_path, 'http://unused', prepare_inputs=False)
+    path = tmp_path / 'config.yaml'
+    config = load_config(path)
+    with pytest.raises(ConfigError, match='pass --out DIR'):
+        _ = config.feedback
+    first = config.with_output(tmp_path / 'first')
+    second = config.with_output(tmp_path / 'second')
+    assert first.feedback == tmp_path / 'first/feedback.md'
+    assert first.benchmark_texts_dir == tmp_path / 'first/benchmark_texts'
+    assert second.feedback == tmp_path / 'second/feedback.md'
+    assert not first.run_root.exists() and not second.run_root.exists()
+    for out in (config.sandbox_root, config.sandbox_root / 'nested', config.sandbox_root.parent):
+        with pytest.raises(ConfigError, match='sandbox_root must not overlap'):
+            config.with_output(out)
+    for field in ('run_root', 'feedback', 'benchmark_texts_dir'):
+        data = yaml.safe_load(path.read_text(encoding='utf-8'))
+        data[field] = 'old-output'
+        path.write_text(yaml.safe_dump(data), encoding='utf-8')
+        with pytest.raises(ValueError, match='Extra inputs are not permitted'):
+            load_config(path, out=tmp_path / 'chosen')
+        data.pop(field)
+        path.write_text(yaml.safe_dump(data), encoding='utf-8')
 
 
 def test_paths_follow_invocation_not_yaml_location(tmp_path, monkeypatch):
@@ -15,8 +41,7 @@ def test_paths_follow_invocation_not_yaml_location(tmp_path, monkeypatch):
     make_config(definitions, 'http://unused')
     path = definitions / 'config.yaml'
     data = yaml.safe_load(path.read_text(encoding='utf-8'))
-    data.update(run_root='output', prompts_dir='templates', feedback='input/feedback.md',
-                results_dir='evaluations', benchmark_texts_dir='references', sandbox_root='scratch')
+    data.update(prompts_dir='templates', results_dir='evaluations', sandbox_root='scratch')
     data.pop('model')
     data['agents']['roles']['feedback']['skills'] = ['tools/feedback']
     data['export']['tokenizer'] = './tokens'
@@ -25,11 +50,11 @@ def test_paths_follow_invocation_not_yaml_location(tmp_path, monkeypatch):
     invocation = tmp_path / 'launch'
     invocation.mkdir()
     monkeypatch.chdir(invocation)
-    config = load_config(path)
+    config = load_config(path, out='output')
     assert config.run_root == invocation / 'output'
     assert config.prompts_dir == invocation / 'templates'
-    assert config.feedback == invocation / 'input/feedback.md'
-    assert config.benchmark_texts_dir == invocation / 'references'
+    assert config.feedback == invocation / 'output/feedback.md'
+    assert config.benchmark_texts_dir == invocation / 'output/benchmark_texts'
     assert config.results_dir == invocation / 'evaluations'
     assert config.sandbox_root == invocation / 'scratch'
     assert config.agents.role('feedback').skills == [invocation / 'tools/feedback']

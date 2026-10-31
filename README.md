@@ -59,7 +59,7 @@ read -rsp "API token: " ANTHROPIC_AUTH_TOKEN
 export ANTHROPIC_AUTH_TOKEN
 ```
 
-**所有宿主路径相对启动命令的工作目录解析。** 默认 `run_root: runs` 写到启动目录的 runs/；
+**所有宿主路径相对启动命令的工作目录解析。** 命令的 `--out runs/demo` 写到启动目录的 runs/demo/；
 `prompts_dir: prompts` 从启动目录的 prompts/ 读取作者模板。YAML 放在哪个目录不改变这个基准。
 默认配置假定在仓库根目录启动；完整字段解释见 [配置参考](configs/README.md)。
 
@@ -79,53 +79,51 @@ Codex CLI 已预装，但原生 Codex harness 适配尚未完成；当前使用 
 完成配置和镜像准备后，直接提供数据集文件或目录路径。Agent 按 feedback skill 自行识别格式和分析范围：
 
 ```bash
-trajevo data --config configs/default.yaml --source datasets/
+trajevo data --config configs/default.yaml --source datasets/ --out runs/demo
 ```
 
 该命令依次生成反馈与原题查重库，运行各场景作者，检查任务、校准与修订，最后导出任务和合格轨迹。
 `--source` 可指向 JSON、JSONL、CSV 等原始文件或含多个数据集的目录；来源目录已有的说明也会一并读取，无需另写说明文件。
 来源名称检查由 default.yaml 的 `leakage.benchmark_labels` 配置。原始输入只提供给反馈会话，不传给作者或做题模型。
 
-默认目标为 16 条合格 SFT，输出在 runs/，新提取的查重文本在 benchmark_texts/。
-如果 feedback 已存在，data 会直接使用它；要重新体验完整链路，使用全新检出，或给 run_root、feedback、benchmark_texts_dir 分别设置新的路径。
+默认目标为 16 条合格 SFT，反馈、查重库、日志和数据产物统一保存在 `--out` 指定的 runs/demo/ 中。
+如果反馈和查重库都已存在，data 会直接复用；从头运行时指定一个新的 --out 目录即可。
 
 ### 先准备反馈与原题查重库
 
 也可以逐步执行，以便在出题前查看反馈；已有评测结果可以通过 --results 提供：
 
 ```bash
-trajevo feedback --config configs/default.yaml --source datasets/
+trajevo feedback --config configs/default.yaml --source datasets/ --out runs/demo
 ```
 
-同一会话同时准备反馈和原题查重库，分别保存到配置的 feedback 与 benchmark_texts_dir；无需再传输出参数。
+同一会话同时准备反馈和原题查重库，分别保存到 `runs/demo/feedback.md` 与 `runs/demo/benchmark_texts/`。
 CLI 输出会列出实际路径和提取的题面数量。两项都通过检查后才发布；已有评测可传 --results 或设置 results_dir。
-不要求事先已有查重库。benchmark_texts_dir 必须位于 run_root 之外，与原始输入目录分开。
+不要求事先已有查重库。查重库与反馈放在一起，但仅供宿主检查，不挂载给作者或做题模型；输出须与原始输入分开。
 目标名称不内置在代码中；空 benchmark_labels 只关闭名称检查，原题相似度与私有内容检查仍运行。
 
 ### 出题、校准与导出
 
 ```bash
-trajevo data --config configs/default.yaml
+trajevo data --config configs/default.yaml --out runs/demo
 ```
 
 每个场景运行一个作者会话，调用 create-task/rewardkit 等 skills 生成任务、环境、参考解和 verifier，再按报告修订。
 目标按最终合格 sft.jsonl 的条目数计：必须来自接受任务、严格通过、轨迹干净且长度合格。
 任务数、修订次数和时间预算仍是上限；预算先耗尽时保留结果并报告缺口，不把数量不足视为目标完成。
 
-一个 `run_root` 对应一次生成工作；启动新工作时设置新的目录。继续已有工作需显式执行 `trajevo data --config configs/default.yaml --resume`，复用任务、快照和校准缓存。
-恢复要求反馈内容与场景选择保持一致；改变模型或数据版本时也应使用新的 run_root。`--scenarios 1,3` 可以选择场景，恢复时沿用相同选择。
-更换 run_root 时同步调整 feedback 的路径；两个字段独立解析。
+一个 `--out` 目录对应一次生成工作；启动新工作时指定新目录。继续已有工作需显式执行 `trajevo data --config configs/default.yaml --out runs/demo --resume`，复用任务、快照和校准缓存。
+恢复要求反馈内容与场景选择保持一致；改变模型或数据版本时也应使用新的输出目录。`--scenarios 1,3` 可以选择场景，恢复时沿用相同选择。
 
 ## 输出与复用
 
-默认配置的持久产物都相对启动目录：
+上面命令的持久产物都位于 --out 指定的目录，配置文件不指定输出位置：
 
 ```text
-benchmark_texts/                      宿主原题索引
-runs/
-  feedback/
-    feedback.md                      当前反馈
-    feedback.runs/<attempt>/          分次反馈与日志
+runs/demo/
+  feedback.md                      当前反馈
+  benchmark_texts/                 宿主原题查重库
+  feedback.runs/<attempt>/          分次反馈与日志
   data.json                        本批工作记录
   scenarios/sNN/                   作者工作区、每轮快照、状态和校准证据
   export/

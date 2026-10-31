@@ -306,7 +306,7 @@ class LeakageIndex:
 def index_for(cfg: LeakageConfig, texts_dir: Path) -> LeakageIndex:
     index = LeakageIndex.from_texts_dir(texts_dir, cfg.ngram, cfg.min_shared_file_bytes)
     if not any(grams and len(next(iter(grams))) >= cfg.ngram for grams in index.grams):
-        raise ConfigError("benchmark_texts_dir has no checkable task texts; the leakage guard cannot run")
+        raise ConfigError("benchmark_texts/ has no checkable task texts; the leakage guard cannot run")
     return index
 
 

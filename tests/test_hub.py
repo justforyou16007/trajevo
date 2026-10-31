@@ -69,10 +69,10 @@ def test_scenarios_and_strict_calibration(tmp_path):
 
 async def test_data_end_to_end(tmp_path, upstream):
     url, _ = upstream
-    feedback = tmp_path / "runs/feedback/feedback.md"
+    feedback = tmp_path / "runs/feedback.md"
     feedback.parent.mkdir(parents=True)
     feedback.write_text(FEEDBACK, encoding="utf-8")
-    config = make_config(tmp_path, url, feedback=str(feedback), executor={"solve_command":solve_command(tmp_path)},
+    config = make_config(tmp_path, url, feedback_source=feedback, executor={"solve_command":solve_command(tmp_path)},
                          hub={"tasks_per_scenario":1,"max_rounds":1,"session_restarts":0,"local_session":True},
                          export={"pairs":True})
     result = await Hub(config, only=["1"]).run()
@@ -111,29 +111,41 @@ async def test_data_end_to_end(tmp_path, upstream):
     assert (d / "rounds/flaky-ledger/r0/cal/calibration.json").stat().st_mtime_ns == before
 
 
-@pytest.mark.parametrize('existing_feedback', [False, True])
+@pytest.mark.parametrize('existing_feedback', [False, True, 'prepared'])
 async def test_fresh_cli_chain_generates_its_own_inputs(tmp_path, upstream, capsys, existing_feedback):
     """The public entry point accepts raw datasets without prepared feedback or a corpus."""
     from trajevo.cli import main
     url, _ = upstream
-    feedback = tmp_path / 'runs/feedback/feedback.md'
-    texts = tmp_path / 'benchmark_texts'
-    config = make_config(tmp_path, url, feedback=str(feedback), benchmark_texts_dir=str(texts),
+    feedback = tmp_path / 'runs/feedback.md'
+    texts = tmp_path / 'runs/benchmark_texts'
+    config = make_config(tmp_path, url, prepare_inputs=False,
         results_dir=None, leakage={'benchmark_labels': ['ReferenceSuite']},
         executor={'solve_command': solve_command(tmp_path)},
         hub={'local_session': True, 'target_trajectories': 2, 'max_rounds': 0, 'session_restarts': 0})
     source = tmp_path / 'datasets'
     source.mkdir()
     (source / 'tasks.jsonl').write_text('{"task": "Reconcile invoices with duplicate entries."}\n', encoding='utf-8')
-    if existing_feedback:
+    if existing_feedback is True:
         feedback.parent.mkdir(parents=True)
         feedback.write_text('### 场景 1：旧的占位反馈\n查重库缺失时应重新准备这两项。\n', encoding='utf-8')
-    assert feedback.exists() == existing_feedback and not texts.exists()
-    argv = ['data', '--config', str(tmp_path / 'config.yaml'), '--source', str(source)]
+    assert feedback.exists() == (existing_feedback is True) and not texts.exists()
+    argv = ['data', '--config', str(tmp_path / 'config.yaml'), '--source', str(source), '--out', str(config.run_root)]
+    prepared = None
+    if existing_feedback == 'prepared':
+        code = await asyncio.to_thread(main, ['feedback', *argv[1:]])
+        record = json.loads(capsys.readouterr().out)
+        assert code == 0 and record['ok'] and record['out'] == str(config.run_root)
+        prepared = {p: p.stat().st_mtime_ns for p in [feedback, *texts.glob('*.txt')]}
+        argv = ['data', '--config', str(tmp_path / 'config.yaml'), '--out', str(config.run_root)]
     code = await asyncio.to_thread(main, argv)
     result = json.loads(capsys.readouterr().out)
-    assert code == 0 and result['ok'] and result['feedback_run']['ok']
-    assert result['feedback_run']['texts_out'] == str(texts) and result['feedback_run']['n_task_texts'] == 1
+    assert code == 0 and result['ok']
+    if prepared is not None:
+        assert 'feedback_run' not in result
+        assert {p: p.stat().st_mtime_ns for p in prepared} == prepared
+    else:
+        assert result['feedback_run']['ok']
+        assert result['feedback_run']['benchmark_texts'] == str(texts) and result['feedback_run']['n_task_texts'] == 1
     assert result['feedback'] == str(feedback)
     assert 'Read 0 result files' in feedback.read_text(encoding='utf-8')
     assert (texts / 'bench-a.txt').is_file()
@@ -157,7 +169,7 @@ async def test_two_scenes_receive_expectations_and_export_in_balanced_order(tmp_
     url, _ = upstream
     feedback = tmp_path / 'feedback.md'
     feedback.write_text('### 场景 1：账目差异的复核\n核对来源。\n### 场景 2：交付记录的确认\n检查遗漏。\n', encoding='utf-8')
-    config = make_config(tmp_path, url, feedback=str(feedback),
+    config = make_config(tmp_path, url, feedback_source=feedback,
                          hub={'local_session': True, 'target_trajectories': 3, 'max_rounds': 0, 'session_restarts': 0})
     result = await Hub(config).run()
     assert result['expected_trajectories'] == {'s01': 2, 's02': 1}
@@ -180,11 +192,11 @@ async def test_trajectory_goal_counts_only_exportable_records(tmp_path, upstream
     url,_ = upstream
     feedback = tmp_path/'feedback.md'
     feedback.write_text(FEEDBACK,encoding='utf-8')
-    config = make_config(tmp_path,url,feedback=str(feedback),
+    config = make_config(tmp_path,url,feedback_source=feedback,
         executor={'solve_command':solve_command(tmp_path)},
         hub={'local_session':True,'target_trajectories':target,'tasks_per_scenario':1,'max_rounds':1,'session_restarts':0},
         export={'max_tokens':131072 if chars_per_token==3 else 256,'chars_per_token':chars_per_token})
-    code = await asyncio.to_thread(main,['data','--config',str(tmp_path/'config.yaml'),'--scenarios','1'])
+    code = await asyncio.to_thread(main,['data','--config',str(tmp_path/'config.yaml'),'--out',str(config.run_root),'--scenarios','1'])
     result = json.loads(capsys.readouterr().out)
     summary = result['export']
     assert summary['n_sft'] == expected
@@ -209,7 +221,7 @@ async def test_trajectory_goal_counts_only_exportable_records(tmp_path, upstream
     if expected >= target:
         calibration = root/'scenarios/s01/rounds/flaky-ledger/r0/cal/calibration.json'
         before = calibration.stat().st_mtime_ns
-        again = await asyncio.to_thread(main,['data','--config',str(tmp_path/'config.yaml'),'--scenarios','1','--resume'])
+        again = await asyncio.to_thread(main,['data','--config',str(tmp_path/'config.yaml'),'--out',str(config.run_root),'--scenarios','1','--resume'])
         resumed = json.loads(capsys.readouterr().out)
         assert again == 0 and resumed['ended']['s01']['sessions'] == 0
         assert calibration.stat().st_mtime_ns == before  # Reaching the goal does not buy another execution on resume.
@@ -245,19 +257,19 @@ async def test_data_refuses_missing_execution_isolation(tmp_path,upstream):
     from trajevo.config import ConfigError
     url,_=upstream
     f=tmp_path / "feedback.md";f.write_text(FEEDBACK,encoding="utf-8")
-    c=make_config(tmp_path,url,feedback=str(f),execution={'local_verifier':False})
+    c=make_config(tmp_path,url,feedback_source=f,execution={'local_verifier':False})
     with pytest.raises(ConfigError,match="local_verifier"):
         await Hub(c).run()
-    c=make_config(tmp_path,url,feedback=str(f),executor={"solve_command":solve_command(tmp_path)})
+    c=make_config(tmp_path,url,feedback_source=f,executor={"solve_command":solve_command(tmp_path)})
     with pytest.raises(ConfigError,match="local_session"):
         await Hub(c).run()
     empty = tmp_path / 'empty-corpus'
     empty.mkdir()
-    c = make_config(tmp_path, url, feedback=str(f), benchmark_texts_dir=str(empty),
+    c = make_config(tmp_path, url, feedback_source=f, corpus_source=empty,
                     executor={"solve_command":solve_command(tmp_path)}, hub={"local_session":True})
     with pytest.raises(ConfigError, match='no checkable task texts'):
         await Hub(c).run()
-    assert not c.run_root.exists()  # No author session before the guard is ready.
+    assert not (c.run_root / 'scenarios').exists()  # No author session before the guard is ready.
 
 
 async def test_incomplete_round_keeps_paid_attempts_and_has_a_budget(tmp_path, upstream):

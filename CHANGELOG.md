@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Prepare feedback and reference texts together using configured paths; remove feedback output arguments and validate both artifacts before publication.
+- Select one output directory with CLI --out, containing feedback, reference texts, logs, scenarios and exports; remove output paths from YAML and validate both input artifacts before publication.
 
 - Build backend and Claude Code arguments in code; prepare MCP only for tasks with servers and resume only existing sessions.
 - Divide the SFT goal into soft scenario expectations, report retained counts and gaps, and balance capped exports across scenarios.
@@ -12,7 +12,7 @@
 - Document the public CLI pipeline from a fresh checkout with explicit terminal credential setup.
 - Retain feedback generation timing/cost under feedback_run when data continues through task export.
 
-- Remove batch iteration IDs: one run_root holds one job, with explicit --resume and no iteration metadata.
+- Remove batch iteration IDs: one output directory holds one job, with explicit --resume and no iteration metadata.
 
 - Resolve configured host paths from the invocation directory, retaining that base in execution workers.
 - Use input-defined benchmark scope and configurable provenance labels instead of built-in dataset names.

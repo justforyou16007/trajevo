@@ -24,6 +24,9 @@ def test_check_env_handoff_and_leakage(tmp_path: Path, capsys) -> None:
     assert json.loads((tmp_path / "h" / "handoff.json").read_text(encoding="utf-8"))["handoff_id"] == "abc"
     code, out = run(capsys, "leakage", str(t), "--texts", str(FIXTURES / "task_texts"))
     assert code == EXIT_OK and out["max_containment"] < 0.3
+    config = make_config(tmp_path, 'http://unused')
+    assert run(capsys, 'leakage', str(t), '--inputs', str(config.run_root),
+               '--config', str(tmp_path / 'config.yaml'))[0] == EXIT_OK
     (t / "instruction.md").write_text("", encoding="utf-8")
     code, out = run(capsys, "check-env", str(t))
     assert code == EXIT_CHECK and "instruction.md is missing or empty" in out["problems"]
@@ -32,7 +35,7 @@ def test_check_env_handoff_and_leakage(tmp_path: Path, capsys) -> None:
 
 def test_errors_exit_2(tmp_path: Path, capsys) -> None:
     code, out = run(capsys, "leakage", str(task(tmp_path)))
-    assert code == EXIT_ERROR and "give --config or --texts" in out["error"]
+    assert code == EXIT_ERROR and "give --inputs or --texts" in out["error"]
     code, out = run(capsys, "trace", str(tmp_path / "nope"), "--task", str(tmp_path / "missing"))
     assert code == EXIT_ERROR and not out["ok"]
 
@@ -43,10 +46,10 @@ def test_trace_and_run_errors(tmp_path: Path, capsys) -> None:
     code, out = run(capsys, "trace", str(tmp_path / "out"), "--task", str(t), "--transcript", str(tmp_path / "t.md"))
     assert code == EXIT_CHECK and out["report"]["status"] == "infra_error"
     assert (tmp_path / "t.md").read_text(encoding="utf-8").startswith("# Rollout transcript")
-    config = make_config(tmp_path, "http://unused", feedback=str(tmp_path / 'feedback.md'),
-                         benchmark_texts_dir=str(tmp_path / 'texts'))
+    config = make_config(tmp_path, "http://unused", prepare_inputs=False)
     cfg_path = tmp_path / "config.yaml"
-    code, out = run(capsys, "feedback", "--config", str(cfg_path), "--results", str(tmp_path / "nope"))
+    code, out = run(capsys, "feedback", "--config", str(cfg_path), "--out", str(tmp_path / 'prepared'),
+                    "--results", str(tmp_path / "nope"))
     assert code == EXIT_ERROR and "do not exist" in out["error"]
     assert config.model == "fake-model"
 
@@ -60,7 +63,7 @@ def test_trace_and_run_errors(tmp_path: Path, capsys) -> None:
     ("record", True, "feedback"),
 ])
 def test_data_checks_existing_run_before_feedback(tmp_path, capsys, monkeypatch, state, resume, message):
-    config = make_config(tmp_path, "http://unused", feedback=str(tmp_path / "missing.md"))
+    config = make_config(tmp_path, "http://unused", prepare_inputs=False)
     if state != "missing":
         config.run_root.mkdir()
     marker = config.run_root / "data.json"
@@ -78,7 +81,7 @@ def test_data_checks_existing_run_before_feedback(tmp_path, capsys, monkeypatch,
         pytest.fail("must reject before starting a paid feedback session")
 
     monkeypatch.setattr(inputs, "run_feedback", no_feedback)
-    argv = ["data", "--config", str(tmp_path / "config.yaml"), "--source", "datasets"]
+    argv = ["data", "--config", str(tmp_path / "config.yaml"), "--out", str(config.run_root), "--source", "datasets"]
     if resume:
         argv.append("--resume")
     code, out = run(capsys, *argv)

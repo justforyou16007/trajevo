@@ -6,7 +6,7 @@
 宿主反馈/采集使用主配置的 `agents.settings.env` 或终端环境变量，不与执行侧共享凭证配置。
 默认模型为 `deepseek-v4.1-flash-1017`，可替换为适配器支持的其他模型。
 
-设置当前终端的端点/凭证、准备镜像后，执行 `trajevo data --config configs/default.yaml --source datasets/`。
+设置当前终端的端点/凭证、准备镜像后，执行 `trajevo data --config configs/default.yaml --source datasets/ --out runs/demo`。
 路径可指向原始文件或目录；agent 按 feedback skill 分析，无需预先整理来源说明文件或提供提示词。
 该入口自动衔接反馈、原题提取、出题、校准和导出。
 
@@ -19,10 +19,8 @@
 
 | 配置值或命令参数 | 实际位置 |
 |---|---|
-| `run_root: runs` | `<启动目录>/runs/` |
+| CLI `--out runs/demo` | `<启动目录>/runs/demo/`，包含反馈、查重库、日志及数据产物 |
 | `prompts_dir: prompts` | `<启动目录>/prompts/` |
-| `feedback: runs/feedback/feedback.md` | `<启动目录>/runs/feedback/feedback.md` |
-| `benchmark_texts_dir: benchmark_texts` | `<启动目录>/benchmark_texts/` |
 | `skills/feedback` | `<启动目录>/skills/feedback/` |
 | CLI `--source datasets/` | `<启动目录>/datasets/` |
 
@@ -34,17 +32,16 @@
 
 | 字段 | 作用 |
 |---|---|
-| `run_root` | 一次生成工作的持久目录，直接保存 feedback/、scenarios/、export/；新工作使用新目录，继续已有工作加 --resume |
 | `prompts_dir` | 作者会话模板目录；当前读取 `author.md`，不包含 benchmark 原题 |
-| `feedback` | feedback 命令的反馈输出路径，也是 data 使用的场景反馈 |
 | `results_dir` | 可选的外部评测结果，供反馈分析；不是本项目的导出位置；CLI `--results` 优先 |
-| `benchmark_texts_dir` | feedback 同时生成的宿主原题查重库；递归读取每个 txt，必须在 run_root 之外且不与原始输入重叠 |
-| `sandbox_root` | 本地反馈/采集的临时父目录，默认 `<系统临时目录>/trajevo-sandbox`；须在仓库和 run_root 之外 |
+| `sandbox_root` | 本地反馈/采集的临时父目录，默认 `<系统临时目录>/trajevo-sandbox`；须与 --out 输出目录分开 |
 | `model` | 全局默认模型，用于未覆盖的反馈、采集、作者、求解和模拟用户调用 |
 | `runtime` | 可选的本次作者会话补充要求，不是运行镜像名或路径 |
 | `harness.author_model` | 作者模型覆盖；null 时继承 author 角色或全局模型 |
 | `harness.solve_model` | solver 模型覆盖；null 时继承全局模型 |
 | `harness.author_settings` | 合并进作者会话的 CLI settings |
+
+输出位置仅由 feedback / data 命令的必填参数 `--out DIR` 决定，不放在 YAML 中。反馈为 `DIR/feedback.md`，宿主查重库为 `DIR/benchmark_texts/`，会话日志为 `DIR/feedback.runs/`，生成结果为 `DIR/scenarios/` 和 `DIR/export/`。两条命令使用相同 --out 即可复用输入；新工作使用新目录，继续已有数据生成加 --resume。原题库不挂载给作者或做题模型。
 
 `agents.roles.<role>.model` 可覆盖反馈/采集等角色的模型。执行配置的 endpoint.model 可以进一步固定服务端模型。
 

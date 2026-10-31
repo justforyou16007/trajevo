@@ -54,7 +54,7 @@ def check_run_root(root: Path, resume: bool) -> dict[str, Any] | None:
     marker = root / "data.json"
     if marker.exists():
         if not resume:
-            raise ConfigError(f"{root} already contains a run: use --resume or a new run_root")
+            raise ConfigError(f"{root} already contains a run: use --resume or a new --out directory")
         try:
             record = read_json(marker)
         except (OSError, ValueError) as exc:
@@ -66,19 +66,18 @@ def check_run_root(root: Path, resume: bool) -> dict[str, Any] | None:
         raise ConfigError(f"cannot resume: {marker} does not exist")
     if (root / "export").exists() or any((root / "scenarios").glob("*/state.json")) or any(
             (root / "scenarios").glob("*/rounds")):
-        raise ConfigError(f"{root} contains generation state without data.json: use a new run_root")
+        raise ConfigError(f"{root} contains generation state without data.json: use a new --out directory")
     return None
 
 
 class Hub:
-    def __init__(self, config: Config, *, feedback: Path | None = None,
-                 only: list[str] | None = None, resume: bool = False) -> None:
+    def __init__(self, config: Config, *, only: list[str] | None = None, resume: bool = False) -> None:
         self.config = config
         self.root = config.run_root
         self.resume = resume
-        feedback = feedback or config.feedback
-        if feedback is None or not feedback.is_file():
-            raise ConfigError("trajevo data needs a feedback.md (--feedback, config feedback, or run trajevo feedback)")
+        feedback = config.feedback
+        if not feedback.is_file():
+            raise ConfigError("trajevo data needs feedback.md: run feedback with the same --out directory")
         self.feedback: Path = feedback
         self.only = only
         self._index: LeakageIndex | None = None
@@ -110,7 +109,7 @@ class Hub:
         feedback_hash = file_digest(self.feedback)
         selected = {d.id: d.title for d in scenarios}
         if previous is not None and (previous["feedback_sha256"] != feedback_hash or previous["scenarios"] != selected):
-            raise ConfigError("cannot resume with changed feedback or scenario selection: use a new run_root")
+            raise ConfigError("cannot resume with changed feedback or scenario selection: use a new --out directory")
         c = self.config
         if not c.execution.runtime_command and not c.execution.local_verifier:
             raise ConfigError("executor.backend: docker is required for isolated verification; local_verifier is for trusted tests")
@@ -138,7 +137,7 @@ class Hub:
                                              expected_trajectories=expectations[d.id])
         service = Service(services)
         port = await service.start(c.hub.bind_host)
-        record: dict[str, Any] = {"run_root": str(self.root), "feedback": str(self.feedback),
+        record: dict[str, Any] = {"out": str(self.root), "feedback": str(self.feedback),
                                   "feedback_sha256": feedback_hash,
                                   "scenarios": selected, "expected_trajectories": expectations, "port": port, "ended": {}}
         write_json(self.root / "data.json", record)

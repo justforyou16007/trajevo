@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import socket
 import sys
+import shutil
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ sys.path.insert(0, str(EXEC_SCRIPTS))
 import fake_upstream  # noqa: E402
 
 from trajevo.config import Config, load_config  # noqa: E402
+from trajevo.fsutil import copy_tree  # noqa: E402
 
 FIXTURES = TESTS / "fixtures"
 FAKE_CLI = TESTS / "fakes" / "fake_cli.py"
@@ -71,15 +73,14 @@ def exec_config(tmp_path: Path, upstream_url: str, **overrides: Any) -> Path:
 
 
 def make_config(tmp_path: Path, upstream_url: str, exec_overrides: dict[str, Any] | None = None,
+                *, out: Path | None = None, prepare_inputs: bool = True,
+                feedback_source: Path | None = None, corpus_source: Path | None = None,
                 **overrides: Any) -> Config:
     exec_path = exec_config(tmp_path, upstream_url, **(exec_overrides or {}))
     data: dict[str, Any] = {
-        "run_root": str(tmp_path / "runs"),
         "prompts_dir": str(REPO / "prompts"),
         "model": "fake-model",
-        "feedback": str(FIXTURES / "feedback.md"),
         "results_dir": str(FIXTURES / "results"),
-        "benchmark_texts_dir": str(FIXTURES / "task_texts"),
         "sandbox_root": str(tmp_path / "sandbox"),
         "sandbox_check": False,  # pytest temp dirs live under HOME; test_agent covers the check
         "agents": {
@@ -108,7 +109,13 @@ def make_config(tmp_path: Path, upstream_url: str, exec_overrides: dict[str, Any
             data[key] = value
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(data), encoding="utf-8")
-    config = load_config(path)
+    config = load_config(path, out=out or tmp_path / 'runs')
+    if prepare_inputs:
+        config.run_root.mkdir(parents=True, exist_ok=True)
+        feedback_source = Path(feedback_source or FIXTURES / 'feedback.md')
+        if feedback_source.resolve() != config.feedback:
+            shutil.copyfile(feedback_source, config.feedback)
+        copy_tree(corpus_source or FIXTURES / 'task_texts', config.benchmark_texts_dir)
     for (section, field), command in commands.items():
         setattr(getattr(config, section), '_' + field, command)
     return config

@@ -38,23 +38,20 @@ def _cmd_data(args: argparse.Namespace) -> int:
     from trajevo.hub import Hub, check_run_root
     from trajevo.inputs import has_task_texts, run_feedback
 
-    config = load_config(args.config)
+    config = load_config(args.config, out=args.out)
     check_run_root(config.run_root, args.resume)  # reject collisions before any paid feedback session
-    feedback = _path(args.feedback) or config.feedback
-    if feedback is None:
-        raise ConfigError("give --feedback or set feedback in the config")
+    feedback = config.feedback
     out: dict[str, Any] = {}
     if not feedback.is_file() or not has_task_texts(config.benchmark_texts_dir):
         if args.resume:
             raise ConfigError("cannot resume: feedback or task contamination corpus is missing")
-        generation = config.model_copy(update={'feedback': feedback})
-        record = asyncio.run(run_feedback(generation, results=_path(args.results) or config.results_dir,
+        record = asyncio.run(run_feedback(config, results=_path(args.results) or config.results_dir,
                                           previous_stats=_path(args.previous_stats), source=_path(args.source)))
-        out["feedback_run"] = {k: record[k] for k in ("ok", "problems", "duration_s", "cost_usd", "out", "texts_out", "n_task_texts")}
+        out["feedback_run"] = {k: record[k] for k in ("ok", "problems", "duration_s", "cost_usd", "out", "feedback", "benchmark_texts", "n_task_texts")}
         if not record["ok"]:
             return _verdict(record["problems"], out)
     only = [d for d in args.scenarios.split(",") if d.strip()] if args.scenarios else None
-    out.update(asyncio.run(Hub(config, feedback=feedback, only=only, resume=args.resume).run()))
+    out.update(asyncio.run(Hub(config, only=only, resume=args.resume).run()))
     ok = out["export"].get("target_reached") is not False
     _emit({"ok": ok, **out})
     return EXIT_OK if ok else EXIT_CHECK
@@ -63,7 +60,7 @@ def _cmd_data(args: argparse.Namespace) -> int:
 def _cmd_feedback(args: argparse.Namespace) -> int:
     from trajevo.inputs import run_feedback
 
-    config = load_config(args.config)
+    config = load_config(args.config, out=args.out)
     results = _path(args.results) or config.results_dir
     record = asyncio.run(run_feedback(config, results=results,
                                       previous_stats=_path(args.previous_stats), previous_feedback=_path(args.previous_feedback),
@@ -75,7 +72,7 @@ def _cmd_feedback(args: argparse.Namespace) -> int:
 def _cmd_collect(args: argparse.Namespace) -> int:
     from trajevo.inputs import run_collect
 
-    config = load_config(args.config)
+    config = load_config(args.config, out=Path(args.feedback).resolve().parent)
     result = asyncio.run(run_collect(config, Path(args.feedback).resolve(), Path(args.out).resolve(), args.n))
     problems = [p for c in result["collectors"] for p in c.get("problems", [])]
     return _verdict(problems, result)
@@ -90,13 +87,13 @@ def _cmd_check_env(args: argparse.Namespace) -> int:
 def _cmd_leakage(args: argparse.Namespace) -> int:
     from trajevo.leakage import check_task, index_for
 
-    if args.config:
-        config = load_config(args.config)
-        cfg, texts = config.leakage, config.require_benchmark_texts()
+    cfg = load_config(args.config).leakage if args.config else LeakageConfig()
+    if args.inputs:
+        texts = Path(args.inputs).resolve() / 'benchmark_texts'
     elif args.texts:
-        cfg, texts = LeakageConfig(), Path(args.texts)
+        texts = Path(args.texts)
     else:
-        raise ConfigError("give --config or --texts")
+        raise ConfigError("give --inputs or --texts for the task contamination corpus")
     report = check_task(Path(args.task), index_for(cfg, texts), cfg)
     return _verdict(report["reasons"], {k: v for k, v in report.items() if k not in ("passed", "reasons")})
 
@@ -132,16 +129,17 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("data", help="feedback (if missing) -> one environment per scenario -> calibrated tasks "
                                     "and their trajectories")
     p.add_argument("--config", required=True)
-    p.add_argument("--resume", action="store_true", help="resume the existing run in run_root; otherwise require a fresh run")
-    p.add_argument("--feedback", help="feedback.md (default: config feedback); written first when missing")
+    p.add_argument("--out", required=True, metavar='DIR', help="output root: feedback.md, benchmark_texts/, scenarios/ and export/")
+    p.add_argument("--resume", action="store_true", help="resume the existing run in --out; otherwise require a fresh run")
     p.add_argument("--scenarios", help="comma-separated scenarios to run (numbers or s01 …; default: all)")
-    p.add_argument("--source", help="dataset file or directory for feedback when feedback.md is missing")
-    p.add_argument("--results", help="feedback input when feedback.md is missing: evaluation results")
-    p.add_argument("--previous-stats", help="feedback input when feedback.md is missing: the last export/stats.json")
+    p.add_argument("--source", help="dataset file or directory when feedback or task texts are missing")
+    p.add_argument("--results", help="evaluation results for preparing missing feedback or task texts")
+    p.add_argument("--previous-stats", help="previous export/stats.json for preparing missing feedback or task texts")
     p.set_defaults(func=_cmd_data)
 
-    p = sub.add_parser("feedback", help="one skill session -> configured feedback and task contamination corpus")
+    p = sub.add_parser("feedback", help="one skill session -> feedback and task contamination corpus in --out")
     p.add_argument("--config", required=True)
+    p.add_argument("--out", required=True, metavar='DIR', help="output directory for feedback.md, benchmark_texts/ and logs")
     p.add_argument("--results", help="evaluation results (default: config results_dir)")
     p.add_argument("--previous-stats", help="a previous run's export/stats.json")
     p.add_argument("--previous-feedback", help="a previous run's feedback.md")
@@ -162,7 +160,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("leakage", help="run the leakage scripts on a task directory")
     p.add_argument("task")
     p.add_argument("--config")
-    p.add_argument("--texts", help="benchmark texts dir (without --config)")
+    p.add_argument("--inputs", help="prepared output directory containing benchmark_texts/")
+    p.add_argument("--texts", help="explicit task-text directory instead of --inputs")
     p.set_defaults(func=_cmd_leakage)
 
     p = sub.add_parser("trace", help="analyse an executor result dir")
