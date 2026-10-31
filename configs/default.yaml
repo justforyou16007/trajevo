@@ -3,9 +3,9 @@
 run_root: runs                          # one persistent generation run: scenarios/ and export/
 prompts_dir: prompts                    # author session template directory (author.md)
 model: deepseek-v4.1-flash-1017         # default model; role/harness overrides are optional
-feedback: runs/feedback/feedback.md     # input to data; generated first if missing and sources are supplied
+feedback: runs/feedback/feedback.md     # feedback output and data input; generated together with reference texts
 results_dir: null                       # optional external evaluation results for feedback
-benchmark_texts_dir: benchmark_texts    # host contamination index; one task per txt; outside run_root
+benchmark_texts_dir: benchmark_texts    # generated with feedback; one task per txt; outside run_root and raw inputs
 # sandbox_root defaults to <OS temp>/trajevo-sandbox; keep it outside the repository and run_root.
 
 agents:

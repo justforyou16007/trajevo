@@ -48,7 +48,8 @@ trajevo data --config configs/default.yaml --resume
 
 ## 反馈与原题
 
-单独 feedback 的输出由 --out 指定，不会自动同步修改配置中的 feedback 字段。
+feedback 命令同时准备配置中 feedback 指定的反馈和 benchmark_texts_dir 指定的查重库。
+CLI 结果中的 out、texts_out、n_task_texts 分别表示反馈路径、查重库路径和本次提取的题面数量；两项检查通过才发布。
 成功时更新指定反馈文件，逐次记录保存在同级 `<文件名去扩展名>.runs/<attempt>/`；失败不替换已有反馈。
 评测结果来自 --results 或 results_dir；它们是输入，不是本项目的导出。
 

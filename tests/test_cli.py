@@ -43,10 +43,10 @@ def test_trace_and_run_errors(tmp_path: Path, capsys) -> None:
     code, out = run(capsys, "trace", str(tmp_path / "out"), "--task", str(t), "--transcript", str(tmp_path / "t.md"))
     assert code == EXIT_CHECK and out["report"]["status"] == "infra_error"
     assert (tmp_path / "t.md").read_text(encoding="utf-8").startswith("# Rollout transcript")
-    config = make_config(tmp_path, "http://unused", feedback=None)
+    config = make_config(tmp_path, "http://unused", feedback=str(tmp_path / 'feedback.md'),
+                         benchmark_texts_dir=str(tmp_path / 'texts'))
     cfg_path = tmp_path / "config.yaml"
-    code, out = run(capsys, "feedback", "--config", str(cfg_path), "--results", str(tmp_path / "nope"),
-                    "--out", str(tmp_path / "f.md"))
+    code, out = run(capsys, "feedback", "--config", str(cfg_path), "--results", str(tmp_path / "nope"))
     assert code == EXIT_ERROR and "do not exist" in out["error"]
     assert config.model == "fake-model"
 

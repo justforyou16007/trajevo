@@ -89,16 +89,17 @@ Configure provenance names in `leakage.benchmark_labels` in default.yaml. Raw in
 The default target is 16 qualifying SFT records, with outputs in runs/ and newly extracted reference texts in benchmark_texts/.
 If feedback already exists, data reuses it. To repeat the full chain, use a fresh checkout or assign new paths to run_root, feedback, and benchmark_texts_dir separately.
 
-### Generate feedback and reference texts separately
+### Prepare feedback and reference texts before authoring
 
 Alternatively, run the stages separately to inspect feedback before authoring. Supply existing evaluation results with --results:
 
 ```bash
-trajevo feedback --config configs/default.yaml --source datasets/ --texts-out benchmark_texts --out runs/feedback/feedback.md
+trajevo feedback --config configs/default.yaml --source datasets/
 ```
 
-Omit --texts-out if a usable index already exists. Supply evaluations with --results or configured results_dir.
-Feedback alone needs no preexisting index; authoring requires nonempty, checkable benchmark_texts_dir content outside run_root.
+One session prepares both feedback and reference texts, saving them to configured feedback and benchmark_texts_dir paths without output arguments.
+The CLI reports actual paths and extracted task-text counts. Both outputs must pass checks before publication. Supply evaluations with --results or configured results_dir.
+No existing corpus is required. benchmark_texts_dir must stay outside run_root and separate from raw inputs.
 Dataset names are not built into the code. Empty benchmark_labels disables only name checks; reference-text similarity and private-content checks still run.
 
 ### Author, calibrate, and export

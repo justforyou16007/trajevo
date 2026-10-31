@@ -89,16 +89,17 @@ trajevo data --config configs/default.yaml --source datasets/
 默认目标为 16 条合格 SFT，输出在 runs/，新提取的查重文本在 benchmark_texts/。
 如果 feedback 已存在，data 会直接使用它；要重新体验完整链路，使用全新检出，或给 run_root、feedback、benchmark_texts_dir 分别设置新的路径。
 
-### 分开生成反馈与原题查重库
+### 先准备反馈与原题查重库
 
 也可以逐步执行，以便在出题前查看反馈；已有评测结果可以通过 --results 提供：
 
 ```bash
-trajevo feedback --config configs/default.yaml --source datasets/ --texts-out benchmark_texts --out runs/feedback/feedback.md
+trajevo feedback --config configs/default.yaml --source datasets/
 ```
 
-已有查重库时可以省略 --texts-out；已有评测可传 --results 或设置 results_dir。
-单独反馈不要求先有原题索引，出题前则必须有非空、可检查的 benchmark_texts_dir。它不能位于 run_root 之内。
+同一会话同时准备反馈和原题查重库，分别保存到配置的 feedback 与 benchmark_texts_dir；无需再传输出参数。
+CLI 输出会列出实际路径和提取的题面数量。两项都通过检查后才发布；已有评测可传 --results 或设置 results_dir。
+不要求事先已有查重库。benchmark_texts_dir 必须位于 run_root 之外，与原始输入目录分开。
 目标名称不内置在代码中；空 benchmark_labels 只关闭名称检查，原题相似度与私有内容检查仍运行。
 
 ### 出题、校准与导出

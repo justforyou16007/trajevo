@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Prepare feedback and reference texts together using configured paths; remove feedback output arguments and validate both artifacts before publication.
+
 - Build backend and Claude Code arguments in code; prepare MCP only for tasks with servers and resume only existing sessions.
 - Divide the SFT goal into soft scenario expectations, report retained counts and gaps, and balance capped exports across scenarios.
 

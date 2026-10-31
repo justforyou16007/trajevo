@@ -4,7 +4,8 @@
 还可提供 --results / results_dir 中的实际评测、历史反馈或生产统计。没有专用输入模板，也不预设固定目标名单。
 
 source 会暂存到隔离反馈会话的 source 文件或目录；文件保留扩展名，输入位置记在本次 feedback.runs 下的 result.json。
-原始 source 不提供给作者和做题模型。data 首次生成反馈时同时提取查重文本；单独 feedback 用 --texts-out 请求提取。
+原始 source 不提供给作者和做题模型。feedback 与 data 首次准备输入时均在同一会话中生成反馈和查重文本。
+输出位置统一读取配置的 feedback 和 benchmark_texts_dir，不需要额外输出参数；两项都检查通过后才发布。
 
 每个可独立出题的业务场景使用 `### 场景 N：业务情境`，编号唯一。正文自由描述谁遇到什么问题、目标、约束、证据、失败现象和可变化条件。
 正文允许引用数据集名称、来源链接和具体证据；标题描述业务场景。名称检查读取 leakage.benchmark_labels。

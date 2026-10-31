@@ -57,6 +57,10 @@ def check_materials(root: Path) -> list[str]:
 TASK_TEXTS = "task_texts"
 
 
+def has_task_texts(root: Path | None) -> bool:
+    return root is not None and root.is_dir() and any(p.is_file() and p.stat().st_size for p in root.rglob('*.txt'))
+
+
 def check_feedback(cwd: Path, benchmark_labels: Iterable[str] = ()) -> list[str]:
     path = cwd / "feedback.md"
     try:
@@ -66,10 +70,14 @@ def check_feedback(cwd: Path, benchmark_labels: Iterable[str] = ()) -> list[str]
     return feedback_problems(text, benchmark_labels) if text.strip() else ["feedback.md is empty"]
 
 
-async def run_feedback(config: Config, out: Path, results: Path | None = None, previous_stats: Path | None = None,
-                       previous_feedback: Path | None = None, source: Path | None = None,
-                       texts_out: Path | None = None) -> dict[str, Any]:
-    """One exploratory session -> scenario-organized feedback. Task guards run on tasks."""
+async def run_feedback(config: Config, *, results: Path | None = None, previous_stats: Path | None = None,
+                       previous_feedback: Path | None = None, source: Path | None = None) -> dict[str, Any]:
+    """One session prepares both configured feedback and the task contamination corpus."""
+    out, texts_out = config.feedback, config.benchmark_texts_dir
+    if out is None or texts_out is None:
+        raise ConfigError("set feedback and benchmark_texts_dir in the config")
+    if (out.exists() and not out.is_file()) or (texts_out.exists() and not texts_out.is_dir()):
+        raise ConfigError('feedback must be a file path and benchmark_texts_dir must be a directory')
     named = {"results": results, "stats.json": previous_stats,
              "previous_feedback.md": previous_feedback}
     if source is not None:
@@ -80,22 +88,23 @@ async def run_feedback(config: Config, out: Path, results: Path | None = None, p
     missing = [str(p) for p in inputs.values() if not p.exists()]
     if missing:
         raise ConfigError(f"inputs do not exist: {missing}")
+    # Publishing a corpus replaces its output directory; never replace raw inputs.
+    destination = texts_out.resolve()
+    if any(path.resolve() == destination or path.resolve() in destination.parents or destination in path.resolve().parents
+           for path in inputs.values()):
+        raise ConfigError("benchmark_texts_dir must not overlap feedback source inputs")
     stamp = time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3)
     run_dir = out.parent / f"{out.stem}.runs" / stamp
     run_dir.mkdir(parents=True, exist_ok=True)
-    lines = ["Use the feedback skill to explore the supplied inputs and write feedback.md."]
-    if inputs:
-        lines.append("Available inputs: " + ", ".join(inputs))
+    lines = ["Use feedback and task-texts skills to prepare feedback.md and task_texts/.",
+             "Available inputs: " + ", ".join(inputs)]
     if config.leakage.benchmark_labels:
         lines.append("Configured benchmark provenance labels (keep them out of scenario titles and generated tasks): "
                      + json.dumps(config.leakage.benchmark_labels, ensure_ascii=False))
-    outputs = {"feedback.md": run_dir / "feedback.md"}
-    if texts_out is not None:
-        lines.append("Also use task-texts to export task_texts/<id>.txt for the host's task contamination index.")
-        outputs[TASK_TEXTS] = texts_out
+    outputs = {"feedback.md": run_dir / "feedback.md", TASK_TEXTS: texts_out}
     def check(cwd: Path) -> list[str]:
         problems = check_feedback(cwd, config.leakage.benchmark_labels)
-        if texts_out is not None and not any(p.stat().st_size for p in (cwd / TASK_TEXTS).rglob("*.txt")):
+        if not has_task_texts(cwd / TASK_TEXTS):
             problems.append("task_texts/ holds no benchmark task text")
         return problems
     started = time.monotonic()
@@ -105,6 +114,8 @@ async def run_feedback(config: Config, out: Path, results: Path | None = None, p
         shutil.copyfile(run_dir / "feedback.md", out)
     record.update(duration_s=round(time.monotonic() - started, 2), run_dir=str(run_dir),
                   out=str(out), published=record["ok"], cost_kind="cli_estimate",
+                  texts_out=str(texts_out),
+                  n_task_texts=sum(p.is_file() and p.stat().st_size > 0 for p in texts_out.rglob('*.txt')) if record['ok'] else 0,
                   inputs={name: str(path) for name, path in inputs.items()})
     write_json(run_dir / "result.json", record)
     return record

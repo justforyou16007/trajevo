@@ -24,7 +24,7 @@
 | `feedback: runs/feedback/feedback.md` | `<启动目录>/runs/feedback/feedback.md` |
 | `benchmark_texts_dir: benchmark_texts` | `<启动目录>/benchmark_texts/` |
 | `skills/feedback` | `<启动目录>/skills/feedback/` |
-| CLI `--out runs/feedback/feedback.md` | `<启动目录>/runs/feedback/feedback.md` |
+| CLI `--source datasets/` | `<启动目录>/datasets/` |
 
 执行器会进入临时目录，但宿主工作进程仍沿用首次启动的路径基准。`executor.config` 也按该基准解析。
 可选 command 仅用于替换 Claude Code 程序或兼容包装器；其中的文件路径应使用绝对路径或对应容器路径。
@@ -36,9 +36,9 @@
 |---|---|
 | `run_root` | 一次生成工作的持久目录，直接保存 feedback/、scenarios/、export/；新工作使用新目录，继续已有工作加 --resume |
 | `prompts_dir` | 作者会话模板目录；当前读取 `author.md`，不包含 benchmark 原题 |
-| `feedback` | data 使用的场景反馈；缺失时可以先根据评测或目标说明生成 |
+| `feedback` | feedback 命令的反馈输出路径，也是 data 使用的场景反馈 |
 | `results_dir` | 可选的外部评测结果，供反馈分析；不是本项目的导出位置；CLI `--results` 优先 |
-| `benchmark_texts_dir` | 宿主原题查重库，递归读取每个 txt；必须在 run_root 之外；出题前须有可检查文本 |
+| `benchmark_texts_dir` | feedback 同时生成的宿主原题查重库；递归读取每个 txt，必须在 run_root 之外且不与原始输入重叠 |
 | `sandbox_root` | 本地反馈/采集的临时父目录，默认 `<系统临时目录>/trajevo-sandbox`；须在仓库和 run_root 之外 |
 | `model` | 全局默认模型，用于未覆盖的反馈、采集、作者、求解和模拟用户调用 |
 | `runtime` | 可选的本次作者会话补充要求，不是运行镜像名或路径 |

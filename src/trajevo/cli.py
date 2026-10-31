@@ -36,7 +36,7 @@ def _path(value: str | None) -> Path | None:
 def _cmd_data(args: argparse.Namespace) -> int:
     """Generate feedback if missing, then author and calibrate tasks by business scenario."""
     from trajevo.hub import Hub, check_run_root
-    from trajevo.inputs import run_feedback
+    from trajevo.inputs import has_task_texts, run_feedback
 
     config = load_config(args.config)
     check_run_root(config.run_root, args.resume)  # reject collisions before any paid feedback session
@@ -44,22 +44,15 @@ def _cmd_data(args: argparse.Namespace) -> int:
     if feedback is None:
         raise ConfigError("give --feedback or set feedback in the config")
     out: dict[str, Any] = {}
-    if not feedback.is_file():
+    if not feedback.is_file() or not has_task_texts(config.benchmark_texts_dir):
         if args.resume:
-            raise ConfigError(f"cannot resume: feedback {feedback} does not exist")
-        sources = [_path(args.results) or config.results_dir, _path(args.source), _path(args.previous_stats)]
-        if not any(sources):
-            raise ConfigError(f"{feedback} does not exist: give --source / --results / --previous-stats to write it "
-                              "first, or run trajevo feedback")
-        texts = config.benchmark_texts_dir if args.source else None
-        if args.source and texts is None:
-            raise ConfigError("set benchmark_texts_dir to save the task contamination index")
-        record = asyncio.run(run_feedback(config, feedback, results=sources[0], previous_stats=sources[2],
-                                          source=sources[1], texts_out=texts))
-        out["feedback_run"] = {k: record[k] for k in ("ok", "problems", "duration_s", "cost_usd")}
+            raise ConfigError("cannot resume: feedback or task contamination corpus is missing")
+        generation = config.model_copy(update={'feedback': feedback})
+        record = asyncio.run(run_feedback(generation, results=_path(args.results) or config.results_dir,
+                                          previous_stats=_path(args.previous_stats), source=_path(args.source)))
+        out["feedback_run"] = {k: record[k] for k in ("ok", "problems", "duration_s", "cost_usd", "out", "texts_out", "n_task_texts")}
         if not record["ok"]:
             return _verdict(record["problems"], out)
-        config = load_config(args.config)  # benchmark texts may have just been written
     only = [d for d in args.scenarios.split(",") if d.strip()] if args.scenarios else None
     out.update(asyncio.run(Hub(config, feedback=feedback, only=only, resume=args.resume).run()))
     ok = out["export"].get("target_reached") is not False
@@ -72,10 +65,10 @@ def _cmd_feedback(args: argparse.Namespace) -> int:
 
     config = load_config(args.config)
     results = _path(args.results) or config.results_dir
-    record = asyncio.run(run_feedback(config, Path(args.out).resolve(), results=results,
+    record = asyncio.run(run_feedback(config, results=results,
                                       previous_stats=_path(args.previous_stats), previous_feedback=_path(args.previous_feedback),
-                                      source=_path(args.source), texts_out=_path(args.texts_out)))
-    _emit({**record, "texts_out": args.texts_out})
+                                      source=_path(args.source)))
+    _emit(record)
     return EXIT_OK if record["ok"] else EXIT_CHECK
 
 
@@ -147,14 +140,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--previous-stats", help="feedback input when feedback.md is missing: the last export/stats.json")
     p.set_defaults(func=_cmd_data)
 
-    p = sub.add_parser("feedback", help="one exploratory skill session -> business-scenario feedback")
+    p = sub.add_parser("feedback", help="one skill session -> configured feedback and task contamination corpus")
     p.add_argument("--config", required=True)
     p.add_argument("--results", help="evaluation results (default: config results_dir)")
     p.add_argument("--previous-stats", help="a previous run's export/stats.json")
     p.add_argument("--previous-feedback", help="a previous run's feedback.md")
     p.add_argument("--source", help="dataset file or directory; the agent inspects its format and contents")
-    p.add_argument("--texts-out", help="also write the benchmark task texts here (benchmark_texts_dir)")
-    p.add_argument("--out", required=True)
     p.set_defaults(func=_cmd_feedback)
 
     p = sub.add_parser("collect", help="feedback.md -> materials dir (collect / fetch-* skills)")

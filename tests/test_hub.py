@@ -111,7 +111,8 @@ async def test_data_end_to_end(tmp_path, upstream):
     assert (d / "rounds/flaky-ledger/r0/cal/calibration.json").stat().st_mtime_ns == before
 
 
-async def test_fresh_cli_chain_generates_its_own_inputs(tmp_path, upstream, capsys):
+@pytest.mark.parametrize('existing_feedback', [False, True])
+async def test_fresh_cli_chain_generates_its_own_inputs(tmp_path, upstream, capsys, existing_feedback):
     """The public entry point accepts raw datasets without prepared feedback or a corpus."""
     from trajevo.cli import main
     url, _ = upstream
@@ -124,11 +125,15 @@ async def test_fresh_cli_chain_generates_its_own_inputs(tmp_path, upstream, caps
     source = tmp_path / 'datasets'
     source.mkdir()
     (source / 'tasks.jsonl').write_text('{"task": "Reconcile invoices with duplicate entries."}\n', encoding='utf-8')
-    assert not config.run_root.exists() and not feedback.exists() and not texts.exists()
+    if existing_feedback:
+        feedback.parent.mkdir(parents=True)
+        feedback.write_text('### 场景 1：旧的占位反馈\n查重库缺失时应重新准备这两项。\n', encoding='utf-8')
+    assert feedback.exists() == existing_feedback and not texts.exists()
     argv = ['data', '--config', str(tmp_path / 'config.yaml'), '--source', str(source)]
     code = await asyncio.to_thread(main, argv)
     result = json.loads(capsys.readouterr().out)
     assert code == 0 and result['ok'] and result['feedback_run']['ok']
+    assert result['feedback_run']['texts_out'] == str(texts) and result['feedback_run']['n_task_texts'] == 1
     assert result['feedback'] == str(feedback)
     assert 'Read 0 result files' in feedback.read_text(encoding='utf-8')
     assert (texts / 'bench-a.txt').is_file()

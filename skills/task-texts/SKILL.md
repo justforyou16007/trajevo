@@ -5,11 +5,11 @@ description: 从目标 benchmark 源文件或测评输入提取逐题文本，�
 
 # task-texts：整理泄漏索引的题面
 
-TrajEvo 的泄漏脚本把 `benchmark_texts_dir` 下的每个 `*.txt` 文件当作一道"测评题"，计算采集的材料和生成的任务对它的包含率。`trajevo data` 和 `trajevo collect` 要求可用索引；单独生成 feedback 不要求先有索引。
+TrajEvo 的泄漏脚本把 `benchmark_texts_dir` 下的每个 `*.txt` 文件当作一道"测评题"，计算采集的材料和生成的任务对它的包含率。feedback 入口同时生成反馈和查重库，不要求先有索引；出题和材料采集使用生成的索引。
 
 ## 做什么
 
-1. 读测评结果，或者测评方提供的题目文件（例如用 `fetch-github` 克隆测评仓库、用 `fetch-hf` 取数据集），找到全部题目。格式不预设，先抽样看结构，再写解析脚本。在 `trajevo feedback --texts-out` 里，产物写到会话目录的 `task_texts/`。
+1. 读测评结果，或者测评方提供的题目文件（例如用 `fetch-github` 克隆测评仓库、用 `fetch-hf` 取数据集），找到全部题目。格式不预设，先抽样看结构，再写解析脚本。产物写到会话目录的 `task_texts/`，宿主自动保存到配置的 benchmark_texts_dir。
 2. 对每道题，提取**题面本身**：用户请求、关键素材描述、对交付物的要求。不要放评测答案、评分细则或模型输出。
 3. 把提取结果整理成 JSONL（每行 `{"id": "...", "text": "..."}`），再用脚本写成文件：
 
