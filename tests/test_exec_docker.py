@@ -39,15 +39,13 @@ MCP_PROBE = ("(cat /opt/trajevo/mcp/data.json >/dev/null 2>&1 && echo READABLE |
              "| sudo -n -u mcp /usr/local/bin/trajevo-mcp db > mcp_tools.txt 2>&1; "
              "(sudo -n -u mcp /usr/bin/python3 -c 1 >/dev/null 2>&1 && echo ANY || echo LAUNCHER-ONLY) > mcp_sudo.txt; ")
 HARNESS = ["sh", "-c", MCP_PROBE + "(curl -s -m 4 -o /dev/null https://pypi.org && echo ONLINE || echo OFFLINE) > net.txt; "
-           "s=\"$0\"; m=\"$1\"; shift; exec python3 /opt/fake/fake_cli.py harness --settings \"$s\" "
-           "--mcp-config \"$m\" \"$@\"",
-           "{settings}", "{mcp_config}"]
+           "exec python3 /opt/fake/fake_cli.py harness \"$@\"", "fake-harness"]
 
 
 def _config(tmp_path: Path, url: str) -> Path:
     return exec_config(tmp_path, url, harnesses={"default": {
         "endpoint": "main", "env_passthrough": ["FAKE_NO_STREAM", "FAKE_PROBE"], "timeout_s": 240,
-        "argv": HARNESS, "resume_argv": [*HARNESS, "--resume", "{session_id}"]}},
+        "command": HARNESS}},
         docker={"copy_in": {str(FAKE_CLI): "/opt/fake/fake_cli.py"}, "cpus": 1, "memory": "1g"},
         env={"cpus": 1, "memory": "1500m"})
 
@@ -117,6 +115,9 @@ async def test_multi_turn_in_container(tmp_path: Path, upstream) -> None:
     result = await _run(_config(tmp_path, url), tmp_path / "handoff", out)
     assert result["status"] == "ok" and result["turns"] == 2 and result["done"], result
     assert (out / "workspace" / "followup_2.txt").exists()
+    probe = json.loads((out / 'workspace/.fake_probe.json').read_text())
+    assert probe['mcp'] is None and '--mcp-config' not in probe['argv']
+    assert '--resume' in probe['argv'] and '--strict-mcp-config' in probe['argv']
     report, _ = analyse(task, load_spec(task), out, ExportConfig(max_tokens=None))
     assert report["clean"] and report["turns"] == 2, report
 
@@ -232,7 +233,7 @@ async def test_author_container_with_minimal_host_environment(tmp_path, upstream
     url, _ = upstream
     cfgpath = _config(tmp_path, url)
     cfg = yaml.safe_load(cfgpath.read_text())
-    cfg["env"] = {"argv": ["python3", "-c", """import json, os
+    cfg["env"] = {"command": ["python3", "-c", """import json, os
 from pathlib import Path
 assert Path(os.environ['CLAUDE_CONFIG_DIR'], 'skills/author-task/SKILL.md').is_file()
 assert Path('/work/reports/marker').read_text() == 'host-owned'

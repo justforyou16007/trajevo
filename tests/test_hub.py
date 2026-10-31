@@ -148,6 +148,27 @@ async def test_fresh_cli_chain_generates_its_own_inputs(tmp_path, upstream, caps
     assert {p: p.stat().st_mtime_ns for p in before} == before
 
 
+async def test_two_scenes_receive_expectations_and_export_in_balanced_order(tmp_path, upstream):
+    url, _ = upstream
+    feedback = tmp_path / 'feedback.md'
+    feedback.write_text('### 场景 1：账目差异的复核\n核对来源。\n### 场景 2：交付记录的确认\n检查遗漏。\n', encoding='utf-8')
+    config = make_config(tmp_path, url, feedback=str(feedback),
+                         hub={'local_session': True, 'target_trajectories': 3, 'max_rounds': 0, 'session_restarts': 0})
+    result = await Hub(config).run()
+    assert result['expected_trajectories'] == {'s01': 2, 's02': 1}
+    summary = result['export']
+    assert summary['target_reached'] and summary['scenario_expectations_reached']
+    assert [(s['expected_trajectories'], s['available_trajectories'], s['n_sft']) for s in summary['scenarios']] == [(2, 2, 2), (1, 2, 1)]
+    records = list(iter_jsonl(config.run_root / 'export/sft.jsonl'))
+    assert [r['meta']['scenario'] for r in records] == ['s01', 's02', 's01']
+    stats = read_json(config.run_root / 'export/stats.json')
+    assert sum(s['n_sft'] for s in stats['scenarios']) == len(records)
+    for name, expected in [('s01', 2), ('s02', 1)]:
+        prompt = (config.run_root / f'scenarios/{name}/session/prompt-0.md').read_text(encoding='utf-8')
+        assert f'- expected_trajectories: {expected}' in prompt
+        assert '- scenario_trajectories: 0' in prompt
+
+
 @pytest.mark.parametrize('target,chars_per_token,expected',[(1,3.0,1),(5,3.0,2),(1,0.01,0)])
 async def test_trajectory_goal_counts_only_exportable_records(tmp_path, upstream, capsys, target, chars_per_token, expected):
     from trajevo.cli import main
@@ -167,6 +188,10 @@ async def test_trajectory_goal_counts_only_exportable_records(tmp_path, upstream
     assert summary['target_reached'] == (expected>=target)
     assert code == (0 if expected>=target else 1)
     assert summary['n_accepted'] == 1
+    assert summary['scenarios'] == [{'id': 's01', 'title': '账本核对（真实账本）',
+        'expected_trajectories': target, 'available_trajectories': 2 if chars_per_token == 3 else 0,
+        'n_sft': expected, 'remaining_trajectories': target - expected, 'over_expected': 0}]
+    assert summary['scenario_expectations_reached'] == (expected >= target)
     root = config.run_root
     assert len(list(iter_jsonl(root/'export/sft.jsonl'))) == expected
     # Initial environment sources are retained byte-for-byte for later expansion.
@@ -215,8 +240,8 @@ async def test_data_refuses_missing_execution_isolation(tmp_path,upstream):
     from trajevo.config import ConfigError
     url,_=upstream
     f=tmp_path / "feedback.md";f.write_text(FEEDBACK,encoding="utf-8")
-    c=make_config(tmp_path,url,feedback=str(f))
-    with pytest.raises(ConfigError,match="solve_command"):
+    c=make_config(tmp_path,url,feedback=str(f),execution={'local_verifier':False})
+    with pytest.raises(ConfigError,match="local_verifier"):
         await Hub(c).run()
     c=make_config(tmp_path,url,feedback=str(f),executor={"solve_command":solve_command(tmp_path)})
     with pytest.raises(ConfigError,match="local_session"):

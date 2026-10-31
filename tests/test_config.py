@@ -20,6 +20,7 @@ def test_paths_follow_invocation_not_yaml_location(tmp_path, monkeypatch):
     data.pop('model')
     data['agents']['roles']['feedback']['skills'] = ['tools/feedback']
     data['export']['tokenizer'] = './tokens'
+    data['executor']['config'] = 'runtime/exec.yaml'
     path.write_text(yaml.safe_dump(data), encoding='utf-8')
     invocation = tmp_path / 'launch'
     invocation.mkdir()
@@ -34,8 +35,10 @@ def test_paths_follow_invocation_not_yaml_location(tmp_path, monkeypatch):
     assert config.agents.role('feedback').skills == [invocation / 'tools/feedback']
     assert config.model == 'deepseek-v4.1-flash-1017'
     assert config.export.tokenizer == str(invocation / 'tokens')
+    assert config.executor.config == invocation / 'runtime/exec.yaml'
     monkeypatch.chdir(definitions)
     assert host_env(config)[INVOCATION_DIR_ENV] == str(invocation)
+    assert str(invocation / 'runtime/exec.yaml') in config.executor.command
 
 
 def test_execution_config_retains_host_base_in_worker(tmp_path, monkeypatch):

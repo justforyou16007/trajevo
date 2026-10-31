@@ -125,7 +125,7 @@ async def verify(config: Config, task: Path, attempt: Path) -> dict[str, Any]:
                "INITIAL_MCP": (bundle / "initial_mcp").resolve().as_posix(),
                "TRANSCRIPT": (bundle / "transcript.md").resolve().as_posix()}
     else:
-        raise ConfigError("execution.runtime_command is required (local_verifier is for trusted tests only)")
+        raise ConfigError("isolated verification requires executor.backend: docker (local_verifier is for trusted tests only)")
     try:
         process = await run_process(invocation, cwd, config.executor.timeout_s, attempt / "verify.stdout.log",
                                     attempt / "verify.stderr.log", env)

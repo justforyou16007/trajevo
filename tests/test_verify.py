@@ -60,5 +60,5 @@ async def test_verifier_isolation_is_required(tmp_path):
     from trajevo.config import ConfigError
     config = make_config(tmp_path, "http://unused", execution={"local_verifier":False})
     t = make_task(tmp_path, "native-task")
-    with pytest.raises(ConfigError, match="runtime_command"):
+    with pytest.raises(ConfigError, match="backend"):
         await verify(config, t, tmp_path / "attempt")

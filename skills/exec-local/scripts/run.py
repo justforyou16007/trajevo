@@ -48,8 +48,7 @@ class _Cfg(BaseModel):
 
 
 class HarnessConfig(_Cfg):
-    argv: list[str] = Field(min_length=1)  # first turn; {settings} {mcp_config} {cwd} {config_dir}
-    resume_argv: list[str] = Field(min_length=1)  # later turns; also {session_id}
+    command: list[str] = Field(default_factory=lambda: ['claude'], min_length=1)
     endpoint: str
     model: str | None = None  # default model (TrajEvo passes --model)
     settings: dict = Field(default_factory=dict)  # merged into settings.json (permissions, hooks …)
@@ -60,7 +59,7 @@ class HarnessConfig(_Cfg):
 
     @model_validator(mode="after")
     def _adapter(self):
-        if Path(self.argv[0]).stem.lower() == "codex":
+        if Path(self.command[0]).stem.lower() == "codex":
             raise ValueError("native Codex harness adapter is not implemented; installing its CLI is not sufficient")
         return self
 
@@ -272,7 +271,8 @@ class Attempt:
         servers = self.mcp_servers()
         if servers:
             copy_tree(self.handoff / "mcp", self.mcp_dir)
-        write_json(self.scratch / "mcp.json", mcp_config(servers, str(self.mcp_dir.resolve()), str(self.cwd.resolve())))
+        if servers:
+            write_json(self.scratch / "mcp.json", mcp_config(servers, str(self.mcp_dir.resolve()), str(self.cwd.resolve())))
         return {"settings": str(self.config_dir / "settings.json"), "mcp_config": str(self.scratch / "mcp.json"),
                 "cwd": str(self.cwd), "config_dir": str(self.config_dir), "python": sys.executable,
                 "model": self.model}
@@ -304,7 +304,12 @@ class Attempt:
     # --- the dialogue ---------------------------------------------------------------------------------
     async def _turn(self, n: int, prompt: str, variables: dict[str, str], budget: float
                     ) -> tuple[dict[str, Any], bool]:
-        argv = self.harness.argv if n == 1 else self.harness.resume_argv
+        from trajevo.commands import claude_command
+        if n > 1 and not variables.get('session_id'):
+            raise ExecError('a resumed turn requires the previous session_id')
+        argv = claude_command(self.harness.command, '{settings}',
+                              mcp_config='{mcp_config}' if self.mcp_servers() else None,
+                              session_id=variables.get('session_id') if n > 1 else None)
         result = await self.invoke(argv, variables, prompt, budget, self.out / "harness" / f"turn-{n}.stdout.json",
                                    self.out / "harness" / f"turn-{n}.stderr.log")
         if result.timed_out:

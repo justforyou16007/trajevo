@@ -23,6 +23,7 @@ python -m pip install -e ".[dev]"
 
 直接编辑 [configs/default.yaml](configs/default.yaml)，不必复制。需要保存多组实验设置时可以另存副本。
 将 [configs/exec.example.yaml](configs/exec.example.yaml) 复制为 `configs/exec.yaml`，配置自己的模型端点；该本地文件默认被 Git 忽略。
+主配置用 `executor.backend: docker` 和 `executor.config: configs/exec.yaml` 选择执行方式；CLI、MCP 和续轮参数由代码按需生成。
 
 默认模型是 **deepseek-v4.1-flash-1017**，角色和 solver 可分别覆盖。实际模型由端点提供，Claude Code 是调用它的 harness。
 宿主反馈 CLI 通过环境变量取得端点和凭证；执行侧由 exec.yaml 配置网关：
@@ -140,6 +141,8 @@ runs/
 见 [目录与恢复运行](docs/repository-layout.md) 和 [环境保存与复用](docs/environments.md)。
 
 summary.json 的 target_reached / remaining_trajectories 表示目标完成情况。并发执行可能产生余量，原始证据保留，SFT 最多导出目标条数。
+总目标自动均分为每个业务场景的软预期，作者可查看本场景已产出与缺口。导出按场景交替选取，scenarios 统计最终保留的数量和偏差。
+scenario_expectations_reached 单独报告场景覆盖；总量达标时仍可能存在场景缺口，场景预期不会放宽质量要求。
 一次求解可能因压缩或子会话形成多个 SFT 条目。stats.json 不是正式数据集评测成绩，solver 校准通过率也不等同于 student 准确率。
 CLI 费用为估算，超时调用也可能计费。
 

@@ -59,4 +59,4 @@ def test_missing_runtime_requires_explicit_preparation(runtime, monkeypatch):
 def test_native_codex_requires_a_real_adapter(runtime):
     from run import HarnessConfig
     with pytest.raises(ValueError,match='native Codex harness adapter'):
-        HarnessConfig(endpoint='main',argv=['codex','exec'],resume_argv=['codex','exec','resume'])
+        HarnessConfig(endpoint='main',command=['codex','exec'])

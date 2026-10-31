@@ -5,7 +5,7 @@ description: Example execution side for TrajEvo handoffs - runs one task on this
 
 # exec-local
 
-TrajEvo does not run tasks itself. For every attempt it calls `executor.command` with a handoff
+The local backend starts scripts/run.py for every attempt with a handoff
 dir (`{handoff}`) and an empty result dir (`{out}`), plus `{harness}`, `{model}`,
 `{handoff_id}` and `{attempt}`, then reads back:
 
@@ -58,7 +58,7 @@ either: `workdir_name` is a neutral name and `handoff_id` is opaque.
    URL and a placeholder key are only in settings.json, not in the process environment. With
    `pin_model` (default) every call of the harness endpoint is served by the run's model, so
    sub-agents and fast-model calls match the main conversation.
-4. Private claude config dir with the task's skills; MCP servers via `--mcp-config`.
+4. Private claude config dir with the task's skills; MCP configuration is generated and passed only when the task declares servers. Other MCP sources remain disabled.
 5. Turn 1 sends instruction.md; multi-turn: the simulator (`sim_contract.md` + user_sim.md,
    the dialogue so far as text) gives the next message, sent with `--resume`, until the done
    marker or `max_turns`. One time budget covers the whole dialogue.
@@ -66,7 +66,6 @@ either: `workdir_name` is a neutral name and `handoff_id` is opaque.
    (it runs on the host): use a container-based execution side for tasks that need one.
 
 ```bash
-export ANTHROPIC_API_KEY=...   # read by the gateway only
 python skills/exec-local/scripts/run.py --config exec.yaml --harness default --model deepseek-v4.1-flash-1017 \
     --run-id h1-a0 path/to/handoff out/
 ```
@@ -75,9 +74,12 @@ In the TrajEvo config:
 
 ```yaml
 executor:
-  command: ["{python}", "{invocation_dir}/skills/exec-local/scripts/run.py", "--config", "{invocation_dir}/configs/exec.yaml",
-            "--harness", "{harness}", "--model", "{model}", "--run-id", "{handoff_id}-{attempt}", "{handoff}", "{out}"]
-  env_passthrough: [ANTHROPIC_API_KEY]
+  backend: local
+  config: configs/exec.yaml
+hub:
+  local_session: true
+execution:
+  local_verifier: true
 ```
 
 A standalone gateway for other execution sides: `python scripts/gateway.py --config gateway.yaml`
@@ -88,11 +90,11 @@ A standalone gateway for other execution sides: `python scripts/gateway.py --con
 - **Containers / Harbor-style sandboxes**: build the Dockerfile (or a default image), copy
   `workspace/` to `<prefix>/<workdir_name>/`, run the harness inside with its model base URL
   pointing at the gateway, copy the working directory and the gateway log back into `{out}`.
-- **Another harness**: change `argv` / `resume_argv`; it must speak to the gateway (Anthropic
+- **Another harness**: implement an adapter; `command` only selects a Claude-compatible program or wrapper. The adapter must speak to the gateway (Anthropic
   messages or OpenAI chat), print a JSON result with `session_id` and `result`, and resume a
   session for multi-turn tasks.
 - **Isolation**: this example runs the agent as the current user with `bypassPermissions`:
   it only hides things by location, a determined agent can still read other files of the user.
   For untrusted tasks use a container or a dedicated user.
 - **Credentials**: `auth_header` says how the gateway sends the key upstream (`x-api-key` for
-  Anthropic API keys, `bearer` for OpenAI-style servers, `both` by default).
+  Anthropic API keys, `bearer` for OpenAI-style servers, `both` by default). Each endpoint's api_key is read directly from the execution config.

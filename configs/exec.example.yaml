@@ -11,11 +11,7 @@ harnesses:
   default:
     endpoint: main
     timeout_s: 3600
-    argv: [claude, -p, --output-format, json, --permission-mode, bypassPermissions,
-           --settings, "{settings}", --strict-mcp-config, --mcp-config, "{mcp_config}"]
-    resume_argv: [claude, -p, --output-format, json, --permission-mode, bypassPermissions,
-                  --settings, "{settings}", --strict-mcp-config, --mcp-config, "{mcp_config}",
-                  --resume, "{session_id}"]
+    # The adapter assembles first-turn, MCP and resume arguments automatically.
 
 sim:
   endpoint: main

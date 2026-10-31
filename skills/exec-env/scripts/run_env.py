@@ -98,7 +98,8 @@ async def run(args: argparse.Namespace) -> int:
         env = {"HOME": e.home, "CLAUDE_CONFIG_DIR": str(config_home), "TMPDIR": "/tmp",
                "TRAJEVO_ENV_URL": f"http://host.docker.internal:{args.port}", "TRAJEVO_ENV_TOKEN": args.token,
                "TRAJEVO_ENV_SCENARIO": args.scenario}
-        argv = [a.replace("{settings}", f"{config_home}/settings.json") for a in e.argv]
+        from trajevo.commands import claude_command
+        argv = claude_command(e.command, f"{config_home}/settings.json")
         command = ["docker", "exec", "-i", "-u", e.user, "-w", "/work"]
         for key, value in env.items():
             command += ["-e", f"{key}={value}"]

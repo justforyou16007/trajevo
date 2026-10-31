@@ -23,6 +23,7 @@ python -m pip install -e ".[dev]"
 
 Edit and use [configs/default.yaml](configs/default.yaml) directly; copying it is optional when keeping multiple experiment configurations.
 Copy [configs/exec.example.yaml](configs/exec.example.yaml) to `configs/exec.yaml` and configure your model endpoint. The local copy is ignored by Git.
+Select execution with `executor.backend: docker` and `executor.config: configs/exec.yaml`. Code assembles CLI, MCP, and resume arguments as needed.
 
 The default model is **deepseek-v4.1-flash-1017**, with optional role and solver overrides. The endpoint serves the model; Claude Code is the harness calling it.
 The host feedback CLI reads endpoint and credential environment variables. Execution gateways use exec.yaml:
@@ -140,6 +141,8 @@ Post-execution workspace and MCP state are saved separately for each attempt. Co
 See [directories and resuming runs](docs/repository-layout.md) and [environment persistence and reuse](docs/environments.md) (Chinese).
 
 summary.json reports target_reached and remaining_trajectories. Concurrent executions may produce surplus records; raw evidence is retained and SFT export is capped at the target.
+The total is divided into soft expectations per business scenario, with local progress and shortfalls shown to authors. Export alternates between scenarios; scenarios reports retained counts and deviations.
+scenario_expectations_reached separately reports scenario coverage. The global count may be met while some scenarios fall short; soft expectations never relax quality requirements.
 One solve may produce multiple SFT records through compaction or sub-sessions. stats.json is not an official dataset evaluation score, and solver calibration does not directly estimate student accuracy.
 CLI cost figures are estimates; timed-out calls may still be billed.
 

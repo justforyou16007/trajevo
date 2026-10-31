@@ -17,8 +17,7 @@ def config(tmp_path: Path):
     skill.mkdir(parents=True)
     (skill / "SKILL.md").write_text("---\nname: web-search\n---\n", encoding="utf-8")
     return make_config(tmp_path, "http://unused", agents={
-        "cli": {"argv": ["{python}", str(Path(__file__).parent / "fakes" / "fake_cli.py"), "agent", "--role", "{role}",
-                         "--settings", "{settings}"]},
+        "command": ["{python}", str(Path(__file__).parent / "fakes" / "fake_cli.py"), "agent", "--role", "{role}"],
         "env_passthrough": ["FAKE_PROBE"],
         "roles": {"collector": {"skills": [str(skill)], "timeout_s": 60}, "feedback": {"timeout_s": 2}}})
 

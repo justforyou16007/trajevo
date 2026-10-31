@@ -55,7 +55,7 @@ evidence = '|'.join(p.read_text(encoding='utf-8') for p in files)
 Path('feedback.md').write_text('### 场景 1：账目差异的复核\\n' + evidence + '\\n' + request, encoding='utf-8')
 ''', encoding='utf-8')
     make_config(tmp_path, 'http://unused', results_dir=None,
-                agents={'cli': {'argv': [sys.executable, str(script)]}})
+                agents={'command': [sys.executable, str(script)]})
     out = tmp_path / 'feedback.md'
     argv = ['feedback', '--config', str(tmp_path / 'config.yaml'), '--out', str(out), '--source', str(source)]
     code = await asyncio.to_thread(main, argv)
@@ -120,7 +120,7 @@ async def test_feedback_uses_configured_labels_for_publication(tmp_path, upstrea
     text = '### 场景 1：ProjectCaseSuite 风格任务\n分析材料中的问题。\n'
     script.write_text('from pathlib import Path\n'+f'Path("feedback.md").write_text({text!r},encoding="utf-8")\n',encoding='utf-8')
     config = make_config(tmp_path,url,leakage={'benchmark_labels':['ProjectCaseSuite']},
-                         agents={'cli':{'argv':[sys.executable,str(script)]}})
+                         agents={'command':[sys.executable,str(script)]})
     out = tmp_path/'published.md'
     out.write_text('prior feedback',encoding='utf-8')
     result = await run_feedback(config,out,results=FIXTURES/'results')

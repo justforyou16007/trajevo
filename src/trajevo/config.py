@@ -7,9 +7,11 @@ from __future__ import annotations
 import os
 import tempfile
 from pathlib import Path
+from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from trajevo.commands import author_command, claude_command, executor_command
 
 DEFAULT_MODEL = "deepseek-v4.1-flash-1017"
 INVOCATION_DIR_ENV = "TRAJEVO_INVOCATION_DIR"
@@ -61,7 +63,7 @@ class AgentsConfig(_Cfg):
     CLI, private config dir and HOME per session, so the operator's memory / skills / MCP never
     leak in."""
 
-    cli: CliTemplate
+    command: list[str] = Field(default_factory=lambda: ['claude'], min_length=1)
     config_dir_env: str = "CLAUDE_CONFIG_DIR"
     home_env_vars: list[str] = Field(default_factory=lambda: ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"])
     settings: dict = Field(default_factory=dict)  # written as the session's settings.json (base URL …)
@@ -72,19 +74,30 @@ class AgentsConfig(_Cfg):
     def role(self, name: str) -> RoleConfig:
         return self.roles.get(name, RoleConfig())
 
+    @property
+    def cli(self) -> CliTemplate:
+        return CliTemplate(argv=claude_command(self.command, '{settings}'))
+
 
 class ExecutorConfig(_Cfg):
-    """The execution side, as one command per attempt: ``{handoff}`` (handoff dir), ``{out}``
-    (result dir to fill), ``{harness}``, ``{model}``, ``{handoff_id}``, ``{attempt}``,
-    ``{python}``, ``{invocation_dir}``."""
+    """One built-in backend for attempts, reference solutions and runtime verification."""
 
-    command: list[str] = Field(min_length=1)
+    backend: Literal['docker', 'local'] = 'docker'
+    config: Path = Field(default_factory=lambda: execution_root() / 'configs/exec.yaml')
     harness: str = "default"
     timeout_s: float = Field(default=7200, gt=0)
     env_passthrough: list[str] = Field(default_factory=list)
-    # how a reference solution runs in the task's runtime (calibration): {handoff} {out} {solution}
-    # {python} {invocation_dir}; e.g. exec-docker's ``run_docker.py solve``. Empty: tasks are not calibrated.
-    solve_command: list[str] = Field(default_factory=list)
+    # Private overrides allow tests to inject failing subprocesses without a YAML command DSL.
+    _command: list[str] | None = PrivateAttr(default=None)
+    _solve_command: list[str] | None = PrivateAttr(default=None)
+
+    @property
+    def command(self) -> list[str]:
+        return self._command if self._command is not None else executor_command(self.backend, self.config)
+
+    @property
+    def solve_command(self) -> list[str]:
+        return self._solve_command if self._solve_command is not None else executor_command(self.backend, self.config, 'solve')
 
 
 class HarnessConfig(_Cfg):
@@ -109,11 +122,9 @@ class HubConfig(_Cfg):
     session (collect -> write tasks -> calibrate -> rework) that drives itself through the
     ``trajevo-env`` command; the hub serves those requests and runs every container."""
 
-    # how a scenario session is started (the execution side's job, e.g. skills/exec-env/scripts/run_env.py):
-    # {python} {invocation_dir} {work} {prompt} {model} {service_port} {token} {scenario} {skills} {out}
-    env_command: list[str] = Field(default_factory=list)
+    _env_command: list[str] = PrivateAttr(default_factory=list)
     env_passthrough: list[str] = Field(default_factory=list)  # extra host variables for the author wrapper
-    # without env_command the session runs on this machine with agents.cli: no filesystem isolation
+    # Host author sessions have no filesystem isolation
     # (it can read the calibration rounds and edit state.json). Only for tests or trusted runs.
     local_session: bool = False
     target_trajectories: int | None = Field(default=None, ge=1)  # global qualifying SFT records; None uses task count
@@ -128,6 +139,10 @@ class HubConfig(_Cfg):
     bootstrap_tasks: int = Field(default=2, ge=1)  # tasks to calibrate before collecting more
     tasks_per_scenario: int = Field(default=4, ge=1)  # accepted tasks a scenario aims for
     max_tasks_per_scenario: int = Field(default=8, ge=1)  # distinct tasks a scenario may calibrate
+
+    @property
+    def env_command(self) -> list[str]:
+        return self._env_command
 
 
 class CalibrateConfig(_Cfg):
@@ -147,8 +162,12 @@ class ExecutionConfig(_Cfg):
     infra_retries: int = Field(default=2, ge=0)
     verify_parallel: int = Field(default=4, ge=1)
     # Runs arbitrary verifier commands in the task runtime. The command follows --.
-    runtime_command: list[str] = Field(default_factory=list)
+    _runtime_command: list[str] = PrivateAttr(default_factory=list)
     local_verifier: bool = False  # explicit trusted-test escape hatch
+
+    @property
+    def runtime_command(self) -> list[str]:
+        return self._runtime_command
 
 
 class LeakageConfig(_Cfg):
@@ -186,8 +205,8 @@ class Config(_Cfg):
     sandbox_root: Path = Field(default_factory=lambda: Path(tempfile.gettempdir()) / "trajevo-sandbox")
     sandbox_check: bool = True  # refuse a sandbox below a git repo / CLAUDE.md (claude reads them upwards)
     template_vars: dict[str, str] = Field(default_factory=dict)
-    agents: AgentsConfig
-    executor: ExecutorConfig
+    agents: AgentsConfig = AgentsConfig()
+    executor: ExecutorConfig = ExecutorConfig()
     runtime: str = ""
     harness: HarnessConfig = HarnessConfig()
     hub: HubConfig = HubConfig()
@@ -206,6 +225,10 @@ class Config(_Cfg):
             raise ValueError("sandbox_root must not overlap run_root")
         if self.benchmark_texts_dir is not None and overlap(self.benchmark_texts_dir, self.run_root):
             raise ValueError("benchmark_texts_dir must not overlap run_root (agents read run_root)")
+        self.execution._runtime_command = (executor_command(self.executor.backend, self.executor.config, 'check')
+                                           if self.executor.backend == 'docker' and not self.execution.local_verifier else [])
+        self.hub._env_command = (author_command(self.executor.config)
+                                 if self.executor.backend == 'docker' and not self.hub.local_session else [])
         return self
 
     def require_benchmark_texts(self) -> Path:
@@ -235,6 +258,8 @@ def load_config(path: str | Path) -> Config:
     for key in _PATHS:
         if key in data:
             data[key] = _resolve(base, data[key])
+    executor = data.setdefault('executor', {})
+    executor['config'] = _resolve(base, executor.get('config', 'configs/exec.yaml'))
     roles = ((data.get("agents") or {}).get("roles") or {})
     for role in roles.values():
         if isinstance(role, dict) and role.get("skills"):

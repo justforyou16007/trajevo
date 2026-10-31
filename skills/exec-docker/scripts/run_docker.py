@@ -113,8 +113,7 @@ class EnvSection(BaseModel):
     gateway_bind_host: str = "127.0.0.1"
     user: str = "agent"
     home: str = "/home/agent"
-    argv: list[str] = ["claude", "-p", "--output-format", "json", "--permission-mode", "bypassPermissions",
-                       "--settings", "{settings}"]
+    command: list[str] = Field(default_factory=lambda: ['claude'], min_length=1)
     settings: dict = {}
 
 
@@ -285,9 +284,10 @@ class DockerAttempt(Attempt):
         servers = self.mcp_servers()
         resolved = mcp_config(servers, str(self.mcp_home), self.workdir)["mcpServers"]
         # the harness starts each server through the launcher as the mcp user; it never sees the data
-        write_json(stage / "mcp.json", {"mcpServers": {
-            name: {"command": "sudo", "args": ["-n", "-u", "mcp", "/usr/local/bin/trajevo-mcp", name]}
-            for name in resolved}})
+        if servers:
+            write_json(stage / "mcp.json", {"mcpServers": {
+                name: {"command": "sudo", "args": ["-n", "-u", "mcp", "/usr/local/bin/trajevo-mcp", name]}
+                for name in resolved}})
         for name, spec in resolved.items():
             write_json(stage / "launch" / f"{name}.json", {"command": spec.get("command"), "args": spec.get("args", []),
                                                           "env": spec.get("env", {}), "cwd": str(self.mcp_home)})
@@ -295,10 +295,10 @@ class DockerAttempt(Attempt):
                 str(self.mcp_home), str(self.launch_home))
         _docker("cp", f"{self.handoff / 'workspace'}/.", f"{self.container}:{self.workdir}/")
         _docker("cp", f"{stage / 'config'}/.", f"{self.container}:{self.config_home}/")
-        _docker("cp", str(stage / "mcp.json"), f"{self.container}:{self.config_home}/mcp.json")
         for name in self.skill_names():
             _docker("cp", str(self.handoff / "skills" / name), f"{self.container}:{self.config_home}/skills/{name}")
         if servers:
+            _docker("cp", str(stage / "mcp.json"), f"{self.container}:{self.config_home}/mcp.json")
             _docker("cp", f"{self.handoff / 'mcp'}/.", f"{self.container}:{self.mcp_home}/")
             _docker("cp", f"{stage / 'launch'}/.", f"{self.container}:{self.launch_home}/")
             _docker("exec", "-u", "root", self.container, "sh", "-c",

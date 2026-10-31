@@ -26,8 +26,8 @@
 | `skills/feedback` | `<启动目录>/skills/feedback/` |
 | CLI `--out runs/feedback/feedback.md` | `<启动目录>/runs/feedback/feedback.md` |
 
-执行器会进入临时目录，但宿主工作进程仍沿用首次启动的路径基准。命令模板用 `{invocation_dir}` 固定该基准；
-用户自定义的原始命令参数不会被猜测为文件路径，应使用绝对路径或该占位符引用宿主文件。
+执行器会进入临时目录，但宿主工作进程仍沿用首次启动的路径基准。`executor.config` 也按该基准解析。
+可选 command 仅用于替换 Claude Code 程序或兼容包装器；其中的文件路径应使用绝对路径或对应容器路径。
 容器路径如 `/workspace`、`/home/agent` 按容器文件系统解释；裸命令名如 `claude` 通过 PATH 查找。
 
 ## 主配置：路径与模型
@@ -52,18 +52,17 @@
 
 | 字段 | 作用 |
 |---|---|
-| `agents.cli.argv` | 宿主反馈/采集 CLI 的参数模板，提示词默认从 stdin 传入 |
+| `agents.command` | 可选程序前缀，默认 [claude]；协议参数由代码拼接，通常无需配置 |
 | `agents.settings` | 宿主会话的基础 CLI settings；容器模型端点另由执行配置提供 |
 | `agents.env_passthrough` | 允许传给宿主 CLI 的环境变量名，如端点与凭证变量 |
 | `agents.roles.<role>.skills` | 该角色安装的 skill 目录列表，均相对启动目录 |
 | `agents.roles.<role>.timeout_s` | 单个宿主角色会话的秒数上限；容器作者受 hub 总时限控制 |
 | `agents.roles.<role>.env_passthrough` | 该角色额外需要的环境变量，如采集代理和来源访问 token |
-| `executor.command` | 启动一次 solver 执行的宿主命令模板 |
-| `executor.solve_command` | 在任务运行环境执行参考解的命令模板 |
+| `executor.backend` | 内置 docker 或可信 local 后端；自动生成 solver、参考解、verifier 和作者启动命令 |
+| `executor.config` | 执行配置文件路径，默认 configs/exec.yaml，相对启动目录 |
 | `executor.harness` | 选择执行配置中的 harnesses 条目，默认 default |
 | `executor.timeout_s` | 一次执行命令的外层超时，单位秒 |
-| `executor.env_passthrough` | 自定义执行命令额外需要的宿主环境变量名；端点 key 直接从 exec.yaml 读取 |
-| `execution.runtime_command` | 在任务镜像中检查环境、MCP 和运行 verifier 的宿主命令模板 |
+| `executor.env_passthrough` | 后端工作进程额外需要的宿主环境变量名；端点 key 直接从 exec.yaml 读取 |
 | `execution.infra_retries` | 基础设施或 verifier 运行失败的重试预算，不把正常答错当故障重试 |
 | `execution.verify_parallel` | 全局 verifier 并发上限 |
 
@@ -80,7 +79,6 @@
 | `hub.max_rounds` | 每道题首次校准后的修订次数，例如 2 对应 r0/r1/r2 |
 | `hub.scenario_timeout_s` | 一个场景作者的总时限，包含重启会话 |
 | `hub.session_restarts` | 总时限内允许的额外作者会话数 |
-| `hub.env_command` | 启动隔离作者容器的宿主命令模板 |
 | `hub.env_passthrough` | 作者环境网关所需的宿主环境变量 |
 | `hub.bind_host` | 宿主检查/校准服务监听地址；须能由作者容器访问 |
 | `hub.local_session` | 可信测试开关；true 时可在本机执行作者，缺少文件系统隔离 |
@@ -88,6 +86,13 @@
 目标按通过验证、轨迹干净、长度合格且属于已接受任务的训练条目计，不统计失败尝试或 oracle/nop。
 压缩与子会话可能使一次求解产生多个 SFT 条目。达到全局目标后停止新增校准；并发中已启动的执行会完成，
 原始证据均保留，最终 SFT 截取到目标数量。题目、修订或时间预算先耗尽时，导出已有结果并报告缺口，data 返回退出码 1。
+
+总目标按选中的业务场景均分为软预期，余数按反馈顺序分配，例如 10 条、3 个场景对应 4/3/3。
+作者提示词和 status 提供本场景 expected_trajectories、n_trajectories 与 remaining_expected_trajectories。
+预期达成后不再重启该场景会话，但不限制已启动会话的校准提交，也不降低质量要求。
+导出按场景交替选取，某场景产出不足时允许其他场景补足总数；场景内部保留原有顺序。
+summary.json 的 scenarios 单列预期、可用数量、实际 n_sft、缺口与超出量；scenario_expectations_reached 表示各场景是否达到预期。
+全局条数和质量是硬检查，场景预期是软目标，分布偏差单独报告，不改变全局成功判定。
 
 ## 主配置：质量与导出
 
@@ -115,7 +120,7 @@
 | `endpoints.<name>.api_key` | 该端点的 key，直接填写在本地 exec.yaml；null 表示无需认证，不继承客户端或宿主 settings 的 key |
 | `endpoints.<name>.auth_header` | bearer、x-api-key 或 both，按服务端要求选择 |
 | `harnesses.<name>.endpoint` | 做题模型使用的 endpoint 名称 |
-| `harnesses.<name>.argv` / `resume_argv` | 容器 CLI 的首轮/续轮参数；其中路径为容器路径或运行时占位符 |
+| `harnesses.<name>.command` | 可选 Claude Code 程序前缀，默认 [claude]；settings、MCP、resume 参数由适配器生成 |
 | `harnesses.<name>.timeout_s` | 整个求解对话的时限 |
 | `sim.endpoint` | 模拟用户使用的模型 endpoint |
 | `sim.done_marker` | 模拟用户表示对话完成的标记 |
@@ -129,5 +134,7 @@
 
 `harnesses.<name>.endpoint` 选择 solver 的端点，`env.endpoint` 选择作者端点（默认 main），`sim.endpoint` 选择模拟用户端点。
 各 endpoint 可以有不同的 upstream、api_key 和 model；网关按选定端点注入凭证，容器只看到占位 key。
+首轮不传 resume；后续轮次使用已有 session_id。任务没有 MCP 时不写入或传递 MCP 配置，始终禁止隐式加载其他 MCP。
+旧的 argv、resume_argv 和主配置中的完整命令模板不再作为配置字段。
 
 Docker 镜像、作者容器和求解容器的详细契约见 [环境保存与复用](../docs/environments.md)。

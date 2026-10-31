@@ -68,8 +68,19 @@ async def run_exec(cfg: Path, handoff_dir: Path, out: Path, env: dict[str, str] 
 
 def _probe_harness(tmp_path: Path, url: str) -> Path:
     return exec_config(tmp_path, url, harnesses={"default": {
-        "endpoint": "main", "env_passthrough": ["FAKE_PROBE"], "argv": fake_harness(),
-        "resume_argv": fake_harness("--resume", "{session_id}")}})
+        "endpoint": "main", "env_passthrough": ["FAKE_PROBE"], "command": fake_harness()}})
+
+
+async def test_task_without_mcp_has_no_mcp_configuration_argument(tmp_path, upstream):
+    url, _ = upstream
+    t = make_task(tmp_path, 'plain-task')
+    handoff(t, tmp_path / 'handoff', 'plain')
+    result = await run_exec(_probe_harness(tmp_path, url), tmp_path / 'handoff', tmp_path / 'out', {'FAKE_PROBE': '1'})
+    assert result['status'] == 'ok'
+    probe = read_json(tmp_path / 'out/workspace/.fake_probe.json')
+    assert probe['mcp'] is None
+    assert '--mcp-config' not in probe['argv'] and '--strict-mcp-config' in probe['argv']
+    assert not (tmp_path / 'out/mcp_state').exists()
 
 
 async def test_single_turn_with_skills_and_mcp(tmp_path: Path, upstream) -> None:

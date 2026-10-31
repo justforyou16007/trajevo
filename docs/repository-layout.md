@@ -59,6 +59,8 @@ benchmark_texts_dir 每个 txt 视为一个原题文本，递归扫描目录。�
 
 hub.target_trajectories 控制全局合格 SFT 行数。summary.json 包含 target_trajectories、available_trajectories、
 n_sft、remaining_trajectories、target_reached。并发可能产生额外有效记录，最终 SFT 按目标截取，原始尝试和任务源文件继续保留。
+scenarios 列出各业务场景的 expected_trajectories、available_trajectories、最终 n_sft、remaining_trajectories 和 over_expected。
+场景软预期按总量均分，余数按场景顺序分配；最终导出交替选取各场景记录，单独报告 scenario_expectations_reached。
 预算耗尽导致目标未满足时，保留已生成结果，data 返回退出码 1。目标设为 null 时，改用每个场景的接受任务数目标。
 
 stats.json 和 summary.json 描述任务生产及 solver 校准，不是目标评测的正式成绩。训练 student 和正式评测由外部流程执行；

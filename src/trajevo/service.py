@@ -78,10 +78,12 @@ class ScenarioService:
     """One scenario: its tasks, rounds and calibration jobs."""
 
     def __init__(self, config: Config, scenario: Scenario, lay: ScenarioLayout, calibrator: Calibrator,
-                 index: Callable[[], LeakageIndex], trajectory_total: Callable[[], int] | None = None) -> None:
+                 index: Callable[[], LeakageIndex], trajectory_total: Callable[[], int] | None = None,
+                 expected_trajectories: int | None = None) -> None:
         self.config, self.scenario, self.lay, self.calibrator = config, scenario, lay, calibrator
         self.index = index
         self.trajectory_total = trajectory_total
+        self.expected_trajectories = expected_trajectories
         self.token = secrets.token_urlsafe(24)
         self.jobs: dict[str, dict[str, Any]] = {}
         self.tasks: dict[str, asyncio.Task[None]] = {}
@@ -108,12 +110,20 @@ class ScenarioService:
         target = self.config.hub.target_trajectories
         return self.total_trajectories() >= target if target is not None else self.n_accepted() >= self.config.hub.tasks_per_scenario
 
+    def expected_reached(self) -> bool:
+        return (self.expected_trajectories is not None and self.expected_trajectories > 0
+                and self.n_trajectories() >= self.expected_trajectories)
+
     def status(self) -> dict[str, Any]:
         hub = self.config.hub
         return {
             "scenario": self.scenario.id, "title": self.scenario.title,
-            "target_accepted": hub.tasks_per_scenario, "accepted": self.n_accepted(),
+            "target_accepted": hub.tasks_per_scenario if hub.target_trajectories is None else None,
+            "accepted": self.n_accepted(),
             "target_trajectories": hub.target_trajectories, "n_trajectories": self.n_trajectories(),
+            "expected_trajectories": self.expected_trajectories,
+            "remaining_expected_trajectories": max(0, self.expected_trajectories - self.n_trajectories())
+                                               if self.expected_trajectories is not None else None,
             "global_trajectories": self.total_trajectories(), "target_reached": self.target_reached(),
             "remaining_trajectories": max(0, hub.target_trajectories - self.total_trajectories())
                                       if hub.target_trajectories is not None else None,

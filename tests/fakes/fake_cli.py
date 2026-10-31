@@ -57,6 +57,7 @@ def _probe(role: str, extra: dict[str, Any] | None = None) -> None:
     config_dir = Path(os.environ.get(CONFIG_DIR_ENV, "."))
     _write(".fake_probe.json", {
         "role": role,
+        "argv": sys.argv[1:],
         "cwd": os.getcwd(),
         "env_keys": sorted(os.environ),
         "home": {k: os.environ.get(k) for k in ("HOME", "USERPROFILE", "APPDATA")},
@@ -327,6 +328,11 @@ def main() -> int:
     h.add_argument("--settings", required=True)
     h.add_argument("--mcp-config")
     h.add_argument("--resume")
+    for command in (a, h):
+        command.add_argument('-p', action='store_true')
+        command.add_argument('--output-format')
+        command.add_argument('--permission-mode')
+        command.add_argument('--strict-mcp-config', action='store_true')
     args = parser.parse_args()
     prompt = sys.stdin.buffer.read().decode("utf-8")
     try:

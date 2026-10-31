@@ -16,11 +16,7 @@ harnesses:
     endpoint: main
     # model: deepseek-v4.1-flash-1017                   # default when TrajEvo does not pass --model
     timeout_s: 3600
-    argv: [claude, -p, --output-format, json, --permission-mode, bypassPermissions,
-           --settings, "{settings}", --strict-mcp-config, --mcp-config, "{mcp_config}"]
-    resume_argv: [claude, -p, --output-format, json, --permission-mode, bypassPermissions,
-                  --settings, "{settings}", --strict-mcp-config, --mcp-config, "{mcp_config}",
-                  --resume, "{session_id}"]
+    # Built-in Claude Code adapter: MCP and resume flags are generated as needed.
     settings: {}
     # e.g. HTTPS_PROXY when tasks may use the network; the model key stays in the gateway
     env_passthrough: []

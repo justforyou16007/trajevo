@@ -23,6 +23,7 @@ container, skills/exec-env). Containers for attempts are only ever started by th
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 import json
 import logging
 import sys
@@ -41,6 +42,7 @@ from trajevo.harbor import export_task
 from trajevo.leakage import LeakageIndex, index_for
 from trajevo.service import ScenarioLayout, ScenarioService, Service, cal_report
 from trajevo.trajectory import INFRA_ERROR, MAIN, analyse
+from trajevo.targets import balanced_sft, scenario_targets
 
 log = logging.getLogger(__name__)
 
@@ -110,19 +112,17 @@ class Hub:
         if previous is not None and (previous["feedback_sha256"] != feedback_hash or previous["scenarios"] != selected):
             raise ConfigError("cannot resume with changed feedback or scenario selection: use a new run_root")
         c = self.config
-        if not c.executor.solve_command:
-            raise ConfigError("executor.solve_command is needed: calibration runs each task's reference solution")
         if not c.execution.runtime_command and not c.execution.local_verifier:
-            raise ConfigError("execution.runtime_command is required for isolated task verification")
+            raise ConfigError("executor.backend: docker is required for isolated verification; local_verifier is for trusted tests")
         if not c.hub.env_command and not c.hub.local_session:
-            raise ConfigError("hub.env_command is not set: scenario sessions would run on this machine without "
-                              "isolation (they could edit calibration state). Configure skills/exec-env, or set "
-                              "hub.local_session: true for trusted runs")
+            raise ConfigError("executor.backend: docker is required for isolated author sessions; "
+                              "hub.local_session: true allows trusted local runs")
         self.index()  # fail before paid authoring if the final-task reference corpus is unavailable
         self.root.mkdir(parents=True, exist_ok=True)
         limits = {"containers": asyncio.Semaphore(c.hub.max_containers),
                   "judges": asyncio.Semaphore(c.execution.verify_parallel)}
         services: dict[str, ScenarioService] = {}
+        expectations = scenario_targets([d.id for d in scenarios], c.hub.target_trajectories)
         for d in scenarios:
             lay = self.lay(d)
             for sub in (lay.materials, lay.tasks, lay.reports, lay.session):
@@ -134,12 +134,13 @@ class Hub:
             calibrator = Calibrator(c, Limits(asyncio.Semaphore(c.calibrate.parallel),
                                                            limits["containers"], limits["judges"]))
             services[d.id] = ScenarioService(c, d, lay, calibrator, self.index,
-                                             lambda: sum(s.n_trajectories() for s in services.values()))
+                                             lambda: sum(s.n_trajectories() for s in services.values()),
+                                             expected_trajectories=expectations[d.id])
         service = Service(services)
         port = await service.start(c.hub.bind_host)
         record: dict[str, Any] = {"run_root": str(self.root), "feedback": str(self.feedback),
                                   "feedback_sha256": feedback_hash,
-                                  "scenarios": selected, "port": port, "ended": {}}
+                                  "scenarios": selected, "expected_trajectories": expectations, "port": port, "ended": {}}
         write_json(self.root / "data.json", record)
         slots = asyncio.Semaphore(c.hub.scenarios_in_parallel)
 
@@ -163,7 +164,7 @@ class Hub:
         deadline = time.monotonic() + self.config.hub.scenario_timeout_s
         sessions = []
         for k in range(self.config.hub.session_restarts + 1):
-            if service.target_reached():
+            if service.target_reached() or service.expected_reached():
                 break
             remaining = deadline - time.monotonic()
             if remaining <= 60:
@@ -197,9 +198,10 @@ class Hub:
                  f"- scenario: {d.id}（{d.title}）",
                  f"- task_type: {mode}；skills {yes[d.with_skills]}；MCP {yes[d.with_mcp]}",
                  f"- env_cli: {cli}",
-                 f"- target_accepted: {c.hub.tasks_per_scenario}",
                  f"- target_trajectories: {c.hub.target_trajectories}",
                  f"- global_trajectories: {service.total_trajectories()}",
+                 f"- expected_trajectories: {service.expected_trajectories}",
+                 f"- scenario_trajectories: {service.n_trajectories()}",
                  f"- bootstrap_tasks: {c.hub.bootstrap_tasks}",
                  f"- max_rounds_per_task: {c.hub.max_rounds + 1}",
                  f"- max_tasks: {c.hub.max_tasks_per_scenario}",
@@ -208,8 +210,11 @@ class Hub:
         if c.runtime.strip():
             lines.append(f"- runtime: {c.runtime.strip()}")
         if c.hub.target_trajectories is not None:
-            lines += ["- 本次以全局合格 SFT 条数为目标，target_accepted 不作为停止条件。",
-                      "- 查看 status 的 global_trajectories / target_reached；未达到时在题目、修订和时间预算内继续出新题。"]
+            lines += ["- 本场景预计产出约 expected_trajectories 条合格 SFT；查看 status 的 n_trajectories 和 remaining_expected_trajectories。",
+                      "- 接近本场景预期后结束会话，为其他场景保留预算。预期是软目标，不为凑数量降低质量或复制相似任务。",
+                      "- 全局 target_reached 为 true 或题目、修订、时间预算耗尽时停止。一次求解可能形成多条训练记录。"]
+        else:
+            lines.append(f"- target_accepted: {c.hub.tasks_per_scenario}")
         lines += ["", "## 业务场景（来自 feedback.md）", "", d.text]
         if k:
             status = json.dumps(service.status(), ensure_ascii=False, indent=1)
@@ -270,9 +275,10 @@ class Hub:
                     collector.add_task(base / "snapshot", outcomes, task_id=f"{d.id}-{name}", extra=meta)
                     export_task(base / "snapshot", out / "tasks" / f"{d.id}-{name}")
         available = len(collector.sft)
+        available_by_scene = Counter(r['meta']['scenario'] for r in collector.sft)
         target = self.config.hub.target_trajectories
         if target is not None:
-            collector.sft = collector.sft[:target]
+            collector.sft = balanced_sft(collector.sft, target)
             if available > target:
                 collector.dropped["over_target"] = available - target
         write_jsonl(out / "sft.jsonl", collector.sft)
@@ -282,12 +288,21 @@ class Hub:
         verdicts: dict[str, int] = {}
         for t in tasks_stats:
             verdicts[t["verdict"]] = verdicts.get(t["verdict"], 0) + 1
+        expectations = scenario_targets([d.id for d in scenarios], target)
+        exported_by_scene = Counter(r['meta']['scenario'] for r in collector.sft)
+        distribution = [{"id": d.id, "title": d.title, "expected_trajectories": expectations[d.id],
+                         "available_trajectories": available_by_scene[d.id], "n_sft": exported_by_scene[d.id],
+                         "remaining_trajectories": max(0, expectations[d.id] - exported_by_scene[d.id])
+                                                   if expectations[d.id] is not None else None,
+                         "over_expected": max(0, exported_by_scene[d.id] - expectations[d.id])
+                                           if expectations[d.id] is not None else None} for d in scenarios]
         stats = {"calibrate": self.config.calibrate.model_dump(),
                  "scenarios": [{"id": d.id, "title": d.title, "mode": d.mode, "with_skills": d.with_skills,
+                                 **distribution[i],
                                  "with_mcp": d.with_mcp,
                                  "n_tasks": sum(t["scenario"] == d.id for t in tasks_stats),
                                  "n_accepted": sum(t["scenario"] == d.id and t["status"] == ACCEPTED
-                                                   for t in tasks_stats)} for d in scenarios],
+                                                   for t in tasks_stats)} for i, d in enumerate(scenarios)],
                  "tasks": tasks_stats}
         write_json(out / "stats.json", stats)
         summary = {"n_scenarios": len(scenarios), "n_tasks": len(tasks_stats),
@@ -297,6 +312,9 @@ class Hub:
                      "target_reached": len(collector.sft) >= target if target is not None else None,
                      "remaining_trajectories": max(0, target - len(collector.sft)) if target is not None else None,
                     "n_pairs": len(collector.pairs), "dropped": collector.dropped}
+        summary['scenarios'] = distribution
+        summary['scenario_expectations_reached'] = (all(s['remaining_trajectories'] == 0 for s in distribution)
+                                                     if target is not None else None)
         write_json(out / "summary.json", summary)
         return summary
 

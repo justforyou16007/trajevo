@@ -52,15 +52,14 @@ async def upstream() -> AsyncIterator[tuple[str, web.Application]]:
 
 
 def fake_harness(*extra: str) -> list[str]:
-    return ["{python}", str(FAKE_CLI), "harness", "--settings", "{settings}", "--mcp-config", "{mcp_config}", *extra]
+    return ["{python}", str(FAKE_CLI), "harness", *extra]
 
 
 def exec_config(tmp_path: Path, upstream_url: str, **overrides: Any) -> Path:
     endpoint = {"upstream": upstream_url, "api_key": UPSTREAM_KEY}
     data: dict[str, Any] = {
         "endpoints": {"main": endpoint, "sim": endpoint},
-        "harnesses": {"default": {"endpoint": "main", "timeout_s": 120, "argv": fake_harness(),
-                                  "resume_argv": fake_harness("--resume", "{session_id}")}},
+        "harnesses": {"default": {"endpoint": "main", "timeout_s": 120, "command": fake_harness()}},
         "sim": {"endpoint": "sim", "done_marker": "[DONE]"},
         "scratch_root": str(tmp_path / "exec-scratch"),
         "scratch_check": False,  # pytest temp dirs live under HOME; test_exec_local covers the check
@@ -84,18 +83,24 @@ def make_config(tmp_path: Path, upstream_url: str, exec_overrides: dict[str, Any
         "sandbox_root": str(tmp_path / "sandbox"),
         "sandbox_check": False,  # pytest temp dirs live under HOME; test_agent covers the check
         "agents": {
-            "cli": {"argv": ["{python}", str(FAKE_CLI), "agent", "--role", "{role}", "--settings", "{settings}"]},
+            "command": ["{python}", str(FAKE_CLI), "agent", "--role", "{role}"],
             "roles": {"feedback": {"skills": [str(REPO / "skills/feedback")]}},
         },
         "executor": {
-            "command": ["{python}", str(RUN_PY), "--config", str(exec_path), "--harness", "{harness}",
-                        "--model", "{model}", "--run-id", "{handoff_id}-{attempt}", "{handoff}", "{out}"],
+            "backend": "local", "config": str(exec_path),
             "env_passthrough": ["FAKE_UPSTREAM_KEY"],
             "timeout_s": 300,
         },
         "execution": {"infra_retries": 1, "verify_parallel": 4, "local_verifier": True},
         "export": {"compaction_markers": ["summarize the conversation so far"], "max_tokens": None},
     }
+    # Unit tests may inject failing subprocesses without exposing command templates in YAML.
+    commands = {}
+    for section, field in [('executor', 'command'), ('executor', 'solve_command'),
+                           ('execution', 'runtime_command'), ('hub', 'env_command')]:
+        if field in overrides.get(section, {}):
+            overrides[section] = dict(overrides[section])
+            commands[section, field] = overrides[section].pop(field)
     for key, value in overrides.items():
         if isinstance(value, dict) and isinstance(data.get(key), dict):
             data[key] = {**data[key], **value}
@@ -103,4 +108,7 @@ def make_config(tmp_path: Path, upstream_url: str, exec_overrides: dict[str, Any
             data[key] = value
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(data), encoding="utf-8")
-    return load_config(path)
+    config = load_config(path)
+    for (section, field), command in commands.items():
+        setattr(getattr(config, section), '_' + field, command)
+    return config
