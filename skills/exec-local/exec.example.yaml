@@ -3,18 +3,18 @@
 
 endpoints:
   main:
-    upstream: https://api.anthropic.com      # or your model server / proxy (no trailing /v1)
-    api_key_env: ANTHROPIC_API_KEY
-    auth_header: x-api-key                   # Anthropic API keys; "bearer" for OpenAI-style servers, "both" default
-    # model: claude-opus-5                   # optional: pin this endpoint to one model (default: the run's model)
+    upstream: https://model-endpoint.example # replace with your compatible model server; no trailing /v1
+    api_key_env: ANTHROPIC_AUTH_TOKEN
+    auth_header: bearer                     # or x-api-key / both, as required by your server
+    # model: deepseek-v4.1-flash-1017                   # optional: pin this endpoint to one model (default: the run's model)
   sim:
-    upstream: http://127.0.0.1:4000          # any OpenAI-compatible chat endpoint
+    upstream: https://simulator-endpoint.example # replace with an OpenAI-compatible chat endpoint
     api_key_env: SIM_API_KEY
 
 harnesses:
   default:
     endpoint: main
-    # model: claude-opus-5                   # default when TrajEvo does not pass --model
+    # model: deepseek-v4.1-flash-1017                   # default when TrajEvo does not pass --model
     timeout_s: 3600
     argv: [claude, -p, --output-format, json, --permission-mode, bypassPermissions,
            --settings, "{settings}", --strict-mcp-config, --mcp-config, "{mcp_config}"]

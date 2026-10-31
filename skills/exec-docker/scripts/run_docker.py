@@ -91,7 +91,7 @@ while True:
 class DockerSection(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    bases: dict[str, str] = Field(default_factory=lambda: {"trajevo-runtime:24.04": "runtime.Dockerfile"})
+    bases: dict[str, str] = Field(default_factory=lambda: {"trajevo-runtime:24.04": str(IMAGES / "runtime.Dockerfile")})
     default_base: str = "trajevo-runtime:24.04"
     workdir_prefix: str = "/workspace"
     user: str = "agent"
@@ -150,12 +150,15 @@ _FROM = re.compile(r"^(\s*FROM\s+)(?:--platform=\S+\s+)?(\S+)(.*)$", re.I | re.M
 def harness_image(cfg: DockerSection, base: str, *, prepare: bool = False) -> str:
     if base not in cfg.bases:
         raise ExecError(f"unsupported base image {base!r}: choose from {sorted(cfg.bases)}")
-    path = IMAGES / cfg.bases[base]
+    from trajevo.config import execution_root
+    path = Path(cfg.bases[base])
+    if not path.is_absolute():
+        path = execution_root() / path
     content = path.read_bytes() + (IMAGES / "trajevo-mcp").read_bytes()  # the launcher is copied in
     tag = f"trajevo-harness:{base.split(':')[-1]}-{hashlib.sha256(content).hexdigest()[:10]}"
     if not _image_exists(tag) and not prepare:
         raise ExecError("approved runtime is not prepared; run run_docker.py images --config EXEC.yaml first")
-    return _build(tag, path, IMAGES)
+    return _build(tag, path, path.parent)
 
 
 def task_image(cfg: DockerSection, dockerfile: str | None, empty_context: Path) -> str:

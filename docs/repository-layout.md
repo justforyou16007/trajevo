@@ -1,81 +1,59 @@
-# 配置、输入与输出目录
+# 输入、输出与运行编号
 
-## 当前实现
-
-`iter-001` 不是自动迭代机制。`trajevo data` 要求显式传 `--iter N`，目录在 Hub 中固定为
-`run_root/iter-NNN/`。代码不会自动递增编号、训练 student、运行官方 benchmark，或自动读取上一轮结果。
-历史统计只有在显式传入 feedback 的输入时才会参与分析；已经存在的反馈会被直接使用。
-
-相同 run_root 与编号会恢复已有任务、校准轮次和执行缓存。因此它表示同一批工作的续跑，
-不能用来区分更换了模型、反馈或 benchmark 版本的新实验。当前没有完整的运行输入指纹校验，
-这些输入发生变化时应使用新的 run_root；仅重用 s01 等场景编号不能保证恢复的是同一需求。
-
-任务目录里的 `r0`、`r1` 是**同一道题的校准/修订轮次**，与顶层实验编号是两件事。
-
-| 内容 | 当前路径规则 | 含义 |
-|---|---|---|
-| 主配置 | `configs/default.yaml` 或自行复制的配置 | 输入、角色、预算和执行命令 |
-| 执行配置 | 主配置执行命令中的 `--config`；默认 `{config_dir}/exec.yaml` | API 端点、harness、镜像和容器资源 |
-| benchmark 说明 | `feedback --benchmarks <file>` | 测评目标与来源描述；没有自动装配的 benchmark 注册表 |
-| 外部评测结果 | `--results` / `results_dir` | 其他评测流程生成的结果，供 feedback 分析 |
-| 原题查重库 | `benchmark_texts_dir/**/*.txt` | 每个 txt 视为一个原题文本；宿主检查污染 |
-| 当前反馈 | `feedback --out <file>` | 每次成功会更新指定文件；失败不替换已发布文件 |
-| 反馈逐次记录 | `<out.parent>/<out.stem>.runs/<timestamp-random>/` | 当次反馈副本、日志、结果、耗时和 CLI 费用估算 |
-| 场景工作区 | `run_root/iter-NNN/scenarios/sNN/work/` | 作者材料、待修改任务与只读报告 |
-| 校准快照与轨迹 | `…/scenarios/sNN/rounds/<task>/rN/` | 固定提交、oracle、nop、solver、verifier 和执行记录 |
-| 最终产物 | `run_root/iter-NNN/export/` | accepted tasks、SFT、rollouts 和统计 |
-
-`export/tasks/` 是接受的任务快照，含私有 tests/solution；做题 handoff 会另外裁出可见输入。
-`sft.jsonl` 只收接受任务中严格通过且干净的训练片段；`rollouts.jsonl` 保存已评分校准尝试，
-并不表示每条都是成功轨迹。可选 `pairs.jsonl` 用于偏好对。
-`stats.json` / `summary.json` 是训练题生产与校准统计，**不是 tau2-bench 或 AutomationBench 的正式评测分数**。
-查重库按目录递归扫描；把 benchmark_texts_dir 指向包含多个版本的父目录，会一并索引所有版本。
-当前没有按 benchmark 清单筛选版本的接口，也不自动把多个文本文件归并成一个原始任务。
-
-## 当前工作区中的实际文件
-
-截至 2026-10-31，默认的 `D:/lessons/trajevo/runs/` 尚不存在；此前试跑明确指定了 `.scratch` 路径：
-
-- 最新场景反馈：`D:/lessons/trajevo/.scratch/scenario-feedback/feedback.md`，5 个业务场景。
-- 该反馈的逐次记录：同目录 `feedback.runs/`。
-- 历史完整实跑导出：`D:/lessons/trajevo/.scratch/live/runs/iter-001/export/`，1 个接受任务、2 条 SFT、2 条 rollout。
-- 当前宿主查重文本：`D:/lessons/trajevo/.scratch/live/texts/`，3584 个 txt，按文件名前缀为 tau2 2784、automationbench 800。
-
-文件数量不证明原始任务去重后的数量、官方测评覆盖范围或版本完整性。当前目录缺少统一的来源/版本清单，
-不能仅从文件名确认 benchmark commit、split 和提取选项。`.scratch/live/` 是旧版归档，保持原样。
-
-## 建议的目录与运行契约（待实现）
-
-把代码仓库与工作数据分开，工作根目录例如 `D:/trajevo-work/`：
+以下均以启动命令的工作目录为基准；默认配置假定从仓库根目录执行。
 
 ```text
-benchmarks/
-  sources/<benchmark>/<revision>/   来源清单与可选原始文件
-  task_texts/<benchmark>/<revision>/ 仅供宿主查重的逐题文本
-evaluations/<evaluation-id>/        外部 student/teacher 的实际 benchmark 评测结果
-runs/<run-id>/
-  run.json                         身份、状态、可选 parent_run_id、来源版本/哈希、产物路径
-  config.resolved.yaml              去掉凭证值后的实际配置
-  inputs/                          来源引用与指纹，原题/答案保留在外部 benchmark 存储
-  feedback/
-    feedback.md                    本次固定使用的反馈
-    attempts/<attempt-id>/          分次反馈日志与结果
-  scenarios/sNN/                   场景出题、修订、校准
-  export/                          最终任务、SFT、rollout 与统计
-cache/                             反馈/采集、执行器等临时工作区
+configs/
+  default.yaml               主配置，可直接编辑使用
+  exec.example.yaml          执行配置模板
+  exec.yaml                  从模板复制的本地配置，Git 忽略
+prompts/author.md             作者会话模板
+skills/                      角色技能与执行组件
+benchmark_texts/              宿主查重文本，Git 忽略
+runs/
+  feedback.md                默认使用的反馈
+  feedback.runs/<attempt>/    分次反馈副本、日志与结果
+  iter-001/
+    data.json                本批运行记录
+    scenarios/sNN/
+      work/                  持久作者工作区：tasks、materials、reports
+      rounds/<task>/rN/       提交快照、校准与求解证据
+      session/               作者提示与会话日志
+      state.json             接受状态、任务预算与有效轨迹计数
+    export/
+      tasks/<scenario-task>/ 接受的完整任务源文件
+      sft.jsonl              合格训练条目
+      rollouts.jsonl         已评分的校准尝试，含失败尝试
+      stats.json             任务与校准统计
+      summary.json           导出数量、目标是否达成、缺口与过滤统计
+      pairs.jsonl            可选偏好对
 ```
 
-这里的 run-id、run.json、config.resolved.yaml 和统一 cache 是建议的新契约，当前命令尚未自动生成。
-现有配置可先按 [配置说明](../configs/README.md) 放到外部工作目录；顶层 `iter-NNN` 仍由现有代码生成。
+## iter 的含义
 
-建议后续代码调整为：
+`--iter N` 是手动指定的**工作批次编号**，用于命名 iter-NNN 和记录导出元数据。
+它不会自动训练模型、运行官方评测或进入下一轮。一个批次通常执行一次“场景→出题→校准→导出”。
+复用相同 run_root 和编号会恢复原有任务、校准结果及执行缓存；更换模型、反馈或数据版本时使用新的编号或 run_root。
+目前没有完整的跨运行输入指纹检查，不应把已有状态当作自动适配新输入的实验。
+任务里的 r0/r1 是同一道题的校准/修订轮次，与批次编号不同。
 
-1. 默认执行一次独立 run，自动生成 ID，也允许指定名称；顶层取消必填 iteration。
-2. 恢复已有 run 必须显式 resume，并核对固定反馈、模型、配置和 benchmark 指纹；新输入创建新 run。
-3. feedback 与 data 共用 run 身份及固定输入记录；不再由任意反馈文件名派生另一套顶层目录。
-4. 迭代按需用 parent_run_id 和显式评测输入关联，默认不自动循环。
-5. benchmark 清单记录来源、commit/tag、split、提取选项、文件哈希和数量；原题与答案不进入作者/做题工作区。
-6. 统一登记持久产物和临时目录；归档继续保留，迁移不能靠重命名假装成为一次新格式实跑。
+## 反馈与原题
 
-配置建议继续只有主流程与执行方两份。主流程公开模型、目标来源、预算、质量阈值和工作目录；
-默认执行命令与 skills 组合可由代码提供，减少复制命令模板造成的不一致。无需为每个场景另建配置或 skill。
+单独 feedback 的输出由 --out 指定，不会自动同步修改配置中的 feedback 字段。
+成功时更新指定反馈文件，逐次记录保存在同级 `<文件名去扩展名>.runs/<attempt>/`；失败不替换已有反馈。
+评测结果来自 --results 或 results_dir；它们是输入，不是本项目的导出。
+
+benchmark_texts_dir 每个 txt 视为一个原题文本，递归扫描目录。若该目录含多个数据集或版本，都会参与检查。
+不在程序中固定数据集名称，也不根据文件数推断官方任务数或覆盖范围。原题库必须位于 run_root 之外，且不挂载给作者或做题模型。
+
+## 目标、统计与保存
+
+hub.target_trajectories 控制全局合格 SFT 行数。summary.json 包含 target_trajectories、available_trajectories、
+n_sft、remaining_trajectories、target_reached。并发可能产生额外有效记录，最终 SFT 按目标截取，原始尝试和任务源文件继续保留。
+预算耗尽导致目标未满足时，保留已生成结果，data 返回退出码 1。目标设为 null 时，改用每个场景的接受任务数目标。
+
+stats.json 和 summary.json 描述任务生产及 solver 校准，不是目标评测的正式成绩。训练 student 和正式评测由外部流程执行；
+可以将实际评测结果作为下一批反馈输入。CLI 费用字段是估算，超时调用可能仍有费用。
+
+临时文件默认使用系统临时目录下的 trajevo-sandbox / trajevo-exec 等工作区；容器停止后不会删除持久的作者工作区、任务快照和导出。
+环境源码、初始数据、各尝试的运行后状态及再次拓展方式见 [环境保存与复用](environments.md)。

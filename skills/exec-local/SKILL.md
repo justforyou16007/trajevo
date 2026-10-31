@@ -67,7 +67,7 @@ either: `workdir_name` is a neutral name and `handoff_id` is opaque.
 
 ```bash
 export ANTHROPIC_API_KEY=...   # read by the gateway only
-python skills/exec-local/scripts/run.py --config exec.yaml --harness default --model claude-opus-5 \
+python skills/exec-local/scripts/run.py --config exec.yaml --harness default --model deepseek-v4.1-flash-1017 \
     --run-id h1-a0 path/to/handoff out/
 ```
 
@@ -75,7 +75,7 @@ In the TrajEvo config:
 
 ```yaml
 executor:
-  command: ["{python}", "{config_dir}/../skills/exec-local/scripts/run.py", "--config", "{config_dir}/exec.yaml",
+  command: ["{python}", "{invocation_dir}/skills/exec-local/scripts/run.py", "--config", "{invocation_dir}/configs/exec.yaml",
             "--harness", "{harness}", "--model", "{model}", "--run-id", "{handoff_id}-{attempt}", "{handoff}", "{out}"]
   env_passthrough: [ANTHROPIC_API_KEY]
 ```

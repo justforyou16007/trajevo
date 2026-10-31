@@ -1,6 +1,6 @@
 # Standalone recording gateway (`python scripts/gateway.py --config gateway.yaml`), for
 # execution sides that share one gateway instead of the in-process one of scripts/run.py.
-# ASCII only; relative paths resolve against this file.
+# ASCII only; relative host paths resolve against the command's working directory.
 
 host: 127.0.0.1
 port: 8100

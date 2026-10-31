@@ -380,10 +380,22 @@ class Attempt:
 
 
 def load_exec_config(path: Path, model: type[ExecConfig] = ExecConfig) -> ExecConfig:
+    from trajevo.config import execution_root
+    base = execution_root()
+    path = path.expanduser()
+    if not path.is_absolute():
+        path = base / path
     data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    def resolve(value: str) -> Path:
+        source = Path(value).expanduser()
+        return source.resolve() if source.is_absolute() else (base / source).resolve()
     if "scratch_root" in data:
-        root = Path(str(data["scratch_root"])).expanduser()
-        data["scratch_root"] = root if root.is_absolute() else (path.parent / root).resolve()
+        data["scratch_root"] = resolve(str(data["scratch_root"]))
+    if docker := data.get("docker"):
+        if "copy_in" in docker:
+            docker["copy_in"] = {str(resolve(src)): dst for src, dst in docker["copy_in"].items()}
+        if "bases" in docker:
+            docker["bases"] = {name: str(resolve(source)) for name, source in docker["bases"].items()}
     return model.model_validate(data)
 
 

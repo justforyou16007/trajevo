@@ -15,7 +15,7 @@ import tomllib
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from trajevo.agent import minimal_env, render_template, run_process
+from trajevo.agent import host_env, minimal_env, render_template, run_process
 from trajevo.config import CliTemplate, Config, ConfigError
 from trajevo.fsutil import copy_tree, read_json, remove_tree, write_json
 from trajevo.tasks import DOCKERFILE, MCP, WORKSPACE, load_spec, runtime_workdir
@@ -111,7 +111,7 @@ async def verify(config: Config, task: Path, attempt: Path) -> dict[str, Any]:
             argv += ["--model", config.model or ""]
         argv += ["--", "bash", "/tests/test.sh"]
         invocation = render_template(CliTemplate(argv=argv, stdin=False), values, None)
-        cwd, env = bundle, minimal_env(config.executor.env_passthrough)
+        cwd, env = bundle, host_env(config, config.executor.env_passthrough)
     elif config.execution.local_verifier:
         # Trusted tests only. Feed script on stdin: this also avoids Windows shell path escaping.
         invocation = render_template(CliTemplate(argv=[bash_path()], stdin=True), {},

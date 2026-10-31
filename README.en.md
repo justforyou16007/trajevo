@@ -2,165 +2,136 @@
 
 [简体中文](README.md) | English
 
-TrajEvo produces agent training tasks and execution trajectories for **tau2-bench and AutomationBench**. Models use skills to analyze business scenarios, author tasks, and revise them from calibration results. Python handles contamination checks, isolated execution, submission snapshots, retries, and export.
+TrajEvo produces agent training tasks and trajectories from evaluation results, dataset descriptions, and historical statistics. Inputs define the evaluation scope; the framework is not tied to a fixed dataset list.
+Models use skills to explore business scenarios, design environments and tasks, and revise them from calibration reports. The host handles contamination checks, isolation, snapshots, retries, and export.
 
 ```text
-Scenario feedback → author tasks with skills → checks → calibration → revision → task and trajectory export
+Scenario feedback → task and environment authoring with skills → checks → calibration and revision → export
 ```
 
-Current version: **0.9.0**. Supports single-turn tasks, simulated-user multi-turn dialogue, file tasks, and tool-only tasks. Material collection is optional. SkillsBench is a format reference, not a target benchmark.
+Supports single-turn tasks, simulated-user multi-turn dialogue, file tasks, and tool-only tasks. Material collection is optional.
 
 ## Quick start
 
-Run the commands below from the repository root with your Python environment activated.
-
-### 1. Set up the environment and configuration
-
-- Python **3.11+**.
-- Docker; tested on Windows with Docker Desktop. Local image reuse uses a builder with the `docker` driver.
-- A working Claude Code CLI and model credentials on the host. Feedback runs on the host; a CLI installed in the container does not configure the host CLI.
+Requires Python 3.11+, Docker, and a working Claude Code CLI on the host. Run these commands from the repository root with your Python environment activated.
 
 ```bash
 python -m pip install -e ".[dev]"
 ```
 
-Copy the two configuration templates:
+### Configure
 
-| Template | Local configuration | Purpose |
-|---|---|---|
-| `configs/default.yaml` | `configs/local.yaml` | Models, role skills, inputs, authoring budgets, calibration, and export |
-| `configs/exec.example.yaml` | `configs/exec.yaml` | Model endpoints, harness, simulated user, images, and container resources |
+Edit and use [configs/default.yaml](configs/default.yaml) directly; copying it is optional when keeping multiple experiment configurations.
+Copy [configs/exec.example.yaml](configs/exec.example.yaml) to `configs/exec.yaml` and configure your model endpoint. The local copy is ignored by Git.
 
-Set the models, endpoints, and credential environment variables referenced by the configuration. For custom model endpoints, configure both the host CLI and the execution side; changing exec.yaml alone does not change the host feedback endpoint.
+The default model is **deepseek-v4.1-flash-1017**, with optional role and solver overrides. The endpoint serves the model; Claude Code is the harness calling it.
+The host feedback CLI reads endpoint and credential environment variables. Execution gateways use exec.yaml:
 
-Relative paths in the main configuration resolve against **its configs/ directory**. This example puts working data in a sibling directory, `../trajevo-work/`, outside the repository:
+| Setting | Purpose |
+|---|---|
+| `ANTHROPIC_BASE_URL` | Compatible API base URL for the host CLI |
+| `ANTHROPIC_AUTH_TOKEN` | Credential variable used by the execution template; do not put its value in YAML |
+| `endpoints.main.upstream` | Model endpoint in exec.yaml; replace the reserved example domain |
+| `model` / `harness.solve_model` | Global model and optional solver override |
+| `hub.target_trajectories` | Global qualifying SFT record target, default 16 |
+| `leakage.benchmark_labels` | Current dataset names/aliases for name checks; empty by default |
 
-```yaml
-# configs/local.yaml: replace these fields in the template; keep the other settings.
-run_root: ../../trajevo-work/runs/demo
-feedback: ../../trajevo-work/runs/demo/feedback.md
-benchmark_texts_dir: ../../trajevo-work/benchmarks/task_texts
-sandbox_root: ../../trajevo-work/cache/agents
-results_dir: null
-```
+Adjust authentication headers and variable names for your provider. Configure the host CLI and container gateway separately; a preinstalled container CLI does not configure the host CLI.
 
-The contamination index must be outside run_root. Keep sandbox_root outside both the repository and run_root. See the [configuration guide](configs/README.md) (Chinese). On native Linux Docker, also set `hub.bind_host`, execution configuration `docker.gateway_bind_host`, and `env.gateway_bind_host` to a host address reachable from containers.
+**All host paths resolve against the command's initial working directory.** The default `run_root: runs` writes to runs/ under that directory;
+`prompts_dir: prompts` reads author templates from its prompts/ directory. The YAML file's location does not change this base.
+The default configuration assumes the repository root as cwd. See the [configuration reference](configs/README.md) (Chinese) for every field.
 
-### 2. Prepare the shared runtime images
+### Prepare shared images
 
 ```bash
 python skills/exec-docker/scripts/run_docker.py images --config configs/exec.yaml
 ```
 
-This prepares the shared runtime and thin author image, with Claude Code **2.1.201**, Codex CLI **0.164.0**, Python, Node.js, Git, build tools, and Reward Kit **0.2.0** preinstalled. Tasks use `FROM trajevo-runtime:24.04` and add only task-specific dependencies when building their images.
+Shared runtime and author images reuse preinstalled Claude Code, Codex CLI, Python, Node.js, Git, build tools, and Reward Kit.
+Tasks derive from `trajevo-runtime:24.04` and add their own dependencies at build time. Prepare images before execution; common tools are not reinstalled inside every task.
+Codex CLI is installed, but the native Codex harness adapter is not implemented. The current execution adapter uses Claude Code.
+Local image reuse uses Docker's `docker` builder driver. On Linux, configure host gateway addresses reachable from containers.
 
-Execution requires the shared runtime to be prepared; it does not install missing common tools on demand. Codex CLI is installed, but **the native Codex harness adapter is not implemented**. The current execution adapter uses Claude Code. Approved base images are managed in the host execution configuration.
+### Generate feedback and reference texts
 
-### 3. Generate scenario feedback and benchmark reference texts
-
-Create `benchmarks.md` at the repository root describing the target benchmarks, sources or versions, and questions to investigate. Existing evaluation results can also serve as input.
-
-```bash
-trajevo feedback --config configs/local.yaml --benchmarks benchmarks.md --texts-out ../trajevo-work/benchmarks/task_texts --out ../trajevo-work/runs/demo/feedback.md
-```
-
-Use `--texts-out` when preparing per-task benchmark texts for the first time; omit it if a usable index already exists. The host recursively indexes txt files under benchmark_texts_dir. Verify source versions and coverage yourself; the file count is not the official task count.
-
-For existing evaluation results, pass `--results PATH` or set results_dir in the main configuration. Historical inputs can be supplied explicitly with `--previous-stats` and `--previous-feedback`. Feedback alone needs no preexisting index; task authoring and standalone collection require a nonempty index.
-
-### 4. Author, calibrate, and export
+Create `benchmarks.md` describing the current datasets, sources, versions, and questions to explore. Existing evaluation results can also be supplied:
 
 ```bash
-trajevo data --config configs/local.yaml --iter 1
+trajevo feedback --config configs/default.yaml --benchmarks benchmarks.md --texts-out benchmark_texts --out runs/feedback.md
 ```
 
-This reads the configured feedback and starts one author session per business scenario to create, check, calibrate, and revise tasks. Select scenarios with `--scenarios 1,3`. If feedback is missing, inputs such as `--benchmarks`, `--results`, or configured results_dir can generate it first.
+Omit --texts-out if a usable index already exists. Supply evaluations with --results or configured results_dir.
+Feedback alone needs no preexisting index; authoring requires nonempty, checkable benchmark_texts_dir content outside run_root.
+Dataset names are not built into the code. Empty benchmark_labels disables only name checks; reference-text similarity and private-content checks still run.
 
-**`--iter` is a manual identifier.** Reusing run_root and the identifier resumes existing state. Use a new run_root when inputs, models, or benchmark versions change. The program does not automatically advance iterations, train a student, or run official benchmarks. Task-local r0/r1 directories represent revision rounds, separate from the top-level identifier.
+### Author, calibrate, and export
 
-## Output locations
+```bash
+trajevo data --config configs/default.yaml --iter 1
+```
 
-With the configuration above, the main persistent outputs are:
+One author session per scenario uses create-task/rewardkit and other skills to generate tasks, environments, reference solutions, and verifiers, then revises from reports.
+The target counts final qualifying sft.jsonl records: accepted task, strictly successful attempt, clean trajectory, and valid length.
+Task, revision, and time budgets remain hard limits. If a budget is exhausted first, existing results are kept and the shortfall is reported.
+
+`iter` is a manual batch identifier that names iter-NNN directories. Reusing it resumes state; it does not automatically train a student, run official evaluations, or advance iterations.
+Use a new identifier or run_root when feedback, models, or dataset versions change. Select scenarios with `--scenarios 1,3`.
+
+## Outputs and reuse
+
+With the default configuration, persistent outputs are relative to the invocation directory:
 
 ```text
-../trajevo-work/
-├── benchmarks/task_texts/             Host-only benchmark contamination index
-└── runs/demo/
-    ├── feedback.md                   Feedback used for this experiment
-    ├── feedback.runs/<attempt-id>/    Per-attempt feedback, logs, and results
-    └── iter-001/
-        ├── data.json                 Authoring run record
-        ├── scenarios/sNN/            Workspaces, snapshots, calibration reports, sessions
-        └── export/
-            ├── tasks/                Accepted task snapshots
-            ├── sft.jsonl             Strictly passed, clean training segments
-            ├── rollouts.jsonl        Graded calibration attempts, including failures
-            ├── stats.json            Task calibration and production statistics
-            └── summary.json          Export counts and filtering statistics
+benchmark_texts/                      Host reference index
+runs/
+  feedback.md                        Current feedback
+  feedback.runs/<attempt>/            Per-attempt feedback and logs
+  iter-001/
+    data.json                        Batch record
+    scenarios/sNN/                   Author workspace, revision snapshots, state, calibration evidence
+    export/
+      tasks/                         Accepted task and environment source files
+      sft.jsonl                      Qualifying training records
+      rollouts.jsonl                 Graded calibration attempts, including failures
+      stats.json                     Task and solver calibration statistics
+      summary.json                   Target, actual count, shortfall, filtering statistics
+      pairs.jsonl                    Optional preference pairs
 ```
 
-Enabling `export.pairs` also produces `pairs.jsonl`. SFT uses only qualifying attempts from accepted tasks and excludes simulator calls. Context is reconstructed from the recording gateway, including compaction and sub-session segments.
+Environment contents are retained: Dockerfiles, initial inputs, skills, MCP source, and data remain in workspaces, snapshots, and accepted task exports.
+Post-execution workspace and MCP state are saved separately for each attempt. Copy exported tasks into a new batch to extend them. Docker images are cached, not automatically archived as image packages.
+See [directory and batch semantics](docs/repository-layout.md) and [environment persistence and reuse](docs/environments.md) (Chinese).
 
-`stats.json` is not an official benchmark score. Calibration pass rates describe the configured solver model and do not directly estimate the target student's accuracy. Costs in feedback records are **CLI estimates**, not provider invoices; timed-out calls may still incur charges.
+summary.json reports target_reached and remaining_trajectories. Concurrent executions may produce surplus records; raw evidence is retained and SFT export is capped at the target.
+One solve may produce multiple SFT records through compaction or sub-sessions. stats.json is not an official dataset evaluation score, and solver calibration does not directly estimate student accuracy.
+CLI cost figures are estimates; timed-out calls may still be billed.
 
-The current implementation still uses iter-NNN directories. Run IDs, explicit resume, and input fingerprint validation are proposed changes. Temporary directories also have no single cache configuration entry point yet. See [directory and run semantics](docs/repository-layout.md) (Chinese).
+## Feedback and task contract
 
-## Scenario feedback and task contract
+One exploratory session writes feedback directly, with no separate extractor or mandatory capability table. Use `### 场景 N：business situation` headings and free-form evidence, constraints, and variation ideas.
+`场景` is the current parser keyword; prose may be in any language. Bodies may cite sources. Authors create fresh instances, data, tools, and answers.
+Exact optional hints can constrain interaction type and supplied skills/MCP; otherwise authors choose. See the [feedback guide](docs/feedback.md) (Chinese).
 
-One exploratory session writes feedback directly. Use the following heading for each scenario, with free-form discussion of evidence, difficulties, rules, and variations:
+Tasks use the Harbor layout: task.toml, instruction.md, environment/, solution/solve.sh, tests/test.sh, and optional private user_sim.md for multi-turn tasks.
+The same verifier evaluates the reference, nop, and solver and is exported unchanged. Partial credit and strict passed status are separate; nop is diagnostic only. The reference must pass, and solver pass rates must fall within the configured interval.
+Programmatic verification and Reward Kit model judges are supported, with dependencies installed at build time. MCP/dialogue require TrajEvo runtime integration; directory layout alone does not imply standalone Harbor compatibility.
 
-```markdown
-### 场景 1：Reconcile month-end expense records
+Final tasks are checked for source overlap, copied spans, configured labels, and leaked private answers. Solvers do not receive tests, reference solutions, or private user goals; MCP files are separately isolated.
+These measures cannot prove semantic novelty or exclude structural overfitting. Use independent scenarios to evaluate generalization. Trusted local-test options do not provide container filesystem isolation.
 
-Match expense claims, invoices, and corporate card records; handle duplicates,
-missing receipts, and cross-month charges, then notify employees.
-```
+## Documentation and validation
 
-`场景` is the parser's heading keyword even when the title and body are English. Bodies may include benchmark names, source links, and failure examples. There is no separate extractor or mandatory capability table. Interaction type and supplied skills/MCP constrain task types only when given as exact optional delivery hints; otherwise the author chooses. Without measured student results, distinguish hypotheses from observed failures.
-
-Authors use [author-task](skills/author-task/SKILL.md), [create-task](skills/create-task/SKILL.md), and [rewardkit](skills/rewardkit/SKILL.md) to write tasks directly in the Harbor layout:
-
-```text
-task/
-├── task.toml
-├── instruction.md
-├── environment/
-│   ├── Dockerfile
-│   ├── workspace/           Optional file inputs
-│   ├── skills/              Optional task skills
-│   └── mcp/                 Optional tool services and data
-├── solution/solve.sh
-├── tests/test.sh
-└── user_sim.md              Private user instructions for multi-turn tasks
-```
-
-The same authored verifier evaluates the reference solution, untouched baseline (nop), and solver, and is exported unchanged. Partial score and strict passed status are separate. The reference must pass; the solver's strict pass rate must fall within the configured interval. Nop is diagnostic only. Programmatic checks and model judges through Reward Kit are supported; install dependencies at build time.
-
-This combines Harbor layout with TrajEvo's MCP/dialogue runtime adapter. Standalone `harbor run` needs corresponding input integration; directory layout alone does not establish direct compatibility. Pinned upstream skill versions and licenses are recorded in the [provenance file](skills/harbor-upstream.json).
-
-## Contamination checks and isolation
-
-- Screen final task instructions, metadata, environment, tests, solutions, and user instructions for benchmark overlap, long copied spans, and labels. Environment files are also checked for reuse and copied private answers.
-- Keep benchmark provenance in host feedback and logs. Generated task files, including task.toml, must omit benchmark labels, source-case identifiers, and benchmark answers.
-- Solvers do not receive tests, reference solutions, or private simulator goals. MCP service files are isolated separately. Authors request checks and calibration through the host service.
-- Task execution has no general internet route; model calls use the recording gateway. Author environments can access the internet to collect material.
-
-Lexical checks and access isolation cannot prove semantic novelty or eliminate structural overfitting. Evaluate generalization on independent scenarios. `hub.local_session` and `execution.local_verifier` are trusted-test options without filesystem isolation.
-
-## Validation and documentation
+| Document | Contents |
+|---|---|
+| [Configuration reference](configs/README.md) (Chinese) | Paths, models, targets, budgets, execution, and quality settings |
+| [Skills catalog](skills/README.md) (Chinese) | Agent skills and execution component responsibilities |
+| [Author guide](skills/author-task/SKILL.md) | Harbor files, verifier and runtime contract |
+| [Upstream provenance](skills/harbor-upstream.json) | Pinned skills and licenses |
 
 ```bash
 python -m pytest -q
 ```
 
-The latest full regression has **144 passing tests**, including the complete fake-model flow and real Docker/verifier integration. Docker tests require prepared images. This does not mean every path has real-model acceptance coverage. Claude Code follow-up reviews encountered timeouts and endpoint errors, so no passing acceptance verdict has been obtained. See the [0.9 implementation and validation report](docs/implementation-0.9.md) (Chinese).
-
-| Document | Contents |
-|---|---|
-| [Configuration guide](configs/README.md) (Chinese) | Two configurations, inputs, and relative path rules |
-| [Skills catalog](skills/README.md) (Chinese) | Agent skills and execution component responsibilities |
-| [Directory and run semantics](docs/repository-layout.md) (Chinese) | Current paths, historical artifacts, and proposed changes |
-| [Scenario feedback design](docs/scenario-feedback.md) (Chinese) | Design rationale and method references |
-| [Changelog](CHANGELOG.md) | Version history and breaking changes |
-
-Auxiliary commands include `collect`, `check-env`, `leakage`, `handoff`, and `trace`; see `trajevo --help`. Command results are JSON: exit 0 means processing completed, 1 means a check failed, and 2 means a configuration or tool error. Inspect export counts to confirm that the production target was reached.
+Tests cover the complete fake-model flow and real Docker/verifier integration; Docker tests require prepared images.
+See `trajevo --help` for other commands. Results are JSON: exit 0 means completed, 1 means a check failed or the configured trajectory target was not reached, and 2 means a configuration/tool error.

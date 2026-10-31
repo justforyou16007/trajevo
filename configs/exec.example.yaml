@@ -1,11 +1,11 @@
-# Execution configuration template for skills/exec-docker/scripts/run_docker.py.
+# Copy this execution template to configs/exec.yaml and configure your model endpoint.
 # Secrets never go here: api_key_env names an environment variable the gateway reads.
 
 endpoints:
   main:
-    upstream: https://api.anthropic.com      # or your relay (no trailing /v1)
-    api_key_env: ANTHROPIC_API_KEY
-    auth_header: x-api-key                   # "bearer" for relays that use Authorization: Bearer
+    upstream: https://model-endpoint.example # replace with your Anthropic-compatible base URL; no trailing /v1
+    api_key_env: ANTHROPIC_AUTH_TOKEN
+    auth_header: bearer                     # use x-api-key for endpoints that require it
 
 harnesses:
   default:

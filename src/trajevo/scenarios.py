@@ -2,11 +2,21 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
 _HEADING = re.compile(r"^(#{2,4})\s*场景\s*(\d+)\s*(.*)$", re.M)
-BENCHMARK_LABEL = re.compile(r"tau[\s_-]*2(?:[\s_-]*bench)?|tau[\s_-]*bench|τ[\s_-]*(?:2|²)?[\s_-]*bench|automation[\s_-]*bench|skills[\s_-]*bench", re.I)
+
+
+def contains_benchmark_label(text: str, labels: Iterable[str]) -> bool:
+    """Match configured literal names, ignoring case, whitespace, hyphens and underscores."""
+    normalized = re.sub(r"[\s_-]+", "", text).casefold()
+    for label in labels:
+        marker = re.sub(r"[\s_-]+", "", label).casefold()
+        if marker and marker in normalized:
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -52,23 +62,23 @@ def parse_scenarios(feedback: str) -> list[Scenario]:
     return scenarios
 
 
-def scenario_problems(scenarios: list[Scenario]) -> list[str]:
+def scenario_problems(scenarios: list[Scenario], benchmark_labels: Iterable[str] = ()) -> list[str]:
     problems=[]
     if len({s.id for s in scenarios}) != len(scenarios):
         problems.append('scenario numbers must be unique')
     for scene in scenarios:
         if not scene.title:
             problems.append(f'{scene.id}: give the business scenario a title')
-        if BENCHMARK_LABEL.search(scene.title):
+        if contains_benchmark_label(scene.title, benchmark_labels):
             problems.append(f'{scene.id}: use a business scenario title rather than a benchmark/style label')
         if not scene.text.split('\n',1)[-1].strip() or '\n' not in scene.text:
             problems.append(f'{scene.id}: describe the situation and goal')
     return problems
 
 
-def feedback_problems(text: str) -> list[str]:
+def feedback_problems(text: str, benchmark_labels: Iterable[str] = ()) -> list[str]:
     scenes=parse_scenarios(text)
-    problems = scenario_problems(scenes) if scenes else ['feedback.md has no ### 场景 N：… sections']
+    problems = scenario_problems(scenes, benchmark_labels) if scenes else ['feedback.md has no ### 场景 N：… sections']
     accepted = {match.start() for match in _HEADING.finditer(text)}
     for match in re.finditer(r'^(?:#{1,6}[ \t]*)?场景[ \t]*\d+[ \t]*[:：]', text, re.M):
         if match.start() not in accepted:

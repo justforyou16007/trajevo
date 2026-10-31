@@ -56,8 +56,9 @@ def _cmd_data(args: argparse.Namespace) -> int:
         config = load_config(args.config)  # benchmark texts may have just been written
     only = [d for d in args.scenarios.split(",") if d.strip()] if args.scenarios else None
     out.update(asyncio.run(Hub(config, args.iter, feedback, only).run()))
-    _emit({"ok": True, **out})
-    return EXIT_OK
+    ok = out["export"].get("target_reached") is not False
+    _emit({"ok": ok, **out})
+    return EXIT_OK if ok else EXIT_CHECK
 
 
 def _cmd_feedback(args: argparse.Namespace) -> int:
@@ -131,7 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("data", help="feedback (if missing) -> one environment per scenario -> calibrated tasks "
                                     "and their trajectories")
     p.add_argument("--config", required=True)
-    p.add_argument("--iter", type=int, required=True)
+    p.add_argument("--iter", type=int, required=True, help="manual batch ID; reusing it resumes state, with no automatic iteration")
     p.add_argument("--feedback", help="feedback.md (default: config feedback); written first when missing")
     p.add_argument("--scenarios", help="comma-separated scenarios to run (numbers or s01 …; default: all)")
     p.add_argument("--benchmarks", help="feedback input when feedback.md is missing: the target benchmarks")

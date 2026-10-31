@@ -1,43 +1,124 @@
-# 配置入口
+# 配置参考
 
-当前有两份配置，示例统一放在此目录：
+直接编辑并使用 `configs/default.yaml`。它是主流程配置，不要求先复制；需要保留多组实验设置时才另存副本。
+将 `configs/exec.example.yaml` 复制为 `configs/exec.yaml`，配置执行方端点；后者默认被 Git 忽略。
+凭证值放在环境变量中，YAML 只写变量名。默认模型为 `deepseek-v4.1-flash-1017`，可替换为适配器支持的其他模型。
 
-| 文件 | 职责 |
+## 路径规则
+
+所有**宿主文件路径**均相对启动命令时的工作目录解析，包括主配置路径、输入输出、prompts、skills、执行配置中的 scratch_root、docker.copy_in 的源路径和自定义基础镜像 Dockerfile 路径。
+绝对路径保持不变，`~` 在配置的路径字段中展开。移动 YAML 文件不会改变相对路径的基准。
+
+默认配置假定从仓库根目录启动：
+
+| 配置值或命令参数 | 实际位置 |
 |---|---|
-| `default.yaml` | 主流程模板：模型、角色 skills、输入路径、出题预算、校准和导出；以及调用执行方的命令模板 |
-| `exec.example.yaml` | 执行方模板：模型端点、Claude harness、模拟用户、Docker 基础镜像及容器资源 |
+| `run_root: runs` | `<启动目录>/runs/` |
+| `prompts_dir: prompts` | `<启动目录>/prompts/` |
+| `feedback: runs/feedback.md` | `<启动目录>/runs/feedback.md` |
+| `benchmark_texts_dir: benchmark_texts` | `<启动目录>/benchmark_texts/` |
+| `skills/feedback` | `<启动目录>/skills/feedback/` |
+| CLI `--out runs/feedback.md` | `<启动目录>/runs/feedback.md` |
 
-首次配置时，在本目录复制 `default.yaml` 为自己的主配置，例如 `experiment-a.yaml`；
-复制 `exec.example.yaml` 为 `exec.yaml`。主配置中的四类执行命令默认都引用 `{config_dir}/exec.yaml`。
-实际凭证通过配置中指定的环境变量提供，不写入 YAML。
+执行器会进入临时目录，但宿主工作进程仍沿用首次启动的路径基准。命令模板用 `{invocation_dir}` 固定该基准；
+用户自定义的原始命令参数不会被猜测为文件路径，应使用绝对路径或该占位符引用宿主文件。
+容器路径如 `/workspace`、`/home/agent` 按容器文件系统解释；裸命令名如 `claude` 通过 PATH 查找。
 
-主配置的输入与路径至少要明确：
+## 主配置：路径与模型
 
-- `feedback`：本次使用的反馈文件；单独执行 `trajevo feedback` 时，输出位置由 `--out` 决定。
-- `benchmark_texts_dir`：宿主查重库，非空才能出题；必须位于 `run_root` 之外。
-- `run_root`：出题结果的父目录；当前实际目录是其下的 `iter-NNN/`。
-- `sandbox_root`：本地反馈/采集会话的临时目录，应在代码仓库和 run_root 之外。
-- `results_dir`：可选的外部模型评测结果，供 feedback 分析；不是导出目录。
+| 字段 | 作用 |
+|---|---|
+| `run_root` | 持久结果的父目录；每批工作写到 `run_root/iter-NNN/`，不是临时目录 |
+| `prompts_dir` | 作者会话模板目录；当前读取 `author.md`，不包含 benchmark 原题 |
+| `feedback` | data 使用的场景反馈；缺失时可以先根据评测或目标说明生成 |
+| `results_dir` | 可选的外部评测结果，供反馈分析；不是本项目的导出位置；CLI `--results` 优先 |
+| `benchmark_texts_dir` | 宿主原题查重库，递归读取每个 txt；必须在 run_root 之外；出题前须有可检查文本 |
+| `sandbox_root` | 本地反馈/采集的临时父目录，默认 `<系统临时目录>/trajevo-sandbox`；须在仓库和 run_root 之外 |
+| `model` | 全局默认模型，用于未覆盖的反馈、采集、作者、求解和模拟用户调用 |
+| `runtime` | 可选的本次作者会话补充要求，不是运行镜像名或路径 |
+| `harness.author_model` | 作者模型覆盖；null 时继承 author 角色或全局模型 |
+| `harness.solve_model` | solver 模型覆盖；null 时继承全局模型 |
+| `harness.author_settings` | 合并进作者会话的 CLI settings |
 
-单独 `feedback` 和 `data` 缺少反馈时的自动反馈，都读取 results_dir；命令行 `--results` 优先。
+`agents.roles.<role>.model` 可覆盖反馈/采集等角色的模型。执行配置的 endpoint.model 可以进一步固定服务端模型。
 
-相对路径以**各配置文件所在目录**为基准解析，不以运行命令的 cwd 为基准。
-命令模板中的 `{config_dir}` 也指主配置所在目录。默认模板里的 `../skills`、`../prompts`
-以配置留在仓库 `configs/` 中为前提；把配置移到其他位置时，需要相应调整这些路径。
+## 主配置：角色与执行
 
-当前可用的独立实验路径示例（修改主配置的相应字段，不是额外配置文件）：
+| 字段 | 作用 |
+|---|---|
+| `agents.cli.argv` | 宿主反馈/采集 CLI 的参数模板，提示词默认从 stdin 传入 |
+| `agents.settings` | 宿主会话的基础 CLI settings；容器模型端点另由执行配置提供 |
+| `agents.env_passthrough` | 允许传给宿主 CLI 的环境变量名，如端点与凭证变量 |
+| `agents.roles.<role>.skills` | 该角色安装的 skill 目录列表，均相对启动目录 |
+| `agents.roles.<role>.timeout_s` | 单个宿主角色会话的秒数上限；容器作者受 hub 总时限控制 |
+| `agents.roles.<role>.env_passthrough` | 该角色额外需要的环境变量，如采集代理和来源访问 token |
+| `executor.command` | 启动一次 solver 执行的宿主命令模板 |
+| `executor.solve_command` | 在任务运行环境执行参考解的命令模板 |
+| `executor.harness` | 选择执行配置中的 harnesses 条目，默认 default |
+| `executor.timeout_s` | 一次执行命令的外层超时，单位秒 |
+| `executor.env_passthrough` | 执行方网关可读取的凭证等环境变量名；不等于给做题模型的环境 |
+| `execution.runtime_command` | 在任务镜像中检查环境、MCP 和运行 verifier 的宿主命令模板 |
+| `execution.infra_retries` | 基础设施或 verifier 运行失败的重试预算，不把正常答错当故障重试 |
+| `execution.verify_parallel` | 全局 verifier 并发上限 |
 
-```yaml
-run_root: D:/trajevo-work/runs/expense-a
-feedback: D:/trajevo-work/runs/expense-a/feedback.md
-benchmark_texts_dir: D:/trajevo-work/benchmarks/task_texts
-sandbox_root: D:/trajevo-work/cache/agents
-results_dir: null
-```
+## 主配置：生产目标与预算
 
-此时 `data --iter 1` 写到 `D:/trajevo-work/runs/expense-a/iter-001/`。
-另一项独立实验使用不同的 run_root。复用相同 run_root 与编号会恢复已有状态。
-执行方的 `scratch_root` 单独配置在 exec.yaml，例如 `D:/trajevo-work/cache/executor`；
-部分辅助临时文件仍由操作系统临时目录决定，目前没有统一的 work_root 配置字段。
+| 字段 | 作用 |
+|---|---|
+| `hub.target_trajectories` | 全局合格 SFT 条目目标；默认 16，按最终 sft.jsonl 的行数计；null 时改用任务数目标 |
+| `hub.tasks_per_scenario` | 仅当轨迹目标为 null 时生效：每个场景接受的任务数目标 |
+| `hub.scenarios_in_parallel` | 同时运行的作者场景数 |
+| `hub.max_containers` | 场景间共享的任务执行/检查并发上限 |
+| `hub.bootstrap_tasks` | 作者在扩展采集前应先校准的小批题目数 |
+| `hub.max_tasks_per_scenario` | 每个场景可提交校准的不同题目数量上限 |
+| `hub.max_rounds` | 每道题首次校准后的修订次数，例如 2 对应 r0/r1/r2 |
+| `hub.scenario_timeout_s` | 一个场景作者的总时限，包含重启会话 |
+| `hub.session_restarts` | 总时限内允许的额外作者会话数 |
+| `hub.env_command` | 启动隔离作者容器的宿主命令模板 |
+| `hub.env_passthrough` | 作者环境网关所需的宿主环境变量 |
+| `hub.bind_host` | 宿主检查/校准服务监听地址；须能由作者容器访问 |
+| `hub.local_session` | 可信测试开关；true 时可在本机执行作者，缺少文件系统隔离 |
 
-当前路径、已有实跑文件与后续目录设计见 [目录与运行语义](../docs/repository-layout.md)。
+目标按通过验证、轨迹干净、长度合格且属于已接受任务的训练条目计，不统计失败尝试或 oracle/nop。
+压缩与子会话可能使一次求解产生多个 SFT 条目。达到全局目标后停止新增校准；并发中已启动的执行会完成，
+原始证据均保留，最终 SFT 截取到目标数量。题目、修订或时间预算先耗尽时，导出已有结果并报告缺口，data 返回退出码 1。
+
+## 主配置：质量与导出
+
+| 字段 | 作用 |
+|---|---|
+| `calibrate.attempts` | 每道题每轮 solver 采样数，不含参考解和 nop |
+| `calibrate.low` / `high` | 接受题目的严格通过率区间，含端点；只描述配置的 solver 模型 |
+| `calibrate.parallel` | 单场景校准工作的并发上限 |
+| `leakage.benchmark_labels` | 当前数据集名称/别名列表；检查场景标题和任务文件，大小写、空格、连字符、下划线不敏感 |
+| `leakage.ngram` | 文本分片长度；拉丁文字按词、中日韩文字按字符 |
+| `leakage.max_containment` | 可接受的原题包含率上限；另有长片段复制与私有答案检查 |
+| `export.max_tokens` | 单条训练样本最大 token 数；null 关闭长度限制 |
+| `export.tokenizer` | 可选 tokenizer 本地路径或模型名，需安装 transformers；null 使用字符估算 |
+| `export.compaction_markers` | CLI 上下文压缩提示词特征，用于还原训练片段 |
+| `export.pairs` | 是否同时导出偏好对 |
+
+目标范围由 `--benchmarks` 说明和评测材料决定；名称检查只读取配置，不内置数据集名单。
+例如可设置 `benchmark_labels: ["ReferenceSuite", "Reference Suite"]`。空列表只关闭名称检查，原题文本和私有内容检查仍运行。
+
+## 执行配置：exec.yaml
+
+| 字段 | 作用 |
+|---|---|
+| `endpoints.<name>.upstream` | 模型 API 基地址，替换模板中的保留示例域名，不附加 /v1；使用适配器支持的协议 |
+| `endpoints.<name>.api_key_env` | 网关读取的凭证环境变量名 |
+| `endpoints.<name>.auth_header` | bearer、x-api-key 或 both，按服务端要求选择 |
+| `harnesses.<name>.endpoint` | 做题模型使用的 endpoint 名称 |
+| `harnesses.<name>.argv` / `resume_argv` | 容器 CLI 的首轮/续轮参数；其中路径为容器路径或运行时占位符 |
+| `harnesses.<name>.timeout_s` | 整个求解对话的时限 |
+| `sim.endpoint` | 模拟用户使用的模型 endpoint |
+| `sim.done_marker` | 模拟用户表示对话完成的标记 |
+| `docker.default_base` | 默认的已批准运行镜像 |
+| `docker.bases` | 允许的基础镜像名到宿主 Dockerfile 路径的映射；缺省使用随项目提供的公共镜像定义 |
+| `docker.workdir_prefix` | 容器内任务工作区父目录，不是宿主输出目录 |
+| `docker.cpus` / `memory` | 单个做题容器的 CPU/内存限制 |
+| `docker.copy_in` | 可选宿主文件到容器路径的映射，源路径相对启动目录 |
+| `scratch_root` | 执行方的临时文件父目录，默认 `<系统临时目录>/trajevo-exec` |
+| `env.*` | 作者容器设置，如资源限制、模型 endpoint、网关监听地址和 CLI settings |
+
+Docker 镜像、作者容器和求解容器的详细契约见 [环境保存与复用](../docs/environments.md)。

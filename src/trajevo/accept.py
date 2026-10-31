@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 from trajevo.config import Config, ExportConfig
 from trajevo.tasks import load_spec
+from trajevo.fsutil import read_json
 from trajevo.trajectory import INFRA_ERROR, MAIN, TRAINABLE_KINDS, Segment, analyse
 log = logging.getLogger(__name__)
 
@@ -50,6 +51,25 @@ def make_counter(cfg: ExportConfig) -> Counter | None:
 
 
 OUTCOME = "outcome.json"
+
+
+def attempt_outcomes(attempts: Path) -> list[tuple[Path, dict[str, Any]]]:
+    outcomes = []
+    for attempt in sorted(p for p in attempts.glob("*") if p.is_dir()):
+        try:
+            outcome = read_json(attempt / OUTCOME)
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not outcome.get("superseded"):
+            outcomes.append((attempt, outcome))
+    return outcomes
+
+
+def count_task_trajectories(config: Config, task: Path, attempts: Path) -> int:
+    """Use the same cleanliness and length filters as the final SFT exporter."""
+    collector = _Collector(config, 0)
+    collector.add_task(task, attempt_outcomes(attempts))
+    return len(collector.sft)
 
 def _segment_record(segment: Segment, meta: dict[str, Any]) -> dict[str, Any]:
     return {"messages": list(segment.messages), "tools": list(segment.tools) or None,

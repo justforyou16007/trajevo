@@ -1,14 +1,23 @@
-"""Configuration of the local side. Relative paths resolve against the config file's directory.
+"""Configuration of the local side. Relative paths resolve against the invocation directory.
 Keep YAML files ASCII-only (some Windows tools read them as GBK).
 """
 
 from __future__ import annotations
 
+import os
 import tempfile
 from pathlib import Path
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+DEFAULT_MODEL = "deepseek-v4.1-flash-1017"
+INVOCATION_DIR_ENV = "TRAJEVO_INVOCATION_DIR"
+
+
+def execution_root() -> Path:
+    """Original host command directory, preserved when a worker uses a temporary cwd."""
+    return Path(os.environ.get(INVOCATION_DIR_ENV) or Path.cwd()).resolve()
 
 # Environment variables a local agent may see; everything else (API keys, tokens) is withheld.
 DEFAULT_ENV_PASSTHROUGH = (
@@ -67,14 +76,14 @@ class AgentsConfig(_Cfg):
 class ExecutorConfig(_Cfg):
     """The execution side, as one command per attempt: ``{handoff}`` (handoff dir), ``{out}``
     (result dir to fill), ``{harness}``, ``{model}``, ``{handoff_id}``, ``{attempt}``,
-    ``{python}``, ``{config_dir}``."""
+    ``{python}``, ``{invocation_dir}``."""
 
     command: list[str] = Field(min_length=1)
     harness: str = "default"
     timeout_s: float = Field(default=7200, gt=0)
     env_passthrough: list[str] = Field(default_factory=list)
     # how a reference solution runs in the task's runtime (calibration): {handoff} {out} {solution}
-    # {python} {config_dir}; e.g. exec-docker's ``run_docker.py solve``. Empty: tasks are not calibrated.
+    # {python} {invocation_dir}; e.g. exec-docker's ``run_docker.py solve``. Empty: tasks are not calibrated.
     solve_command: list[str] = Field(default_factory=list)
 
 
@@ -101,12 +110,13 @@ class HubConfig(_Cfg):
     ``trajevo-env`` command; the hub serves those requests and runs every container."""
 
     # how a scenario session is started (the execution side's job, e.g. skills/exec-env/scripts/run_env.py):
-    # {python} {config_dir} {work} {prompt} {model} {service_port} {token} {scenario} {skills} {out}
+    # {python} {invocation_dir} {work} {prompt} {model} {service_port} {token} {scenario} {skills} {out}
     env_command: list[str] = Field(default_factory=list)
     env_passthrough: list[str] = Field(default_factory=list)  # e.g. the API key the env's gateway injects
     # without env_command the session runs on this machine with agents.cli: no filesystem isolation
     # (it can read the calibration rounds and edit state.json). Only for tests or trusted runs.
     local_session: bool = False
+    target_trajectories: int | None = Field(default=None, ge=1)  # global qualifying SFT records; None uses task count
     # where trajevo-env's service listens: 127.0.0.1 works with Docker Desktop (host.docker.internal
     # reaches the host's loopback); on native Linux use the docker bridge address (e.g. 172.17.0.1)
     bind_host: str = "127.0.0.1"
@@ -142,6 +152,7 @@ class ExecutionConfig(_Cfg):
 
 
 class LeakageConfig(_Cfg):
+    benchmark_labels: list[str] = Field(default_factory=list)  # current dataset names/aliases; no built-in target list
     ngram: int = Field(default=8, ge=2)  # tokens: latin words / single CJK characters
     max_containment: float = Field(default=0.3, ge=0, le=1)
     min_shared_file_bytes: int = Field(default=256, ge=1)
@@ -168,7 +179,7 @@ class ExportConfig(_Cfg):
 class Config(_Cfg):
     run_root: Path
     prompts_dir: Path
-    model: str | None = None  # one model for the whole process (local agents, executor, simulated user)
+    model: str | None = DEFAULT_MODEL  # one model for the whole process (local agents, executor, simulated user)
     feedback: Path | None = None  # input of the main flow (or --feedback)
     results_dir: Path | None = None  # raw evaluation results, for `trajevo feedback`
     benchmark_texts_dir: Path | None = None  # benchmark task texts (*.txt) for the leakage check
@@ -218,9 +229,9 @@ _PATHS = ("run_root", "prompts_dir", "feedback", "results_dir", "benchmark_texts
 
 
 def load_config(path: str | Path) -> Config:
-    path = Path(path).resolve()
+    path = Path(path).expanduser().resolve()
     data = dict(yaml.safe_load(path.read_text(encoding="utf-8")) or {})
-    base = path.parent
+    base = Path.cwd().resolve()
     for key in _PATHS:
         if key in data:
             data[key] = _resolve(base, data[key])
@@ -228,5 +239,10 @@ def load_config(path: str | Path) -> Config:
     for role in roles.values():
         if isinstance(role, dict) and role.get("skills"):
             role["skills"] = [_resolve(base, s) for s in role["skills"]]
-    data["template_vars"] = {"config_dir": str(base), **data.get("template_vars", {})}
+    export = data.get("export") or {}
+    tokenizer = export.get("tokenizer")
+    if tokenizer and (str(tokenizer).startswith((".", "~")) or Path(str(tokenizer)).is_absolute()
+                      or (base / str(tokenizer)).exists()):
+        export["tokenizer"] = str(_resolve(base, tokenizer))
+    data["template_vars"] = {**data.get("template_vars", {}), "invocation_dir": str(base)}
     return Config.model_validate(data)

@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from trajevo.agent import minimal_env, render_template, run_process
+from trajevo.agent import host_env, render_template, run_process
 from trajevo.config import CliTemplate, Config, DEFAULT_UNPARSED_TOOL_CALL_PATTERNS, ExportConfig
 from trajevo.tasks import INSTRUCTION, MCP_SERVERS, TaskSpec, mcp_servers
 from trajevo.fsutil import read_json, remove_tree, write_json
@@ -819,7 +819,7 @@ async def execute(config: Config, handoff_dir: Path, handoff_id: str, attempt_di
     started = time.time()
     result = await run_process(invocation, attempt_dir, config.executor.timeout_s,
                                attempt_dir / "exec.stdout.log", attempt_dir / "exec.stderr.log",
-                               minimal_env(config.executor.env_passthrough))
+                               host_env(config, config.executor.env_passthrough))
     record = {"returncode": result.returncode, "timed_out": result.timed_out, "duration_s": result.duration_s,
               "started": started, "ended": time.time(), "harness": config.executor.harness, "attempt": attempt}
     write_json(attempt_dir / "exec.json", record)

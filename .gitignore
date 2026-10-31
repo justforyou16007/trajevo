@@ -5,6 +5,8 @@ __pycache__/
 .coverage
 runs/
 runs_dryrun/
+benchmark_texts/
+configs/exec.yaml
 data/pool/
 phase0_logs/
 .docker/

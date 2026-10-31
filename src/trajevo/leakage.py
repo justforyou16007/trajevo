@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from trajevo.config import ConfigError, LeakageConfig
-from trajevo.scenarios import BENCHMARK_LABEL
+from trajevo.scenarios import contains_benchmark_label
 from trajevo.fsutil import FILE, file_digest, walk_tree
 
 _CJK = "぀-ヿ㐀-䶿一-鿿豈-﫿가-힯"
@@ -368,7 +368,7 @@ def check_task(task_dir: Path, index: LeakageIndex, cfg: LeakageConfig) -> dict[
     shared = index.shared_files(task_dir / "environment")
     reasons = []
     for name, text in {**agent_texts, **private}.items():
-        if BENCHMARK_LABEL.search(text):
+        if contains_benchmark_label(text, cfg.benchmark_labels):
             reasons.append(f"{name}: benchmark labels belong in host provenance, not authored task content")
     if score > cfg.max_containment:
         reasons.append(f"too similar to a benchmark task (containment {score} > {cfg.max_containment})")

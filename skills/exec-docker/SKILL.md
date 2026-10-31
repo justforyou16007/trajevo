@@ -51,7 +51,7 @@ environment (LibreOffice recalculation, the task's tools and tests):
 ```yaml
 execution:
   runtime_command: ["{python}", "<skills>/exec-docker/scripts/run_docker.py", "check",
-                    "--config", "{config_dir}/exec.yaml", "--dir", "{dir}", "--dockerfile", "{dockerfile}"]
+                    "--config", "{invocation_dir}/configs/exec.yaml", "--dir", "{dir}", "--dockerfile", "{dockerfile}"]
 ```
 
 ## Config

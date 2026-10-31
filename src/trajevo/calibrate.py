@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from trajevo.accept import OUTCOME
-from trajevo.agent import minimal_env, render_template, run_process
+from trajevo.agent import host_env, render_template, run_process
 from trajevo.config import CliTemplate, Config
 from trajevo.fsutil import copy_tree, read_json, write_json, remove_tree
 from trajevo.tasks import MCP, WORKSPACE, load_spec
@@ -85,7 +85,7 @@ class Calibrator:
         out.mkdir(parents=True, exist_ok=True)
         result = await run_process(invocation, out.parent, self.config.executor.timeout_s,
                                    out.parent / "solve.stdout.log", out.parent / "solve.stderr.log",
-                                   minimal_env(self.config.executor.env_passthrough))
+                                   host_env(self.config, self.config.executor.env_passthrough))
         return {"returncode": result.returncode, "timed_out": result.timed_out, "duration_s": result.duration_s}
 
     async def oracle(self, task_dir: Path, handoff_dir: Path, run_dir: Path) -> dict[str, Any]:

@@ -43,7 +43,7 @@ temporary directory for Docker even when its host environment is minimal.
 
 ```yaml
 hub:
-  env_command: ["{python}", ".../skills/exec-env/scripts/run_env.py", "--config", "{config_dir}/exec.yaml",
+  env_command: ["{python}", ".../skills/exec-env/scripts/run_env.py", "--config", "{invocation_dir}/configs/exec.yaml",
                 "--work", "{work}", "--prompt", "{prompt}", "--model", "{model}", "--port", "{service_port}",
                 "--token", "{token}", "--scenario", "{scenario}", "--skills", "{skills}", "--out", "{out}"]
   env_passthrough: [ANTHROPIC_AUTH_TOKEN]
@@ -57,7 +57,7 @@ agents:
                .../skills/fetch-arxiv, .../skills/mcp-template]
 executor:
   solve_command: ["{python}", ".../skills/exec-docker/scripts/run_docker.py", "solve", "--config",
-                  "{config_dir}/exec.yaml", "--solution", "{solution}", "{handoff}", "{out}"]
+                  "{invocation_dir}/configs/exec.yaml", "--solution", "{solution}", "{handoff}", "{out}"]
 ```
 
 Without `hub.env_command` the session would run on this machine with `agents.cli`: no filesystem

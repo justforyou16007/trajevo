@@ -48,12 +48,21 @@ def test_containment_survives_padding(tmp_path: Path) -> None:
 def test_task_metadata_is_scanned_for_copied_content_and_benchmark_labels(tmp_path):
     task = _task(tmp_path, "Process the fresh records according to their policy.")
     metadata = task / "task.toml"
-    metadata.write_text('[task]\nname="fresh-task"\nkeywords=["automationbench"]\n')
-    report = check_task(task, UNRELATED, CFG)
+    metadata.write_text('[task]\nname="fresh-task"\nkeywords=["reference-suite"]\n')
+    report = check_task(task, UNRELATED, LeakageConfig(benchmark_labels=['ReferenceSuite']))
     assert any("task.toml" in reason and "benchmark labels" in reason for reason in report["reasons"])
     metadata.write_text('[task]\nname="fresh-task"\ndescription=' + json.dumps(EVAL_TEXT) + '\n')
     report = check_task(task, LeakageIndex.build([("source", EVAL_TEXT)], 8), CFG)
     assert any("too similar" in reason for reason in report["reasons"])
+
+
+@pytest.mark.parametrize('label,visible', [('ReferenceSuite','reference_suite'),
+    ('Dataset+[v3]','DATASET+[v3]'), ('内部测评','内部测评')])
+def test_any_configured_dataset_label_is_checked(tmp_path, label, visible):
+    task = _task(tmp_path, f'Complete the fresh task. Source: {visible}')
+    assert check_task(task, UNRELATED, LeakageConfig())['passed']
+    report = check_task(task, UNRELATED, LeakageConfig(benchmark_labels=[label]))
+    assert not report['passed'] and any('benchmark labels' in r for r in report['reasons'])
 
 
 @pytest.mark.parametrize('location', ['instruction.md', 'task.toml', 'solution/solve.sh'])

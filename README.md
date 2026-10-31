@@ -2,164 +2,136 @@
 
 简体中文 | [English](README.en.md)
 
-TrajEvo 面向 **tau2-bench 与 AutomationBench** 生产 agent 训练任务和执行轨迹。模型通过 skills 分析业务场景、设计任务并根据校准结果修订；Python 负责污染检查、隔离执行、提交快照、重试和导出。
+TrajEvo 根据评测结果、数据集说明和历史统计，生产 agent 训练任务与执行轨迹。目标范围由输入材料指定，不绑定固定数据集。
+模型通过 skills 探索业务场景、设计环境与任务，并根据校准报告修订；宿主负责污染检查、隔离执行、快照、重试与导出。
 
 ```text
-场景反馈 → skills 出题 → 检查 → 校准 → 按报告修订 → 导出任务与轨迹
+场景反馈 → skills 出题与环境生成 → 检查 → 校准与修订 → 任务和轨迹导出
 ```
 
-当前版本：**0.9.0**。支持单轮、模拟用户多轮、文件任务和纯工具任务；材料采集按需进行。SkillsBench 仅为格式参考，不属于目标测评。
+支持单轮、模拟用户多轮、文件任务与纯工具任务；材料采集按需进行。
 
 ## 快速开始
 
-以下命令均从仓库根目录执行，Python 环境需已激活。
-
-### 1. 准备环境与配置
-
-- Python **3.11+**。
-- Docker；已验证 Windows + Docker Desktop。本地镜像复用使用 `docker` driver 的 builder。
-- 宿主可用的 Claude Code CLI 和模型凭证。反馈会话在宿主运行，容器中预装 CLI 不替代宿主配置。
+需要 Python 3.11+、Docker 和宿主可用的 Claude Code CLI。以下命令从仓库根目录执行，Python 环境需已激活。
 
 ```bash
 python -m pip install -e ".[dev]"
 ```
 
-复制两份配置模板：
+### 配置
 
-| 模板 | 本地配置 | 用途 |
-|---|---|---|
-| `configs/default.yaml` | `configs/local.yaml` | 模型、角色 skills、输入路径、出题预算、校准和导出 |
-| `configs/exec.example.yaml` | `configs/exec.yaml` | 模型端点、harness、模拟用户、镜像与容器资源 |
+直接编辑 [configs/default.yaml](configs/default.yaml)，不必复制。需要保存多组实验设置时可以另存副本。
+将 [configs/exec.example.yaml](configs/exec.example.yaml) 复制为 `configs/exec.yaml`，配置自己的模型端点；该本地文件默认被 Git 忽略。
 
-设置模型、端点和配置所引用的凭证环境变量。自定义模型端点时，宿主 CLI 与执行方需分别配置；只修改 exec.yaml 不会改变宿主反馈会话的端点。
+默认模型是 **deepseek-v4.1-flash-1017**，角色和 solver 可分别覆盖。实际模型由端点提供，Claude Code 是调用它的 harness。
+宿主反馈 CLI 通过环境变量取得端点和凭证；执行侧由 exec.yaml 配置网关：
 
-主配置的相对路径以 **configs/ 所在位置**为基准；下面将工作数据放在仓库的同级目录 `../trajevo-work/`：
+| 设置 | 用途 |
+|---|---|
+| `ANTHROPIC_BASE_URL` | 宿主 CLI 使用的兼容 API 基地址 |
+| `ANTHROPIC_AUTH_TOKEN` | 执行模板默认读取的凭证变量，值不写进 YAML |
+| `endpoints.main.upstream` | exec.yaml 中的模型端点，替换保留的示例域名 |
+| `model` / `harness.solve_model` | 全局模型与可选 solver 覆盖 |
+| `hub.target_trajectories` | 全局合格 SFT 条目目标，默认 16 |
+| `leakage.benchmark_labels` | 本次数据集名称/别名，用于名称检查，默认空列表 |
 
-```yaml
-# configs/local.yaml：修改模板中对应的字段，保留其他配置。
-run_root: ../../trajevo-work/runs/demo
-feedback: ../../trajevo-work/runs/demo/feedback.md
-benchmark_texts_dir: ../../trajevo-work/benchmarks/task_texts
-sandbox_root: ../../trajevo-work/cache/agents
-results_dir: null
-```
+认证头和凭证变量名可以按服务要求调整。宿主 CLI 与容器网关分别配置，镜像中预装 CLI 不会替代宿主配置。
 
-查重库必须位于 run_root 之外；sandbox_root 应位于代码仓库和 run_root 之外。更多设置见 [配置说明](configs/README.md)。原生 Linux Docker 还需把 `hub.bind_host`、执行配置中的 `docker.gateway_bind_host` 和 `env.gateway_bind_host` 设置为容器可达的宿主地址。
+**所有宿主路径相对启动命令的工作目录解析。** 默认 `run_root: runs` 写到启动目录的 runs/；
+`prompts_dir: prompts` 从启动目录的 prompts/ 读取作者模板。YAML 放在哪个目录不改变这个基准。
+默认配置假定在仓库根目录启动；完整字段解释见 [配置参考](configs/README.md)。
 
-### 2. 预构建公共镜像
+### 准备公共镜像
 
 ```bash
 python skills/exec-docker/scripts/run_docker.py images --config configs/exec.yaml
 ```
 
-该命令准备公共运行镜像及薄层作者镜像，预装 Claude Code **2.1.201**、Codex CLI **0.164.0**、Python、Node.js、Git、编译工具和 Reward Kit **0.2.0**。任务使用 `FROM trajevo-runtime:24.04`，只在构建任务镜像时添加任务专属依赖。
+公共运行镜像和作者镜像复用预装的 Claude Code、Codex CLI、Python、Node.js、Git、编译工具及 Reward Kit。
+任务从 `trajevo-runtime:24.04` 派生，在构建时增加专属依赖。执行前须准备镜像，不在每次任务内重新安装公共工具。
+Codex CLI 已预装，但原生 Codex harness 适配尚未完成；当前使用 Claude Code 执行适配器。
+本地镜像复用使用 Docker 的 `docker` driver；Linux 上还需配置容器可达的宿主网关地址。
 
-执行时要求公共镜像已准备好；不会现场安装缺失的公共工具。Codex CLI 已预装，**原生 Codex harness 适配尚未完成**；当前执行适配器使用 Claude Code。允许的基础镜像由宿主执行配置管理。
+### 生成反馈与原题查重库
 
-### 3. 生成场景反馈与查重文本
-
-在仓库根目录准备 `benchmarks.md`，说明目标测评、来源或版本，以及希望分析的问题。也可以提供已有评测结果。
-
-```bash
-trajevo feedback --config configs/local.yaml --benchmarks benchmarks.md --texts-out ../trajevo-work/benchmarks/task_texts --out ../trajevo-work/runs/demo/feedback.md
-```
-
-`--texts-out` 用于首次准备 benchmark 逐题文本；已有可用查重库时可以省略。宿主递归索引 benchmark_texts_dir 下的 txt 文件。来源、版本和覆盖范围需要自行确认，文件数量不代表官方题量。
-
-已有评测结果时，可用 `--results PATH`，或设置主配置的 results_dir。`--previous-stats`、`--previous-feedback` 可显式提供历史输入。单独生成反馈无需先有查重库，出题和独立采集则要求非空索引。
-
-### 4. 出题、校准与导出
+准备 `benchmarks.md`，写明当前目标数据集、来源、版本和希望探索的问题，也可以提供已有评测结果：
 
 ```bash
-trajevo data --config configs/local.yaml --iter 1
+trajevo feedback --config configs/default.yaml --benchmarks benchmarks.md --texts-out benchmark_texts --out runs/feedback.md
 ```
 
-此命令读取配置中的反馈，每个业务场景运行一个作者会话，完成出题、检查、校准及修订。可用 `--scenarios 1,3` 选择场景。反馈缺失时，可通过 `--benchmarks`、`--results` 或配置的 results_dir 等输入先生成反馈。
+已有查重库时可以省略 --texts-out；已有评测可传 --results 或设置 results_dir。
+单独反馈不要求先有原题索引，出题前则必须有非空、可检查的 benchmark_texts_dir。它不能位于 run_root 之内。
+目标名称不内置在代码中；空 benchmark_labels 只关闭名称检查，原题相似度与私有内容检查仍运行。
 
-**`--iter` 是手动编号。** 相同 run_root 和编号会恢复已有状态；输入、模型或 benchmark 版本改变时应使用新的 run_root。程序不会自动进入下一轮、训练 student 或执行官方 benchmark。任务内的 r0/r1 是修订轮次，与顶层编号不同。
+### 出题、校准与导出
 
-## 输出在哪里
+```bash
+trajevo data --config configs/default.yaml --iter 1
+```
 
-使用上面的配置，主要持久产物位于：
+每个场景运行一个作者会话，调用 create-task/rewardkit 等 skills 生成任务、环境、参考解和 verifier，再按报告修订。
+目标按最终合格 sft.jsonl 的条目数计：必须来自接受任务、严格通过、轨迹干净且长度合格。
+任务数、修订次数和时间预算仍是上限；预算先耗尽时保留结果并报告缺口，不把数量不足视为目标完成。
+
+`iter` 是手动工作批次编号，决定 iter-NNN 目录；复用编号会恢复已有状态，不会自动训练 student、执行正式评测或进入下一轮。
+改变反馈、模型或数据版本时使用新的编号或 run_root。`--scenarios 1,3` 可以选择场景。
+
+## 输出与复用
+
+默认配置的持久产物都相对启动目录：
 
 ```text
-../trajevo-work/
-├── benchmarks/task_texts/             宿主原题查重库
-└── runs/demo/
-    ├── feedback.md                   本次使用的反馈
-    ├── feedback.runs/<attempt-id>/    逐次反馈、日志和结果记录
-    └── iter-001/
-        ├── data.json                 本次出题运行记录
-        ├── scenarios/sNN/            工作区、快照、校准报告与会话记录
-        └── export/
-            ├── tasks/                接受的任务快照
-            ├── sft.jsonl             严格通过且干净的训练片段
-            ├── rollouts.jsonl        已评分的校准尝试，含失败尝试
-            ├── stats.json            任务校准与生产统计
-            └── summary.json          导出数量与筛选统计
+benchmark_texts/                      宿主原题索引
+runs/
+  feedback.md                        当前反馈
+  feedback.runs/<attempt>/            分次反馈与日志
+  iter-001/
+    data.json                        本批工作记录
+    scenarios/sNN/                   作者工作区、每轮快照、状态和校准证据
+    export/
+      tasks/                         接受的完整任务与环境源文件
+      sft.jsonl                      合格训练条目
+      rollouts.jsonl                 已评分的校准尝试，含失败尝试
+      stats.json                     任务和 solver 校准统计
+      summary.json                   目标、实际数量、缺口与过滤统计
+      pairs.jsonl                    可选偏好对
 ```
 
-启用 `export.pairs` 后还会生成 `pairs.jsonl`。SFT 只来自接受任务中的合格尝试，排除模拟用户调用。轨迹上下文从记录网关还原，包含压缩和子会话片段。
+环境内容会保存：Dockerfile、初始输入、skills、MCP 服务源码与数据都在工作区、快照和接受任务导出中。
+每次执行后的工作区与 MCP 状态另存于尝试结果。可复制导出的任务到新批次继续拓展；Docker 镜像本身只是缓存，不会自动打包。
+见 [目录与批次语义](docs/repository-layout.md) 和 [环境保存与复用](docs/environments.md)。
 
-`stats.json` 不代表正式 benchmark 成绩；校准通过率属于配置的 solver 模型，不能直接当作目标 student 的准确率。反馈记录中的费用为 **CLI 估算**，不等同于服务商账单，超时调用也可能产生费用。
+summary.json 的 target_reached / remaining_trajectories 表示目标完成情况。并发执行可能产生余量，原始证据保留，SFT 最多导出目标条数。
+一次求解可能因压缩或子会话形成多个 SFT 条目。stats.json 不是正式数据集评测成绩，solver 校准通过率也不等同于 student 准确率。
+CLI 费用为估算，超时调用也可能计费。
 
-当前仍使用 iter-NNN 目录；run-id、显式 resume 和输入指纹核对属于待实现方案。现有临时目录也尚未统一到一个 cache 配置入口。见 [目录与运行语义](docs/repository-layout.md)。
+## 反馈与任务契约
 
-## 场景反馈与任务约定
+反馈直接由一个探索会话产出，没有独立提取阶段或必填能力表。使用 `### 场景 N：业务情境` 标题，正文自由分析证据、约束和变化条件。
+正文允许来源名称和链接；作者要另造实例、数据、工具和答案。精确的可选提示可以约束交互与 skills/MCP，未指定时由作者选择。
+详见 [反馈说明](docs/feedback.md)。
 
-反馈由一个探索会话直接产出。每个场景用以下标题，正文自由分析证据、困难、规则和可变化条件：
+任务采用 Harbor 布局：task.toml、instruction.md、environment/、solution/solve.sh、tests/test.sh 和多轮任务可选的私有 user_sim.md。
+同一 verifier 用于参考解、nop 和 solver，并原样导出。部分分与严格 passed 分开，nop 只作诊断；参考解必须通过，solver 通过率须在配置区间。
+支持程序化验证与 Reward Kit 模型评判，依赖须在构建时安装。MCP/对话需要 TrajEvo 运行适配，不能仅凭目录布局假定独立 Harbor 可直接运行。
 
-```markdown
-### 场景 1：月度报销的三单核对与差异处置
+最终任务检查原题重合、长片段复制、配置标签和私有答案。做题模型不接收 tests、参考解或私有用户目标；MCP 文件单独隔离。
+这些措施不能证明语义新颖性或排除结构性过拟合，需要独立场景评测。可信本地测试开关不提供容器文件系统隔离。
 
-核对报销单、发票与公司卡流水，处理重复、缺票和跨月费用，并通知员工。
-```
+## 文档与验证
 
-正文可包含测评名称、来源链接和失败案例。没有独立提取阶段或必填能力表；交互形式及是否提供 skills/MCP 仅在给出精确的可选交付提示时约束任务类型，未指定时由作者选择。没有 student 实测结果时，分析应区分假设与实测。
-
-作者使用 [author-task](skills/author-task/SKILL.md)、[create-task](skills/create-task/SKILL.md) 和 [rewardkit](skills/rewardkit/SKILL.md)，直接生成 Harbor 布局：
-
-```text
-task/
-├── task.toml
-├── instruction.md
-├── environment/
-│   ├── Dockerfile
-│   ├── workspace/           可选文件输入
-│   ├── skills/              可选任务技能
-│   └── mcp/                 可选工具服务与数据
-├── solution/solve.sh
-├── tests/test.sh
-└── user_sim.md              多轮任务的私有用户说明
-```
-
-同一份 verifier 用于参考解、空做基线（nop）和 solver，并原样导出。部分分 score 与严格 passed 分开；参考解必须通过，solver 严格通过率须落在配置区间，nop 仅作诊断。支持程序化检查和经 Reward Kit 执行的模型评判，依赖需在构建时装好。
-
-这是 Harbor 布局加 TrajEvo 的 MCP/对话运行适配。独立使用 `harbor run` 还需要对接相应输入，不能仅凭目录格式假定直接兼容。上游 skills 的固定版本和许可证见 [来源记录](skills/harbor-upstream.json)。
-
-## 污染检查与隔离
-
-- 对最终任务的指令、元数据、环境、tests、solution 和用户说明检查 benchmark 重合、长片段复制与标签；环境文件还检查复用和私有答案复制。
-- benchmark 出处留在宿主反馈和日志中；生成任务的 task.toml 等文件不携带测评标签、原题标识或原题答案。
-- 做题模型不接收 tests、参考解或私有模拟用户目标。MCP 服务文件单独隔离，作者通过宿主服务申请检查和校准。
-- 任务执行没有普通互联网路由；模型调用通过记录网关。作者环境可以联网采集材料。
-
-词面查重和权限隔离无法证明语义新颖性或消除结构性过拟合，需要独立场景评测验证泛化。`hub.local_session` 和 `execution.local_verifier` 是无文件系统隔离的可信测试选项。
-
-## 验证与文档
+| 文档 | 内容 |
+|---|---|
+| [配置参考](configs/README.md) | 路径、模型、目标、预算、执行和质量字段 |
+| [Skills 索引](skills/README.md) | 模型技能与执行组件职责 |
+| [作者指南](skills/author-task/SKILL.md) | Harbor 文件、verifier 和运行契约 |
+| [上游来源](skills/harbor-upstream.json) | 固定技能版本与许可证 |
 
 ```bash
 python -m pytest -q
 ```
 
-最新完整回归为 **144 项通过**，包含假模型完整流程与真实 Docker/verifier 集成。Docker 测试需要已准备的镜像；这不等同于全部路径都经过真实模型验收。Claude Code 复审因超时和接口错误尚未取得通过结论，详细记录见 [0.9 实现与验证](docs/implementation-0.9.md)。
-
-| 文档 | 内容 |
-|---|---|
-| [配置说明](configs/README.md) | 两份配置、输入和相对路径规则 |
-| [Skills 索引](skills/README.md) | 模型技能与执行组件的职责 |
-| [目录与运行语义](docs/repository-layout.md) | 当前路径、历史产物和待实现方案 |
-| [场景反馈设计](docs/scenario-feedback.md) | 简化依据与参考方法 |
-| [更新记录](CHANGELOG.md) | 版本变更与破坏性调整 |
-
-辅助命令包括 `collect`、`check-env`、`leakage`、`handoff` 和 `trace`，参数见 `trajevo --help`。命令结果以 JSON 输出：0 表示处理完成，1 表示检查未通过，2 表示配置或工具错误；确认生产目标是否达到时，还需检查导出数量。
+测试包含假模型完整流程及真实 Docker/verifier 集成，Docker 测试需要已准备的镜像。
+其他命令见 `trajevo --help`。命令结果为 JSON：0 表示完成，1 表示检查失败或配置的轨迹目标未达成，2 表示配置/工具错误。

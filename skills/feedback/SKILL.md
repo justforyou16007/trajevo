@@ -6,7 +6,7 @@ description: 在一个会话中探索测评结果、公开材料与历史统计�
 # 场景反馈
 
 阅读当前目录中的 results/、benchmarks.md、stats.json、previous_feedback.md（仅部分可能存在）。
-目标仅为 tau2-bench 与 AutomationBench；其他方法只作参考。需要更多证据时使用已安装的 fetch-* skills。
+目标测评、数据集和分析范围由本次输入材料指定，不预设固定名称或数量。需要更多证据时使用已安装的 fetch-* skills。
 
 直接写 `feedback.md`。每个可独立出题的业务场景用 `### 场景 N：具体业务场景` 标题，编号唯一。
 标题描述事情发生的情境，例如“缺货订单的替换与退款”“跨表报销记录的差异核对”；不要用 benchmark 名称或“工具能力”“多轮方向”代替场景。

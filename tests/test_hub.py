@@ -1,5 +1,6 @@
 from pathlib import Path
 import asyncio
+import json
 import pytest
 from conftest import FIXTURES, RUN_PY, make_config
 from trajevo.calibrate import ACCEPTED, TOO_EASY, TOO_HARD, ORACLE_FAILED, verdict, Calibrator, Limits, IncompleteRound
@@ -95,6 +96,43 @@ async def test_data_end_to_end(tmp_path, upstream):
     before=(d / "rounds/flaky-ledger/r0/cal/calibration.json").stat().st_mtime_ns
     await Hub(config, 3, only=["1"]).run()
     assert (d / "rounds/flaky-ledger/r0/cal/calibration.json").stat().st_mtime_ns == before
+
+
+@pytest.mark.parametrize('target,chars_per_token,expected',[(1,3.0,1),(5,3.0,2),(1,0.01,0)])
+async def test_trajectory_goal_counts_only_exportable_records(tmp_path, upstream, capsys, target, chars_per_token, expected):
+    from trajevo.cli import main
+    url,_ = upstream
+    feedback = tmp_path/'feedback.md'
+    feedback.write_text(FEEDBACK,encoding='utf-8')
+    config = make_config(tmp_path,url,feedback=str(feedback),
+        executor={'solve_command':solve_command(tmp_path)},
+        hub={'local_session':True,'target_trajectories':target,'tasks_per_scenario':1,'max_rounds':1,'session_restarts':0},
+        export={'max_tokens':131072 if chars_per_token==3 else 256,'chars_per_token':chars_per_token})
+    code = await asyncio.to_thread(main,['data','--config',str(tmp_path/'config.yaml'),'--iter','1','--scenarios','1'])
+    result = json.loads(capsys.readouterr().out)
+    summary = result['export']
+    assert summary['n_sft'] == expected
+    assert summary['target_trajectories'] == target
+    assert summary['remaining_trajectories'] == target-expected
+    assert summary['target_reached'] == (expected>=target)
+    assert code == (0 if expected>=target else 1)
+    assert summary['n_accepted'] == 1
+    root = config.run_root/'iter-001'
+    assert len(list(iter_jsonl(root/'export/sft.jsonl'))) == expected
+    # Initial environment sources are retained byte-for-byte for later expansion.
+    snapshot = root/'scenarios/s01/rounds/flaky-ledger/r0/snapshot/environment'
+    exported = root/'export/tasks/s01-flaky-ledger/environment'
+    assert {p.relative_to(snapshot):p.read_bytes() for p in snapshot.rglob('*') if p.is_file()} == {
+            p.relative_to(exported):p.read_bytes() for p in exported.rglob('*') if p.is_file()}
+    state = read_json(root/'scenarios/s01/state.json')
+    assert state['tasks']['flaky-ledger']['n_sft'] == (2 if chars_per_token==3 else 0)
+    if expected >= target:
+        calibration = root/'scenarios/s01/rounds/flaky-ledger/r0/cal/calibration.json'
+        before = calibration.stat().st_mtime_ns
+        again = await asyncio.to_thread(main,['data','--config',str(tmp_path/'config.yaml'),'--iter','1','--scenarios','1'])
+        resumed = json.loads(capsys.readouterr().out)
+        assert again == 0 and resumed['ended']['s01']['sessions'] == 0
+        assert calibration.stat().st_mtime_ns == before  # Reaching the goal does not buy another execution on resume.
 
 async def test_failed_verifier_does_not_consume_round(tmp_path, upstream):
     url,_=upstream

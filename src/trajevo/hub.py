@@ -15,7 +15,7 @@ calibrated tasks; then the export.
 
 A scenario runs one long agent session (``prompts/author.md``): it collects material,
 writes tasks, has them checked and calibrated through ``trajevo-env`` and reworks them from the
-reports, until ``hub.tasks_per_scenario`` tasks are accepted. The session runs on this machine
+reports, until the configured trajectory/task goal or budget is reached. The session runs on this machine
 (``agents.cli``) or, with ``hub.env_command``, wherever the execution side starts it (e.g. a
 container, skills/exec-env). Containers for attempts are only ever started by this process.
 """
@@ -30,8 +30,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from trajevo.accept import _Collector, OUTCOME
-from trajevo.agent import memory_problems, minimal_env, render_template, run_process, run_session
+from trajevo.accept import _Collector, OUTCOME, attempt_outcomes
+from trajevo.agent import memory_problems, host_env, render_template, run_process, run_session
 from trajevo.calibrate import ACCEPTED, Calibrator, Limits
 from trajevo.config import CliTemplate, Config, ConfigError
 from trajevo.scenarios import Scenario, feedback_problems, parse_scenarios, select
@@ -74,7 +74,7 @@ class Hub:
         scenarios = parse_scenarios(text)
         if not scenarios:
             raise ConfigError("feedback.md has no '### 场景 N：…' section (see the feedback skill)")
-        problems = feedback_problems(text)
+        problems = feedback_problems(text, self.config.leakage.benchmark_labels)
         if problems:
             raise ConfigError("; ".join(problems))
         return select(scenarios, self.only)
@@ -108,7 +108,8 @@ class Hub:
                     raise ConfigError(problems[0])
             calibrator = Calibrator(c, Limits(asyncio.Semaphore(c.calibrate.parallel),
                                                            limits["containers"], limits["judges"]))
-            services[d.id] = ScenarioService(c, d, lay, calibrator, self.index)
+            services[d.id] = ScenarioService(c, d, lay, calibrator, self.index,
+                                             lambda: sum(s.n_trajectories() for s in services.values()))
         service = Service(services)
         port = await service.start(c.hub.bind_host)
         record: dict[str, Any] = {"iteration": self.iteration, "feedback": str(self.feedback),
@@ -136,7 +137,7 @@ class Hub:
         deadline = time.monotonic() + self.config.hub.scenario_timeout_s
         sessions = []
         for k in range(self.config.hub.session_restarts + 1):
-            if service.n_accepted() >= self.config.hub.tasks_per_scenario:
+            if service.target_reached():
                 break
             remaining = deadline - time.monotonic()
             if remaining <= 60:
@@ -155,7 +156,7 @@ class Hub:
             if result.get("error") and k == 0 and not service.state["tasks"]:
                 break
         await service.wait_idle()
-        return {"accepted": service.n_accepted(), "sessions": len(sessions),
+        return {"accepted": service.n_accepted(), "n_trajectories": service.n_trajectories(), "sessions": len(sessions),
                 "tasks": {n: t.get("status") for n, t in service.state["tasks"].items()}}
 
     def prompt(self, d: Scenario, service: ScenarioService, k: int) -> str:
@@ -171,6 +172,8 @@ class Hub:
                  f"- task_type: {mode}；skills {yes[d.with_skills]}；MCP {yes[d.with_mcp]}",
                  f"- env_cli: {cli}",
                  f"- target_accepted: {c.hub.tasks_per_scenario}",
+                 f"- target_trajectories: {c.hub.target_trajectories}",
+                 f"- global_trajectories: {service.total_trajectories()}",
                  f"- bootstrap_tasks: {c.hub.bootstrap_tasks}",
                  f"- max_rounds_per_task: {c.hub.max_rounds + 1}",
                  f"- max_tasks: {c.hub.max_tasks_per_scenario}",
@@ -178,6 +181,9 @@ class Hub:
                   f"在 [{c.calibrate.low}, {c.calibrate.high}] 内。"]
         if c.runtime.strip():
             lines.append(f"- runtime: {c.runtime.strip()}")
+        if c.hub.target_trajectories is not None:
+            lines += ["- 本次以全局合格 SFT 条数为目标，target_accepted 不作为停止条件。",
+                      "- 查看 status 的 global_trajectories / target_reached；未达到时在题目、修订和时间预算内继续出新题。"]
         lines += ["", "## 业务场景（来自 feedback.md）", "", d.text]
         if k:
             status = json.dumps(service.status(), ensure_ascii=False, indent=1)
@@ -204,7 +210,7 @@ class Hub:
         invocation = render_template(CliTemplate(argv=c.hub.env_command, stdin=False), variables, None)
         result = await run_process(invocation, service.lay.session, timeout_s,
                                    service.lay.session / f"env-{k}.stdout.log", service.lay.session / f"env-{k}.stderr.log",
-                                   minimal_env(c.hub.env_passthrough))
+                                   host_env(c, c.hub.env_passthrough))
         return {"returncode": result.returncode, "timed_out": result.timed_out, "duration_s": result.duration_s}
 
     # --- export ------------------------------------------------------------------------------------
@@ -223,7 +229,7 @@ class Hub:
                 last = rounds[-1]
                 base = lay.round(name, last["round"])
                 report = cal_report(lay, name, last["round"]) or {}
-                outcomes = _attempt_outcomes(base / "cal" / "attempts")
+                outcomes = attempt_outcomes(base / "cal" / "attempts")
                 meta = {"scenario": d.id, "task": name, "round": last["round"], "verdict": last["verdict"]}
                 tasks_stats.append({**meta, "status": task.get("status"), "n_rounds": len(rounds),
                                     "rounds": [{k: r.get(k) for k in ("round", "verdict", "why", "pass_rate",
@@ -237,6 +243,12 @@ class Hub:
                 if task.get("status") == ACCEPTED and outcomes:
                     collector.add_task(base / "snapshot", outcomes, task_id=f"{d.id}-{name}", extra=meta)
                     export_task(base / "snapshot", out / "tasks" / f"{d.id}-{name}")
+        available = len(collector.sft)
+        target = self.config.hub.target_trajectories
+        if target is not None:
+            collector.sft = collector.sft[:target]
+            if available > target:
+                collector.dropped["over_target"] = available - target
         write_jsonl(out / "sft.jsonl", collector.sft)
         write_jsonl(out / "rollouts.jsonl", rollouts)
         if self.config.export.pairs:
@@ -255,21 +267,12 @@ class Hub:
         summary = {"iteration": self.iteration, "n_scenarios": len(scenarios), "n_tasks": len(tasks_stats),
                    "n_accepted": sum(t["status"] == ACCEPTED for t in tasks_stats), "verdicts": verdicts,
                     "n_sft": len(collector.sft), "n_rollouts": len(rollouts),
+                     "target_trajectories": target, "available_trajectories": available,
+                     "target_reached": len(collector.sft) >= target if target is not None else None,
+                     "remaining_trajectories": max(0, target - len(collector.sft)) if target is not None else None,
                     "n_pairs": len(collector.pairs), "dropped": collector.dropped}
         write_json(out / "summary.json", summary)
         return summary
-
-
-def _attempt_outcomes(attempts: Path) -> list[tuple[Path, dict[str, Any]]]:
-    out = []
-    for attempt_dir in sorted(p for p in attempts.glob("*") if p.is_dir()):
-        try:
-            outcome = read_json(attempt_dir / OUTCOME)
-        except (OSError, json.JSONDecodeError):
-            continue
-        if not outcome.get("superseded"):
-            out.append((attempt_dir, outcome))
-    return out
 
 
 def _rollouts(config: Config, lay: ScenarioLayout, name: str, r: dict[str, Any], meta: dict[str, Any]
@@ -277,7 +280,7 @@ def _rollouts(config: Config, lay: ScenarioLayout, name: str, r: dict[str, Any],
     """The main conversation of every graded attempt of one round, with its score."""
     base = lay.round(name, r["round"])
     out = []
-    for attempt_dir, outcome in _attempt_outcomes(base / "cal" / "attempts"):
+    for attempt_dir, outcome in attempt_outcomes(base / "cal" / "attempts"):
         if outcome.get("status") == INFRA_ERROR or not outcome.get("graded"):
             continue
         try:

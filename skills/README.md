@@ -18,4 +18,4 @@
 
 `exec-local` 也是 Docker 后端共用的协议与网关代码来源，当前不能把它当作未使用文件删除。
 执行配置示例集中在 `configs/exec.example.yaml`，不在各 skill 内分别维护副本。
-此轮保留现有目录和导入路径；没有为每个业务场景新增 skill，也没有修改 vendored Harbor 指南。
+Harbor 技能按来源清单保留固定版本；业务场景由输入和作者会话处理，无需为每个场景新增 skill。

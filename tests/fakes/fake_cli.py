@@ -78,7 +78,7 @@ def feedback(prompt: str) -> None:
     n = len([p for p in Path("results").rglob("*") if p.is_file()]) if Path("results").exists() else 0
     revised = " revised from stats.json" if Path("stats.json").exists() else ""
     _write("feedback.md", f"# 场景反馈{revised}\nRead {n} result files.\n"
-           "参考 tau2-bench 与 AutomationBench；没有结果时这里只提出假设。\n"
+           "参考 Benchmark A 与 ReferenceSuite；没有结果时这里只提出假设。\n"
            "### 场景 1：账本合并后的交付核对\n"
            "合并多份账本后，核对输出与来源是否一致，关注遗漏与无关记录。\n"
            "来源：https://example.org/analysis 。交互和工具形式由出题人按场景选择。\n")

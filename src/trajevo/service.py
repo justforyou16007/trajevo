@@ -43,10 +43,11 @@ from typing import Any
 
 from aiohttp import web
 
-from trajevo.agent import fill, minimal_env
+from trajevo.agent import fill, host_env
 from trajevo.calibrate import ACCEPTED, CALIBRATION, Calibrator, IncompleteRound
 from trajevo.config import Config
 from trajevo.scenarios import Scenario
+from trajevo.accept import count_task_trajectories
 from trajevo.fsutil import FILE, copy_tree, is_link, read_json, remove_tree, walk_tree, write_json
 from trajevo.tasks import DOCKERFILE, check_env, handoff, material_usage, mcp_smoke, type_problems, usage_problems
 from trajevo.harbor import TASK_NAME, layout_problems, material_uses, source_problems
@@ -77,9 +78,10 @@ class ScenarioService:
     """One scenario: its tasks, rounds and calibration jobs."""
 
     def __init__(self, config: Config, scenario: Scenario, lay: ScenarioLayout, calibrator: Calibrator,
-                 index: Callable[[], LeakageIndex]) -> None:
+                 index: Callable[[], LeakageIndex], trajectory_total: Callable[[], int] | None = None) -> None:
         self.config, self.scenario, self.lay, self.calibrator = config, scenario, lay, calibrator
         self.index = index
+        self.trajectory_total = trajectory_total
         self.token = secrets.token_urlsafe(24)
         self.jobs: dict[str, dict[str, Any]] = {}
         self.tasks: dict[str, asyncio.Task[None]] = {}
@@ -96,11 +98,25 @@ class ScenarioService:
     def n_accepted(self) -> int:
         return sum(t.get("status") == ACCEPTED for t in self.state["tasks"].values())
 
+    def n_trajectories(self) -> int:
+        return sum(t.get("n_sft", 0) for t in self.state["tasks"].values() if t.get("status") == ACCEPTED)
+
+    def total_trajectories(self) -> int:
+        return self.trajectory_total() if self.trajectory_total else self.n_trajectories()
+
+    def target_reached(self) -> bool:
+        target = self.config.hub.target_trajectories
+        return self.total_trajectories() >= target if target is not None else self.n_accepted() >= self.config.hub.tasks_per_scenario
+
     def status(self) -> dict[str, Any]:
         hub = self.config.hub
         return {
             "scenario": self.scenario.id, "title": self.scenario.title,
             "target_accepted": hub.tasks_per_scenario, "accepted": self.n_accepted(),
+            "target_trajectories": hub.target_trajectories, "n_trajectories": self.n_trajectories(),
+            "global_trajectories": self.total_trajectories(), "target_reached": self.target_reached(),
+            "remaining_trajectories": max(0, hub.target_trajectories - self.total_trajectories())
+                                      if hub.target_trajectories is not None else None,
             "max_tasks": hub.max_tasks_per_scenario, "max_rounds_per_task": hub.max_rounds + 1,
             "tasks": {name: {"status": t.get("status"), "rounds": [
                 {k: r.get(k) for k in ("round", "verdict", "why", "pass_rate", "mean_ratio", "job")}
@@ -130,7 +146,7 @@ class ScenarioService:
                          "dockerfile": str(dockerfile) if dockerfile.is_file() else ""}
             full = [fill(arg, variables) for arg in command] + ["--environment", str(staged / "environment"), "--", *argv]
             try:
-                result = subprocess.run(full, cwd=root, env=minimal_env(self.config.executor.env_passthrough),
+                result = subprocess.run(full, cwd=root, env=host_env(self.config, self.config.executor.env_passthrough),
                                         capture_output=True, timeout=900)
                 (root / "runtime.stderr.log").write_bytes(result.stderr or b"")
                 return result.returncode
@@ -205,6 +221,8 @@ class ScenarioService:
                 running = next((j for j, rec in self.jobs.items() if rec["task"] == name and rec["state"] == RUNNING), None)
                 if running:
                     return {"task": name, "job": running, "round": self.jobs[running]["round"], "already_running": True}
+                if hub.target_trajectories is not None and self.target_reached():
+                    return {"task": name, "problems": ["global trajectory target reached; no new calibration needed"]}
                 state = self.task_state(name)
                 if state.get("status") == "rejected":
                     return {"task": name, "problems": ["task budget exhausted; write a new task"]}
@@ -266,9 +284,12 @@ class ScenarioService:
                 await asyncio.to_thread(handoff, base / "snapshot", base / "handoff", self.handoff_id(name, k))
             report = await self.calibrator.calibrate(base / "snapshot", base / "handoff", self.handoff_id(name, k),
                                                      base / "cal")
+            n_sft = await asyncio.to_thread(count_task_trajectories, self.config, base / "snapshot", base / "cal/attempts") \
+                if report["verdict"] == ACCEPTED else 0
             await asyncio.to_thread(self._author_report, name, k, report)
             async with self._lock:
                 state = self.task_state(name)
+                state["n_sft"] = n_sft
                 entry = next(r for r in state["rounds"] if r["round"] == k)
                 entry.update({key: report.get(key) for key in ("verdict", "why", "pass_rate", "mean_ratio")})
                 state["status"] = ACCEPTED if report["verdict"] == ACCEPTED else (

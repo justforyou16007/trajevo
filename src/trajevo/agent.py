@@ -233,6 +233,14 @@ class AgentError(RuntimeError):
     pass
 
 
+def host_env(config: Config, extra_names: list[str] | tuple[str, ...] = ()) -> dict[str, str]:
+    """A host worker inherits the original path base, never the agent's sandbox cwd."""
+    from trajevo.config import INVOCATION_DIR_ENV
+    env = minimal_env(extra_names)
+    env[INVOCATION_DIR_ENV] = config.template_vars.get("invocation_dir", str(Path.cwd().resolve()))
+    return env
+
+
 def safe_id(text: str, limit: int = 40) -> str:
     return (re.sub(r"[^A-Za-z0-9_-]+", "-", text).strip("-") or "x")[:limit]
 

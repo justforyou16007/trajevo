@@ -5,6 +5,7 @@ import json
 import shutil
 import secrets
 import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 from trajevo.agent import run_agent
@@ -56,13 +57,13 @@ def check_materials(root: Path) -> list[str]:
 TASK_TEXTS = "task_texts"
 
 
-def check_feedback(cwd: Path) -> list[str]:
+def check_feedback(cwd: Path, benchmark_labels: Iterable[str] = ()) -> list[str]:
     path = cwd / "feedback.md"
     try:
         text = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError):
         return ["feedback.md must exist and be valid UTF-8"]
-    return feedback_problems(text) if text.strip() else ["feedback.md is empty"]
+    return feedback_problems(text, benchmark_labels) if text.strip() else ["feedback.md is empty"]
 
 
 async def run_feedback(config: Config, out: Path, results: Path | None = None, previous_stats: Path | None = None,
@@ -81,17 +82,20 @@ async def run_feedback(config: Config, out: Path, results: Path | None = None, p
     run_dir = out.parent / f"{out.stem}.runs" / stamp
     run_dir.mkdir(parents=True, exist_ok=True)
     lines = ["Use the feedback skill to explore the supplied evidence and write feedback.md in one session.",
-             "Targets are tau2-bench and AutomationBench only; other work is methodological reference.",
+             "Use the benchmarks, datasets and evaluation scope described by the supplied inputs; do not assume a fixed target list.",
              "Organize sections as ### 场景 N：具体业务场景. Explain situations, triggers, goals and constraints.",
              "Analysis is free-form: citations, benchmark names and failure examples are allowed in the body.",
              "Do not divide the work into benchmark-named buckets or add a separate extraction phase.",
              "Prefer available evidence; fetch more only if needed. Distinguish observations from hypotheses."]
+    if config.leakage.benchmark_labels:
+        lines.append("Configured benchmark provenance labels (keep them out of scenario titles and generated tasks): "
+                     + json.dumps(config.leakage.benchmark_labels, ensure_ascii=False))
     outputs = {"feedback.md": run_dir / "feedback.md"}
     if texts_out is not None:
         lines.append("Also use task-texts to export task_texts/<id>.txt for the host's task contamination index.")
         outputs[TASK_TEXTS] = texts_out
     def check(cwd: Path) -> list[str]:
-        problems = check_feedback(cwd)
+        problems = check_feedback(cwd, config.leakage.benchmark_labels)
         if texts_out is not None and not any(p.stat().st_size for p in (cwd / TASK_TEXTS).rglob("*.txt")):
             problems.append("task_texts/ holds no benchmark task text")
         return problems
