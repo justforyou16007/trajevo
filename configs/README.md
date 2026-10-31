@@ -4,9 +4,9 @@
 将 `configs/exec.example.yaml` 复制为 `configs/exec.yaml`，配置执行方端点；后者默认被 Git 忽略。
 凭证值放在环境变量中，YAML 只写变量名。默认模型为 `deepseek-v4.1-flash-1017`，可替换为适配器支持的其他模型。
 
-从零运行时，将 [来源说明模板](benchmarks.example.md) 复制为启动目录下的 benchmarks.md 并填写目标和证据，
-设置当前终端的端点/凭证、准备镜像后，执行 `trajevo data --config configs/default.yaml --benchmarks benchmarks.md`。
-该正式入口自动衔接反馈、原题提取、出题、校准和导出，不需要任何本机辅助脚本。
+设置当前终端的端点/凭证、准备镜像后，执行 `trajevo data --config configs/default.yaml --source datasets/`。
+路径可指向原始文件或目录，按需加 `--prompt "一句话要求"`；无需预先整理来源说明文件。
+该入口自动衔接反馈、原题提取、出题、校准和导出。
 
 ## 路径规则
 
@@ -102,7 +102,7 @@
 | `export.compaction_markers` | CLI 上下文压缩提示词特征，用于还原训练片段 |
 | `export.pairs` | 是否同时导出偏好对 |
 
-目标范围由 `--benchmarks` 说明和评测材料决定；名称检查只读取配置，不内置数据集名单。
+目标范围由 `--source` 输入、`--prompt` 和评测材料决定；名称检查只读取配置，不内置数据集名单。
 例如可设置 `benchmark_labels: ["ReferenceSuite", "Reference Suite"]`。空列表只关闭名称检查，原题文本和私有内容检查仍运行。
 
 ## 执行配置：exec.yaml

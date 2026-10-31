@@ -73,18 +73,15 @@ Codex CLI 已预装，但原生 Codex harness 适配尚未完成；当前使用 
 
 ### 从零运行完整链路
 
-将 [输入模板](configs/benchmarks.example.md) 复制为 `benchmarks.md`，填写目标名称、官方来源、版本与分析范围；
-并在 default.yaml 的 `leakage.benchmark_labels` 填写本次目标名称/别名。它们是本次输入，不是框架内置的目标清单。
-
-从全新检出、尚无反馈与查重库的目录，完成上述配置和镜像准备后执行：
+完成配置和镜像准备后，直接提供数据集文件或目录路径，按需加一句提示词。Agent 自行识别格式和分析范围：
 
 ```bash
-trajevo data --config configs/default.yaml --benchmarks benchmarks.md
+trajevo data --config configs/default.yaml --source datasets/ --prompt "Generate tasks by business scenario."
 ```
 
 该命令依次生成反馈与原题查重库，运行各场景作者，检查任务、校准与修订，最后导出任务和合格轨迹。
-它使用已提交的 CLI、配置模板、prompts 和 skills，不需要本机启动脚本、历史运行文件或预先生成的反馈。
-所有阶段使用当前终端的环境变量；项目不依赖 Windows 加密凭证文件或个人 Claude 配置。
+`--source` 可指向 JSON、JSONL、CSV 等原始文件或含多个数据集的目录；无需另写说明文件。`--prompt` 可省略，也可用来限定领域或排除部分数据。
+来源名称检查由 default.yaml 的 `leakage.benchmark_labels` 配置。原始输入只提供给反馈会话，不传给作者或做题模型。
 
 默认目标为 16 条合格 SFT，输出在 runs/，新提取的查重文本在 benchmark_texts/。
 如果 feedback 已存在，data 会直接使用它；要重新体验完整链路，使用全新检出，或给 run_root、feedback、benchmark_texts_dir 分别设置新的路径。
@@ -94,7 +91,7 @@ trajevo data --config configs/default.yaml --benchmarks benchmarks.md
 也可以逐步执行，以便在出题前查看反馈；已有评测结果可以通过 --results 提供：
 
 ```bash
-trajevo feedback --config configs/default.yaml --benchmarks benchmarks.md --texts-out benchmark_texts --out runs/feedback/feedback.md
+trajevo feedback --config configs/default.yaml --source datasets/ --texts-out benchmark_texts --out runs/feedback/feedback.md
 ```
 
 已有查重库时可以省略 --texts-out；已有评测可传 --results 或设置 results_dir。

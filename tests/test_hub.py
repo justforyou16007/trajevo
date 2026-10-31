@@ -112,7 +112,7 @@ async def test_data_end_to_end(tmp_path, upstream):
 
 
 async def test_fresh_cli_chain_generates_its_own_inputs(tmp_path, upstream, capsys):
-    """The public entry point needs source notes, not pre-generated feedback or a corpus."""
+    """The public entry point accepts raw datasets without prepared feedback or a corpus."""
     from trajevo.cli import main
     url, _ = upstream
     feedback = tmp_path / 'runs/feedback/feedback.md'
@@ -121,10 +121,12 @@ async def test_fresh_cli_chain_generates_its_own_inputs(tmp_path, upstream, caps
         results_dir=None, leakage={'benchmark_labels': ['ReferenceSuite']},
         executor={'solve_command': solve_command(tmp_path)},
         hub={'local_session': True, 'target_trajectories': 2, 'max_rounds': 0, 'session_restarts': 0})
-    notes = tmp_path / 'benchmarks.md'
-    notes.write_text('ReferenceSuite: use the supplied test source; no measured model results.\n', encoding='utf-8')
+    source = tmp_path / 'datasets'
+    source.mkdir()
+    (source / 'tasks.jsonl').write_text('{"task": "Reconcile invoices with duplicate entries."}\n', encoding='utf-8')
     assert not config.run_root.exists() and not feedback.exists() and not texts.exists()
-    argv = ['data', '--config', str(tmp_path / 'config.yaml'), '--benchmarks', str(notes)]
+    argv = ['data', '--config', str(tmp_path / 'config.yaml'), '--source', str(source),
+            '--prompt', '按业务场景分析这些任务。']
     code = await asyncio.to_thread(main, argv)
     result = json.loads(capsys.readouterr().out)
     assert code == 0 and result['ok'] and result['feedback_run']['ok']

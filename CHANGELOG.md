@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- Document the public CLI pipeline from a fresh checkout, with an input template and explicit terminal credential setup.
+- Accept dataset files/directories through --source and an optional --prompt; remove the benchmark description template.
+- Document the public CLI pipeline from a fresh checkout with explicit terminal credential setup.
 - Retain feedback generation timing/cost under feedback_run when data continues through task export.
 
 - Remove batch iteration IDs: one run_root holds one job, with explicit --resume and no iteration metadata.

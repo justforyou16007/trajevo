@@ -73,18 +73,15 @@ Local image reuse uses Docker's `docker` builder driver. On Linux, configure hos
 
 ### Run the complete pipeline from scratch
 
-Copy the [input template](configs/benchmarks.example.md) to `benchmarks.md` and fill in dataset names, official sources, versions, and scope.
-Set `leakage.benchmark_labels` in default.yaml to their names/aliases. These are run inputs, not a built-in dataset list.
-
-After configuring credentials and preparing images, run this from a fresh checkout without feedback or reference texts:
+After configuring credentials and preparing images, provide a dataset file or directory and an optional short prompt. The agent identifies the format and scope:
 
 ```bash
-trajevo data --config configs/default.yaml --benchmarks benchmarks.md
+trajevo data --config configs/default.yaml --source datasets/ --prompt "Generate tasks by business scenario."
 ```
 
 This generates feedback and reference texts, starts scenario authors, checks and calibrates tasks, revises them, and exports tasks and qualifying trajectories.
-It uses the committed CLI, configuration templates, prompts, and skills. No machine-local launcher, previous runs, or pre-generated feedback are required.
-All stages use the current terminal environment; there is no dependency on Windows-encrypted credentials or personal Claude settings.
+`--source` accepts raw files such as JSON, JSONL, and CSV, or a directory containing multiple datasets. No separate description file is needed. Omit `--prompt` or use it to narrow the domain or exclude data.
+Configure provenance names in `leakage.benchmark_labels` in default.yaml. Raw inputs are supplied only to feedback, not to authors or solvers.
 
 The default target is 16 qualifying SFT records, with outputs in runs/ and newly extracted reference texts in benchmark_texts/.
 If feedback already exists, data reuses it. To repeat the full chain, use a fresh checkout or assign new paths to run_root, feedback, and benchmark_texts_dir separately.
@@ -94,7 +91,7 @@ If feedback already exists, data reuses it. To repeat the full chain, use a fres
 Alternatively, run the stages separately to inspect feedback before authoring. Supply existing evaluation results with --results:
 
 ```bash
-trajevo feedback --config configs/default.yaml --benchmarks benchmarks.md --texts-out benchmark_texts --out runs/feedback/feedback.md
+trajevo feedback --config configs/default.yaml --source datasets/ --texts-out benchmark_texts --out runs/feedback/feedback.md
 ```
 
 Omit --texts-out if a usable index already exists. Supply evaluations with --results or configured results_dir.

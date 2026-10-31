@@ -1,6 +1,8 @@
 from pathlib import Path
 import json
 import sys
+import asyncio
+import pytest
 from conftest import FIXTURES, make_config
 from trajevo.inputs import check_feedback, run_collect, run_feedback
 from trajevo.scenarios import feedback_problems, parse_scenarios
@@ -24,14 +26,48 @@ async def test_feedback_and_collect_commands(tmp_path: Path, upstream) -> None:
     assert all(c['ok'] and c['skipped'] for c in resumed['collectors'])
 
 
-async def test_feedback_from_benchmarks_writes_task_texts(tmp_path: Path, upstream) -> None:
+async def test_feedback_from_source_writes_task_texts(tmp_path: Path, upstream) -> None:
     url, _ = upstream
     config = make_config(tmp_path, url)
-    benchmarks = tmp_path / 'benchmarks.md'
-    benchmarks.write_text('Targets: Benchmark A and ReferenceSuite\n', encoding='utf-8')
+    source = tmp_path / 'tasks.jsonl'
+    source.write_text('{"task": "Reconcile the invoices."}\n', encoding='utf-8')
     out, texts = tmp_path / 'in' / 'feedback.md', tmp_path / 'texts'
-    record = await run_feedback(config, out, benchmarks=benchmarks, texts_out=texts)
+    record = await run_feedback(config, out, source=source, texts_out=texts)
     assert record['ok'] and (texts / 'bench-a.txt').exists() and out.exists()
+
+
+@pytest.mark.parametrize('kind', ['file', 'directory', 'prompt_only'])
+async def test_feedback_cli_delivers_raw_source_and_prompt(tmp_path, capsys, kind):
+    from trajevo.cli import main
+    source = tmp_path / '输入 数据.jsonl'
+    if kind == 'directory':
+        source = tmp_path / '输入 数据'
+        source.mkdir()
+        (source / 'tasks.jsonl').write_text('raw-source-evidence', encoding='utf-8')
+    elif kind == 'file':
+        source.write_text('raw-source-evidence', encoding='utf-8')
+    script = tmp_path / 'inspect_input.py'
+    script.write_text('''from pathlib import Path
+import sys
+request = sys.stdin.buffer.read().decode('utf-8')
+files = [f for p in Path('.').glob('source*') for f in (p.rglob('*') if p.is_dir() else [p]) if f.is_file()]
+evidence = '|'.join(p.read_text(encoding='utf-8') for p in files)
+Path('feedback.md').write_text('### 场景 1：账目差异的复核\\n' + evidence + '\\n' + request, encoding='utf-8')
+''', encoding='utf-8')
+    make_config(tmp_path, 'http://unused', results_dir=None,
+                agents={'cli': {'argv': [sys.executable, str(script)]}})
+    out = tmp_path / 'feedback.md'
+    argv = ['feedback', '--config', str(tmp_path / 'config.yaml'), '--out', str(out),
+            '--prompt', '只分析退款和重复记录，按业务场景组织。']
+    if kind != 'prompt_only':
+        argv += ['--source', str(source)]
+    code = await asyncio.to_thread(main, argv)
+    result = json.loads(capsys.readouterr().out)
+    assert code == 0 and result['ok'], result
+    assert '只分析退款和重复记录' in out.read_text(encoding='utf-8')
+    assert ('raw-source-evidence' in out.read_text(encoding='utf-8')) == (kind != 'prompt_only')
+    saved = json.loads((Path(result['run_dir']) / 'result.json').read_text(encoding='utf-8'))
+    assert saved['prompt'] == '只分析退款和重复记录，按业务场景组织。'
 
 
 async def test_feedback_reads_previous_stats(tmp_path: Path, upstream) -> None:

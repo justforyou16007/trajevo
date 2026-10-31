@@ -78,7 +78,7 @@ def test_data_checks_existing_run_before_feedback(tmp_path, capsys, monkeypatch,
         pytest.fail("must reject before starting a paid feedback session")
 
     monkeypatch.setattr(inputs, "run_feedback", no_feedback)
-    argv = ["data", "--config", str(tmp_path / "config.yaml"), "--benchmarks", "benchmarks.md"]
+    argv = ["data", "--config", str(tmp_path / "config.yaml"), "--source", "datasets"]
     if resume:
         argv.append("--resume")
     code, out = run(capsys, *argv)
