@@ -30,16 +30,18 @@ python -m pip install -e ".[dev]"
 | 设置 | 用途 |
 |---|---|
 | `ANTHROPIC_BASE_URL` | 宿主 CLI 使用的兼容 API 基地址 |
-| `ANTHROPIC_AUTH_TOKEN` | 执行模板默认读取的凭证变量，值不写进 YAML |
+| `ANTHROPIC_AUTH_TOKEN` | 宿主反馈/采集 CLI 的凭证 |
 | `endpoints.main.upstream` | exec.yaml 中的模型端点，替换保留的示例域名 |
+| `endpoints.main.api_key` | 执行网关直接读取的 key，与宿主 CLI 凭证独立 |
 | `model` / `harness.solve_model` | 全局模型与可选 solver 覆盖 |
 | `hub.target_trajectories` | 全局合格 SFT 条目目标，默认 16 |
 | `leakage.benchmark_labels` | 本次数据集名称/别名，用于名称检查，默认空列表 |
 
-认证头和凭证变量名可以按服务要求调整。宿主 CLI 与容器网关分别配置，镜像中预装 CLI 不会替代宿主配置。
+在本地 exec.yaml 中直接填写各 endpoint 的 api_key；作者、solver、模拟用户可以分别选择不同端点与 key。
+真实 key 只由宿主网关读取，容器内的 settings 使用占位凭证；exec.yaml 默认被 Git 忽略。
 
-在启动命令的同一终端设置宿主端点和凭证；`api_key_env: ANTHROPIC_AUTH_TOKEN` 填的是变量名，密钥由终端环境提供。
-以下端点需替换为自己的地址，通常与 exec.yaml 的 upstream 一致。
+宿主反馈/采集另由主配置的 agents.settings.env 或当前终端环境变量提供端点与凭证，可与执行侧完全不同。
+使用终端变量时，替换下面的地址并输入宿主 CLI 的 key：
 
 PowerShell：
 
@@ -73,14 +75,14 @@ Codex CLI 已预装，但原生 Codex harness 适配尚未完成；当前使用 
 
 ### 从零运行完整链路
 
-完成配置和镜像准备后，直接提供数据集文件或目录路径，按需加一句提示词。Agent 自行识别格式和分析范围：
+完成配置和镜像准备后，直接提供数据集文件或目录路径。Agent 按 feedback skill 自行识别格式和分析范围：
 
 ```bash
-trajevo data --config configs/default.yaml --source datasets/ --prompt "Generate tasks by business scenario."
+trajevo data --config configs/default.yaml --source datasets/
 ```
 
 该命令依次生成反馈与原题查重库，运行各场景作者，检查任务、校准与修订，最后导出任务和合格轨迹。
-`--source` 可指向 JSON、JSONL、CSV 等原始文件或含多个数据集的目录；无需另写说明文件。`--prompt` 可省略，也可用来限定领域或排除部分数据。
+`--source` 可指向 JSON、JSONL、CSV 等原始文件或含多个数据集的目录；来源目录已有的说明也会一并读取，无需另写说明文件。
 来源名称检查由 default.yaml 的 `leakage.benchmark_labels` 配置。原始输入只提供给反馈会话，不传给作者或做题模型。
 
 默认目标为 16 条合格 SFT，输出在 runs/，新提取的查重文本在 benchmark_texts/。

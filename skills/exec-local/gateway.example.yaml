@@ -8,6 +8,6 @@ log_dir: gateway-logs            # <log_dir>/<run_id>.jsonl
 endpoints:
   main:
     upstream: https://api.anthropic.com
-    api_key_env: ANTHROPIC_API_KEY
+    api_key: replace-with-your-api-key
     auth_header: x-api-key
 read_timeout_s: 600

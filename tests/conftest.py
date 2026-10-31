@@ -34,8 +34,8 @@ def free_port() -> int:
 
 @pytest.fixture(autouse=True)
 def _secrets(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The operator's environment holds the real upstream credential."""
-    monkeypatch.setenv("FAKE_UPSTREAM_KEY", UPSTREAM_KEY)
+    """Execution must use its configured key rather than this unrelated host credential."""
+    monkeypatch.setenv("FAKE_UPSTREAM_KEY", "unrelated-host-key")
 
 
 @pytest.fixture
@@ -56,7 +56,7 @@ def fake_harness(*extra: str) -> list[str]:
 
 
 def exec_config(tmp_path: Path, upstream_url: str, **overrides: Any) -> Path:
-    endpoint = {"upstream": upstream_url, "api_key_env": "FAKE_UPSTREAM_KEY"}
+    endpoint = {"upstream": upstream_url, "api_key": UPSTREAM_KEY}
     data: dict[str, Any] = {
         "endpoints": {"main": endpoint, "sim": endpoint},
         "harnesses": {"default": {"endpoint": "main", "timeout_s": 120, "argv": fake_harness(),

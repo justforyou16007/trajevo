@@ -30,16 +30,18 @@ The host feedback CLI reads endpoint and credential environment variables. Execu
 | Setting | Purpose |
 |---|---|
 | `ANTHROPIC_BASE_URL` | Compatible API base URL for the host CLI |
-| `ANTHROPIC_AUTH_TOKEN` | Credential variable used by the execution template; do not put its value in YAML |
+| `ANTHROPIC_AUTH_TOKEN` | Host feedback/collection CLI credential |
 | `endpoints.main.upstream` | Model endpoint in exec.yaml; replace the reserved example domain |
+| `endpoints.main.api_key` | Key read directly by the execution gateway, independent of the host CLI credential |
 | `model` / `harness.solve_model` | Global model and optional solver override |
 | `hub.target_trajectories` | Global qualifying SFT record target, default 16 |
 | `leakage.benchmark_labels` | Current dataset names/aliases for name checks; empty by default |
 
-Adjust authentication headers and variable names for your provider. Configure the host CLI and container gateway separately; a preinstalled container CLI does not configure the host CLI.
+Fill each endpoint's api_key directly in the local exec.yaml. Authors, solvers, and simulated users can select different endpoints and keys.
+Only the host gateway reads real keys; container settings use placeholder credentials. exec.yaml is ignored by Git.
 
-Set the host endpoint and credential in the same terminal used to launch the commands. `api_key_env: ANTHROPIC_AUTH_TOKEN` names a variable; the terminal environment supplies its value.
-Replace the URL below with your endpoint, usually the same as upstream in exec.yaml.
+Host feedback/collection uses agents.settings.env in the main config or the current terminal environment, independently of execution credentials.
+To use terminal variables, replace the URL below and enter the host CLI key:
 
 PowerShell:
 
@@ -73,14 +75,14 @@ Local image reuse uses Docker's `docker` builder driver. On Linux, configure hos
 
 ### Run the complete pipeline from scratch
 
-After configuring credentials and preparing images, provide a dataset file or directory and an optional short prompt. The agent identifies the format and scope:
+After configuring credentials and preparing images, provide a dataset file or directory. The agent follows the feedback skill to identify its format and scope:
 
 ```bash
-trajevo data --config configs/default.yaml --source datasets/ --prompt "Generate tasks by business scenario."
+trajevo data --config configs/default.yaml --source datasets/
 ```
 
 This generates feedback and reference texts, starts scenario authors, checks and calibrates tasks, revises them, and exports tasks and qualifying trajectories.
-`--source` accepts raw files such as JSON, JSONL, and CSV, or a directory containing multiple datasets. No separate description file is needed. Omit `--prompt` or use it to narrow the domain or exclude data.
+`--source` accepts raw files such as JSON, JSONL, and CSV, or a directory containing multiple datasets. Existing source documentation is read alongside the data; no separate description file is needed.
 Configure provenance names in `leakage.benchmark_labels` in default.yaml. Raw inputs are supplied only to feedback, not to authors or solvers.
 
 The default target is 16 qualifying SFT records, with outputs in runs/ and newly extracted reference texts in benchmark_texts/.

@@ -68,15 +68,15 @@ def check_feedback(cwd: Path, benchmark_labels: Iterable[str] = ()) -> list[str]
 
 async def run_feedback(config: Config, out: Path, results: Path | None = None, previous_stats: Path | None = None,
                        previous_feedback: Path | None = None, source: Path | None = None,
-                       texts_out: Path | None = None, prompt: str = "") -> dict[str, Any]:
+                       texts_out: Path | None = None) -> dict[str, Any]:
     """One exploratory session -> scenario-organized feedback. Task guards run on tasks."""
     named = {"results": results, "stats.json": previous_stats,
              "previous_feedback.md": previous_feedback}
     if source is not None:
         named["source" + ("" if source.is_dir() else "".join(source.suffixes))] = source
     inputs = {name: path for name, path in named.items() if path is not None}
-    if not inputs and not prompt.strip():
-        raise ConfigError("give --source, --prompt, evaluation results or previous statistics")
+    if not inputs:
+        raise ConfigError("give --source, evaluation results or previous statistics")
     missing = [str(p) for p in inputs.values() if not p.exists()]
     if missing:
         raise ConfigError(f"inputs do not exist: {missing}")
@@ -86,8 +86,6 @@ async def run_feedback(config: Config, out: Path, results: Path | None = None, p
     lines = ["Use the feedback skill to explore the supplied inputs and write feedback.md."]
     if inputs:
         lines.append("Available inputs: " + ", ".join(inputs))
-    if prompt.strip():
-        lines.extend(["User request:", prompt])
     if config.leakage.benchmark_labels:
         lines.append("Configured benchmark provenance labels (keep them out of scenario titles and generated tasks): "
                      + json.dumps(config.leakage.benchmark_labels, ensure_ascii=False))
@@ -107,7 +105,7 @@ async def run_feedback(config: Config, out: Path, results: Path | None = None, p
         shutil.copyfile(run_dir / "feedback.md", out)
     record.update(duration_s=round(time.monotonic() - started, 2), run_dir=str(run_dir),
                   out=str(out), published=record["ok"], cost_kind="cli_estimate",
-                  inputs={name: str(path) for name, path in inputs.items()}, prompt=prompt)
+                  inputs={name: str(path) for name, path in inputs.items()})
     write_json(run_dir / "result.json", record)
     return record
 

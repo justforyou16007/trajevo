@@ -48,14 +48,14 @@ def _cmd_data(args: argparse.Namespace) -> int:
         if args.resume:
             raise ConfigError(f"cannot resume: feedback {feedback} does not exist")
         sources = [_path(args.results) or config.results_dir, _path(args.source), _path(args.previous_stats)]
-        if not any(sources) and not args.prompt.strip():
-            raise ConfigError(f"{feedback} does not exist: give --source / --prompt / --results / --previous-stats to write it "
+        if not any(sources):
+            raise ConfigError(f"{feedback} does not exist: give --source / --results / --previous-stats to write it "
                               "first, or run trajevo feedback")
-        texts = config.benchmark_texts_dir if args.source or args.prompt.strip() else None
-        if (args.source or args.prompt.strip()) and texts is None:
+        texts = config.benchmark_texts_dir if args.source else None
+        if args.source and texts is None:
             raise ConfigError("set benchmark_texts_dir to save the task contamination index")
         record = asyncio.run(run_feedback(config, feedback, results=sources[0], previous_stats=sources[2],
-                                          source=sources[1], texts_out=texts, prompt=args.prompt))
+                                          source=sources[1], texts_out=texts))
         out["feedback_run"] = {k: record[k] for k in ("ok", "problems", "duration_s", "cost_usd")}
         if not record["ok"]:
             return _verdict(record["problems"], out)
@@ -74,7 +74,7 @@ def _cmd_feedback(args: argparse.Namespace) -> int:
     results = _path(args.results) or config.results_dir
     record = asyncio.run(run_feedback(config, Path(args.out).resolve(), results=results,
                                       previous_stats=_path(args.previous_stats), previous_feedback=_path(args.previous_feedback),
-                                      source=_path(args.source), texts_out=_path(args.texts_out), prompt=args.prompt))
+                                      source=_path(args.source), texts_out=_path(args.texts_out)))
     _emit({**record, "texts_out": args.texts_out})
     return EXIT_OK if record["ok"] else EXIT_CHECK
 
@@ -143,7 +143,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--feedback", help="feedback.md (default: config feedback); written first when missing")
     p.add_argument("--scenarios", help="comma-separated scenarios to run (numbers or s01 …; default: all)")
     p.add_argument("--source", help="dataset file or directory for feedback when feedback.md is missing")
-    p.add_argument("--prompt", default="", help="optional free-form request for feedback generation")
     p.add_argument("--results", help="feedback input when feedback.md is missing: evaluation results")
     p.add_argument("--previous-stats", help="feedback input when feedback.md is missing: the last export/stats.json")
     p.set_defaults(func=_cmd_data)
@@ -154,7 +153,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--previous-stats", help="a previous run's export/stats.json")
     p.add_argument("--previous-feedback", help="a previous run's feedback.md")
     p.add_argument("--source", help="dataset file or directory; the agent inspects its format and contents")
-    p.add_argument("--prompt", default="", help="optional free-form request, scope or source URLs")
     p.add_argument("--texts-out", help="also write the benchmark task texts here (benchmark_texts_dir)")
     p.add_argument("--out", required=True)
     p.set_defaults(func=_cmd_feedback)

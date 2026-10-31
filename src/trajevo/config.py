@@ -112,7 +112,7 @@ class HubConfig(_Cfg):
     # how a scenario session is started (the execution side's job, e.g. skills/exec-env/scripts/run_env.py):
     # {python} {invocation_dir} {work} {prompt} {model} {service_port} {token} {scenario} {skills} {out}
     env_command: list[str] = Field(default_factory=list)
-    env_passthrough: list[str] = Field(default_factory=list)  # e.g. the API key the env's gateway injects
+    env_passthrough: list[str] = Field(default_factory=list)  # extra host variables for the author wrapper
     # without env_command the session runs on this machine with agents.cli: no filesystem isolation
     # (it can read the calibration rounds and edit state.json). Only for tests or trusted runs.
     local_session: bool = False

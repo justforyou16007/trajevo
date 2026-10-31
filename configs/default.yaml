@@ -35,7 +35,7 @@ executor:
             "--harness", "{harness}", "--model", "{model}", "--run-id", "{handoff_id}-{attempt}", "{handoff}", "{out}"]
   harness: default                      # selects harnesses.default in exec.yaml
   timeout_s: 7200                       # outer deadline for one solver command
-  env_passthrough: [ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, SIM_API_KEY]
+  env_passthrough: []                    # endpoint keys are read directly from exec.yaml
   solve_command: ["{python}", "{invocation_dir}/skills/exec-docker/scripts/run_docker.py", "solve", "--config",
                   "{invocation_dir}/configs/exec.yaml", "--solution", "{solution}", "{handoff}", "{out}"]
 
@@ -49,7 +49,7 @@ hub:
   env_command: ["{python}", "{invocation_dir}/skills/exec-env/scripts/run_env.py", "--config", "{invocation_dir}/configs/exec.yaml",
                 "--work", "{work}", "--prompt", "{prompt}", "--model", "{model}", "--port", "{service_port}",
                 "--token", "{token}", "--scenario", "{scenario}", "--skills", "{skills}", "--out", "{out}"]
-  env_passthrough: [ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN]
+  env_passthrough: []                    # author endpoint key is read directly from exec.yaml
   local_session: false                  # trusted tests only: no author filesystem isolation
   bind_host: 127.0.0.1                  # author-to-host service; native Linux needs a reachable bridge address
   scenarios_in_parallel: 2              # simultaneous author sessions

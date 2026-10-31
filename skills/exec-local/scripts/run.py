@@ -44,7 +44,7 @@ SIM_CONTRACT = Path(__file__).resolve().parent.parent / "sim_contract.md"
 
 
 class _Cfg(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
 
 class HarnessConfig(_Cfg):

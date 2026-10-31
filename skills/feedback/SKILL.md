@@ -5,7 +5,7 @@ description: 在一个会话中探索测评结果、公开材料与历史统计�
 
 # 场景反馈
 
-根据用户提示分析 source 文件或目录，以及可选的 results/、stats.json、previous_feedback.md。
+分析 source 文件或目录，以及可选的 results/、stats.json、previous_feedback.md。
 自行识别数据格式、目标与范围，不要求用户预先整理说明文件。需要更多证据时使用已安装的 fetch-* skills。
 
 直接写 `feedback.md`。每个可独立出题的业务场景用 `### 场景 N：具体业务场景` 标题，编号唯一。

@@ -10,8 +10,8 @@ latency; upstream errors and client disconnects are logged too, so serving failu
 told apart from agent failures. ``GET /_inflight/{run_id}`` reports requests still running
 (wait for 0 before reading a log).
 
-The gateway injects the real upstream credential (``api_key_env``), so harness settings only
-hold a placeholder; it refuses to start if that variable is unset. Only POSTs to
+The gateway injects the endpoint's configured ``api_key``, so harness settings only
+hold a placeholder. Client credentials never select the upstream key. Only POSTs to
 ``allowed_paths`` are forwarded (refused requests are logged as ``blocked``); HEAD probes are
 answered locally (``probe``). An endpoint with ``model`` pins every request to that model
 (the requested name is logged as ``requested_model``). Bind it to localhost or a private
@@ -23,7 +23,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import re
 import time
 from collections.abc import Iterable, Mapping
@@ -32,7 +31,7 @@ from typing import Any, Literal
 
 import yaml
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from trajevo.trajectory import anthropic_response_record
 
@@ -43,13 +42,13 @@ DEFAULT_ALLOWED_PATHS = ("v1/messages", "v1/messages/count_tokens", "v1/chat/com
 
 
 class _Cfg(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
 
 class EndpointConfig(_Cfg):
     upstream: str  # e.g. http://127.0.0.1:4000 (no trailing /v1)
     model: str | None = None  # every request through this endpoint is pinned to this model
-    api_key_env: str | None = None  # the gateway injects this secret; agents only see a placeholder
+    api_key: SecretStr | None = Field(default=None, min_length=1)  # null for unauthenticated endpoints
     auth_header: Literal["both", "x-api-key", "bearer"] = "both"  # how the secret is sent upstream
 
 
@@ -189,9 +188,6 @@ class Gateway:
         read_timeout_s: float = 600,
         allowed_paths: Iterable[str] = DEFAULT_ALLOWED_PATHS,
     ) -> None:
-        missing = [n for n, e in endpoints.items() if e.api_key_env and not os.environ.get(e.api_key_env)]
-        if missing:
-            raise ValueError(f"credential env var not set for endpoints {missing} (api_key_env)")
         self._endpoints = dict(endpoints)
         self._log_dir = log_dir
         self._read_timeout_s = read_timeout_s
@@ -257,10 +253,10 @@ class Gateway:
             await asyncio.to_thread(_append_line, path, line)
 
     def _upstream_headers(self, request: web.Request, endpoint: EndpointConfig) -> dict[str, str]:
-        headers = {k: v for k, v in request.headers.items() if k.lower() not in _DROP_REQUEST_HEADERS}
-        if endpoint.api_key_env:
-            key = os.environ.get(endpoint.api_key_env, "")
-            headers = {k: v for k, v in headers.items() if k.lower() not in ("authorization", "x-api-key")}
+        headers = {k: v for k, v in request.headers.items()
+                   if k.lower() not in _DROP_REQUEST_HEADERS | {"authorization", "x-api-key"}}
+        if endpoint.api_key is not None:
+            key = endpoint.api_key.get_secret_value()
             if endpoint.auth_header in ("both", "bearer"):
                 headers["Authorization"] = f"Bearer {key}"
             if endpoint.auth_header in ("both", "x-api-key"):

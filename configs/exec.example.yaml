@@ -1,10 +1,10 @@
 # Copy this execution template to configs/exec.yaml and configure your model endpoint.
-# Secrets never go here: api_key_env names an environment variable the gateway reads.
+# Fill api_key in your ignored configs/exec.yaml; each endpoint has an independent key.
 
 endpoints:
   main:
     upstream: https://model-endpoint.example # replace with your Anthropic-compatible base URL; no trailing /v1
-    api_key_env: ANTHROPIC_AUTH_TOKEN
+    api_key: replace-with-your-api-key
     auth_header: bearer                     # use x-api-key for endpoints that require it
 
 harnesses:

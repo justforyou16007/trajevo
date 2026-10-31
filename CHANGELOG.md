@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- Accept dataset files/directories through --source and an optional --prompt; remove the benchmark description template.
+- Accept dataset files/directories through --source and analyze them through the feedback skill; remove the description template and public prompt option.
+- Configure independent endpoint api_key values directly in the local execution config; keep credentials masked in model representations and out of agent settings.
 - Document the public CLI pipeline from a fresh checkout with explicit terminal credential setup.
 - Retain feedback generation timing/cost under feedback_run when data continues through task export.
 

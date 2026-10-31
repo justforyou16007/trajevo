@@ -23,9 +23,9 @@ from gateway import (
 from trajevo.fsutil import iter_jsonl
 
 
-async def _start(log_dir: Path, upstream_url: str, api_key_env: str | None = None,
+async def _start(log_dir: Path, upstream_url: str, api_key: str | None = None,
                  model: str | None = None) -> tuple[Gateway, str]:
-    gateway = Gateway({"strong": EndpointConfig(upstream=upstream_url, model=model, api_key_env=api_key_env)}, log_dir)
+    gateway = Gateway({"strong": EndpointConfig(upstream=upstream_url, model=model, api_key=api_key)}, log_dir)
     await gateway.start("127.0.0.1", 0)
     return gateway, f"http://127.0.0.1:{gateway.port}"
 
@@ -89,26 +89,50 @@ async def test_bad_routes_are_404(upstream, tmp_path: Path) -> None:
     assert list(tmp_path.iterdir()) == []
 
 
-def test_gateway_refuses_to_start_without_credentials(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.delenv("MISSING_KEY", raising=False)
-    with pytest.raises(ValueError, match="credential env var"):
-        Gateway({"strong": EndpointConfig(upstream="http://x", api_key_env="MISSING_KEY")}, tmp_path)
+def test_endpoint_rejects_blank_key_and_hides_secrets() -> None:
+    with pytest.raises(ValueError, match="api_key"):
+        EndpointConfig(upstream="http://x", api_key="")
+    endpoint = EndpointConfig(upstream="http://x", api_key="config-only-secret")
+    assert "config-only-secret" not in repr(endpoint)
+    assert "config-only-secret" not in endpoint.model_dump_json()
 
 
-async def test_api_key_replaces_client_credentials(upstream, tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize('auth_header', ['both', 'bearer', 'x-api-key'])
+async def test_endpoint_keys_are_independent_of_client_and_host_credentials(upstream, tmp_path: Path, monkeypatch, auth_header) -> None:
     url, app = upstream
-    monkeypatch.setenv("UPSTREAM_KEY", "secret")
-    gateway, gw = await _start(tmp_path, url, "UPSTREAM_KEY")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "host-settings-secret")
+    keys = {"author": "author-config-secret", "solver": "solver-config-secret", "sim": "sim-config-secret"}
+    gateway = Gateway({name: EndpointConfig(upstream=url, api_key=key, auth_header=auth_header)
+                       for name, key in keys.items()}, tmp_path)
+    await gateway.start("127.0.0.1", 0)
+    gw = f"http://127.0.0.1:{gateway.port}"
     try:
         async with aiohttp.ClientSession() as session:
-            headers = {"Authorization": "Bearer trajevo-placeholder", "x-api-key": "trajevo-placeholder"}
-            async with session.post(f"{gw}/r/r1/agent/strong/v1/chat/completions", json=_body(False),
-                                    headers=headers) as resp:
-                assert resp.status == 200
+            headers = {"Authorization": "Bearer host-settings-secret", "x-api-key": "host-settings-secret"}
+            for name in keys:
+                async with session.post(f"{gw}/r/r1/agent/{name}/v1/chat/completions", json=_body(False), headers=headers) as resp:
+                    assert resp.status == 200
     finally:
         await gateway.stop()
-    (seen,) = app[fake_upstream.REQUESTS]
-    assert seen["headers"]["Authorization"] == "Bearer secret" and seen["headers"]["x-api-key"] == "secret"
+    for seen, key in zip(app[fake_upstream.REQUESTS], keys.values(), strict=True):
+        assert seen["headers"].get("Authorization") == (f"Bearer {key}" if auth_header in ('both', 'bearer') else None)
+        assert seen["headers"].get("x-api-key") == (key if auth_header in ('both', 'x-api-key') else None)
+    logs = (tmp_path / 'r1.jsonl').read_text(encoding='utf-8')
+    assert not any(secret in logs for secret in [*keys.values(), 'host-settings-secret'])
+
+
+async def test_unauthenticated_endpoint_does_not_inherit_client_key(upstream, tmp_path):
+    url, app = upstream
+    gateway, gw = await _start(tmp_path, url)
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(f"{gw}/r/r1/agent/strong/v1/messages", json=_anthropic_body(False),
+                                    headers={'Authorization': 'Bearer client-secret', 'x-api-key': 'client-secret'}) as response:
+                assert response.status == 200
+    finally:
+        await gateway.stop()
+    seen, = app[fake_upstream.REQUESTS]
+    assert 'Authorization' not in seen['headers'] and 'x-api-key' not in seen['headers']
 
 
 def test_detect_protocol() -> None:
@@ -216,13 +240,14 @@ async def test_only_model_paths_are_forwarded_and_models_are_pinned(upstream, tm
     assert pinned["request"]["model"] == "fake-strong" and pinned["requested_model"] == "claude-haiku"
 
 
-def test_gateway_config_and_cli(tmp_path: Path, monkeypatch) -> None:
+def test_gateway_config_and_cli(tmp_path: Path) -> None:
     (tmp_path / "g.yaml").write_text(
-        "log_dir: logs\nendpoints:\n  main: {upstream: 'http://x', api_key_env: NOPE_KEY}\n", encoding="utf-8")
+        "log_dir: logs\nendpoints:\n  main: {upstream: 'http://x', api_key: config-secret}\n", encoding="utf-8")
     config = load_gateway_config(tmp_path / "g.yaml")
     assert config.log_dir == (tmp_path / "logs").resolve() and config.port == 8100
-    monkeypatch.delenv("NOPE_KEY", raising=False)
-    with pytest.raises(ValueError, match="credential env var"):
+    assert config.endpoints['main'].api_key.get_secret_value() == 'config-secret'
+    (tmp_path / 'g.yaml').write_text("log_dir: logs\nendpoints:\n  main: {upstream: 'http://x', api_key: ''}\n", encoding='utf-8')
+    with pytest.raises(ValueError, match="api_key"):
         main(["--config", str(tmp_path / "g.yaml")])
 
 

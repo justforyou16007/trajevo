@@ -2,10 +2,12 @@
 
 直接编辑并使用 `configs/default.yaml`。它是主流程配置，不要求先复制；需要保留多组实验设置时才另存副本。
 将 `configs/exec.example.yaml` 复制为 `configs/exec.yaml`，配置执行方端点；后者默认被 Git 忽略。
-凭证值放在环境变量中，YAML 只写变量名。默认模型为 `deepseek-v4.1-flash-1017`，可替换为适配器支持的其他模型。
+执行侧在本地 exec.yaml 的 `endpoints.<name>.api_key` 直接填写 key，各端点彼此独立。
+宿主反馈/采集使用主配置的 `agents.settings.env` 或终端环境变量，不与执行侧共享凭证配置。
+默认模型为 `deepseek-v4.1-flash-1017`，可替换为适配器支持的其他模型。
 
 设置当前终端的端点/凭证、准备镜像后，执行 `trajevo data --config configs/default.yaml --source datasets/`。
-路径可指向原始文件或目录，按需加 `--prompt "一句话要求"`；无需预先整理来源说明文件。
+路径可指向原始文件或目录；agent 按 feedback skill 分析，无需预先整理来源说明文件或提供提示词。
 该入口自动衔接反馈、原题提取、出题、校准和导出。
 
 ## 路径规则
@@ -60,7 +62,7 @@
 | `executor.solve_command` | 在任务运行环境执行参考解的命令模板 |
 | `executor.harness` | 选择执行配置中的 harnesses 条目，默认 default |
 | `executor.timeout_s` | 一次执行命令的外层超时，单位秒 |
-| `executor.env_passthrough` | 执行方网关可读取的凭证等环境变量名；不等于给做题模型的环境 |
+| `executor.env_passthrough` | 自定义执行命令额外需要的宿主环境变量名；端点 key 直接从 exec.yaml 读取 |
 | `execution.runtime_command` | 在任务镜像中检查环境、MCP 和运行 verifier 的宿主命令模板 |
 | `execution.infra_retries` | 基础设施或 verifier 运行失败的重试预算，不把正常答错当故障重试 |
 | `execution.verify_parallel` | 全局 verifier 并发上限 |
@@ -102,7 +104,7 @@
 | `export.compaction_markers` | CLI 上下文压缩提示词特征，用于还原训练片段 |
 | `export.pairs` | 是否同时导出偏好对 |
 
-目标范围由 `--source` 输入、`--prompt` 和评测材料决定；名称检查只读取配置，不内置数据集名单。
+目标范围由 `--source` 输入和评测材料决定；名称检查只读取配置，不内置数据集名单。
 例如可设置 `benchmark_labels: ["ReferenceSuite", "Reference Suite"]`。空列表只关闭名称检查，原题文本和私有内容检查仍运行。
 
 ## 执行配置：exec.yaml
@@ -110,7 +112,7 @@
 | 字段 | 作用 |
 |---|---|
 | `endpoints.<name>.upstream` | 模型 API 基地址，替换模板中的保留示例域名，不附加 /v1；使用适配器支持的协议 |
-| `endpoints.<name>.api_key_env` | 网关读取的凭证环境变量名 |
+| `endpoints.<name>.api_key` | 该端点的 key，直接填写在本地 exec.yaml；null 表示无需认证，不继承客户端或宿主 settings 的 key |
 | `endpoints.<name>.auth_header` | bearer、x-api-key 或 both，按服务端要求选择 |
 | `harnesses.<name>.endpoint` | 做题模型使用的 endpoint 名称 |
 | `harnesses.<name>.argv` / `resume_argv` | 容器 CLI 的首轮/续轮参数；其中路径为容器路径或运行时占位符 |
@@ -124,5 +126,8 @@
 | `docker.copy_in` | 可选宿主文件到容器路径的映射，源路径相对启动目录 |
 | `scratch_root` | 执行方的临时文件父目录，默认 `<系统临时目录>/trajevo-exec` |
 | `env.*` | 作者容器设置，如资源限制、模型 endpoint、网关监听地址和 CLI settings |
+
+`harnesses.<name>.endpoint` 选择 solver 的端点，`env.endpoint` 选择作者端点（默认 main），`sim.endpoint` 选择模拟用户端点。
+各 endpoint 可以有不同的 upstream、api_key 和 model；网关按选定端点注入凭证，容器只看到占位 key。
 
 Docker 镜像、作者容器和求解容器的详细契约见 [环境保存与复用](../docs/environments.md)。

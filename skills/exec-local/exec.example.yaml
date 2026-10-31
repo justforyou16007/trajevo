@@ -1,15 +1,15 @@
 # Execution-side config of the example executor (scripts/run.py). ASCII only.
-# Secrets never go here: api_key_env names an environment variable the gateway reads.
+# Fill api_key in your local execution config; each endpoint has an independent key.
 
 endpoints:
   main:
     upstream: https://model-endpoint.example # replace with your compatible model server; no trailing /v1
-    api_key_env: ANTHROPIC_AUTH_TOKEN
+    api_key: replace-with-your-model-key
     auth_header: bearer                     # or x-api-key / both, as required by your server
     # model: deepseek-v4.1-flash-1017                   # optional: pin this endpoint to one model (default: the run's model)
   sim:
     upstream: https://simulator-endpoint.example # replace with an OpenAI-compatible chat endpoint
-    api_key_env: SIM_API_KEY
+    api_key: replace-with-your-simulator-key
 
 harnesses:
   default:

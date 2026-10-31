@@ -125,8 +125,7 @@ async def test_fresh_cli_chain_generates_its_own_inputs(tmp_path, upstream, caps
     source.mkdir()
     (source / 'tasks.jsonl').write_text('{"task": "Reconcile invoices with duplicate entries."}\n', encoding='utf-8')
     assert not config.run_root.exists() and not feedback.exists() and not texts.exists()
-    argv = ['data', '--config', str(tmp_path / 'config.yaml'), '--source', str(source),
-            '--prompt', '按业务场景分析这些任务。']
+    argv = ['data', '--config', str(tmp_path / 'config.yaml'), '--source', str(source)]
     code = await asyncio.to_thread(main, argv)
     result = json.loads(capsys.readouterr().out)
     assert code == 0 and result['ok'] and result['feedback_run']['ok']

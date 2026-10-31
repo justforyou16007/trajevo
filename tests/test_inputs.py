@@ -36,8 +36,8 @@ async def test_feedback_from_source_writes_task_texts(tmp_path: Path, upstream) 
     assert record['ok'] and (texts / 'bench-a.txt').exists() and out.exists()
 
 
-@pytest.mark.parametrize('kind', ['file', 'directory', 'prompt_only'])
-async def test_feedback_cli_delivers_raw_source_and_prompt(tmp_path, capsys, kind):
+@pytest.mark.parametrize('kind', ['file', 'directory'])
+async def test_feedback_cli_delivers_raw_source(tmp_path, capsys, kind):
     from trajevo.cli import main
     source = tmp_path / '输入 数据.jsonl'
     if kind == 'directory':
@@ -57,17 +57,13 @@ Path('feedback.md').write_text('### 场景 1：账目差异的复核\\n' + evide
     make_config(tmp_path, 'http://unused', results_dir=None,
                 agents={'cli': {'argv': [sys.executable, str(script)]}})
     out = tmp_path / 'feedback.md'
-    argv = ['feedback', '--config', str(tmp_path / 'config.yaml'), '--out', str(out),
-            '--prompt', '只分析退款和重复记录，按业务场景组织。']
-    if kind != 'prompt_only':
-        argv += ['--source', str(source)]
+    argv = ['feedback', '--config', str(tmp_path / 'config.yaml'), '--out', str(out), '--source', str(source)]
     code = await asyncio.to_thread(main, argv)
     result = json.loads(capsys.readouterr().out)
     assert code == 0 and result['ok'], result
-    assert '只分析退款和重复记录' in out.read_text(encoding='utf-8')
-    assert ('raw-source-evidence' in out.read_text(encoding='utf-8')) == (kind != 'prompt_only')
+    assert 'raw-source-evidence' in out.read_text(encoding='utf-8')
     saved = json.loads((Path(result['run_dir']) / 'result.json').read_text(encoding='utf-8'))
-    assert saved['prompt'] == '只分析退款和重复记录，按业务场景组织。'
+    assert str(source) in saved['inputs'].values()
 
 
 async def test_feedback_reads_previous_stats(tmp_path: Path, upstream) -> None:

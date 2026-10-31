@@ -1,9 +1,9 @@
 # 场景反馈
 
-反馈在一个探索会话中直接生成。使用 `--source` 提供原始文件或目录，按需加 `--prompt "一句话要求"`；agent 自行识别格式和范围。
+反馈在一个探索会话中直接生成。使用 `--source` 提供原始文件或目录；agent 按 feedback skill 自行识别格式和范围。
 还可提供 --results / results_dir 中的实际评测、历史反馈或生产统计。没有专用输入模板，也不预设固定目标名单。
 
-source 会暂存到隔离反馈会话的 source 文件或目录；文件保留扩展名。提示词和输入位置记在本次 feedback.runs 下的 result.json。
+source 会暂存到隔离反馈会话的 source 文件或目录；文件保留扩展名，输入位置记在本次 feedback.runs 下的 result.json。
 原始 source 不提供给作者和做题模型。data 首次生成反馈时同时提取查重文本；单独 feedback 用 --texts-out 请求提取。
 
 每个可独立出题的业务场景使用 `### 场景 N：业务情境`，编号唯一。正文自由描述谁遇到什么问题、目标、约束、证据、失败现象和可变化条件。
