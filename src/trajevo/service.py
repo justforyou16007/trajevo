@@ -49,7 +49,7 @@ from trajevo.config import Config
 from trajevo.scenarios import Scenario
 from trajevo.accept import count_task_trajectories
 from trajevo.fsutil import FILE, copy_tree, is_link, read_json, remove_tree, walk_tree, write_json
-from trajevo.tasks import DOCKERFILE, check_env, handoff, material_usage, mcp_smoke, type_problems, usage_problems
+from trajevo.tasks import DOCKERFILE, check_env, handoff, material_usage, mcp_smoke, usage_problems
 from trajevo.harbor import TASK_NAME, layout_problems, material_uses, source_problems
 from trajevo.leakage import LeakageIndex, check_task
 from trajevo.inputs import MANIFEST, check_materials
@@ -109,10 +109,6 @@ class ScenarioService:
     def target_reached(self) -> bool:
         target = self.config.hub.target_trajectories
         return self.total_trajectories() >= target if target is not None else self.n_accepted() >= self.config.hub.tasks_per_scenario
-
-    def expected_reached(self) -> bool:
-        return (self.expected_trajectories is not None and self.expected_trajectories > 0
-                and self.n_trajectories() >= self.expected_trajectories)
 
     def status(self) -> dict[str, Any]:
         hub = self.config.hub
@@ -177,7 +173,6 @@ class ScenarioService:
         problems = check_env(staged, self.config.agents.harness_files)
         if problems:
             return problems, []
-        problems = type_problems(staged, self.scenario.task_type())
         uses = material_uses(task)
         if uses:
             problems += check_materials(self.lay.materials)
@@ -242,7 +237,8 @@ class ScenarioService:
                     return {"task": name, "problems": [f"this task used its {hub.max_rounds + 1} calibration rounds; "
                                                        "write a new task instead"]}
                 started = [n for n, t in self.state["tasks"].items() if t.get("submissions")]
-                if name not in started and len(started) >= hub.max_tasks_per_scenario:
+                if (hub.max_tasks_per_scenario is not None and name not in started
+                        and len(started) >= hub.max_tasks_per_scenario):
                     return {"task": name, "problems": [f"this scenario calibrated {len(started)} tasks already (at most "
                                                        f"{hub.max_tasks_per_scenario})"]}
                 k = len(state["rounds"])

@@ -1,11 +1,11 @@
 ---
 name: task-texts
-description: 从目标 benchmark 源文件或测评输入提取逐题文本，供宿主建立 n-gram 查重索引；用于首次准备或更新 benchmark 版本。
+description: 输入包含评测原题时，提取逐题文本供宿主建立查重索引。
 ---
 
 # task-texts：整理泄漏索引的题面
 
-TrajEvo 的泄漏脚本把输出目录 `benchmark_texts/` 下的每个 `*.txt` 文件当作一道"测评题"，计算采集的材料和生成的任务对它的包含率。feedback 入口同时生成反馈和查重库，不要求先有索引；出题和材料采集使用生成的索引。
+输入确实包含评测原题时使用本 skill；业务需求不需要生成虚构原题。宿主把 `task_texts/` 保存到输出目录的 `benchmark_texts/`，每个 txt 作为一题参与检查。
 
 ## 做什么
 

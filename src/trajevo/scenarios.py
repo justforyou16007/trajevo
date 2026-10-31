@@ -4,9 +4,10 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
-from typing import Any, Literal
+from typing import Any
 
-_HEADING = re.compile(r"^(#{2,4})\s*场景\s*(\d+)\s*(.*)$", re.M)
+_HEADING = re.compile(r'^(#{2,4})[ \t]+(.+?)[ \t]*$', re.M)
+_NUMBERED = re.compile(r'^(?:场景|scenario)\s*(\d+)(?:\s*[:：]\s*|\s+[-–—]\s+|\s*(?=[（(]))(.*)$', re.I)
 
 
 def contains_benchmark_label(text: str, labels: Iterable[str]) -> bool:
@@ -24,41 +25,44 @@ class Scenario:
     id: str
     title: str
     text: str
-    mode: Literal['single','multi'] | None = None
-    with_skills: bool | None = None
-    with_mcp: bool | None = None
-    data: str = ''
-    runtime: str = ''
+    expected_trajectories: int | None = None
+    context: str = ''
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
 
-    def task_type(self) -> dict[str, Any]:
-        return {'mode':self.mode,'with_skills':self.with_skills,'with_mcp':self.with_mcp}
-
-
-def _field(section: str, label: str) -> str:
-    match=re.search(rf'^\|\s*{re.escape(label)}\s*\|\s*([^|]*)\|\s*$',section,re.M)
-    return match.group(1).replace('*','').replace('_','').strip() if match else ''
-
-
 def parse_scenarios(feedback: str) -> list[Scenario]:
-    headings=list(_HEADING.finditer(feedback))
+    # Ignore fenced examples. Only the outermost scene headings split sessions;
+    # nested headings and tables remain ordinary instructions for the author.
+    visible = re.sub(r'(?ms)^```[^\n]*\n.*?^```[^\n]*$', lambda m: ' ' * len(m[0]), feedback)
+    all_headings=list(_HEADING.finditer(visible))
+    marked = [m for m in all_headings if _NUMBERED.fullmatch(m[2])]
+    level = min((len(m[1]) for m in all_headings), default=2)
+    headings = marked or [m for m in all_headings if len(m[1]) == level]
     scenarios=[]
-    for match in headings:
-        end=len(feedback)
-        for later in re.finditer(r'^(#{1,6})\s',feedback[match.end():],re.M):
-            if len(later.group(1)) <= len(match.group(1)):
-                end=match.end()+later.start();break
+    common = feedback[:headings[0].start()].strip() if headings else ''
+    if marked:
+        starts = {m.start() for m in marked}
+        level = min(len(m[1]) for m in marked)
+        shared = []
+        for match in all_headings:
+            if match.start() <= marked[0].start() or match.start() in starts or len(match[1]) > level:
+                continue
+            end = next((m.start() for m in all_headings if m.start() > match.start()
+                        and (m.start() in starts or len(m[1]) <= len(match[1]))), len(feedback))
+            shared.append(feedback[match.start():end].strip())
+        common = '\n\n'.join(part for part in (common, *shared) if part)
+    for i, match in enumerate(headings):
+        end = next((m.start() for m in all_headings if m.start() > match.start()
+                    and len(m[1]) <= len(match[1])), len(feedback))
         section=feedback[match.start():end].rstrip()
-        title=match.group(3).strip().lstrip('：:').strip()
-        # Unspecified/ambiguous hints leave the author free to choose. They are not errors.
-        boolean={'是':True,'否':False,'yes':True,'no':False}
-        scenarios.append(Scenario(f's{int(match.group(2)):02d}',title,section,
-            {'单轮':'single','多轮':'multi'}.get(_field(section,'交互')),
-            boolean.get(_field(section,'是否带 skills').lower()),
-            boolean.get(_field(section,'是否带 MCP').lower()),
-            _field(section,'数据'),_field(section,'运行环境')))
+        numbered = _NUMBERED.fullmatch(match[2])
+        number, title = (int(numbered[1]), numbered[2]) if numbered else (i + 1, match[2])
+        expected = re.search(r'^expected_trajectories:[ \t]*(\d+)[ \t]*$', visible[match.start():end], re.M)
+        scenarios.append(Scenario(f's{number:02d}', title.strip(), section,
+                                  int(expected[1]) if expected else None, context=common))
+    if not headings and feedback.strip():
+        scenarios.append(Scenario('s01', feedback.strip().splitlines()[0].lstrip('# ').strip(), feedback.strip()))
     return scenarios
 
 
@@ -71,19 +75,14 @@ def scenario_problems(scenarios: list[Scenario], benchmark_labels: Iterable[str]
             problems.append(f'{scene.id}: give the business scenario a title')
         if contains_benchmark_label(scene.title, benchmark_labels):
             problems.append(f'{scene.id}: use a business scenario title rather than a benchmark/style label')
-        if not scene.text.split('\n',1)[-1].strip() or '\n' not in scene.text:
+        if not re.sub(r'^#{1,6}[^\n]*$', '', scene.text, flags=re.M).strip():
             problems.append(f'{scene.id}: describe the situation and goal')
     return problems
 
 
 def feedback_problems(text: str, benchmark_labels: Iterable[str] = ()) -> list[str]:
     scenes=parse_scenarios(text)
-    problems = scenario_problems(scenes, benchmark_labels) if scenes else ['feedback.md has no ### 场景 N：… sections']
-    accepted = {match.start() for match in _HEADING.finditer(text)}
-    for match in re.finditer(r'^(?:#{1,6}[ \t]*)?场景[ \t]*\d+[ \t]*[:：]', text, re.M):
-        if match.start() not in accepted:
-            problems.append('scenario title is missing a supported heading: use ### 场景 N：…')
-    return problems
+    return scenario_problems(scenes, benchmark_labels) if scenes else ['feedback.md is empty']
 
 
 def select(scenarios: list[Scenario], only: list[str] | None) -> list[Scenario]:

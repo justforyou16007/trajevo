@@ -34,7 +34,7 @@ class TaskSpec(BaseModel):
 
     id: str = Field(pattern=TASK_ID)
     mode: Literal["single", "multi"]
-    max_turns: int | None = Field(default=None, ge=1, le=50)  # multi: the agent's turns at most
+    max_turns: int | None = Field(default=None, ge=1)  # multi: the author chooses a bounded conversation budget
     language: str | None = None
     workdir_name: str = Field(default="work", pattern=WORKDIR_NAME)  # what the agent sees
     # where each workspace file comes from: {"file", "source", "license"?, "modified"?}
@@ -134,25 +134,6 @@ def _skills_problems(root: Path) -> list[str]:
             problems.append(f"{SKILLS}/{skill.name} is not a skill directory")
         elif not (skill / "SKILL.md").is_file():
             problems.append(f"{SKILLS}/{skill.name} has no SKILL.md")
-    return problems
-
-
-def type_problems(task_dir: Path, wanted: dict[str, Any]) -> list[str]:
-    """The task is of the wanted type (a scenario or a feedback scenario): single/multi turn,
-    skills / MCP present exactly when asked for (None: either is fine), and where its files come
-    from written down when it works on files."""
-    problems = []
-    spec = load_spec(task_dir)
-    if wanted.get("mode") in ("single", "multi") and spec.mode != wanted["mode"]:
-        problems.append(f"the tasks here are {wanted['mode']}-turn, {TASK_TOML} says {spec.mode}")
-    has_skills = (task_dir / SKILLS).is_dir() and any((task_dir / SKILLS).iterdir())
-    has_mcp = (task_dir / MCP).is_dir()
-    for name, flag, present in (("skills", wanted.get("with_skills"), has_skills),
-                                ("MCP tools", wanted.get("with_mcp"), has_mcp)):
-        if flag is True and not present:
-            problems.append(f"the tasks here come with {name}: create them for this task")
-        if flag is False and present:
-            problems.append(f"the tasks here come without {name}: remove them")
     return problems
 
 

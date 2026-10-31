@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | English
 
-TrajEvo produces agent training tasks and trajectories from evaluation results, dataset descriptions, and historical statistics. Inputs define the evaluation scope; the framework is not tied to a fixed dataset list.
+TrajEvo produces agent training tasks and trajectories from business requests, reference material, evaluations, or historical statistics. Agents interpret inputs and design tasks; the framework is not tied to a fixed dataset list.
 Models use skills to explore business scenarios, design environments and tasks, and revise them from calibration reports. The host handles contamination checks, isolation, snapshots, retries, and export.
 
 ```text
@@ -76,31 +76,31 @@ Local image reuse uses Docker's `docker` builder driver. On Linux, configure hos
 
 ### Run the complete pipeline from scratch
 
-After configuring credentials and preparing images, provide a dataset file or directory. The agent follows the feedback skill to identify its format and scope:
+After configuring credentials and preparing images, describe the goal with --prompt. It accepts a bare path or a mixture of instructions, paths, and URLs:
 
 ```bash
-trajevo data --config configs/default.yaml --source datasets/ --out runs/demo
+trajevo data --config configs/default.yaml --prompt "datasets/" --out runs/demo
 ```
 
-This generates feedback and reference texts, starts scenario authors, checks and calibrates tasks, revises them, and exports tasks and qualifying trajectories.
-`--source` accepts raw files such as JSON, JSONL, and CSV, or a directory containing multiple datasets. Existing source documentation is read alongside the data; no separate description file is needed.
-Configure provenance names in `leakage.benchmark_labels` in default.yaml. Raw inputs are supplied only to feedback, not to authors or solvers.
+One feedback session explores inputs and identifies scenarios. Authors then create, check, validate, and revise tasks before task and trajectory export.
+You can also describe business goals and reference several files. No source template or separate flags for evaluations and historical statistics are required.
+Relative paths use the invocation directory. A bare existing path is also copied into the feedback session; the agent resolves paths and URLs embedded in prose.
+Raw inputs and reference texts stay outside author and solver inputs. Authors receive scenario analysis from feedback. Configure provenance names in leakage.benchmark_labels.
 
 The default target is 16 qualifying SFT records. Feedback, reference texts, logs, and generated data all live under the --out directory, runs/demo/ here.
-If both feedback and reference texts already exist, data reuses them. To start from scratch, choose a new --out directory.
+Extract a reference corpus when source evaluation tasks exist. Business-only requests can proceed without one, with an explicit reason why external task comparison is not applicable. Label and private-answer checks still apply; extraction failures cannot silently become not_applicable.
+inputs.json records the request, invocation directory, reference scope, and corpus digest. Data reuses prepared inputs; changed requests require a new --out instead of silently ignoring new instructions.
 
 ### Prepare feedback and reference texts before authoring
 
-Alternatively, run the stages separately to inspect feedback before authoring. Supply existing evaluation results with --results:
+Alternatively, inspect feedback before authoring. Include paths to evaluations or historical statistics in --prompt:
 
 ```bash
-trajevo feedback --config configs/default.yaml --source datasets/ --out runs/demo
+trajevo feedback --config configs/default.yaml --prompt "datasets/" --out runs/demo
 ```
 
-One session prepares both feedback and reference texts, saving them to runs/demo/feedback.md and runs/demo/benchmark_texts/.
-The CLI reports actual paths and extracted task-text counts. Both outputs must pass checks before publication. Supply evaluations with --results or configured results_dir.
-No existing corpus is required. Reference texts share the feedback output directory but stay host-only, outside author and solver mounts. Keep outputs separate from raw inputs.
-Dataset names are not built into the code. Empty benchmark_labels disables only name checks; reference-text similarity and private-content checks still run.
+One session writes feedback.md, a reference-scope declaration, and source task texts when applicable. Validated outputs share the --out directory; per-attempt logs remain in feedback.runs/.
+The CLI reports paths, extracted counts, and reference scope. No existing corpus is required. Keep outputs separate from raw inputs.
 
 ### Author, calibrate, and export
 
@@ -108,13 +108,13 @@ Dataset names are not built into the code. Empty benchmark_labels disables only 
 trajevo data --config configs/default.yaml --out runs/demo
 ```
 
-One author session per scenario uses create-task/rewardkit and other skills to generate tasks, environments, reference solutions, and verifiers, then revises from reports.
+Each scenario author uses create-task/rewardkit and other skills as needed to create tasks, environments, reference solutions, and verifiers, then revises from reports. Authors choose interaction, skills/MCP, material collection, and meaningful variations while following explicit user requirements.
 The target counts final qualifying sft.jsonl records: accepted task, strictly successful attempt, clean trajectory, and valid length.
-Task, revision, and time budgets remain hard limits. If a budget is exhausted first, existing results are kept and the shortfall is reported.
+Revision, time, and optional task-count budgets remain hard limits. The default has no per-scene task-count cap that could block a single scene's trajectory target. If a budget is exhausted first, existing results are kept and the shortfall is reported.
 
 One --out directory holds one generation run. To continue it, explicitly run `trajevo data --config configs/default.yaml --out runs/demo --resume`; completed tasks, snapshots and calibration results are reused.
 Use a new output directory when feedback, models, or dataset versions change.
-Select scenarios with `--scenarios 1,3`; resume requires the same feedback content and scenario selection.
+Select scenarios with `--scenarios 1,3`; resume requires unchanged feedback, scene selection, and input provenance. Missing or changed reference texts cause an error.
 
 ## Outputs and reuse
 
@@ -123,7 +123,8 @@ All persistent outputs below live under the CLI --out directory; YAML does not s
 ```text
 runs/demo/
   feedback.md                      Current feedback
-  benchmark_texts/                 Host reference index
+  inputs.json                      Request and reference-scope record
+  benchmark_texts/                 Host reference index when applicable
   feedback.runs/<attempt>/          Per-attempt feedback and logs
   data.json                        Run record
   scenarios/sNN/                   Author workspace, revision snapshots, state, calibration evidence
@@ -141,19 +142,19 @@ Post-execution workspace and MCP state are saved separately for each attempt. Co
 See [directories and resuming runs](docs/repository-layout.md) and [environment persistence and reuse](docs/environments.md) (Chinese).
 
 summary.json reports target_reached and remaining_trajectories. Concurrent executions may produce surplus records; raw evidence is retained and SFT export is capped at the target.
-The total is divided into soft expectations per business scenario, with local progress and shortfalls shown to authors. Export alternates between scenarios; scenarios reports retained counts and deviations.
+The feedback agent can propose soft scene expectations from user preferences; unspecified counts are shared, and approximate counts are normalized to the total. Export prioritizes the planned distribution and lets other scenes fill shortfalls.
 scenario_expectations_reached separately reports scenario coverage. The global count may be met while some scenarios fall short; soft expectations never relax quality requirements.
 One solve may produce multiple SFT records through compaction or sub-sessions. stats.json is not an official dataset evaluation score, and solver calibration does not directly estimate student accuracy.
 CLI cost figures are estimates; timed-out calls may still be billed.
 
 ## Feedback and task contract
 
-One exploratory session writes feedback directly, with no separate extractor or mandatory capability table. Use `### 场景 N：business situation` headings and free-form evidence, constraints, and variation ideas.
-`场景` is the current parser keyword; prose may be in any language. Bodies may cite sources. Authors create fresh instances, data, tools, and answers.
-Exact optional hints can constrain interaction type and supplied skills/MCP; otherwise authors choose. See the [feedback guide](docs/feedback.md) (Chinese).
+One exploratory session writes feedback directly, with no separate extractor or mandatory capability table. Use `## business situation` headings in any language; a single scene can use plain prose.
+Bodies may cite sources. Authors create fresh instances, data, tools, and answers. Express interaction and skills/MCP requirements in prose instead of fixed tables. See the [feedback guide](docs/feedback.md) (Chinese).
 
 Tasks use the Harbor layout: task.toml, instruction.md, environment/, solution/solve.sh, tests/test.sh, and optional private user_sim.md for multi-turn tasks.
-The same verifier evaluates the reference, nop, and solver and is exported unchanged. Partial credit and strict passed status are separate; nop is diagnostic only. The reference must pass, and solver pass rates must fall within the configured interval.
+The same verifier evaluates the reference, nop, and solver and is exported unchanged. Partial credit and strict passed status are separate; nop is diagnostic only. The reference and at least one solver attempt must pass for task acceptance.
+The default uses one solver attempt with no difficulty filter. Increase calibrate.attempts for difficulty estimates and optionally configure low/high pass-rate bounds. These describe the configured solver, not student accuracy.
 Programmatic verification and Reward Kit model judges are supported, with dependencies installed at build time. MCP/dialogue require TrajEvo runtime integration; directory layout alone does not imply standalone Harbor compatibility.
 
 Final tasks are checked for source overlap, copied spans, configured labels, and leaked private answers. Solvers do not receive tests, reference solutions, or private user goals; MCP files are separately isolated.

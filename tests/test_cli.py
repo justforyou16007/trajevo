@@ -40,6 +40,20 @@ def test_errors_exit_2(tmp_path: Path, capsys) -> None:
     assert code == EXIT_ERROR and not out["ok"]
 
 
+def test_data_does_not_overwrite_handwritten_feedback(tmp_path, capsys, monkeypatch):
+    config = make_config(tmp_path, 'http://unused', prepare_inputs=False)
+    config.run_root.mkdir()
+    config.feedback.write_text('My scenario notes', encoding='utf-8')
+    from trajevo import inputs
+    async def no_feedback(*args, **kwargs):
+        pytest.fail('must not buy feedback or overwrite existing notes')
+    monkeypatch.setattr(inputs, 'run_feedback', no_feedback)
+    code, record = run(capsys, 'data', '--config', str(tmp_path / 'config.yaml'),
+                       '--prompt', 'new request', '--out', str(config.run_root))
+    assert code == EXIT_ERROR and 'exists without inputs.json' in record['error']
+    assert config.feedback.read_text(encoding='utf-8') == 'My scenario notes'
+
+
 def test_trace_and_run_errors(tmp_path: Path, capsys) -> None:
     t = task(tmp_path)
     (tmp_path / "out").mkdir()
@@ -49,8 +63,8 @@ def test_trace_and_run_errors(tmp_path: Path, capsys) -> None:
     config = make_config(tmp_path, "http://unused", prepare_inputs=False)
     cfg_path = tmp_path / "config.yaml"
     code, out = run(capsys, "feedback", "--config", str(cfg_path), "--out", str(tmp_path / 'prepared'),
-                    "--results", str(tmp_path / "nope"))
-    assert code == EXIT_ERROR and "do not exist" in out["error"]
+                    "--prompt", " ")
+    assert code == EXIT_ERROR and "nonempty --prompt" in out["error"]
     assert config.model == "fake-model"
 
 
@@ -81,7 +95,7 @@ def test_data_checks_existing_run_before_feedback(tmp_path, capsys, monkeypatch,
         pytest.fail("must reject before starting a paid feedback session")
 
     monkeypatch.setattr(inputs, "run_feedback", no_feedback)
-    argv = ["data", "--config", str(tmp_path / "config.yaml"), "--out", str(config.run_root), "--source", "datasets"]
+    argv = ["data", "--config", str(tmp_path / "config.yaml"), "--out", str(config.run_root), "--prompt", "datasets"]
     if resume:
         argv.append("--resume")
     code, out = run(capsys, *argv)

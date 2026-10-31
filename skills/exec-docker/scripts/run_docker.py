@@ -37,6 +37,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
+from trajevo.config import DEFAULT_RUNTIME_BASE
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent.parent / "exec-local" / "scripts"))
@@ -91,8 +92,8 @@ while True:
 class DockerSection(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    bases: dict[str, str] = Field(default_factory=lambda: {"trajevo-runtime:24.04": str(IMAGES / "runtime.Dockerfile")})
-    default_base: str = "trajevo-runtime:24.04"
+    bases: dict[str, str] = Field(default_factory=lambda: {DEFAULT_RUNTIME_BASE: str(IMAGES / 'runtime.Dockerfile')})
+    default_base: str = DEFAULT_RUNTIME_BASE
     workdir_prefix: str = "/workspace"
     user: str = "agent"
     home: str = "/home/agent"

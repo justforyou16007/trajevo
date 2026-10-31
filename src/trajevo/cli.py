@@ -29,27 +29,28 @@ def _verdict(problems: list[str], extra: dict[str, Any] | None = None) -> int:
     return EXIT_OK if not problems else EXIT_CHECK
 
 
-def _path(value: str | None) -> Path | None:
-    return Path(value).resolve() if value else None
-
-
 def _cmd_data(args: argparse.Namespace) -> int:
     """Generate feedback if missing, then author and calibrate tasks by business scenario."""
     from trajevo.hub import Hub, check_run_root
-    from trajevo.inputs import has_task_texts, run_feedback
+    from trajevo.inputs import run_feedback
+    from trajevo.preparation import prepared_inputs
 
     config = load_config(args.config, out=args.out)
     check_run_root(config.run_root, args.resume)  # reject collisions before any paid feedback session
-    feedback = config.feedback
     out: dict[str, Any] = {}
-    if not feedback.is_file() or not has_task_texts(config.benchmark_texts_dir):
+    if not (config.run_root / 'inputs.json').exists():
         if args.resume:
-            raise ConfigError("cannot resume: feedback or task contamination corpus is missing")
-        record = asyncio.run(run_feedback(config, results=_path(args.results) or config.results_dir,
-                                          previous_stats=_path(args.previous_stats), source=_path(args.source)))
-        out["feedback_run"] = {k: record[k] for k in ("ok", "problems", "duration_s", "cost_usd", "out", "feedback", "benchmark_texts", "n_task_texts")}
+            raise ConfigError('cannot resume: prepared feedback inputs are missing')
+        if config.feedback.exists():
+            raise ConfigError('feedback.md exists without inputs.json: reference it in --prompt with a new --out directory')
+        if args.prompt is None:
+            raise ConfigError('give --prompt to prepare inputs, or reuse a prepared --out directory')
+        record = asyncio.run(run_feedback(config, args.prompt))
+        out['feedback_run'] = {k: record[k] for k in ('ok', 'problems', 'duration_s', 'cost_usd', 'out', 'feedback',
+                                                    'benchmark_texts', 'n_task_texts', 'references')}
         if not record["ok"]:
             return _verdict(record["problems"], out)
+    prepared_inputs(config, args.prompt)
     only = [d for d in args.scenarios.split(",") if d.strip()] if args.scenarios else None
     out.update(asyncio.run(Hub(config, only=only, resume=args.resume).run()))
     ok = out["export"].get("target_reached") is not False
@@ -61,10 +62,7 @@ def _cmd_feedback(args: argparse.Namespace) -> int:
     from trajevo.inputs import run_feedback
 
     config = load_config(args.config, out=args.out)
-    results = _path(args.results) or config.results_dir
-    record = asyncio.run(run_feedback(config, results=results,
-                                      previous_stats=_path(args.previous_stats), previous_feedback=_path(args.previous_feedback),
-                                      source=_path(args.source)))
+    record = asyncio.run(run_feedback(config, args.prompt))
     _emit(record)
     return EXIT_OK if record["ok"] else EXIT_CHECK
 
@@ -89,12 +87,15 @@ def _cmd_leakage(args: argparse.Namespace) -> int:
 
     cfg = load_config(args.config).leakage if args.config else LeakageConfig()
     if args.inputs:
-        texts = Path(args.inputs).resolve() / 'benchmark_texts'
+        if not args.config:
+            raise ConfigError('--inputs requires --config to validate the prepared input record')
+        from trajevo.preparation import prepared_index
+        index = prepared_index(load_config(args.config, out=args.inputs))
     elif args.texts:
-        texts = Path(args.texts)
+        index = index_for(cfg, Path(args.texts))
     else:
         raise ConfigError("give --inputs or --texts for the task contamination corpus")
-    report = check_task(Path(args.task), index_for(cfg, texts), cfg)
+    report = check_task(Path(args.task), index, cfg)
     return _verdict(report["reasons"], {k: v for k, v in report.items() if k not in ("passed", "reasons")})
 
 
@@ -132,18 +133,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", required=True, metavar='DIR', help="output root: feedback.md, benchmark_texts/, scenarios/ and export/")
     p.add_argument("--resume", action="store_true", help="resume the existing run in --out; otherwise require a fresh run")
     p.add_argument("--scenarios", help="comma-separated scenarios to run (numbers or s01 …; default: all)")
-    p.add_argument("--source", help="dataset file or directory when feedback or task texts are missing")
-    p.add_argument("--results", help="evaluation results for preparing missing feedback or task texts")
-    p.add_argument("--previous-stats", help="previous export/stats.json for preparing missing feedback or task texts")
+    p.add_argument('--prompt', help='request text, paths or URLs; relative paths use the invocation directory')
     p.set_defaults(func=_cmd_data)
 
     p = sub.add_parser("feedback", help="one skill session -> feedback and task contamination corpus in --out")
     p.add_argument("--config", required=True)
     p.add_argument("--out", required=True, metavar='DIR', help="output directory for feedback.md, benchmark_texts/ and logs")
-    p.add_argument("--results", help="evaluation results (default: config results_dir)")
-    p.add_argument("--previous-stats", help="a previous run's export/stats.json")
-    p.add_argument("--previous-feedback", help="a previous run's feedback.md")
-    p.add_argument("--source", help="dataset file or directory; the agent inspects its format and contents")
+    p.add_argument('--prompt', required=True, help='request text, paths or URLs; a bare path also works')
     p.set_defaults(func=_cmd_feedback)
 
     p = sub.add_parser("collect", help="feedback.md -> materials dir (collect / fetch-* skills)")
@@ -160,8 +156,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("leakage", help="run the leakage scripts on a task directory")
     p.add_argument("task")
     p.add_argument("--config")
-    p.add_argument("--inputs", help="prepared output directory containing benchmark_texts/")
-    p.add_argument("--texts", help="explicit task-text directory instead of --inputs")
+    corpus = p.add_mutually_exclusive_group()
+    corpus.add_argument('--inputs', help='prepared output directory, including reference-check scope')
+    corpus.add_argument('--texts', help='explicit task-text directory instead of --inputs')
     p.set_defaults(func=_cmd_leakage)
 
     p = sub.add_parser("trace", help="analyse an executor result dir")

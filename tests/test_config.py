@@ -10,6 +10,18 @@ from trajevo.config import ConfigError, INVOCATION_DIR_ENV, load_config
 from trajevo.trajectory import execute
 
 
+def test_default_policy_accepts_useful_easy_tasks_and_can_filter_difficulty(tmp_path):
+    from trajevo.calibrate import ACCEPTED, TOO_EASY, NO_SUCCESS, verdict
+    config = load_config(REPO / 'configs/default.yaml', out=tmp_path / 'out')
+    assert config.calibrate.attempts == 1
+    assert config.hub.max_tasks_per_scenario is None
+    assert config.calibrate.low is None and config.calibrate.high is None
+    assert verdict(config, True, 0, [1], [True])[0] == ACCEPTED
+    assert verdict(config, True, 0, [0], [False])[0] == NO_SUCCESS
+    filtered = config.model_copy(update={'calibrate': config.calibrate.model_copy(update={'high': 0.75})})
+    assert verdict(filtered, True, 0, [1], [True])[0] == TOO_EASY
+
+
 def test_cli_owns_output_paths_and_keeps_sandbox_separate(tmp_path):
     make_config(tmp_path, 'http://unused', prepare_inputs=False)
     path = tmp_path / 'config.yaml'
@@ -41,7 +53,7 @@ def test_paths_follow_invocation_not_yaml_location(tmp_path, monkeypatch):
     make_config(definitions, 'http://unused')
     path = definitions / 'config.yaml'
     data = yaml.safe_load(path.read_text(encoding='utf-8'))
-    data.update(prompts_dir='templates', results_dir='evaluations', sandbox_root='scratch')
+    data.update(prompts_dir='templates', sandbox_root='scratch')
     data.pop('model')
     data['agents']['roles']['feedback']['skills'] = ['tools/feedback']
     data['export']['tokenizer'] = './tokens'
@@ -55,7 +67,6 @@ def test_paths_follow_invocation_not_yaml_location(tmp_path, monkeypatch):
     assert config.prompts_dir == invocation / 'templates'
     assert config.feedback == invocation / 'output/feedback.md'
     assert config.benchmark_texts_dir == invocation / 'output/benchmark_texts'
-    assert config.results_dir == invocation / 'evaluations'
     assert config.sandbox_root == invocation / 'scratch'
     assert config.agents.role('feedback').skills == [invocation / 'tools/feedback']
     assert config.model == 'deepseek-v4.1-flash-1017'

@@ -11,8 +11,9 @@ from typing import Any
 from trajevo.agent import run_agent
 from trajevo.config import Config, ConfigError
 from trajevo.scenarios import feedback_problems
-from trajevo.fsutil import iter_jsonl, write_json, write_jsonl
-from trajevo.leakage import index_for, screen_materials
+from trajevo.fsutil import copy_tree, iter_jsonl, remove_tree, write_json, write_jsonl
+from trajevo.leakage import screen_materials
+from trajevo.preparation import corpus_digest, prepared_index, prepared_inputs, reference_index, reference_info, request_for
 MANIFEST = "manifest.jsonl"
 MATERIAL_KINDS = ("data", "document", "code", "media", "reference")
 def _quarantine(src: Path, quarantine: Path, flagged: dict[str, list[str]]) -> None:
@@ -57,10 +58,6 @@ def check_materials(root: Path) -> list[str]:
 TASK_TEXTS = "task_texts"
 
 
-def has_task_texts(root: Path | None) -> bool:
-    return root is not None and root.is_dir() and any(p.is_file() and p.stat().st_size for p in root.rglob('*.txt'))
-
-
 def check_feedback(cwd: Path, benchmark_labels: Iterable[str] = ()) -> list[str]:
     path = cwd / "feedback.md"
     try:
@@ -70,49 +67,71 @@ def check_feedback(cwd: Path, benchmark_labels: Iterable[str] = ()) -> list[str]
     return feedback_problems(text, benchmark_labels) if text.strip() else ["feedback.md is empty"]
 
 
-async def run_feedback(config: Config, *, results: Path | None = None, previous_stats: Path | None = None,
-                       previous_feedback: Path | None = None, source: Path | None = None) -> dict[str, Any]:
-    """Prepare feedback and its corpus together inside the command's output directory."""
+async def run_feedback(config: Config, prompt: str) -> dict[str, Any]:
+    """Let one agent interpret the request, write scenario feedback and declare reference scope."""
     out, texts_out = config.feedback, config.benchmark_texts_dir
     if (out.exists() and not out.is_file()) or (texts_out.exists() and not texts_out.is_dir()):
         raise ConfigError('--out must contain a feedback.md file and a benchmark_texts/ directory')
-    named = {"results": results, "stats.json": previous_stats,
-             "previous_feedback.md": previous_feedback}
-    if source is not None:
-        named["source" + ("" if source.is_dir() else "".join(source.suffixes))] = source
-    inputs = {name: path for name, path in named.items() if path is not None}
-    if not inputs:
-        raise ConfigError("give --source, evaluation results or previous statistics")
-    missing = [str(p) for p in inputs.values() if not p.exists()]
-    if missing:
-        raise ConfigError(f"inputs do not exist: {missing}")
-    # Publishing a corpus replaces its output directory; never replace raw inputs.
-    destination = texts_out.resolve()
+    request = request_for(prompt)
+    if (config.run_root / 'data.json').exists():
+        raise ConfigError('generation has already started: use a new --out directory')
+    if (config.run_root / 'inputs.json').exists():
+        prepared_inputs(config, prompt)
+    # A bare existing path is copied for convenience. Mixed text, paths and URLs are
+    # interpreted by the agent against the recorded invocation directory.
+    inputs = {}
+    try:
+        source = Path(prompt.strip()).expanduser()
+        source = (source if source.is_absolute() else Path(request['cwd']) / source).resolve()
+        if source.exists():
+            inputs['source' + ('' if source.is_dir() else ''.join(source.suffixes))] = source
+    except (OSError, ValueError):
+        pass
+    # Publication changes feedback, metadata, corpus and logs. Keep all of them
+    # separate from a bare source path, including hand-written feedback inputs.
+    destination = config.run_root.resolve()
     if any(path.resolve() == destination or path.resolve() in destination.parents or destination in path.resolve().parents
            for path in inputs.values()):
-        raise ConfigError("output benchmark_texts/ must not overlap feedback source inputs")
+        raise ConfigError('output directory must not overlap feedback source inputs')
     stamp = time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3)
     run_dir = out.parent / f"{out.stem}.runs" / stamp
     run_dir.mkdir(parents=True, exist_ok=True)
-    lines = ["Use feedback and task-texts skills to prepare feedback.md and task_texts/.",
-             "Available inputs: " + ", ".join(inputs)]
+    write_json(run_dir / 'request.json', request)
+    lines = ["Use feedback skill to prepare feedback.md and references.json; extract task_texts/ when applicable.",
+             f"Invocation directory for relative paths in the request: {request['cwd']}",
+             f"Global qualifying SFT target: {config.hub.target_trajectories}",
+             "A bare input path, if available, has also been copied here as: " + ', '.join(inputs),
+             "User request:", prompt]
     if config.leakage.benchmark_labels:
         lines.append("Configured benchmark provenance labels (keep them out of scenario titles and generated tasks): "
                      + json.dumps(config.leakage.benchmark_labels, ensure_ascii=False))
-    outputs = {"feedback.md": run_dir / "feedback.md", TASK_TEXTS: texts_out}
+    outputs = {'feedback.md': run_dir / 'feedback.md', 'references.json': run_dir / 'references.json'}
     def check(cwd: Path) -> list[str]:
         problems = check_feedback(cwd, config.leakage.benchmark_labels)
-        if not has_task_texts(cwd / TASK_TEXTS):
-            problems.append("task_texts/ holds no benchmark task text")
+        try:
+            reference_index(config, reference_info(cwd / 'references.json'), cwd / TASK_TEXTS)
+        except (ConfigError, OSError, ValueError) as exc:
+            problems.append(str(exc))
         return problems
     started = time.monotonic()
-    record = await run_agent(config, "feedback", "\n".join(lines), inputs, outputs, run_dir / "logs", check)
+    record = await run_agent(config, 'feedback', '\n'.join(lines), inputs, outputs, run_dir / 'logs', check,
+                             optional_outputs={TASK_TEXTS: run_dir / TASK_TEXTS})
     if record["ok"]:
-        out.parent.mkdir(parents=True, exist_ok=True)
+        info = reference_info(run_dir / 'references.json')
+        # inputs.json is the readiness marker. Invalidate it before any publication
+        # mutation so interruption cannot pair stale provenance with new outputs.
+        (config.run_root / 'inputs.json').unlink(missing_ok=True)
+        if info['status'] == 'ready':
+            copy_tree(run_dir / TASK_TEXTS, texts_out)
+        elif texts_out.exists() and not remove_tree(texts_out):
+            raise ConfigError('could not clear the previous reference corpus')
         shutil.copyfile(run_dir / "feedback.md", out)
+        write_json(config.run_root / 'inputs.json', {'request': request, 'references': info,
+                   'corpus_sha256': corpus_digest(texts_out)})
     record.update(duration_s=round(time.monotonic() - started, 2), run_dir=str(run_dir),
                   out=str(config.run_root), feedback=str(out), published=record["ok"], cost_kind="cli_estimate",
                   benchmark_texts=str(texts_out),
+                  references=reference_info(run_dir / 'references.json') if record['ok'] else None,
                   n_task_texts=sum(p.is_file() and p.stat().st_size > 0 for p in texts_out.rglob('*.txt')) if record['ok'] else 0,
                   inputs={name: str(path) for name, path in inputs.items()})
     write_json(run_dir / "result.json", record)
@@ -122,7 +141,7 @@ async def run_feedback(config: Config, *, results: Path | None = None, previous_
 async def run_collect(config: Config, feedback: Path, out: Path, n: int) -> dict[str, Any]:
     """``n`` agents with the collect / fetch-* skills in parallel -> out/c<k>/ (+ manifest.jsonl);
     material matching benchmark texts is moved to ``<out>.quarantine``."""
-    index = index_for(config.leakage, config.require_benchmark_texts())
+    index = prepared_index(config)
 
     async def one(k: int) -> dict[str, Any]:
         dest = out / f"c{k}"

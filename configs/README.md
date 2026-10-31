@@ -6,9 +6,9 @@
 宿主反馈/采集使用主配置的 `agents.settings.env` 或终端环境变量，不与执行侧共享凭证配置。
 默认模型为 `deepseek-v4.1-flash-1017`，可替换为适配器支持的其他模型。
 
-设置当前终端的端点/凭证、准备镜像后，执行 `trajevo data --config configs/default.yaml --source datasets/ --out runs/demo`。
-路径可指向原始文件或目录；agent 按 feedback skill 分析，无需预先整理来源说明文件或提供提示词。
-该入口自动衔接反馈、原题提取、出题、校准和导出。
+设置当前终端的端点/凭证、准备镜像后，执行 `trajevo data --config configs/default.yaml --prompt "datasets/" --out runs/demo`。
+--prompt 可以是业务需求、路径、链接或混合描述；agent 按 feedback skill 理解用途，无需来源模板或输入类型参数。
+该入口衔接反馈、适用时的原题提取、出题、验证和导出。
 
 ## 路径规则
 
@@ -22,7 +22,7 @@
 | CLI `--out runs/demo` | `<启动目录>/runs/demo/`，包含反馈、查重库、日志及数据产物 |
 | `prompts_dir: prompts` | `<启动目录>/prompts/` |
 | `skills/feedback` | `<启动目录>/skills/feedback/` |
-| CLI `--source datasets/` | `<启动目录>/datasets/` |
+| CLI `--prompt "datasets/"` | 反馈 agent 从 `<启动目录>/datasets/` 读取；裸路径也会复制到会话内 |
 
 执行器会进入临时目录，但宿主工作进程仍沿用首次启动的路径基准。`executor.config` 也按该基准解析。
 可选 command 仅用于替换 Claude Code 程序或兼容包装器；其中的文件路径应使用绝对路径或对应容器路径。
@@ -33,10 +33,8 @@
 | 字段 | 作用 |
 |---|---|
 | `prompts_dir` | 作者会话模板目录；当前读取 `author.md`，不包含 benchmark 原题 |
-| `results_dir` | 可选的外部评测结果，供反馈分析；不是本项目的导出位置；CLI `--results` 优先 |
 | `sandbox_root` | 本地反馈/采集的临时父目录，默认 `<系统临时目录>/trajevo-sandbox`；须与 --out 输出目录分开 |
 | `model` | 全局默认模型，用于未覆盖的反馈、采集、作者、求解和模拟用户调用 |
-| `runtime` | 可选的本次作者会话补充要求，不是运行镜像名或路径 |
 | `harness.author_model` | 作者模型覆盖；null 时继承 author 角色或全局模型 |
 | `harness.solve_model` | solver 模型覆盖；null 时继承全局模型 |
 | `harness.author_settings` | 合并进作者会话的 CLI settings |
@@ -71,8 +69,7 @@
 | `hub.tasks_per_scenario` | 仅当轨迹目标为 null 时生效：每个场景接受的任务数目标 |
 | `hub.scenarios_in_parallel` | 同时运行的作者场景数 |
 | `hub.max_containers` | 场景间共享的任务执行/检查并发上限 |
-| `hub.bootstrap_tasks` | 作者在扩展采集前应先校准的小批题目数 |
-| `hub.max_tasks_per_scenario` | 每个场景可提交校准的不同题目数量上限 |
+| `hub.max_tasks_per_scenario` | 可选的每场景题数上限，默认 null；由轨迹目标和时间预算控制，避免单场景固定题数挡住全局目标 |
 | `hub.max_rounds` | 每道题首次校准后的修订次数，例如 2 对应 r0/r1/r2 |
 | `hub.scenario_timeout_s` | 一个场景作者的总时限，包含重启会话 |
 | `hub.session_restarts` | 总时限内允许的额外作者会话数 |
@@ -84,10 +81,10 @@
 压缩与子会话可能使一次求解产生多个 SFT 条目。达到全局目标后停止新增校准；并发中已启动的执行会完成，
 原始证据均保留，最终 SFT 截取到目标数量。题目、修订或时间预算先耗尽时，导出已有结果并报告缺口，data 返回退出码 1。
 
-总目标按选中的业务场景均分为软预期，余数按反馈顺序分配，例如 10 条、3 个场景对应 4/3/3。
+反馈 agent 可在场景正文用 expected_trajectories: N 表达用户偏好的分布；未指定时均分，例如 10 条、3 个场景对应 4/3/3，近似数量按总目标归一化。
 作者提示词和 status 提供本场景 expected_trajectories、n_trajectories 与 remaining_expected_trajectories。
-预期达成后不再重启该场景会话，但不限制已启动会话的校准提交，也不降低质量要求。
-导出按场景交替选取，某场景产出不足时允许其他场景补足总数；场景内部保留原有顺序。
+场景预期仅作指导，不强制结束会话；全局目标和任务、修订、时间预算仍由宿主执行。
+导出优先满足场景预期，某场景产出不足时允许其他场景补足总数；场景内部保留原有顺序。
 summary.json 的 scenarios 单列预期、可用数量、实际 n_sft、缺口与超出量；scenario_expectations_reached 表示各场景是否达到预期。
 全局条数和质量是硬检查，场景预期是软目标，分布偏差单独报告，不改变全局成功判定。
 
@@ -95,8 +92,8 @@ summary.json 的 scenarios 单列预期、可用数量、实际 n_sft、缺口�
 
 | 字段 | 作用 |
 |---|---|
-| `calibrate.attempts` | 每道题每轮 solver 采样数，不含参考解和 nop |
-| `calibrate.low` / `high` | 接受题目的严格通过率区间，含端点；只描述配置的 solver 模型 |
+| `calibrate.attempts` | 每道题每轮 solver 采样数，默认 1，不含参考解和 nop；估计难度时可增大 |
+| `calibrate.low` / `high` | 可选严格通过率下界/上界，null 不限制，默认均为 null；参考解和至少一个 solver 仍须通过 |
 | `calibrate.parallel` | 单场景校准工作的并发上限 |
 | `leakage.benchmark_labels` | 当前数据集名称/别名列表；检查场景标题和任务文件，大小写、空格、连字符、下划线不敏感 |
 | `leakage.ngram` | 文本分片长度；拉丁文字按词、中日韩文字按字符 |
@@ -106,8 +103,8 @@ summary.json 的 scenarios 单列预期、可用数量、实际 n_sft、缺口�
 | `export.compaction_markers` | CLI 上下文压缩提示词特征，用于还原训练片段 |
 | `export.pairs` | 是否同时导出偏好对 |
 
-目标范围由 `--source` 输入和评测材料决定；名称检查只读取配置，不内置数据集名单。
-例如可设置 `benchmark_labels: ["ReferenceSuite", "Reference Suite"]`。空列表只关闭名称检查，原题文本和私有内容检查仍运行。
+目标范围由 --prompt 描述；名称检查只读取配置，不内置数据集名单。
+例如可设置 `benchmark_labels: ["ReferenceSuite", "Reference Suite"]`。空列表只关闭名称检查。外部原题检查范围由 inputs.json 明确记录：ready 时检查原题文本，not_applicable 时省略该比对；私有内容检查始终运行。原题提取失败不会自动降级。
 
 ## 执行配置：exec.yaml
 

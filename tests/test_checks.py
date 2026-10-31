@@ -142,4 +142,4 @@ def test_feedback_states_task_types() -> None:
     one_table = "### 场景 1：a" + NL + table + "### 场景 2：b" + NL + "no table here" + NL
     problems = feedback_problems(one_table)
     assert problems == []  # Delivery tables are optional; business prose is sufficient.
-    assert len(feedback_problems("# Feedback" + NL + "free text only")) == 1
+    assert feedback_problems("# Feedback" + NL + "free text only") == []

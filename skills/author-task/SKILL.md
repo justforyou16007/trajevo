@@ -12,16 +12,15 @@ This is unattended authoring: infer task-design choices from the scenario. The H
 
 Read the scenario as exploratory analysis, including sources and uncertainty. Choose the
 task's interaction, supplied skills/MCP, inputs and checks when the scenario leaves these open.
-Only explicit canonical delivery hints bind the host's task-type check; prose suggestions do not.
+Respect explicit user requirements in the scenario; choose interaction, tools and task variety yourself where unspecified. A scenario may contain different task types.
 Use fresh business settings and task structures, not copies or lightly reparameterized source tasks.
 Do not paste the feedback or its source cases into a task. Keep benchmark names, source-case
 identifiers, source URLs and source answers out of task content, including task.toml; keep
 benchmark provenance in host-side feedback/logs. Ordinary material citations remain allowed.
 
-Use `FROM trajevo-runtime:24.04` in environment/Dockerfile. This approved shared image
-preinstalls Claude Code 2.1.201, Codex CLI 0.164.0, Python, Node.js, Git, build tools and
-Reward Kit 0.2.0. Do not reinstall these tools. Only add task-specific dependencies at
-build time; other FROM images and external COPY --from images are refused. These runtime
+Use an approved base image from the session's runtime information in environment/Dockerfile.
+Shared images preinstall common tools; inspect installed versions when relevant and add task-specific dependencies at
+build time. Unapproved FROM images and external COPY --from images are refused. These runtime
 requirements override generic upstream scaffolding examples that use plain Ubuntu.
 Use ordinary Dockerfile instructions and COPY scripts/assets from environment/; custom
 frontends, ONBUILD triggers and heredoc instructions are outside the supported build format.
@@ -50,13 +49,13 @@ Run in the task runtime, with the final workspace as cwd. `/tests` and `/logs/ve
 
 Write `reward.json` containing `{"score": 0.75, "passed": false, "checks": [{"id": "no_unrelated_updates", "passed": false, "reason": "..."}]}` to the verifier log directory. `score` is partial credit in [0,1]; `passed` expresses the task's full success condition. A high partial score does not imply success. A standard Harbor `reward.txt` is also supported: exactly 1 means passed. Exit 0 for a completed evaluation, including a failed answer; nonzero means verifier failure, not a scored zero.
 
-Native Reward Kit numeric dimension outputs are supported directly: all dimensions must equal 1 for strict success, while `reward` is the partial score if supplied. A binary `task_completed_correctly` dimension can explicitly define success separately from `partial_credit`. The shared runtime preinstalls harbor-rewardkit 0.2.0. Use `rewardkit /tests --workspace "$WORKDIR"` in test.sh, rather than uvx downloading at verification time; output defaults to /logs/verifier/reward.json. Reward Kit errors in reward-details.json remain unscored.
+Native Reward Kit numeric dimension outputs are supported directly: all dimensions must equal 1 for strict success, while `reward` is the partial score if supplied. A binary `task_completed_correctly` dimension can explicitly define success separately from `partial_credit`. Shared images include Reward Kit. Use `rewardkit /tests --workspace "$WORKDIR"` in test.sh; output defaults to /logs/verifier/reward.json. Reward Kit errors in reward-details.json remain unscored.
 
 For LLM or agent judge TOMLs, the host detects `[judge]` and provides a recording model proxy with placeholder keys; custom model-calling verifiers declare `verifier_model = true` in [metadata]. The gateway holds the real credential, and the verifier has no general internet route. Use the configured model; bake dependencies into the task image. This runtime is a TrajEvo adapter around Harbor layout; standalone Harbor execution needs corresponding MCP/dialogue/input integration.
 
 Prefer deterministic state/constraint assertions. Use judge criteria only where needed, through Reward Kit. Build dependencies into the runtime; attempts and verification run offline. Keep tests, reference answers and user goals outside `environment/`.
 Check required updates, incorrect parameters, unauthorized actions and untouched unrelated records. Include task-specific negative controls when useful. Correct refusal tasks may preserve initial state; do not force every untouched-state baseline to score zero.
 
-Use `trajevo-env check NAME`, then `trajevo-env calibrate NAME --wait`. Read `reports/NAME/rN.md` and the linked transcripts/check results. Fix an invalid oracle or verifier first; use solver evidence to adjust task difficulty. The host owns snapshots, runs, verdicts and acceptance. Finish when status.target_reached is true or the task/round/time budget is exhausted. When target_trajectories is set, the goal is the global number of exportable SFT records, not the accepted-task count; inspect global_trajectories and continue writing fresh tasks within the budget if needed.
+Submit tasks with `trajevo-env check NAME` or `trajevo-env calibrate NAME --wait`; calibration includes checks. Read `reports/NAME/rN.md` and its linked evidence when revising. The host owns snapshots, runs and acceptance. Reference solutions must pass, and at least one solver attempt must succeed; a pass-rate range applies only when configured. Finish at the global trajectory goal or the task/round/time budget. Scene expectations guide coverage without requiring identical task types or equal production.
 
 Retrying an unchanged incomplete submission preserves its paid executions and reruns only missing verification. Changing task files invalidates that submission's cache. Infrastructure/verifier job failures have a bounded per-task budget (`execution.infra_retries + 1`); repeated failures reject the task without inventing a score.

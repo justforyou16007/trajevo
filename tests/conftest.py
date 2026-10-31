@@ -20,7 +20,8 @@ sys.path.insert(0, str(EXEC_SCRIPTS))
 import fake_upstream  # noqa: E402
 
 from trajevo.config import Config, load_config  # noqa: E402
-from trajevo.fsutil import copy_tree  # noqa: E402
+from trajevo.fsutil import copy_tree, write_json  # noqa: E402
+from trajevo.preparation import corpus_digest, request_for  # noqa: E402
 
 FIXTURES = TESTS / "fixtures"
 FAKE_CLI = TESTS / "fakes" / "fake_cli.py"
@@ -80,7 +81,7 @@ def make_config(tmp_path: Path, upstream_url: str, exec_overrides: dict[str, Any
     data: dict[str, Any] = {
         "prompts_dir": str(REPO / "prompts"),
         "model": "fake-model",
-        "results_dir": str(FIXTURES / "results"),
+        'calibrate': {'attempts': 4, 'low': 0.25, 'high': 0.75},
         "sandbox_root": str(tmp_path / "sandbox"),
         "sandbox_check": False,  # pytest temp dirs live under HOME; test_agent covers the check
         "agents": {
@@ -116,6 +117,9 @@ def make_config(tmp_path: Path, upstream_url: str, exec_overrides: dict[str, Any
         if feedback_source.resolve() != config.feedback:
             shutil.copyfile(feedback_source, config.feedback)
         copy_tree(corpus_source or FIXTURES / 'task_texts', config.benchmark_texts_dir)
+        write_json(config.run_root / 'inputs.json', {'request': request_for('fixture inputs'),
+                   'references': {'status': 'ready', 'reason': 'fixture source tasks'},
+                   'corpus_sha256': corpus_digest(config.benchmark_texts_dir)})
     for (section, field), command in commands.items():
         setattr(getattr(config, section), '_' + field, command)
     return config

@@ -2,7 +2,6 @@
 # All host file paths resolve against the command's initial working directory.
 prompts_dir: prompts                    # author session template directory (author.md)
 model: deepseek-v4.1-flash-1017         # default model; role/harness overrides are optional
-results_dir: null                       # optional external evaluation results for feedback
 # Persistent output paths come from --out DIR, not this configuration.
 # sandbox_root defaults to <OS temp>/trajevo-sandbox; keep it outside the repository and output directory.
 
@@ -20,7 +19,6 @@ agents:
       skills: [skills/collect, skills/fetch-github, skills/fetch-hf, skills/fetch-arxiv]
       env_passthrough: [HTTPS_PROXY, HTTP_PROXY, NO_PROXY, GITHUB_TOKEN, HF_TOKEN]
     author:
-      timeout_s: 21600                  # local-session limit; container sessions use hub's deadline
       skills: [skills/author-task, skills/create-task, skills/rewardkit, skills/collect,
                skills/fetch-github, skills/fetch-hf, skills/fetch-arxiv, skills/mcp-template]
       env_passthrough: [HTTPS_PROXY, HTTP_PROXY, NO_PROXY, GITHUB_TOKEN, HF_TOKEN]
@@ -47,15 +45,14 @@ hub:
   max_containers: 4                     # simultaneous task execution/check containers across scenarios
   scenario_timeout_s: 21600             # total author deadline, including session restarts
   session_restarts: 1                   # extra author sessions before the deadline
-  bootstrap_tasks: 2                    # initial tasks to calibrate before expanding collection
   tasks_per_scenario: 4                 # accepted-task goal only when target_trajectories is null
-  max_tasks_per_scenario: 8             # maximum distinct tasks submitted for calibration
+  max_tasks_per_scenario: null          # optional task-count cap; target and time budgets apply by default
   max_rounds: 2                         # revisions after a task's first calibration (r0, r1, r2)
 
 calibrate:
-  attempts: 4                           # solver samples per task revision, excluding oracle/nop
-  low: 0.25                             # inclusive lower strict pass-rate bound
-  high: 0.75                            # inclusive upper strict pass-rate bound
+  attempts: 1                           # successful trajectories first; increase for difficulty estimates
+  low: null                             # optional strict pass-rate floor
+  high: null                            # optional strict pass-rate ceiling
   parallel: 4                           # concurrent calibration work within a scenario
 
 execution:

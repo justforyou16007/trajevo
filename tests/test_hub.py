@@ -12,8 +12,6 @@ from trajevo.leakage import index_for
 from test_exec_local import make_task
 FEEDBACK = """# Feedback
 
-## 4. 环境场景
-
 ### 场景 1：账本核对（真实账本）
 
 正文。
@@ -47,7 +45,7 @@ FEEDBACK = """# Feedback
 | 是否带 MCP | 是，后台工具 |
 | 数据 | json |
 
-## 5. 上一轮的教训
+#### 上一轮的教训
 
 不属于任何场景。
 """
@@ -66,6 +64,35 @@ def test_scenarios_and_strict_calibration(tmp_path):
     assert verdict(config, True, 0, [1]*4, [True]*4)[0] == TOO_EASY
     assert verdict(config, True, 0, [.99]*4, [False]*4)[0] == TOO_HARD
     assert verdict(config, False, 0, [], [])[0] == ORACLE_FAILED
+
+
+def test_export_preserves_results_and_reports_reference_drift(tmp_path):
+    from trajevo.preparation import prepared_inputs
+    config = make_config(tmp_path, 'http://unused')
+    hub = Hub(config)
+    hub._inputs = prepared_inputs(config)
+    hub.index()
+    for path in config.benchmark_texts_dir.rglob('*.txt'):
+        path.unlink()
+    summary = hub.export(hub.scenarios())
+    assert summary['references']['status'] == 'ready'
+    assert summary['reference_corpus_changed']
+    assert (config.run_root / 'export/summary.json').is_file()
+
+
+async def test_optional_task_budget_allows_more_than_eight_tasks(tmp_path, monkeypatch):
+    config = make_config(tmp_path, 'http://unused', hub={'target_trajectories': 16})
+    lay = ScenarioLayout(tmp_path / 'scene')
+    make_task(lay.tasks, 'ninth-task')
+    limits = Limits(asyncio.Semaphore(1), asyncio.Semaphore(1), asyncio.Semaphore(1))
+    service = ScenarioService(config, parse_scenarios(FEEDBACK)[0], lay, Calibrator(config, limits),
+                              lambda: index_for(config.leakage, FIXTURES / 'task_texts'))
+    service.state['tasks'] = {f'prior-{i}': {'status': 'rejected', 'rounds': [], 'submissions': 1}
+                              for i in range(8)}
+    launched = []
+    monkeypatch.setattr(service, '_start', lambda *args: launched.append(args))
+    result = await service.calibrate('ninth-task')
+    assert 'job' in result and launched and 'problems' not in result
 
 async def test_data_end_to_end(tmp_path, upstream):
     url, _ = upstream
@@ -111,7 +138,7 @@ async def test_data_end_to_end(tmp_path, upstream):
     assert (d / "rounds/flaky-ledger/r0/cal/calibration.json").stat().st_mtime_ns == before
 
 
-@pytest.mark.parametrize('existing_feedback', [False, True, 'prepared'])
+@pytest.mark.parametrize('existing_feedback', [False, 'prepared', 'business'])
 async def test_fresh_cli_chain_generates_its_own_inputs(tmp_path, upstream, capsys, existing_feedback):
     """The public entry point accepts raw datasets without prepared feedback or a corpus."""
     from trajevo.cli import main
@@ -119,8 +146,9 @@ async def test_fresh_cli_chain_generates_its_own_inputs(tmp_path, upstream, caps
     feedback = tmp_path / 'runs/feedback.md'
     texts = tmp_path / 'runs/benchmark_texts'
     config = make_config(tmp_path, url, prepare_inputs=False,
-        results_dir=None, leakage={'benchmark_labels': ['ReferenceSuite']},
+        leakage={'benchmark_labels': ['ReferenceSuite']},
         executor={'solve_command': solve_command(tmp_path)},
+        calibrate={'attempts': 1, 'low': None, 'high': None} if existing_feedback == 'business' else {},
         hub={'local_session': True, 'target_trajectories': 2, 'max_rounds': 0, 'session_restarts': 0})
     source = tmp_path / 'datasets'
     source.mkdir()
@@ -129,7 +157,8 @@ async def test_fresh_cli_chain_generates_its_own_inputs(tmp_path, upstream, caps
         feedback.parent.mkdir(parents=True)
         feedback.write_text('### 场景 1：旧的占位反馈\n查重库缺失时应重新准备这两项。\n', encoding='utf-8')
     assert feedback.exists() == (existing_feedback is True) and not texts.exists()
-    argv = ['data', '--config', str(tmp_path / 'config.yaml'), '--source', str(source), '--out', str(config.run_root)]
+    prompt = 'BUSINESS_ONLY: procurement policy scenarios' if existing_feedback == 'business' else str(source)
+    argv = ['data', '--config', str(tmp_path / 'config.yaml'), '--prompt', prompt, '--out', str(config.run_root)]
     prepared = None
     if existing_feedback == 'prepared':
         code = await asyncio.to_thread(main, ['feedback', *argv[1:]])
@@ -145,10 +174,12 @@ async def test_fresh_cli_chain_generates_its_own_inputs(tmp_path, upstream, caps
         assert {p: p.stat().st_mtime_ns for p in prepared} == prepared
     else:
         assert result['feedback_run']['ok']
-        assert result['feedback_run']['benchmark_texts'] == str(texts) and result['feedback_run']['n_task_texts'] == 1
+        assert result['feedback_run']['benchmark_texts'] == str(texts)
+        assert result['feedback_run']['n_task_texts'] == (0 if existing_feedback == 'business' else 1)
     assert result['feedback'] == str(feedback)
     assert 'Read 0 result files' in feedback.read_text(encoding='utf-8')
-    assert (texts / 'bench-a.txt').is_file()
+    assert (texts / 'bench-a.txt').is_file() == (existing_feedback != 'business')
+    assert result['references']['status'] == ('not_applicable' if existing_feedback == 'business' else 'ready')
     assert result['export']['target_reached'] and result['export']['n_sft'] == 2
     assert len(list(iter_jsonl(config.run_root / 'export/sft.jsonl'))) == 2
     exported = config.run_root / 'export/tasks/s01-flaky-ledger'
@@ -163,6 +194,10 @@ async def test_fresh_cli_chain_generates_its_own_inputs(tmp_path, upstream, caps
     assert code == 0 and 'feedback_run' not in resumed
     assert resumed['ended']['s01']['sessions'] == 0
     assert {p: p.stat().st_mtime_ns for p in before} == before
+    code = await asyncio.to_thread(main, ['data', '--config', str(tmp_path / 'config.yaml'),
+                                        '--out', str(config.run_root), '--resume', '--prompt', 'new intent'])
+    changed = json.loads(capsys.readouterr().out)
+    assert code == 2 and 'input prompt' in changed['error']
 
 
 async def test_two_scenes_receive_expectations_and_export_in_balanced_order(tmp_path, upstream):
@@ -236,9 +271,6 @@ async def test_failed_verifier_does_not_consume_round(tmp_path, upstream):
     limits=Limits(asyncio.Semaphore(2),asyncio.Semaphore(2),asyncio.Semaphore(2))
     service=ScenarioService(config,parse_scenarios(FEEDBACK)[0],lay,Calibrator(config,limits),
                              lambda:index_for(config.leakage,FIXTURES / "task_texts"))
-    # This scenario permits skills; configure its task type for the fixture.
-    from dataclasses import replace
-    service.scenario=replace(service.scenario,with_skills=False)
     result=await service.calibrate("native-task")
     assert "job" in result,result
     await service.wait_idle()
@@ -282,7 +314,7 @@ async def test_incomplete_round_keeps_paid_attempts_and_has_a_budget(tmp_path, u
     (t / "instruction.md").write_text("[FLAKY] Create result.txt with the word that means finished.\n")
     check = t / "tests/check.py"
     check.write_text(check.read_text().replace("ok = p.is_file()", "if p.is_file() and p.read_text().strip() == 'wrong': raise SystemExit(3)\nok = p.is_file()"))
-    scenario = replace(parse_scenarios(FEEDBACK)[0], with_skills=False)
+    scenario = parse_scenarios(FEEDBACK)[0]
     service = ScenarioService(config, scenario, lay,
         Calibrator(config, Limits(asyncio.Semaphore(2),asyncio.Semaphore(2),asyncio.Semaphore(2))),
         lambda:index_for(config.leakage,FIXTURES / "task_texts"))
@@ -316,7 +348,7 @@ async def test_unchanged_submission_recovers_after_exhausted_infra_attempts(tmp_
     lay = ScenarioLayout(tmp_path / "s01")
     t = make_task(lay.tasks,"recoverable-task")
     (t / "instruction.md").write_text("[FLAKY] Create result.txt with the word that means finished.\n")
-    service = ScenarioService(config,replace(parse_scenarios(FEEDBACK)[0],with_skills=False),lay,
+    service = ScenarioService(config,parse_scenarios(FEEDBACK)[0],lay,
         Calibrator(config,Limits(asyncio.Semaphore(2),asyncio.Semaphore(2),asyncio.Semaphore(2))),
         lambda:index_for(config.leakage,FIXTURES / "task_texts"))
     first=await service.calibrate("recoverable-task")
@@ -353,7 +385,7 @@ if not marker.exists():
         executor={"solve_command":["{python}",str(wrapper),str(marker),"{out}"]})
     lay=ScenarioLayout(tmp_path / "s01")
     make_task(lay.tasks,"reference-task")
-    service=ScenarioService(config,replace(parse_scenarios(FEEDBACK)[0],with_skills=False),lay,
+    service=ScenarioService(config,parse_scenarios(FEEDBACK)[0],lay,
         Calibrator(config,Limits(asyncio.Semaphore(2),asyncio.Semaphore(2),asyncio.Semaphore(2))),
         lambda:index_for(config.leakage,FIXTURES / "task_texts"))
     first=await service.calibrate("reference-task")

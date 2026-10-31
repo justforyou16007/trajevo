@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 from trajevo.commands import author_command, claude_command, executor_command
 
 DEFAULT_MODEL = "deepseek-v4.1-flash-1017"
+DEFAULT_RUNTIME_BASE = 'trajevo-runtime:24.04'
 INVOCATION_DIR_ENV = "TRAJEVO_INVOCATION_DIR"
 
 
@@ -136,9 +137,8 @@ class HubConfig(_Cfg):
     scenario_timeout_s: float = Field(default=21600, gt=0)
     session_restarts: int = Field(default=1, ge=0)  # new sessions while the target is not met
     max_rounds: int = Field(default=2, ge=0)  # rework rounds of a task after its first calibration
-    bootstrap_tasks: int = Field(default=2, ge=1)  # tasks to calibrate before collecting more
     tasks_per_scenario: int = Field(default=4, ge=1)  # accepted tasks a scenario aims for
-    max_tasks_per_scenario: int = Field(default=8, ge=1)  # distinct tasks a scenario may calibrate
+    max_tasks_per_scenario: int | None = Field(default=None, ge=1)  # optional extra task-count budget
 
     @property
     def env_command(self) -> list[str]:
@@ -146,14 +146,14 @@ class HubConfig(_Cfg):
 
 
 class CalibrateConfig(_Cfg):
-    attempts: int = Field(default=4, ge=1)
-    low: float = Field(default=0.25, ge=0, le=1)
-    high: float = Field(default=0.75, ge=0, le=1)
+    attempts: int = Field(default=1, ge=1)
+    low: float | None = Field(default=None, ge=0, le=1)
+    high: float | None = Field(default=None, ge=0, le=1)
     parallel: int = Field(default=4, ge=1)
 
     @model_validator(mode="after")
     def _range(self) -> CalibrateConfig:
-        if self.low > self.high:
+        if self.low is not None and self.high is not None and self.low > self.high:
             raise ValueError("calibrate.low must not exceed calibrate.high")
         return self
 
@@ -199,13 +199,11 @@ class Config(_Cfg):
     _output_dir: Path | None = PrivateAttr(default=None)
     prompts_dir: Path
     model: str | None = DEFAULT_MODEL  # one model for the whole process (local agents, executor, simulated user)
-    results_dir: Path | None = None  # raw evaluation results, for `trajevo feedback`
     sandbox_root: Path = Field(default_factory=lambda: Path(tempfile.gettempdir()) / "trajevo-sandbox")
     sandbox_check: bool = True  # refuse a sandbox below a git repo / CLAUDE.md (claude reads them upwards)
     template_vars: dict[str, str] = Field(default_factory=dict)
     agents: AgentsConfig = AgentsConfig()
     executor: ExecutorConfig = ExecutorConfig()
-    runtime: str = ""
     harness: HarnessConfig = HarnessConfig()
     hub: HubConfig = HubConfig()
     calibrate: CalibrateConfig = CalibrateConfig()
@@ -246,12 +244,6 @@ class Config(_Cfg):
     def benchmark_texts_dir(self) -> Path:
         return self.run_root / 'benchmark_texts'
 
-    def require_benchmark_texts(self) -> Path:
-        path = self.benchmark_texts_dir
-        if not path.is_dir():
-            raise ConfigError(f"{path} is missing: prepare inputs with feedback and the same --out directory")
-        return path
-
     def model_for(self, role: str) -> str | None:
         return self.agents.role(role).model or self.model
 
@@ -263,7 +255,7 @@ def _resolve(base: Path, value: object) -> object:
     return path if path.is_absolute() else (base / path).resolve()
 
 
-_PATHS = ("prompts_dir", "results_dir", "sandbox_root")
+_PATHS = ("prompts_dir", "sandbox_root")
 
 
 def load_config(path: str | Path, *, out: str | Path | None = None) -> Config:

@@ -29,3 +29,13 @@ def test_soft_expectations_allow_other_scenes_to_fill_shortfall():
     assert len(balanced_sft(source, 100)) == len(source)
     assert balanced_sft([], 5) == []
     assert balanced_sft(source, None) == source
+
+
+def test_agent_distribution_guides_export_without_becoming_a_hard_quota():
+    expected = scenario_targets(['a', 'b'], 10, {'a': 8, 'b': 2})
+    source = records('a', 20) + records('b', 20)
+    assert Counter(r['meta']['scenario'] for r in balanced_sft(source, 10, expected)) == {'a': 8, 'b': 2}
+    source = records('a', 20) + records('b', 1)
+    assert Counter(r['meta']['scenario'] for r in balanced_sft(source, 10, expected)) == {'a': 9, 'b': 1}
+    assert scenario_targets(['a', 'b'], 10, {'a': 6}) == {'a': 6, 'b': 4}
+    assert scenario_targets(['a', 'b'], 10, {'a': 80, 'b': 20}) == {'a': 8, 'b': 2}

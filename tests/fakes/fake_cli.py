@@ -74,10 +74,14 @@ def _probe(role: str, extra: dict[str, Any] | None = None) -> None:
 
 
 def feedback(prompt: str) -> None:
-    if "task_texts/" in prompt:
+    applicable = 'BUSINESS_ONLY' not in prompt
+    _write('references.json', {'status': 'ready' if applicable else 'not_applicable',
+                             'reason': 'fixture source tasks' if applicable else 'business brief has no source tasks'})
+    if applicable:
         _write("task_texts/bench-a.txt", "Reconcile the vendor invoices against the purchase orders and report every mismatch above the approval threshold to the controller.")
-    n = len([p for p in Path("results").rglob("*") if p.is_file()]) if Path("results").exists() else 0
-    revised = " revised from stats.json" if Path("stats.json").exists() else ""
+    source = Path('source')
+    n = len([p for p in source.rglob('*') if p.is_file()]) if source.is_dir() and 'fixtures' in prompt else 0
+    revised = ' revised from stats.json' if 'stats.json' in prompt else ''
     _write("feedback.md", f"# 场景反馈{revised}\nRead {n} result files.\n"
            "参考 Benchmark A 与 ReferenceSuite；没有结果时这里只提出假设。\n"
            "### 场景 1：账本合并后的交付核对\n"

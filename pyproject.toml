@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "trajevo"
 version = "0.9.0"
-description = "Concurrent pipeline that turns evaluation feedback into rubric-graded agent trajectories"
+description = "Skill-driven production of validated agent tasks and training trajectories"
 requires-python = ">=3.11"
 dependencies = ["pydantic>=2.5", "pyyaml>=6", "aiohttp>=3.9"]
 

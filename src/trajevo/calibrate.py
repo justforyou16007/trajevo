@@ -21,6 +21,7 @@ from trajevo.trajectory import INFRA_ERROR, OK, analyse, execute, render_transcr
 log = logging.getLogger(__name__)
 
 ACCEPTED, TOO_EASY, TOO_HARD = "accepted", "too_easy", "too_hard"
+NO_SUCCESS = 'no_success'
 ORACLE_FAILED, BROKEN = "oracle_failed", "broken"
 CALIBRATION = "calibration.json"
 
@@ -44,11 +45,13 @@ def verdict(config: Config, oracle: bool | None, nop: float | None, ratios: list
         return BROKEN, "no solver attempt could be verified"
     value = sum(passed) / len(passed)
     why = f"pass rate {sum(passed)}/{len(passed)}"
-    if value > config.calibrate.high:
+    if config.calibrate.high is not None and value > config.calibrate.high:
         return TOO_EASY, why + " is above the target range"
-    if value < config.calibrate.low:
+    if config.calibrate.low is not None and value < config.calibrate.low:
         return TOO_HARD, why + " is below the target range"
-    return ACCEPTED, why + " lies in the target range"
+    if not any(passed):
+        return NO_SUCCESS, 'no solver attempt passed; inspect the evidence before revising or sampling again'
+    return ACCEPTED, why + " meets the configured acceptance policy"
 
 
 class IncompleteRound(RuntimeError):

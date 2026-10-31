@@ -11,6 +11,21 @@ def runtime(monkeypatch):
     return run_docker
 
 
+def test_author_prompt_uses_the_execution_configs_approved_images(runtime, tmp_path):
+    import json
+    from types import SimpleNamespace
+    from conftest import make_config
+    from trajevo.hub import Hub
+    docker = {'bases': {'company-runtime:1': str(tmp_path / 'Dockerfile')}, 'default_base': 'company-runtime:1'}
+    config = make_config(tmp_path, 'http://unused', exec_overrides={'docker': docker})
+    hub = Hub(config)
+    service = SimpleNamespace(total_trajectories=lambda: 0, n_trajectories=lambda: 0,
+                              expected_trajectories=None)
+    prompt = hub.prompt(hub.scenarios()[0], service, 0)
+    actual = runtime.DockerSection(**docker)
+    assert f'approved base images: {json.dumps(list(actual.bases))}; default: {actual.default_base}' in prompt
+
+
 @pytest.mark.parametrize('dockerfile', [
     'FROM ubuntu:24.04\n',
     'FROM python:3.12\n',

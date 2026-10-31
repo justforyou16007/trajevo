@@ -2,7 +2,7 @@
 
 简体中文 | [English](README.en.md)
 
-TrajEvo 根据评测结果、数据集说明和历史统计，生产 agent 训练任务与执行轨迹。目标范围由输入材料指定，不绑定固定数据集。
+TrajEvo 根据业务需求、参考材料、评测结果或历史统计，生产 agent 训练任务与执行轨迹。Agent 自行理解输入和设计任务，不绑定固定数据集。
 模型通过 skills 探索业务场景、设计环境与任务，并根据校准报告修订；宿主负责污染检查、隔离执行、快照、重试与导出。
 
 ```text
@@ -76,31 +76,31 @@ Codex CLI 已预装，但原生 Codex harness 适配尚未完成；当前使用 
 
 ### 从零运行完整链路
 
-完成配置和镜像准备后，直接提供数据集文件或目录路径。Agent 按 feedback skill 自行识别格式和分析范围：
+完成配置和镜像准备后，用 --prompt 描述目标。它可以只包含一个路径，也可以混合业务需求、多个路径和链接：
 
 ```bash
-trajevo data --config configs/default.yaml --source datasets/ --out runs/demo
+trajevo data --config configs/default.yaml --prompt "datasets/" --out runs/demo
 ```
 
-该命令依次生成反馈与原题查重库，运行各场景作者，检查任务、校准与修订，最后导出任务和合格轨迹。
-`--source` 可指向 JSON、JSONL、CSV 等原始文件或含多个数据集的目录；来源目录已有的说明也会一并读取，无需另写说明文件。
-来源名称检查由 default.yaml 的 `leakage.benchmark_labels` 配置。原始输入只提供给反馈会话，不传给作者或做题模型。
+该命令在一个反馈会话中探索输入、划分场景，再运行作者、检查任务、验证与修订，最后导出任务和合格轨迹。
+例如也可以写 `--prompt "设计采购审批和订单售后任务，重点覆盖权限和政策边界，参考 materials/"`。无需预先整理来源模板或按输入类型选择参数。
+相对路径以命令执行目录为基准；单独提供一个已有路径时，宿主还会复制到反馈会话中。混合文本中的路径和链接由反馈 agent 自行读取。
+原始输入和原题库不传给作者或做题模型；作者接收反馈中的场景分析。来源名称检查由 `leakage.benchmark_labels` 配置。
 
 默认目标为 16 条合格 SFT，反馈、查重库、日志和数据产物统一保存在 `--out` 指定的 runs/demo/ 中。
-如果反馈和查重库都已存在，data 会直接复用；从头运行时指定一个新的 --out 目录即可。
+有评测原题时提取查重库；纯业务需求允许没有原题库，并记录外部原题检查不适用的原因。配置标签和私有答案检查仍运行，原题获取或提取失败不会自动降级为“不适用”。
+已准备的输入由 inputs.json 记录请求、执行目录、查重范围及原题库摘要。data 可以直接复用；改变请求时使用新的 --out，避免静默忽略新要求。
 
 ### 先准备反馈与原题查重库
 
-也可以逐步执行，以便在出题前查看反馈；已有评测结果可以通过 --results 提供：
+也可以逐步执行，以便在出题前查看反馈；评测结果和历史统计的路径也写在 --prompt 中：
 
 ```bash
-trajevo feedback --config configs/default.yaml --source datasets/ --out runs/demo
+trajevo feedback --config configs/default.yaml --prompt "datasets/" --out runs/demo
 ```
 
-同一会话同时准备反馈和原题查重库，分别保存到 `runs/demo/feedback.md` 与 `runs/demo/benchmark_texts/`。
-CLI 输出会列出实际路径和提取的题面数量。两项都通过检查后才发布；已有评测可传 --results 或设置 results_dir。
-不要求事先已有查重库。查重库与反馈放在一起，但仅供宿主检查，不挂载给作者或做题模型；输出须与原始输入分开。
-目标名称不内置在代码中；空 benchmark_labels 只关闭名称检查，原题相似度与私有内容检查仍运行。
+同一会话准备 feedback.md、查重适用范围说明，以及适用时的原题文本。检查通过后统一发布到 --out；逐次日志保留在 feedback.runs/。
+CLI 输出会列出路径、提取数量和查重范围。不要求事先已有查重库；输出目录须与原始输入分开。
 
 ### 出题、校准与导出
 
@@ -108,12 +108,12 @@ CLI 输出会列出实际路径和提取的题面数量。两项都通过检查�
 trajevo data --config configs/default.yaml --out runs/demo
 ```
 
-每个场景运行一个作者会话，调用 create-task/rewardkit 等 skills 生成任务、环境、参考解和 verifier，再按报告修订。
+每个场景运行一个作者会话，按需使用 create-task/rewardkit 等 skills 生成任务、环境、参考解和 verifier，再按报告修订。作者自行选择交互、skills/MCP、素材采集和任务变化，遵循用户明确要求。
 目标按最终合格 sft.jsonl 的条目数计：必须来自接受任务、严格通过、轨迹干净且长度合格。
-任务数、修订次数和时间预算仍是上限；预算先耗尽时保留结果并报告缺口，不把数量不足视为目标完成。
+修订次数、时间预算和可选的任务数上限仍由宿主控制。默认不设每场景题数上限，避免限制单场景的轨迹目标；预算先耗尽时保留结果并报告缺口。
 
 一个 `--out` 目录对应一次生成工作；启动新工作时指定新目录。继续已有工作需显式执行 `trajevo data --config configs/default.yaml --out runs/demo --resume`，复用任务、快照和校准缓存。
-恢复要求反馈内容与场景选择保持一致；改变模型或数据版本时也应使用新的输出目录。`--scenarios 1,3` 可以选择场景，恢复时沿用相同选择。
+恢复要求反馈、场景选择及输入记录保持一致，原题库缺失或变化会报错。改变模型或数据版本时也应使用新的输出目录。`--scenarios 1,3` 可以选择场景，恢复时沿用相同选择。
 
 ## 输出与复用
 
@@ -122,7 +122,8 @@ trajevo data --config configs/default.yaml --out runs/demo
 ```text
 runs/demo/
   feedback.md                      当前反馈
-  benchmark_texts/                 宿主原题查重库
+  inputs.json                      请求与查重范围记录
+  benchmark_texts/                 适用时的宿主原题查重库
   feedback.runs/<attempt>/          分次反馈与日志
   data.json                        本批工作记录
   scenarios/sNN/                   作者工作区、每轮快照、状态和校准证据
@@ -140,19 +141,20 @@ runs/demo/
 见 [目录与恢复运行](docs/repository-layout.md) 和 [环境保存与复用](docs/environments.md)。
 
 summary.json 的 target_reached / remaining_trajectories 表示目标完成情况。并发执行可能产生余量，原始证据保留，SFT 最多导出目标条数。
-总目标自动均分为每个业务场景的软预期，作者可查看本场景已产出与缺口。导出按场景交替选取，scenarios 统计最终保留的数量和偏差。
+反馈 agent 可以根据用户偏好给出每个场景的软预期；没有指定时均分，近似数量按总目标归一化。作者可查看本场景进度，导出优先满足分布，产出不足时允许其他场景补足。
 scenario_expectations_reached 单独报告场景覆盖；总量达标时仍可能存在场景缺口，场景预期不会放宽质量要求。
 一次求解可能因压缩或子会话形成多个 SFT 条目。stats.json 不是正式数据集评测成绩，solver 校准通过率也不等同于 student 准确率。
 CLI 费用为估算，超时调用也可能计费。
 
 ## 反馈与任务契约
 
-反馈直接由一个探索会话产出，没有独立提取阶段或必填能力表。使用 `### 场景 N：业务情境` 标题，正文自由分析证据、约束和变化条件。
-正文允许来源名称和链接；作者要另造实例、数据、工具和答案。精确的可选提示可以约束交互与 skills/MCP，未指定时由作者选择。
+反馈直接由一个探索会话产出，没有独立提取阶段或必填能力表。用 `## 业务情境` 分场景，语言不限，单个场景可直接写正文。
+正文允许来源名称和链接；作者要另造实例、数据、工具和答案。交互与 skills/MCP 等设计要求用自然语言表达，不依赖固定表格。
 详见 [反馈说明](docs/feedback.md)。
 
 任务采用 Harbor 布局：task.toml、instruction.md、environment/、solution/solve.sh、tests/test.sh 和多轮任务可选的私有 user_sim.md。
-同一 verifier 用于参考解、nop 和 solver，并原样导出。部分分与严格 passed 分开，nop 只作诊断；参考解必须通过，solver 通过率须在配置区间。
+同一 verifier 用于参考解、nop 和 solver，并原样导出。部分分与严格 passed 分开，nop 只作诊断；参考解必须通过，至少一次 solver 严格通过才能接受任务。
+默认 solver 采样 1 次、不筛难度；需要估计难度时增加 calibrate.attempts，并可设置 low/high 通过率边界。这描述配置的 solver，不代表 student 精度。
 支持程序化验证与 Reward Kit 模型评判，依赖须在构建时安装。MCP/对话需要 TrajEvo 运行适配，不能仅凭目录布局假定独立 Harbor 可直接运行。
 
 最终任务检查原题重合、长片段复制、配置标签和私有答案。做题模型不接收 tests、参考解或私有用户目标；MCP 文件单独隔离。

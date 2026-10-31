@@ -2,12 +2,17 @@
 
 ## Unreleased
 
+- Let one feedback agent interpret free --prompt requests containing business goals, paths and URLs; remove input-type flags and implicit prompt reuse.
+- Permit business-only production with explicitly recorded reference-check scope; preserve strict errors for missing or changed declared corpora.
+- Default to one solver attempt with no difficulty window; require a valid reference and a successful solver trajectory, with optional pass-rate bounds.
+- Let agents propose scenario distributions, choose mixed task types and use configured approved images; remove table-driven type gates and bootstrap instructions.
+- Remove obsolete results_dir/runtime/bootstrap configuration and old input flags without migration; previous output directories require fresh preparation.
+
 - Select one output directory with CLI --out, containing feedback, reference texts, logs, scenarios and exports; remove output paths from YAML and validate both input artifacts before publication.
 
 - Build backend and Claude Code arguments in code; prepare MCP only for tasks with servers and resume only existing sessions.
 - Divide the SFT goal into soft scenario expectations, report retained counts and gaps, and balance capped exports across scenarios.
 
-- Accept dataset files/directories through --source and analyze them through the feedback skill; remove the description template and public prompt option.
 - Configure independent endpoint api_key values directly in the local execution config; keep credentials masked in model representations and out of agent settings.
 - Document the public CLI pipeline from a fresh checkout with explicit terminal credential setup.
 - Retain feedback generation timing/cost under feedback_run when data continues through task export.

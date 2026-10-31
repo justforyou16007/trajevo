@@ -20,6 +20,19 @@ ZH_BENCH = "根据《二〇二五年度客户名单》和《通知撰写指南�
 UNRELATED = LeakageIndex.build([("x.txt", "unrelated benchmark text about something else entirely here")], 8)
 
 
+def test_no_external_corpus_keeps_label_and_private_answer_checks(tmp_path):
+    empty = LeakageIndex.build([], 8)
+    task = _task(tmp_path, 'Process fresh records for ReferenceSuite.')
+    report = check_task(task, empty, LeakageConfig(benchmark_labels=['ReferenceSuite']))
+    assert any('benchmark labels' in r for r in report['reasons'])
+    secret = 'The private approval passphrase is ivory meadow lantern orbit.'
+    (task / 'solution').mkdir()
+    (task / 'solution/solve.sh').write_text(secret)
+    (task / 'environment/workspace/answer.txt').write_text(secret)
+    report = check_task(task, empty, LeakageConfig())
+    assert not report['passed'] and report['reasons']
+
+
 def _task(root: Path, instruction: str, files: dict[str, str | bytes] | None = None,
           rubric: list[dict] | None = None) -> Path:
     (root / "environment/workspace").mkdir(parents=True)
