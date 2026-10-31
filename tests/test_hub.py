@@ -111,6 +111,42 @@ async def test_data_end_to_end(tmp_path, upstream):
     assert (d / "rounds/flaky-ledger/r0/cal/calibration.json").stat().st_mtime_ns == before
 
 
+async def test_fresh_cli_chain_generates_its_own_inputs(tmp_path, upstream, capsys):
+    """The public entry point needs source notes, not pre-generated feedback or a corpus."""
+    from trajevo.cli import main
+    url, _ = upstream
+    feedback = tmp_path / 'runs/feedback/feedback.md'
+    texts = tmp_path / 'benchmark_texts'
+    config = make_config(tmp_path, url, feedback=str(feedback), benchmark_texts_dir=str(texts),
+        results_dir=None, leakage={'benchmark_labels': ['ReferenceSuite']},
+        executor={'solve_command': solve_command(tmp_path)},
+        hub={'local_session': True, 'target_trajectories': 2, 'max_rounds': 0, 'session_restarts': 0})
+    notes = tmp_path / 'benchmarks.md'
+    notes.write_text('ReferenceSuite: use the supplied test source; no measured model results.\n', encoding='utf-8')
+    assert not config.run_root.exists() and not feedback.exists() and not texts.exists()
+    argv = ['data', '--config', str(tmp_path / 'config.yaml'), '--benchmarks', str(notes)]
+    code = await asyncio.to_thread(main, argv)
+    result = json.loads(capsys.readouterr().out)
+    assert code == 0 and result['ok'] and result['feedback_run']['ok']
+    assert result['feedback'] == str(feedback)
+    assert 'Read 0 result files' in feedback.read_text(encoding='utf-8')
+    assert (texts / 'bench-a.txt').is_file()
+    assert result['export']['target_reached'] and result['export']['n_sft'] == 2
+    assert len(list(iter_jsonl(config.run_root / 'export/sft.jsonl'))) == 2
+    exported = config.run_root / 'export/tasks/s01-flaky-ledger'
+    assert (exported / 'instruction.md').is_file()
+    assert (exported / 'tests/test.sh').is_file() and (exported / 'environment').is_dir()
+    attempts = list(feedback.parent.glob('feedback.runs/*/result.json'))
+    assert len(attempts) == 1 and read_json(attempts[0])['published']
+    before = {p: p.stat().st_mtime_ns for p in [feedback, *texts.glob('*.txt'),
+        *config.run_root.glob('scenarios/*/rounds/*/r*/cal/calibration.json')]}
+    code = await asyncio.to_thread(main, [*argv, '--resume'])
+    resumed = json.loads(capsys.readouterr().out)
+    assert code == 0 and 'feedback_run' not in resumed
+    assert resumed['ended']['s01']['sessions'] == 0
+    assert {p: p.stat().st_mtime_ns for p in before} == before
+
+
 @pytest.mark.parametrize('target,chars_per_token,expected',[(1,3.0,1),(5,3.0,2),(1,0.01,0)])
 async def test_trajectory_goal_counts_only_exportable_records(tmp_path, upstream, capsys, target, chars_per_token, expected):
     from trajevo.cli import main

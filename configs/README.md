@@ -4,6 +4,10 @@
 将 `configs/exec.example.yaml` 复制为 `configs/exec.yaml`，配置执行方端点；后者默认被 Git 忽略。
 凭证值放在环境变量中，YAML 只写变量名。默认模型为 `deepseek-v4.1-flash-1017`，可替换为适配器支持的其他模型。
 
+从零运行时，将 [来源说明模板](benchmarks.example.md) 复制为启动目录下的 benchmarks.md 并填写目标和证据，
+设置当前终端的端点/凭证、准备镜像后，执行 `trajevo data --config configs/default.yaml --benchmarks benchmarks.md`。
+该正式入口自动衔接反馈、原题提取、出题、校准和导出，不需要任何本机辅助脚本。
+
 ## 路径规则
 
 所有**宿主文件路径**均相对启动命令时的工作目录解析，包括主配置路径、输入输出、prompts、skills、执行配置中的 scratch_root、docker.copy_in 的源路径和自定义基础镜像 Dockerfile 路径。

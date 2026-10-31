@@ -38,6 +38,24 @@ The host feedback CLI reads endpoint and credential environment variables. Execu
 
 Adjust authentication headers and variable names for your provider. Configure the host CLI and container gateway separately; a preinstalled container CLI does not configure the host CLI.
 
+Set the host endpoint and credential in the same terminal used to launch the commands. `api_key_env: ANTHROPIC_AUTH_TOKEN` names a variable; the terminal environment supplies its value.
+Replace the URL below with your endpoint, usually the same as upstream in exec.yaml.
+
+PowerShell:
+
+```powershell
+$env:ANTHROPIC_BASE_URL = "https://model-endpoint.example"
+$env:ANTHROPIC_AUTH_TOKEN = [System.Net.NetworkCredential]::new("", (Read-Host "API token" -AsSecureString)).Password
+```
+
+Bash:
+
+```bash
+export ANTHROPIC_BASE_URL="https://model-endpoint.example"
+read -rsp "API token: " ANTHROPIC_AUTH_TOKEN
+export ANTHROPIC_AUTH_TOKEN
+```
+
 **All host paths resolve against the command's initial working directory.** The default `run_root: runs` writes to runs/ under that directory;
 `prompts_dir: prompts` reads author templates from its prompts/ directory. The YAML file's location does not change this base.
 The default configuration assumes the repository root as cwd. See the [configuration reference](configs/README.md) (Chinese) for every field.
@@ -53,9 +71,27 @@ Tasks derive from `trajevo-runtime:24.04` and add their own dependencies at buil
 Codex CLI is installed, but the native Codex harness adapter is not implemented. The current execution adapter uses Claude Code.
 Local image reuse uses Docker's `docker` builder driver. On Linux, configure host gateway addresses reachable from containers.
 
-### Generate feedback and reference texts
+### Run the complete pipeline from scratch
 
-Create `benchmarks.md` describing the current datasets, sources, versions, and questions to explore. Existing evaluation results can also be supplied:
+Copy the [input template](configs/benchmarks.example.md) to `benchmarks.md` and fill in dataset names, official sources, versions, and scope.
+Set `leakage.benchmark_labels` in default.yaml to their names/aliases. These are run inputs, not a built-in dataset list.
+
+After configuring credentials and preparing images, run this from a fresh checkout without feedback or reference texts:
+
+```bash
+trajevo data --config configs/default.yaml --benchmarks benchmarks.md
+```
+
+This generates feedback and reference texts, starts scenario authors, checks and calibrates tasks, revises them, and exports tasks and qualifying trajectories.
+It uses the committed CLI, configuration templates, prompts, and skills. No machine-local launcher, previous runs, or pre-generated feedback are required.
+All stages use the current terminal environment; there is no dependency on Windows-encrypted credentials or personal Claude settings.
+
+The default target is 16 qualifying SFT records, with outputs in runs/ and newly extracted reference texts in benchmark_texts/.
+If feedback already exists, data reuses it. To repeat the full chain, use a fresh checkout or assign new paths to run_root, feedback, and benchmark_texts_dir separately.
+
+### Generate feedback and reference texts separately
+
+Alternatively, run the stages separately to inspect feedback before authoring. Supply existing evaluation results with --results:
 
 ```bash
 trajevo feedback --config configs/default.yaml --benchmarks benchmarks.md --texts-out benchmark_texts --out runs/feedback/feedback.md

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Document the public CLI pipeline from a fresh checkout, with an input template and explicit terminal credential setup.
+- Retain feedback generation timing/cost under feedback_run when data continues through task export.
+
 - Remove batch iteration IDs: one run_root holds one job, with explicit --resume and no iteration metadata.
 
 - Resolve configured host paths from the invocation directory, retaining that base in execution workers.

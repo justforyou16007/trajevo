@@ -53,7 +53,7 @@ def _cmd_data(args: argparse.Namespace) -> int:
                               "first, or run trajevo feedback")
         texts = config.benchmark_texts_dir if args.benchmarks else None
         record = asyncio.run(run_feedback(config, feedback, sources[0], sources[2], None, sources[1], texts))
-        out["feedback"] = {k: record[k] for k in ("ok", "problems", "duration_s", "cost_usd")}
+        out["feedback_run"] = {k: record[k] for k in ("ok", "problems", "duration_s", "cost_usd")}
         if not record["ok"]:
             return _verdict(record["problems"], out)
         config = load_config(args.config)  # benchmark texts may have just been written

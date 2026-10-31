@@ -38,6 +38,24 @@ python -m pip install -e ".[dev]"
 
 认证头和凭证变量名可以按服务要求调整。宿主 CLI 与容器网关分别配置，镜像中预装 CLI 不会替代宿主配置。
 
+在启动命令的同一终端设置宿主端点和凭证；`api_key_env: ANTHROPIC_AUTH_TOKEN` 填的是变量名，密钥由终端环境提供。
+以下端点需替换为自己的地址，通常与 exec.yaml 的 upstream 一致。
+
+PowerShell：
+
+```powershell
+$env:ANTHROPIC_BASE_URL = "https://model-endpoint.example"
+$env:ANTHROPIC_AUTH_TOKEN = [System.Net.NetworkCredential]::new("", (Read-Host "API token" -AsSecureString)).Password
+```
+
+Bash：
+
+```bash
+export ANTHROPIC_BASE_URL="https://model-endpoint.example"
+read -rsp "API token: " ANTHROPIC_AUTH_TOKEN
+export ANTHROPIC_AUTH_TOKEN
+```
+
 **所有宿主路径相对启动命令的工作目录解析。** 默认 `run_root: runs` 写到启动目录的 runs/；
 `prompts_dir: prompts` 从启动目录的 prompts/ 读取作者模板。YAML 放在哪个目录不改变这个基准。
 默认配置假定在仓库根目录启动；完整字段解释见 [配置参考](configs/README.md)。
@@ -53,9 +71,27 @@ python skills/exec-docker/scripts/run_docker.py images --config configs/exec.yam
 Codex CLI 已预装，但原生 Codex harness 适配尚未完成；当前使用 Claude Code 执行适配器。
 本地镜像复用使用 Docker 的 `docker` driver；Linux 上还需配置容器可达的宿主网关地址。
 
-### 生成反馈与原题查重库
+### 从零运行完整链路
 
-准备 `benchmarks.md`，写明当前目标数据集、来源、版本和希望探索的问题，也可以提供已有评测结果：
+将 [输入模板](configs/benchmarks.example.md) 复制为 `benchmarks.md`，填写目标名称、官方来源、版本与分析范围；
+并在 default.yaml 的 `leakage.benchmark_labels` 填写本次目标名称/别名。它们是本次输入，不是框架内置的目标清单。
+
+从全新检出、尚无反馈与查重库的目录，完成上述配置和镜像准备后执行：
+
+```bash
+trajevo data --config configs/default.yaml --benchmarks benchmarks.md
+```
+
+该命令依次生成反馈与原题查重库，运行各场景作者，检查任务、校准与修订，最后导出任务和合格轨迹。
+它使用已提交的 CLI、配置模板、prompts 和 skills，不需要本机启动脚本、历史运行文件或预先生成的反馈。
+所有阶段使用当前终端的环境变量；项目不依赖 Windows 加密凭证文件或个人 Claude 配置。
+
+默认目标为 16 条合格 SFT，输出在 runs/，新提取的查重文本在 benchmark_texts/。
+如果 feedback 已存在，data 会直接使用它；要重新体验完整链路，使用全新检出，或给 run_root、feedback、benchmark_texts_dir 分别设置新的路径。
+
+### 分开生成反馈与原题查重库
+
+也可以逐步执行，以便在出题前查看反馈；已有评测结果可以通过 --results 提供：
 
 ```bash
 trajevo feedback --config configs/default.yaml --benchmarks benchmarks.md --texts-out benchmark_texts --out runs/feedback/feedback.md

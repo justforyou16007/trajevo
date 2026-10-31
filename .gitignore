@@ -6,6 +6,7 @@ __pycache__/
 runs/
 runs_dryrun/
 benchmark_texts/
+benchmarks.md
 configs/exec.yaml
 data/pool/
 phase0_logs/
