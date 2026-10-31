@@ -4,9 +4,9 @@
 
 | 位置 | 保存内容 |
 |---|---|
-| `<run_root>/iter-NNN/scenarios/<scene>/work/tasks/<task>/` | 作者当前可修改的任务，包含环境、输入、工具、参考解和 verifier |
+| `<run_root>/scenarios/<scene>/work/tasks/<task>/` | 作者当前可修改的任务，包含环境、输入、工具、参考解和 verifier |
 | `…/rounds/<task>/rN/snapshot/` | 该轮不可变提交；完整保存 environment、tests、solution 和可选用户说明 |
-| `<run_root>/iter-NNN/export/tasks/<scene-task>/` | 接受任务的完整源文件快照，环境文件原样导出 |
+| `<run_root>/export/tasks/<scene-task>/` | 接受任务的完整源文件快照，环境文件原样导出 |
 | `…/rounds/<task>/rN/cal/attempts/<attempt>/out/workspace/` | 该次 solver 运行后的工作区 |
 | `…/rounds/<task>/rN/cal/attempts/<attempt>/out/mcp_state/` | 该次运行后的 MCP 文件和状态（有 MCP 时） |
 | `…/work/materials/` | 作者采集的材料与来源记录（有采集时） |
@@ -16,7 +16,7 @@ environment/ 包括 Dockerfile、可选 workspace/ 初始文件、skills/、mcp/
 
 ## 如何继续
 
-- 继续同一批未完成工作：使用相同 run_root 与 --iter，作者可继续已有工作区，宿主复用已完成的执行证据。
+- 继续同一批未完成工作：使用相同 run_root 并显式加 --resume，作者可继续已有工作区，宿主复用已完成的执行证据。
 - 拓展已经接受的题目：将 export/tasks/ 中的源文件复制到新批次的作者任务目录，使用新的题名并调整 task.toml，再修改环境、数据、目标、参考解和检查。宿主会重新校准新提交。
 - 当前没有自动导入种子任务的专用参数。复用源文件时保留原始导出，避免直接修改不可变快照；新批次可以在启动前准备好 tasks 目录。
 

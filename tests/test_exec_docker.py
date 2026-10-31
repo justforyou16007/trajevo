@@ -215,9 +215,9 @@ async def test_hub_with_real_rewardkit_and_docker(tmp_path, upstream, monkeypatc
         hub={"local_session": True, "tasks_per_scenario": 1, "max_rounds": 0, "session_restarts": 0,
              "max_containers": 2})
     _config(tmp_path, url)  # install the container fake harness after writing the orchestration config
-    result = await Hub(config, 1, only=["1"]).run()
+    result = await Hub(config, only=["1"]).run()
     assert result["export"]["n_accepted"] == 1, result
-    root = config.run_root / "iter-001"
+    root = config.run_root
     records = list(iter_jsonl(root / "export/sft.jsonl"))
     assert len(records) == 2
     reward = read_json(root / "scenarios/s01/rounds/flaky-ledger/r0/cal/oracle/verification/logs/verifier/reward.json")

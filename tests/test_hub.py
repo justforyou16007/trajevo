@@ -69,13 +69,14 @@ def test_scenarios_and_strict_calibration(tmp_path):
 
 async def test_data_end_to_end(tmp_path, upstream):
     url, _ = upstream
-    feedback = tmp_path / "feedback.md"
+    feedback = tmp_path / "runs/feedback/feedback.md"
+    feedback.parent.mkdir(parents=True)
     feedback.write_text(FEEDBACK, encoding="utf-8")
     config = make_config(tmp_path, url, feedback=str(feedback), executor={"solve_command":solve_command(tmp_path)},
                          hub={"tasks_per_scenario":1,"max_rounds":1,"session_restarts":0,"local_session":True},
                          export={"pairs":True})
-    result = await Hub(config, 3, only=["1"]).run()
-    root = config.run_root / "iter-003"
+    result = await Hub(config, only=["1"]).run()
+    root = config.run_root
     d = root / "scenarios/s01"
     assert result["ended"]["s01"]["tasks"] == {"flaky-ledger":ACCEPTED,"easy-ledger":"rejected"}, (d / "work/session.log").read_text(encoding="utf-8")
     state=read_json(d / "state.json")["tasks"]
@@ -87,6 +88,9 @@ async def test_data_end_to_end(tmp_path, upstream):
     sft=list(iter_jsonl(root / "export/sft.jsonl"))
     assert len(sft) == 2 and {r["meta"]["attempt"] for r in sft} == {"a0","a2"}
     assert {r["meta"]["task_id"] for r in sft} == {"s01-flaky-ledger"}
+    assert all("iter" not in r["meta"] for r in sft)
+    assert "iteration" not in result and "iteration" not in result["export"]
+    assert "iteration" not in read_json(root / "export/stats.json")
     assert len(list(iter_jsonl(root / "export/pairs.jsonl"))) == 2
     exported=root / "export/tasks/s01-flaky-ledger"
     snapshot=d / "rounds/flaky-ledger/r0/snapshot"
@@ -94,7 +98,16 @@ async def test_data_end_to_end(tmp_path, upstream):
     assert not list(root.rglob("task.json"))
     assert len(list(iter_jsonl(root / "export/rollouts.jsonl"))) == 12
     before=(d / "rounds/flaky-ledger/r0/cal/calibration.json").stat().st_mtime_ns
-    await Hub(config, 3, only=["1"]).run()
+    await Hub(config, only=["1"], resume=True).run()
+    assert (d / "rounds/flaky-ledger/r0/cal/calibration.json").stat().st_mtime_ns == before
+    from trajevo.config import ConfigError
+    with pytest.raises(ConfigError, match="--resume"):
+        await Hub(config, only=["1"]).run()
+    with pytest.raises(ConfigError, match="changed feedback or scenario"):
+        await Hub(config, only=["2"], resume=True).run()
+    feedback.write_text(FEEDBACK + "\nChanged evidence.", encoding="utf-8")
+    with pytest.raises(ConfigError, match="changed feedback or scenario"):
+        await Hub(config, only=["1"], resume=True).run()
     assert (d / "rounds/flaky-ledger/r0/cal/calibration.json").stat().st_mtime_ns == before
 
 
@@ -108,7 +121,7 @@ async def test_trajectory_goal_counts_only_exportable_records(tmp_path, upstream
         executor={'solve_command':solve_command(tmp_path)},
         hub={'local_session':True,'target_trajectories':target,'tasks_per_scenario':1,'max_rounds':1,'session_restarts':0},
         export={'max_tokens':131072 if chars_per_token==3 else 256,'chars_per_token':chars_per_token})
-    code = await asyncio.to_thread(main,['data','--config',str(tmp_path/'config.yaml'),'--iter','1','--scenarios','1'])
+    code = await asyncio.to_thread(main,['data','--config',str(tmp_path/'config.yaml'),'--scenarios','1'])
     result = json.loads(capsys.readouterr().out)
     summary = result['export']
     assert summary['n_sft'] == expected
@@ -117,7 +130,7 @@ async def test_trajectory_goal_counts_only_exportable_records(tmp_path, upstream
     assert summary['target_reached'] == (expected>=target)
     assert code == (0 if expected>=target else 1)
     assert summary['n_accepted'] == 1
-    root = config.run_root/'iter-001'
+    root = config.run_root
     assert len(list(iter_jsonl(root/'export/sft.jsonl'))) == expected
     # Initial environment sources are retained byte-for-byte for later expansion.
     snapshot = root/'scenarios/s01/rounds/flaky-ledger/r0/snapshot/environment'
@@ -129,7 +142,7 @@ async def test_trajectory_goal_counts_only_exportable_records(tmp_path, upstream
     if expected >= target:
         calibration = root/'scenarios/s01/rounds/flaky-ledger/r0/cal/calibration.json'
         before = calibration.stat().st_mtime_ns
-        again = await asyncio.to_thread(main,['data','--config',str(tmp_path/'config.yaml'),'--iter','1','--scenarios','1'])
+        again = await asyncio.to_thread(main,['data','--config',str(tmp_path/'config.yaml'),'--scenarios','1','--resume'])
         resumed = json.loads(capsys.readouterr().out)
         assert again == 0 and resumed['ended']['s01']['sessions'] == 0
         assert calibration.stat().st_mtime_ns == before  # Reaching the goal does not buy another execution on resume.
@@ -167,17 +180,17 @@ async def test_data_refuses_missing_execution_isolation(tmp_path,upstream):
     f=tmp_path / "feedback.md";f.write_text(FEEDBACK,encoding="utf-8")
     c=make_config(tmp_path,url,feedback=str(f))
     with pytest.raises(ConfigError,match="solve_command"):
-        await Hub(c,1).run()
+        await Hub(c).run()
     c=make_config(tmp_path,url,feedback=str(f),executor={"solve_command":solve_command(tmp_path)})
     with pytest.raises(ConfigError,match="local_session"):
-        await Hub(c,1).run()
+        await Hub(c).run()
     empty = tmp_path / 'empty-corpus'
     empty.mkdir()
     c = make_config(tmp_path, url, feedback=str(f), benchmark_texts_dir=str(empty),
                     executor={"solve_command":solve_command(tmp_path)}, hub={"local_session":True})
     with pytest.raises(ConfigError, match='no checkable task texts'):
-        await Hub(c, 1).run()
-    assert not (c.run_root / 'iter-001').exists()  # No author session before the guard is ready.
+        await Hub(c).run()
+    assert not c.run_root.exists()  # No author session before the guard is ready.
 
 
 async def test_incomplete_round_keeps_paid_attempts_and_has_a_budget(tmp_path, upstream):

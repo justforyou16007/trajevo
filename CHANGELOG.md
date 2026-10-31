@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Remove batch iteration IDs: one run_root holds one job, with explicit --resume and no iteration metadata.
+
 - Resolve configured host paths from the invocation directory, retaining that base in execution workers.
 - Use input-defined benchmark scope and configurable provenance labels instead of built-in dataset names.
 - Set the default model to deepseek-v4.1-flash-1017; document all main configuration fields.

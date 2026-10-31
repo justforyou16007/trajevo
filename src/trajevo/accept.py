@@ -67,7 +67,7 @@ def attempt_outcomes(attempts: Path) -> list[tuple[Path, dict[str, Any]]]:
 
 def count_task_trajectories(config: Config, task: Path, attempts: Path) -> int:
     """Use the same cleanliness and length filters as the final SFT exporter."""
-    collector = _Collector(config, 0)
+    collector = _Collector(config)
     collector.add_task(task, attempt_outcomes(attempts))
     return len(collector.sft)
 
@@ -95,8 +95,8 @@ def _fits(counter: Counter | None, limit: int | None, record: dict[str, Any], dr
 class _Collector:
     """SFT records and preference pairs of one export."""
 
-    def __init__(self, config: Config, iteration: int) -> None:
-        self.config, self.iteration = config, iteration
+    def __init__(self, config: Config) -> None:
+        self.config = config
         self.counter = make_counter(config.export)
         self.sft: list[dict[str, Any]] = []
         self.pairs: list[dict[str, Any]] = []
@@ -111,7 +111,7 @@ class _Collector:
             if outcome.get("status") == INFRA_ERROR:
                 continue
             report, segments = analyse(task_dir, spec, attempt_dir / "out", self.config.export)
-            meta = {"iter": self.iteration, "task_id": task_id,
+            meta = {"task_id": task_id,
                     "attempt": attempt_dir.name, "mode": spec.mode, "ratio": outcome.get("ratio"),
                     "turns": report["turns"], **(extra or {})}
             main = next((s for s in segments if s.kind == MAIN), None)
@@ -135,6 +135,6 @@ class _Collector:
         for (_, good, gmeta), (_, bad, bmeta) in list(zip(chosen, rejected))[:self.config.export.max_pairs_per_task]:
             self.pairs.append({"chosen": {"messages": list(good.messages), "tools": list(good.tools) or None},
                                "rejected": {"messages": list(bad.messages), "tools": list(bad.tools) or None},
-                               "meta": {"iter": self.iteration, "task_id": task_id, "chosen": gmeta["attempt"],
+                               "meta": {"task_id": task_id, "chosen": gmeta["attempt"],
                                         "rejected": bmeta["attempt"], "chosen_ratio": gmeta["ratio"],
                                         "rejected_ratio": bmeta["ratio"]}})

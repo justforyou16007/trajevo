@@ -35,15 +35,18 @@ def _path(value: str | None) -> Path | None:
 
 def _cmd_data(args: argparse.Namespace) -> int:
     """Generate feedback if missing, then author and calibrate tasks by business scenario."""
-    from trajevo.hub import Hub
+    from trajevo.hub import Hub, check_run_root
     from trajevo.inputs import run_feedback
 
     config = load_config(args.config)
+    check_run_root(config.run_root, args.resume)  # reject collisions before any paid feedback session
     feedback = _path(args.feedback) or config.feedback
     if feedback is None:
         raise ConfigError("give --feedback or set feedback in the config")
     out: dict[str, Any] = {}
     if not feedback.is_file():
+        if args.resume:
+            raise ConfigError(f"cannot resume: feedback {feedback} does not exist")
         sources = [_path(args.results) or config.results_dir, _path(args.benchmarks), _path(args.previous_stats)]
         if not any(sources):
             raise ConfigError(f"{feedback} does not exist: give --benchmarks / --results / --previous-stats to write it "
@@ -55,7 +58,7 @@ def _cmd_data(args: argparse.Namespace) -> int:
             return _verdict(record["problems"], out)
         config = load_config(args.config)  # benchmark texts may have just been written
     only = [d for d in args.scenarios.split(",") if d.strip()] if args.scenarios else None
-    out.update(asyncio.run(Hub(config, args.iter, feedback, only).run()))
+    out.update(asyncio.run(Hub(config, feedback=feedback, only=only, resume=args.resume).run()))
     ok = out["export"].get("target_reached") is not False
     _emit({"ok": ok, **out})
     return EXIT_OK if ok else EXIT_CHECK
@@ -132,7 +135,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("data", help="feedback (if missing) -> one environment per scenario -> calibrated tasks "
                                     "and their trajectories")
     p.add_argument("--config", required=True)
-    p.add_argument("--iter", type=int, required=True, help="manual batch ID; reusing it resumes state, with no automatic iteration")
+    p.add_argument("--resume", action="store_true", help="resume the existing run in run_root; otherwise require a fresh run")
     p.add_argument("--feedback", help="feedback.md (default: config feedback); written first when missing")
     p.add_argument("--scenarios", help="comma-separated scenarios to run (numbers or s01 …; default: all)")
     p.add_argument("--benchmarks", help="feedback input when feedback.md is missing: the target benchmarks")
@@ -143,8 +146,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("feedback", help="one exploratory skill session -> business-scenario feedback")
     p.add_argument("--config", required=True)
     p.add_argument("--results", help="evaluation results (default: config results_dir)")
-    p.add_argument("--previous-stats", help="the previous iteration's export/stats.json")
-    p.add_argument("--previous-feedback", help="the previous iteration's feedback.md")
+    p.add_argument("--previous-stats", help="a previous run's export/stats.json")
+    p.add_argument("--previous-feedback", help="a previous run's feedback.md")
     p.add_argument("--benchmarks", help="a description of the target benchmarks (names, repos); the agent fetches them")
     p.add_argument("--texts-out", help="also write the benchmark task texts here (benchmark_texts_dir)")
     p.add_argument("--out", required=True)

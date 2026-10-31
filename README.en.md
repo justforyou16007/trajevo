@@ -58,7 +58,7 @@ Local image reuse uses Docker's `docker` builder driver. On Linux, configure hos
 Create `benchmarks.md` describing the current datasets, sources, versions, and questions to explore. Existing evaluation results can also be supplied:
 
 ```bash
-trajevo feedback --config configs/default.yaml --benchmarks benchmarks.md --texts-out benchmark_texts --out runs/feedback.md
+trajevo feedback --config configs/default.yaml --benchmarks benchmarks.md --texts-out benchmark_texts --out runs/feedback/feedback.md
 ```
 
 Omit --texts-out if a usable index already exists. Supply evaluations with --results or configured results_dir.
@@ -68,15 +68,16 @@ Dataset names are not built into the code. Empty benchmark_labels disables only 
 ### Author, calibrate, and export
 
 ```bash
-trajevo data --config configs/default.yaml --iter 1
+trajevo data --config configs/default.yaml
 ```
 
 One author session per scenario uses create-task/rewardkit and other skills to generate tasks, environments, reference solutions, and verifiers, then revises from reports.
 The target counts final qualifying sft.jsonl records: accepted task, strictly successful attempt, clean trajectory, and valid length.
 Task, revision, and time budgets remain hard limits. If a budget is exhausted first, existing results are kept and the shortfall is reported.
 
-`iter` is a manual batch identifier that names iter-NNN directories. Reusing it resumes state; it does not automatically train a student, run official evaluations, or advance iterations.
-Use a new identifier or run_root when feedback, models, or dataset versions change. Select scenarios with `--scenarios 1,3`.
+One `run_root` holds one generation run. To continue it, explicitly run `trajevo data --config configs/default.yaml --resume`; completed tasks, snapshots and calibration results are reused.
+Use a new run_root when feedback, models, or dataset versions change, and update feedback separately: these paths are independent.
+Select scenarios with `--scenarios 1,3`; resume requires the same feedback content and scenario selection.
 
 ## Outputs and reuse
 
@@ -85,23 +86,23 @@ With the default configuration, persistent outputs are relative to the invocatio
 ```text
 benchmark_texts/                      Host reference index
 runs/
-  feedback.md                        Current feedback
-  feedback.runs/<attempt>/            Per-attempt feedback and logs
-  iter-001/
-    data.json                        Batch record
-    scenarios/sNN/                   Author workspace, revision snapshots, state, calibration evidence
-    export/
-      tasks/                         Accepted task and environment source files
-      sft.jsonl                      Qualifying training records
-      rollouts.jsonl                 Graded calibration attempts, including failures
-      stats.json                     Task and solver calibration statistics
-      summary.json                   Target, actual count, shortfall, filtering statistics
-      pairs.jsonl                    Optional preference pairs
+  feedback/
+    feedback.md                      Current feedback
+    feedback.runs/<attempt>/          Per-attempt feedback and logs
+  data.json                        Run record
+  scenarios/sNN/                   Author workspace, revision snapshots, state, calibration evidence
+  export/
+    tasks/                         Accepted task and environment source files
+    sft.jsonl                      Qualifying training records
+    rollouts.jsonl                 Graded calibration attempts, including failures
+    stats.json                     Task and solver calibration statistics
+    summary.json                   Target, actual count, shortfall, filtering statistics
+    pairs.jsonl                    Optional preference pairs
 ```
 
 Environment contents are retained: Dockerfiles, initial inputs, skills, MCP source, and data remain in workspaces, snapshots, and accepted task exports.
 Post-execution workspace and MCP state are saved separately for each attempt. Copy exported tasks into a new batch to extend them. Docker images are cached, not automatically archived as image packages.
-See [directory and batch semantics](docs/repository-layout.md) and [environment persistence and reuse](docs/environments.md) (Chinese).
+See [directories and resuming runs](docs/repository-layout.md) and [environment persistence and reuse](docs/environments.md) (Chinese).
 
 summary.json reports target_reached and remaining_trajectories. Concurrent executions may produce surplus records; raw evidence is retained and SFT export is capped at the target.
 One solve may produce multiple SFT records through compaction or sub-sessions. stats.json is not an official dataset evaluation score, and solver calibration does not directly estimate student accuracy.

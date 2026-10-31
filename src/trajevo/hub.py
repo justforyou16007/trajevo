@@ -2,7 +2,7 @@
 calibrated tasks; then the export.
 
 ```
-<run_root>/iter-NNN/
+<run_root>/
   data.json                  the feedback used, the scenarios run, how each ended
   scenarios/<s>/            per scenario (see trajevo.service): work/ (materials/, tasks/,
                              reports/), rounds/, state.json, session/ (the session logs)
@@ -35,7 +35,7 @@ from trajevo.agent import memory_problems, host_env, render_template, run_proces
 from trajevo.calibrate import ACCEPTED, Calibrator, Limits
 from trajevo.config import CliTemplate, Config, ConfigError
 from trajevo.scenarios import Scenario, feedback_problems, parse_scenarios, select
-from trajevo.fsutil import read_json, write_json, write_jsonl
+from trajevo.fsutil import file_digest, read_json, write_json, write_jsonl
 from trajevo.tasks import load_spec
 from trajevo.harbor import export_task
 from trajevo.leakage import LeakageIndex, index_for
@@ -47,13 +47,33 @@ log = logging.getLogger(__name__)
 ENV_CLI = Path(__file__).resolve().parents[2] / "skills" / "exec-env" / "scripts" / "trajevo_env.py"
 
 
+def check_run_root(root: Path, resume: bool) -> dict[str, Any] | None:
+    """Allow prepared inputs, but require explicit resume for generation state."""
+    marker = root / "data.json"
+    if marker.exists():
+        if not resume:
+            raise ConfigError(f"{root} already contains a run: use --resume or a new run_root")
+        try:
+            record = read_json(marker)
+        except (OSError, ValueError) as exc:
+            raise ConfigError(f"cannot resume: {marker} is not a valid run record") from exc
+        if not isinstance(record, dict) or not record.get("feedback_sha256") or not isinstance(record.get("scenarios"), dict):
+            raise ConfigError(f"cannot resume: {marker} is not a valid run record")
+        return record
+    if resume:
+        raise ConfigError(f"cannot resume: {marker} does not exist")
+    if (root / "export").exists() or any((root / "scenarios").glob("*/state.json")) or any(
+            (root / "scenarios").glob("*/rounds")):
+        raise ConfigError(f"{root} contains generation state without data.json: use a new run_root")
+    return None
+
+
 class Hub:
-    def __init__(self, config: Config, iteration: int, feedback: Path | None = None,
-                 only: list[str] | None = None) -> None:
-        if iteration < 1:
-            raise ConfigError("iterations start at 1")
-        self.config, self.iteration = config, iteration
-        self.root = config.run_root / f"iter-{iteration:03d}"
+    def __init__(self, config: Config, *, feedback: Path | None = None,
+                 only: list[str] | None = None, resume: bool = False) -> None:
+        self.config = config
+        self.root = config.run_root
+        self.resume = resume
         feedback = feedback or config.feedback
         if feedback is None or not feedback.is_file():
             raise ConfigError("trajevo data needs a feedback.md (--feedback, config feedback, or run trajevo feedback)")
@@ -83,7 +103,12 @@ class Hub:
         return ScenarioLayout(self.root / "scenarios" / scenario.id)
 
     async def run(self) -> dict[str, Any]:
+        previous = check_run_root(self.root, self.resume)
         scenarios = self.scenarios()
+        feedback_hash = file_digest(self.feedback)
+        selected = {d.id: d.title for d in scenarios}
+        if previous is not None and (previous["feedback_sha256"] != feedback_hash or previous["scenarios"] != selected):
+            raise ConfigError("cannot resume with changed feedback or scenario selection: use a new run_root")
         c = self.config
         if not c.executor.solve_command:
             raise ConfigError("executor.solve_command is needed: calibration runs each task's reference solution")
@@ -112,8 +137,9 @@ class Hub:
                                              lambda: sum(s.n_trajectories() for s in services.values()))
         service = Service(services)
         port = await service.start(c.hub.bind_host)
-        record: dict[str, Any] = {"iteration": self.iteration, "feedback": str(self.feedback),
-                                  "scenarios": {d.id: d.title for d in scenarios}, "port": port, "ended": {}}
+        record: dict[str, Any] = {"run_root": str(self.root), "feedback": str(self.feedback),
+                                  "feedback_sha256": feedback_hash,
+                                  "scenarios": selected, "port": port, "ended": {}}
         write_json(self.root / "data.json", record)
         slots = asyncio.Semaphore(c.hub.scenarios_in_parallel)
 
@@ -216,7 +242,7 @@ class Hub:
     # --- export ------------------------------------------------------------------------------------
     def export(self, scenarios: list[Scenario]) -> dict[str, Any]:
         out = self.root / "export"
-        collector = _Collector(self.config, self.iteration)
+        collector = _Collector(self.config)
         rollouts: list[dict[str, Any]] = []
         tasks_stats: list[dict[str, Any]] = []
         for d in scenarios:
@@ -256,7 +282,7 @@ class Hub:
         verdicts: dict[str, int] = {}
         for t in tasks_stats:
             verdicts[t["verdict"]] = verdicts.get(t["verdict"], 0) + 1
-        stats = {"iteration": self.iteration, "calibrate": self.config.calibrate.model_dump(),
+        stats = {"calibrate": self.config.calibrate.model_dump(),
                  "scenarios": [{"id": d.id, "title": d.title, "mode": d.mode, "with_skills": d.with_skills,
                                  "with_mcp": d.with_mcp,
                                  "n_tasks": sum(t["scenario"] == d.id for t in tasks_stats),
@@ -264,7 +290,7 @@ class Hub:
                                                    for t in tasks_stats)} for d in scenarios],
                  "tasks": tasks_stats}
         write_json(out / "stats.json", stats)
-        summary = {"iteration": self.iteration, "n_scenarios": len(scenarios), "n_tasks": len(tasks_stats),
+        summary = {"n_scenarios": len(scenarios), "n_tasks": len(tasks_stats),
                    "n_accepted": sum(t["status"] == ACCEPTED for t in tasks_stats), "verdicts": verdicts,
                     "n_sft": len(collector.sft), "n_rollouts": len(rollouts),
                      "target_trajectories": target, "available_trajectories": available,

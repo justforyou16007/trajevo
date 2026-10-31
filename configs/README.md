@@ -15,10 +15,10 @@
 |---|---|
 | `run_root: runs` | `<启动目录>/runs/` |
 | `prompts_dir: prompts` | `<启动目录>/prompts/` |
-| `feedback: runs/feedback.md` | `<启动目录>/runs/feedback.md` |
+| `feedback: runs/feedback/feedback.md` | `<启动目录>/runs/feedback/feedback.md` |
 | `benchmark_texts_dir: benchmark_texts` | `<启动目录>/benchmark_texts/` |
 | `skills/feedback` | `<启动目录>/skills/feedback/` |
-| CLI `--out runs/feedback.md` | `<启动目录>/runs/feedback.md` |
+| CLI `--out runs/feedback/feedback.md` | `<启动目录>/runs/feedback/feedback.md` |
 
 执行器会进入临时目录，但宿主工作进程仍沿用首次启动的路径基准。命令模板用 `{invocation_dir}` 固定该基准；
 用户自定义的原始命令参数不会被猜测为文件路径，应使用绝对路径或该占位符引用宿主文件。
@@ -28,7 +28,7 @@
 
 | 字段 | 作用 |
 |---|---|
-| `run_root` | 持久结果的父目录；每批工作写到 `run_root/iter-NNN/`，不是临时目录 |
+| `run_root` | 一次生成工作的持久目录，直接保存 feedback/、scenarios/、export/；新工作使用新目录，继续已有工作加 --resume |
 | `prompts_dir` | 作者会话模板目录；当前读取 `author.md`，不包含 benchmark 原题 |
 | `feedback` | data 使用的场景反馈；缺失时可以先根据评测或目标说明生成 |
 | `results_dir` | 可选的外部评测结果，供反馈分析；不是本项目的导出位置；CLI `--results` 优先 |

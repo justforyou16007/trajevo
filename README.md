@@ -58,7 +58,7 @@ Codex CLI 已预装，但原生 Codex harness 适配尚未完成；当前使用 
 准备 `benchmarks.md`，写明当前目标数据集、来源、版本和希望探索的问题，也可以提供已有评测结果：
 
 ```bash
-trajevo feedback --config configs/default.yaml --benchmarks benchmarks.md --texts-out benchmark_texts --out runs/feedback.md
+trajevo feedback --config configs/default.yaml --benchmarks benchmarks.md --texts-out benchmark_texts --out runs/feedback/feedback.md
 ```
 
 已有查重库时可以省略 --texts-out；已有评测可传 --results 或设置 results_dir。
@@ -68,15 +68,16 @@ trajevo feedback --config configs/default.yaml --benchmarks benchmarks.md --text
 ### 出题、校准与导出
 
 ```bash
-trajevo data --config configs/default.yaml --iter 1
+trajevo data --config configs/default.yaml
 ```
 
 每个场景运行一个作者会话，调用 create-task/rewardkit 等 skills 生成任务、环境、参考解和 verifier，再按报告修订。
 目标按最终合格 sft.jsonl 的条目数计：必须来自接受任务、严格通过、轨迹干净且长度合格。
 任务数、修订次数和时间预算仍是上限；预算先耗尽时保留结果并报告缺口，不把数量不足视为目标完成。
 
-`iter` 是手动工作批次编号，决定 iter-NNN 目录；复用编号会恢复已有状态，不会自动训练 student、执行正式评测或进入下一轮。
-改变反馈、模型或数据版本时使用新的编号或 run_root。`--scenarios 1,3` 可以选择场景。
+一个 `run_root` 对应一次生成工作；启动新工作时设置新的目录。继续已有工作需显式执行 `trajevo data --config configs/default.yaml --resume`，复用任务、快照和校准缓存。
+恢复要求反馈内容与场景选择保持一致；改变模型或数据版本时也应使用新的 run_root。`--scenarios 1,3` 可以选择场景，恢复时沿用相同选择。
+更换 run_root 时同步调整 feedback 的路径；两个字段独立解析。
 
 ## 输出与复用
 
@@ -85,23 +86,23 @@ trajevo data --config configs/default.yaml --iter 1
 ```text
 benchmark_texts/                      宿主原题索引
 runs/
-  feedback.md                        当前反馈
-  feedback.runs/<attempt>/            分次反馈与日志
-  iter-001/
-    data.json                        本批工作记录
-    scenarios/sNN/                   作者工作区、每轮快照、状态和校准证据
-    export/
-      tasks/                         接受的完整任务与环境源文件
-      sft.jsonl                      合格训练条目
-      rollouts.jsonl                 已评分的校准尝试，含失败尝试
-      stats.json                     任务和 solver 校准统计
-      summary.json                   目标、实际数量、缺口与过滤统计
-      pairs.jsonl                    可选偏好对
+  feedback/
+    feedback.md                      当前反馈
+    feedback.runs/<attempt>/          分次反馈与日志
+  data.json                        本批工作记录
+  scenarios/sNN/                   作者工作区、每轮快照、状态和校准证据
+  export/
+    tasks/                         接受的完整任务与环境源文件
+    sft.jsonl                      合格训练条目
+    rollouts.jsonl                 已评分的校准尝试，含失败尝试
+    stats.json                     任务和 solver 校准统计
+    summary.json                   目标、实际数量、缺口与过滤统计
+    pairs.jsonl                    可选偏好对
 ```
 
 环境内容会保存：Dockerfile、初始输入、skills、MCP 服务源码与数据都在工作区、快照和接受任务导出中。
 每次执行后的工作区与 MCP 状态另存于尝试结果。可复制导出的任务到新批次继续拓展；Docker 镜像本身只是缓存，不会自动打包。
-见 [目录与批次语义](docs/repository-layout.md) 和 [环境保存与复用](docs/environments.md)。
+见 [目录与恢复运行](docs/repository-layout.md) 和 [环境保存与复用](docs/environments.md)。
 
 summary.json 的 target_reached / remaining_trajectories 表示目标完成情况。并发执行可能产生余量，原始证据保留，SFT 最多导出目标条数。
 一次求解可能因压缩或子会话形成多个 SFT 条目。stats.json 不是正式数据集评测成绩，solver 校准通过率也不等同于 student 准确率。

@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from conftest import FIXTURES, make_config
 from test_tasks import task
 
@@ -47,3 +49,37 @@ def test_trace_and_run_errors(tmp_path: Path, capsys) -> None:
                     "--out", str(tmp_path / "f.md"))
     assert code == EXIT_ERROR and "do not exist" in out["error"]
     assert config.model == "fake-model"
+
+
+@pytest.mark.parametrize("state,resume,message", [
+    ("record", False, "use --resume"),
+    ("missing", True, "data.json does not exist"),
+    ("corrupt", True, "not a valid run record"),
+    ("invalid", True, "not a valid run record"),
+    ("orphan", False, "generation state without data.json"),
+    ("record", True, "feedback"),
+])
+def test_data_checks_existing_run_before_feedback(tmp_path, capsys, monkeypatch, state, resume, message):
+    config = make_config(tmp_path, "http://unused", feedback=str(tmp_path / "missing.md"))
+    if state != "missing":
+        config.run_root.mkdir()
+    marker = config.run_root / "data.json"
+    if state == "record":
+        marker.write_text(json.dumps({"feedback_sha256": "abc", "scenarios": {"s01": "scene"}}))
+    elif state == "corrupt":
+        marker.write_text("{")
+    elif state == "invalid":
+        marker.write_text("[]")
+    elif state == "orphan":
+        (config.run_root / "export").mkdir()
+    from trajevo import inputs
+
+    async def no_feedback(*args, **kwargs):
+        pytest.fail("must reject before starting a paid feedback session")
+
+    monkeypatch.setattr(inputs, "run_feedback", no_feedback)
+    argv = ["data", "--config", str(tmp_path / "config.yaml"), "--benchmarks", "benchmarks.md"]
+    if resume:
+        argv.append("--resume")
+    code, out = run(capsys, *argv)
+    assert code == EXIT_ERROR and message in out["error"]

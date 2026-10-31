@@ -1,4 +1,4 @@
-# 输入、输出与运行编号
+# 输入、输出与恢复运行
 
 以下均以启动命令的工作目录为基准；默认配置假定从仓库根目录执行。
 
@@ -11,31 +11,40 @@ prompts/author.md             作者会话模板
 skills/                      角色技能与执行组件
 benchmark_texts/              宿主查重文本，Git 忽略
 runs/
-  feedback.md                默认使用的反馈
-  feedback.runs/<attempt>/    分次反馈副本、日志与结果
-  iter-001/
-    data.json                本批运行记录
-    scenarios/sNN/
-      work/                  持久作者工作区：tasks、materials、reports
-      rounds/<task>/rN/       提交快照、校准与求解证据
-      session/               作者提示与会话日志
-      state.json             接受状态、任务预算与有效轨迹计数
-    export/
-      tasks/<scenario-task>/ 接受的完整任务源文件
-      sft.jsonl              合格训练条目
-      rollouts.jsonl         已评分的校准尝试，含失败尝试
-      stats.json             任务与校准统计
-      summary.json           导出数量、目标是否达成、缺口与过滤统计
-      pairs.jsonl            可选偏好对
+  feedback/
+    feedback.md              默认使用的反馈
+    feedback.runs/<attempt>/  分次反馈副本、日志与结果
+  data.json                  本次生成记录与反馈摘要
+  scenarios/sNN/
+    work/                    持久作者工作区：tasks、materials、reports
+    rounds/<task>/rN/         提交快照、校准与求解证据
+    session/                 作者提示与会话日志
+    state.json               接受状态、任务预算与有效轨迹计数
+  export/
+    tasks/<scenario-task>/   接受的完整任务源文件
+    sft.jsonl                合格训练条目
+    rollouts.jsonl           已评分的校准尝试，含失败尝试
+    stats.json               任务与校准统计
+    summary.json             导出数量、目标是否达成、缺口与过滤统计
+    pairs.jsonl              可选偏好对
 ```
 
-## iter 的含义
+## 一次生成与恢复
 
-`--iter N` 是手动指定的**工作批次编号**，用于命名 iter-NNN 和记录导出元数据。
-它不会自动训练模型、运行官方评测或进入下一轮。一个批次通常执行一次“场景→出题→校准→导出”。
-复用相同 run_root 和编号会恢复原有任务、校准结果及执行缓存；更换模型、反馈或数据版本时使用新的编号或 run_root。
-目前没有完整的跨运行输入指纹检查，不应把已有状态当作自动适配新输入的实验。
-任务里的 r0/r1 是同一道题的校准/修订轮次，与批次编号不同。
+一个 `run_root` 对应一次“场景→出题→校准→导出”，没有额外的迭代目录或编号。
+
+```bash
+trajevo data --config configs/default.yaml
+trajevo data --config configs/default.yaml --resume
+```
+
+首次启动允许已有反馈和预先复制到 work/tasks 的任务；有运行记录或生成状态时不会隐式续跑。
+恢复必须存在有效 data.json，反馈内容和场景选择须与原记录一致；保留此前的 --scenarios 参数。
+缺少反馈时，恢复不会重新生成它。原有任务、校准结果及执行缓存会复用，达到轨迹目标的工作不会重新购买求解。
+
+启动新工作时设置新的 run_root，并同步设置 feedback 的路径（路径字段独立解析，不自动拼接）。
+更换模型、原题库或数据版本时也应使用新目录；恢复只核对反馈与场景，尚不校验所有配置和外部输入。
+不提供旧迭代目录的自动迁移。任务里的 r0/r1 仍表示同一道题的校准/修订轮次。
 
 ## 反馈与原题
 

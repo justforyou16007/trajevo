@@ -17,7 +17,7 @@ GET  jobs/<job>              {"state": "running"|"done"|"failed", "verdict", "wh
 ```
 
 ```
-<iter>/scenarios/<s>/
+<run_root>/scenarios/<s>/
   work/                       the session's work dir (materials/, tasks/, reports/)
   rounds/<task>/r<k>/{snapshot/, snapshot/, handoff/, cal/}   what was calibrated, exactly
   state.json                  tasks -> rounds -> verdicts
@@ -61,7 +61,7 @@ RUNNING, DONE, FAILED = "running", "done", "failed"
 
 @dataclass(frozen=True)
 class ScenarioLayout:
-    root: Path  # <iter>/scenarios/<s>
+    root: Path  # <run_root>/scenarios/<s>
 
     work = property(lambda self: self.root / "work")
     materials = property(lambda self: self.root / "work" / "materials")
