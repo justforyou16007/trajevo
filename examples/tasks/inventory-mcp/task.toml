@@ -1,0 +1,22 @@
+schema_version = "1.4"
+artifacts = [{source="/state/final.json", service="inventory"}]
+[agent]
+timeout_sec = 180
+[environment]
+cpus = 1
+memory_mb = 1024
+[[environment.mcp_servers]]
+name = "inventory"
+transport = "streamable-http"
+url = "http://inventory:8080/mcp"
+[environment.healthcheck]
+command = "curl -fsS http://inventory:8080/health"
+interval_sec = 1
+timeout_sec = 5
+retries = 2
+[verifier]
+environment_mode = "separate"
+timeout_sec = 60
+[[verifier.collect]]
+service = "inventory"
+command = "cp /state/db.json /state/final.json"

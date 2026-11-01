@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import hashlib
+import hmac
 from pathlib import Path
 
 import aiohttp
@@ -10,7 +12,7 @@ from aiohttp import web
 
 import fake_upstream
 from conftest import free_port
-from gateway import (
+from trajevo.gateway import (
     EndpointConfig,
     Gateway,
     assemble_openai_stream,
@@ -21,6 +23,26 @@ from gateway import (
 )
 
 from trajevo.fsutil import iter_jsonl
+
+
+async def test_role_capability_cannot_write_another_jobs_recording(upstream, tmp_path):
+    url, _ = upstream
+    root = "host-only-role-root"
+    token = hmac.new(root.encode(), b"job1", hashlib.sha256).hexdigest()
+    gateway = Gateway({"solver": EndpointConfig(upstream=url, access_token=root)}, tmp_path)
+    await gateway.start("127.0.0.1", 0)
+    try:
+        async with aiohttp.ClientSession() as session:
+            headers = {"Authorization": "Bearer " + token}
+            async with session.post(f"http://127.0.0.1:{gateway.port}/r/job2/agent/solver/v1/messages",
+                                    headers=headers, json=_anthropic_body(False)) as response:
+                assert response.status == 403
+            assert not (tmp_path / "job2.jsonl").exists()
+            async with session.post(f"http://127.0.0.1:{gateway.port}/r/job1/agent/solver/v1/messages",
+                                    headers=headers, json=_anthropic_body(False)) as response:
+                assert response.status == 200
+    finally:
+        await gateway.stop()
 
 
 async def _start(log_dir: Path, upstream_url: str, api_key: str | None = None,
@@ -251,21 +273,17 @@ def test_gateway_config_and_cli(tmp_path: Path) -> None:
         main(["--config", str(tmp_path / "g.yaml")])
 
 
-@pytest.mark.parametrize('path,kind', [
-    ('v1/messages','web_search_20250305'),('v1/messages','web_fetch_20250910'),
-    ('v1/messages','code_execution_20250825'),('v1/responses','web_search'),
-    ('v1/responses','code_interpreter'),('v1/responses','mcp'),
-])
-async def test_provider_side_tools_never_reach_the_authenticated_upstream(tmp_path,upstream,path,kind):
+@pytest.mark.parametrize('kind', ['web_search_20250305', 'namespace', 'custom'])
+async def test_native_tool_declarations_reach_the_upstream_unchanged(tmp_path,upstream,kind):
     url,app=upstream
     gateway,base=await _start(tmp_path,url)
     try:
         async with aiohttp.ClientSession() as session:
             body={'model':'fake-model','messages':[{'role':'user','content':'Find the source task'}],
                   'tools':[{'type':kind,'name':'remote'}]}
-            async with session.post(f'{base}/r/check/agent/strong/{path}',json=body) as response:
-                assert response.status==403
+            async with session.post(f'{base}/r/check/agent/strong/v1/messages',json=body) as response:
+                assert response.status == 200
     finally:
         await gateway.stop()
-    assert not app[fake_upstream.REQUESTS]
-    assert list(iter_jsonl(tmp_path/'check.jsonl'))[0]['protocol']=='blocked'
+    assert app[fake_upstream.REQUESTS][0]['body']['tools'] == body['tools']
+    assert list(iter_jsonl(tmp_path/'check.jsonl'))[0]['protocol'] == 'anthropic'

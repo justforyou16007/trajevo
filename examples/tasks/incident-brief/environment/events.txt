@@ -1,0 +1,4 @@
+09:00 deployment changed cache timeout from 2 seconds to 40 seconds.
+09:03 checkout requests stalled when cache connections were exhausted.
+09:05 on-call reverted the timeout configuration.
+09:07 checkout service recovered. No confirmed lost orders.

@@ -13,7 +13,7 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
-FILE, LINK, SPECIAL = "file", "link", "special"
+FILE, LINK, SPECIAL, DIRECTORY = "file", "link", "special", "directory"
 
 
 def read_json(path: Path) -> Any:
@@ -80,7 +80,7 @@ def is_link(path: Path) -> bool:
     return False
 
 
-def walk_tree(root: Path) -> list[tuple[str, Path, str]]:
+def walk_tree(root: Path, *, include_dirs: bool = False) -> list[tuple[str, Path, str]]:
     """Sorted ``(relative posix path, path, kind)`` under ``root`` without following links;
     kind is ``file``, ``link`` (not descended) or ``special``. Directories are not listed."""
     out: list[tuple[str, Path, str]] = []
@@ -92,6 +92,8 @@ def walk_tree(root: Path) -> list[tuple[str, Path, str]]:
             if is_link(base / name):
                 dirs.remove(name)
                 out.append(((base / name).relative_to(root).as_posix(), base / name, LINK))
+            elif include_dirs:
+                out.append(((base / name).relative_to(root).as_posix(), base / name, DIRECTORY))
         for name in names:
             path = base / name
             kind = LINK if is_link(path) else FILE if path.is_file() else SPECIAL

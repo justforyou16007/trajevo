@@ -1,0 +1,35 @@
+# Copy to configs/local.yaml (Git-ignored). Paths resolve from the command's cwd.
+model: deepseek-v4.1-flash-1017
+endpoints:
+  main:
+    upstream: https://model-endpoint.example
+    api_key: replace-with-your-key
+    auth_header: both
+# Each role can use a different endpoint/key, model and harness.
+roles:
+  analysis: {harness: claude-code, endpoint: main}
+  author: {harness: claude-code, endpoint: main}
+  solver: {harness: claude-code, endpoint: main}
+  user: {harness: terminus-2, endpoint: main}  # native host-side user loop keeps private goals off target CLI argv
+  judge: {harness: claude-code, endpoint: main}
+paseo:
+  image: trajevo-author:0.14.0
+  port: 0                       # choose a free local port per author
+  timeout_s: 1800
+harbor:
+  version: 0.25.0
+  concurrency: 2
+  attempts: 1                   # solver samples per task; no default difficulty window
+  retries: 1                    # Harbor retries eligible infrastructure errors
+  approved_images: [trajevo-runtime:24.04]
+budget:
+  seconds: 7200
+  submissions: 32
+  author_sessions: 2
+leakage:
+  source_labels: []              # optional names/aliases to reject in final tasks
+  max_containment: 0.3
+export:
+  max_tokens: 131072
+  tokenizer: null                # optional local tokenizer JSON; otherwise conservative byte bound
+  pairs: false

@@ -1,30 +1,23 @@
-# 环境保存与再次拓展
+# 容器与环境保存
 
-生成的环境内容会保留，Docker 容器不是唯一存储。
+宿主运行 TrajEvo 与固定版本 Harbor。一次生产有一个记录网关、一个分析 Paseo 容器，以及每业务场景一个持久作者 Paseo 容器。
+每个 Harbor 试次按需创建 solver 环境、原生 Compose 声明的服务，以及独立 verifier 环境；数量取决于任务和并发。
+Paseo 只管理创作会话，Harbor 管理做题与验证生命周期。作者容器不挂载 Docker socket，也不共享 solver 环境。
 
-| 位置 | 保存内容 |
-|---|---|
-| `<out>/scenarios/<scene>/work/tasks/<task>/` | 作者当前可修改的任务，包含环境、输入、工具、参考解和 verifier |
-| `…/rounds/<task>/rN/snapshot/` | 该轮不可变提交；完整保存 environment、tests、solution 和可选用户说明 |
-| `<out>/export/tasks/<scene-task>/` | 接受任务的完整源文件快照，环境文件原样导出 |
-| `…/rounds/<task>/rN/cal/attempts/<attempt>/out/workspace/` | 该次 solver 运行后的工作区 |
-| `…/rounds/<task>/rN/cal/attempts/<attempt>/out/mcp_state/` | 该次运行后的 MCP 文件和状态（有 MCP 时） |
-| `…/work/materials/` | 作者采集的材料与来源记录（有采集时） |
+基础镜像预装 Claude Code、Codex、acpx、RewardKit 与基本工具；CLI 版本与原生 Harbor 安装参数一致时复用已有安装。
+新增依赖写入任务 Dockerfile，利用 Docker 缓存复用。作者技能与工具随包安装，setup 只负责构建固定服务镜像。
 
-environment/ 包括 Dockerfile、可选 workspace/ 初始文件、skills/、mcp/ 服务源码和数据。
-做题 handoff 会裁掉 tests/solution；它不同于用于再次开发的完整任务导出。作者工作区、快照和接受任务源文件不会在容器清理时删除。
+任务使用原生 Harbor task.toml、instruction.md、environment/、solution/、tests/。
+Harbor 0.25 的 ACP 安装阶段仍会调用 npm；基础镜像预装对应版本及依赖缓存，并为非 root 用户准备可写前缀。
+升级基础镜像后，如需重建同一任务的 Harbor 镜像，可设置 `harbor.environment.force_build: true`；普通生产建议复用默认缓存。
+公开材料放入 solver 镜像；tests 和答案只在 oracle/独立验证阶段使用。
+MCP 用原生 environment.mcp_servers 声明。公开工具可 stdio；私有状态用 Compose 旁路服务，通过容器网络访问。
+模拟用户通过原生 user_agent/ACP；默认用户循环在宿主侧，私有 persona 不传到目标 CLI 启动参数。
 
-## 如何继续
+提交时保存完整环境源码、构建文件、初始数据和引用文件。声明 verifier.collect 从服务导出状态，再通过 artifacts 交给独立验证器并保存在原生 trial 中。
+没有显式导出的文件不会自动成为存档。镜像 tag 和实际 image id 保存在 run.json；长期复现应使用自有 registry 的不可变 digest。
+后续扩展可从 export/tasks/ 或 tasks/ 复制任务源码，保留初始材料并修改业务情境。
 
-- 继续同一批未完成工作：使用相同 --out 目录并显式加 --resume，作者可继续已有工作区，宿主复用已完成的执行证据。
-- 拓展已经接受的题目：将 export/tasks/ 中的源文件复制到新批次的作者任务目录，使用新的题名并调整 task.toml，再修改环境、数据、目标、参考解和检查。宿主会重新校准新提交。
-- 当前没有自动导入种子任务的专用参数。复用源文件时保留原始导出，避免直接修改不可变快照；新批次可以在启动前准备好 tasks 目录。
-
-任务初始环境与某次求解后的状态是两份不同内容。继续设计时明确采用哪份状态，不要把已有解答误放进新的公开输入。
-MCP 源文件单独暂存，构建上下文排除 environment/mcp；服务状态应写入 MCP_DIR，其他临时路径的变更不会自动收集。
-
-## 镜像的边界
-
-公共镜像和任务镜像在 Docker daemon 中缓存，并不自动保存为镜像包或推送至仓库。
-导出保留 Dockerfile 和源文件，但 apt/npm 等传递依赖没有完整锁定，不能保证重建逐字节一致。
-跨机器或离线复用镜像需要自行使用镜像仓库或 Docker 的保存/加载机制。
+程序检查和 RewardKit rubric 均在 tests/test.sh 中运行。Judge 的模型与代理凭据由验证阶段注入。
+建议单列二进制 task_completed_correctly 和诊断性 partial_credit；不能让可获得少量部分分的 nop 被视为成功。
+服务故障、judge API 故障、artifact 采集失败属于未评分，不代表 solver 能力为零。

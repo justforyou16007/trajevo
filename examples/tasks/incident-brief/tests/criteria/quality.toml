@@ -1,0 +1,11 @@
+[judge]
+judge = "anthropic/deepseek-v4.1-flash-1017"
+files = ["/app/brief.md"]
+guard = "flag"
+
+[[criterion]]
+description = "Does the handoff explain checkout stalls, cache connection exhaustion after timeout changed from 2 to 40 seconds, rollback and recovery, and a concrete prevention action, without invented metrics?"
+type = "binary"
+
+[scoring]
+aggregation = "all-pass"

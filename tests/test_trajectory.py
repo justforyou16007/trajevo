@@ -310,11 +310,11 @@ def test_call_stats_only_counts_requested_kinds(tmp_path: Path) -> None:
     log.write_text("".join(json.dumps(e) + "\n" for e in [
         _chat_entry(0, 1.0, "agent", [SYS, user("task")], say("ok")),
         {**_chat_entry(1, 2.0, "sim", [user("x")], None, tools=False), "status": 502, "error": "boom"},
-        {"seq": 2, "ts": 3.0, "kind": "agent", "protocol": "openai_responses", "request": {}, "response": {}},
+        {"seq": 2, "ts": 3.0, "kind": "agent", "protocol": "future_protocol", "request": {}, "response": {}},
     ]), encoding="utf-8")
     stats = call_stats(log)
     assert stats["n_ok"] == 1 and stats["n_failed"] == 0 and not stats["last_infra_failed"]
-    assert stats["unsupported_protocols"] == ["openai_responses"]
+    assert stats["unsupported_protocols"] == ["future_protocol"]
     assert call_stats(log, kinds=("sim",))["n_infra_failed"] == 1
 
 
@@ -341,13 +341,3 @@ def test_unsupported_blocks_and_foreign_models_are_not_trained(tmp_path: Path) -
                    encoding="utf-8")
     issues = rollout_issues(build_segments(log, MARKERS))
     assert any("served by 'small', not by the main model 'big'" in i for i in issues)
-
-
-def test_skill_bodies_are_harness_context() -> None:
-    from trajevo.trajectory import _user_messages
-
-    body = "Base directory for this skill: /home/agent/.trajevo/skills/fmt\n\n# Formats"
-    messages = [SYS, user("task"), call("Skill", {"skill": "fmt"}), tool("Launching skill: fmt"),
-                {"role": "user", "content": [{"type": "text", "text": body}]}, say("done"),
-                user(body)]  # the same text with no skill launched is something the user said
-    assert _user_messages(messages) == ["task", "", body]

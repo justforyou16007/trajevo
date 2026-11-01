@@ -12,7 +12,6 @@ import pytest
 from conftest import FIXTURES
 from trajevo.config import LeakageConfig
 from trajevo.leakage import LeakageIndex, check_task, file_text, screen_materials, tokens
-from trajevo.inputs import _quarantine, check_materials
 
 CFG = LeakageConfig()
 EVAL_TEXT = "Migrate the inventory service config to schema v2 and write a short report of what changed"
@@ -23,7 +22,7 @@ UNRELATED = LeakageIndex.build([("x.txt", "unrelated benchmark text about someth
 def test_no_external_corpus_keeps_label_and_private_answer_checks(tmp_path):
     empty = LeakageIndex.build([], 8)
     task = _task(tmp_path, 'Process fresh records for ReferenceSuite.')
-    report = check_task(task, empty, LeakageConfig(benchmark_labels=['ReferenceSuite']))
+    report = check_task(task, empty, LeakageConfig(source_labels=['ReferenceSuite']))
     assert any('benchmark labels' in r for r in report['reasons'])
     secret = 'The private approval passphrase is ivory meadow lantern orbit.'
     (task / 'solution').mkdir()
@@ -62,7 +61,7 @@ def test_task_metadata_is_scanned_for_copied_content_and_benchmark_labels(tmp_pa
     task = _task(tmp_path, "Process the fresh records according to their policy.")
     metadata = task / "task.toml"
     metadata.write_text('[task]\nname="fresh-task"\nkeywords=["reference-suite"]\n')
-    report = check_task(task, UNRELATED, LeakageConfig(benchmark_labels=['ReferenceSuite']))
+    report = check_task(task, UNRELATED, LeakageConfig(source_labels=['ReferenceSuite']))
     assert any("task.toml" in reason and "benchmark labels" in reason for reason in report["reasons"])
     metadata.write_text('[task]\nname="fresh-task"\ndescription=' + json.dumps(EVAL_TEXT) + '\n')
     report = check_task(task, LeakageIndex.build([("source", EVAL_TEXT)], 8), CFG)
@@ -74,7 +73,7 @@ def test_task_metadata_is_scanned_for_copied_content_and_benchmark_labels(tmp_pa
 def test_any_configured_dataset_label_is_checked(tmp_path, label, visible):
     task = _task(tmp_path, f'Complete the fresh task. Source: {visible}')
     assert check_task(task, UNRELATED, LeakageConfig())['passed']
-    report = check_task(task, UNRELATED, LeakageConfig(benchmark_labels=[label]))
+    report = check_task(task, UNRELATED, LeakageConfig(source_labels=[label]))
     assert not report['passed'] and any('benchmark labels' in r for r in report['reasons'])
 
 
@@ -148,8 +147,8 @@ def test_rubric_copied_into_shipped_files(tmp_path: Path) -> None:
 def test_user_sim_copied_into_the_instruction(tmp_path: Path) -> None:
     script = "Persona: the finance lead who only reveals the threshold of five hundred euros when asked directly"
     task = _task(tmp_path, f"Hello. {script}")
-    (task / "user_sim.md").write_text(script, encoding="utf-8")
-    assert any("instruction.md contains most of user_sim.md" in r for r in check_task(task, UNRELATED, CFG)["reasons"])
+    (task / "persona.md").write_text(script, encoding="utf-8")
+    assert any("instruction.md contains most of persona.md" in r for r in check_task(task, UNRELATED, CFG)["reasons"])
 
 
 def test_git_history_is_read_through_git(tmp_path: Path) -> None:
@@ -175,27 +174,6 @@ def test_git_history_is_read_through_git(tmp_path: Path) -> None:
     assert any("environment contains most of tests/criteria.json" in r for r in record["reasons"])
 
 
-def test_materials_are_screened_and_quarantined(tmp_path: Path) -> None:
-    index = LeakageIndex.build([("a.txt", EVAL_TEXT)], 8)
-    root = tmp_path / "c0"
-    (root / "d").mkdir(parents=True)
-    (root / "d" / "ok.md").write_text("A checklist for verifying outputs.", encoding="utf-8")
-    (root / "d" / "bench.md").write_text(f"Found online: {EVAL_TEXT}", encoding="utf-8")
-    (root / "d" / "scan.pdf").write_bytes(b"%PDF-1.7\x00\x01")
-    (root / "manifest.jsonl").write_text("".join(json.dumps({"file": f"d/{n}", "kind": "document", "format": n[-3:]})
-                                                 + "\n" for n in ("ok.md", "bench.md", "scan.pdf")),
-                                         encoding="utf-8")
-    assert check_materials(root) == []
-    flagged = screen_materials(root, index, CFG)
-    assert sorted(flagged) == ["d/bench.md", "d/scan.pdf"]
-    _quarantine(root, tmp_path / "q", flagged)
-    assert sorted(p.name for p in (root / "d").iterdir()) == ["ok.md"]
-    assert (tmp_path / "q" / "d" / "bench.md").exists()
-    assert check_materials(root) == []  # the manifest no longer lists the moved files
-    kept = [json.loads(line)["file"] for line in (tmp_path / "q" / "manifest.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert kept == ["d/bench.md", "d/scan.pdf"]  # their rows are kept with them
-    (root / "manifest.jsonl").write_text(json.dumps({"file": "nope.md"}) + "\n", encoding="utf-8")
-    assert "do not exist" in check_materials(root)[0]
 
 
 def test_dockerfile_is_checked(tmp_path: Path) -> None:
@@ -279,18 +257,6 @@ def test_binaries_and_archives_are_read(tmp_path: Path) -> None:
 
 
 
-def test_material_kinds_and_reference_share(tmp_path: Path) -> None:
-    root = tmp_path / "c0"
-    (root / "d").mkdir(parents=True)
-    for name in ("a.csv", "b.md", "c.md"):
-        (root / "d" / name).write_text("x", encoding="utf-8")
-    rows = [{"file": "d/a.csv", "kind": "data", "format": "csv"}, {"file": "d/b.md", "kind": "reference", "format": "md"},
-            {"file": "d/c.md", "kind": "reference", "format": "md"}]
-    (root / "manifest.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
-    assert check_materials(root) == []
-    (root / "manifest.jsonl").write_text(json.dumps({"file": "d/a.csv", "kind": "dialogues"}) + "\n",
-                                         encoding="utf-8")
-    assert "needs kind" in check_materials(root)[0]
 
 
 def test_pdf_text_and_opaque_data(tmp_path: Path) -> None:

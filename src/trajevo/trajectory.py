@@ -1,35 +1,11 @@
-"""Getting trajectories: run the executor for an attempt, then turn its gateway log into the
-context the model actually saw, split into training segments, and judge whether the attempt
-really ran (status) and is the task's conversation (turn checks).
-
-The log holds every request the model received (system prompt, tools, full history), so the
-context is reconstructed for any harness without parsing its own logs. Calls are grouped into
-chains: a call joins the chain whose latest assistant response it contains (or whose previous
-request it extends). This handles compaction (history replaced by a summary), sub-agents
-(parallel chains), auxiliary calls, and the simulated user's own calls (kind ``sim``, never
-trained on). Anthropic requests are first normalised into the OpenAI-style internal shape.
-
-The executor (one configured command per attempt) receives the handoff dir (``{handoff}``) and
-an empty result dir (``{out}``); how and where the task runs is the execution side's business.
-When it exits, ``{out}`` holds ``gateway.jsonl``, ``workspace/`` (final state of the working
-directory) and ``result.json`` (``{"status": "ok"|"timeout"|"error", "agent", "turns", "done",
-"workdir"?}``).
-"""
-
+"""Reconstruct trainable contexts from recorded model requests; no harness execution."""
 from __future__ import annotations
-
 import json
 import re
-import sys
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-
-from trajevo.agent import host_env, render_template, run_process
-from trajevo.config import CliTemplate, Config, DEFAULT_UNPARSED_TOOL_CALL_PATTERNS, ExportConfig
-from trajevo.tasks import INSTRUCTION, MCP_SERVERS, TaskSpec, mcp_servers
-from trajevo.fsutil import read_json, remove_tree, write_json
+from trajevo.config import DEFAULT_UNPARSED_TOOL_CALL_PATTERNS
 
 # --- Anthropic protocol -----------------------------------------------------------------------------
 
@@ -243,13 +219,63 @@ def normalize_finish(stop_reason: str | None) -> str | None:
     return FINISH_MAP.get(stop_reason, stop_reason)
 
 
+def normalize_responses_output(items: list[dict]) -> dict[str, Any]:
+    message: dict[str, Any] = {"role": "assistant", "content": ""}
+    for item in items:
+        if item.get("type") == "function_call":
+            message.setdefault("tool_calls", []).append({
+                "id": item.get("call_id"), "type": "function",
+                "function": {"name": item.get("name"), "arguments": item.get("arguments", "{}")},
+            })
+        elif item.get("type") == "message":
+            message["content"] += "".join(c.get("text", "") for c in item.get("content", [])
+                                            if c.get("type") in ("output_text", "text"))
+        elif item.get("type") == "reasoning":
+            message["reasoning_content"] = "\n".join(c.get("text", "") for c in item.get("summary", []))
+    return message
+
+
+def normalize_responses_request(request: dict) -> tuple[list[dict], list[dict]]:
+    messages = []
+    if request.get("instructions"):
+        messages.append({"role": "system", "content": request["instructions"]})
+    items = request.get("input") or []
+    if isinstance(items, str):
+        items = [{"role": "user", "content": items}]
+    for item in items:
+        kind = item.get("type", "message")
+        if kind == "function_call_output":
+            messages.append({"role": "tool", "tool_call_id": item.get("call_id"), "content": item.get("output", "")})
+        elif kind in ("function_call", "reasoning"):
+            messages.append(normalize_responses_output([item]))
+        elif kind == "message":
+            content = item.get("content", "")
+            if isinstance(content, list):
+                content = [{"type": "text", "text": c.get("text", "")} if c.get("type") in
+                           ("input_text", "output_text", "text") else c for c in content]
+            messages.append({"role": item.get("role", "user"), "content": content})
+    tools = []
+    def add_tools(items, namespace=""):
+        for tool in items:
+            if tool.get("type") == "namespace":
+                add_tools(tool.get("tools", []), namespace + tool["name"] + ".")
+            elif tool.get("type") == "function":
+                function = {k: tool[k] for k in ("name", "description", "parameters", "strict") if k in tool}
+                function["name"] = namespace + function["name"]
+                tools.append({"type": "function", "function": function})
+            else:
+                tools.append(tool)  # native declarations, e.g. web_search; never silently omit tools
+    add_tools(request.get("tools", []))
+    return messages, tools
+
+
 # --- reconstruction ----------------------------------------------------------------------------
 
 MAIN, CONTINUATION, COMPACTION, SUBAGENT, AUX = "main", "continuation", "compaction", "subagent", "aux"
 USERSIM = "usersim"  # calls of the simulated user (gateway kind "sim"): never trained on
 TRAINABLE_KINDS = frozenset({MAIN, CONTINUATION, COMPACTION, SUBAGENT})
-MODEL_PROTOCOLS = frozenset({"openai_chat", "anthropic"})
-UNSUPPORTED_PROTOCOLS = frozenset({"openai_responses"})
+MODEL_PROTOCOLS = frozenset({"openai_chat", "anthropic", "openai_responses"})
+UNSUPPORTED_PROTOCOLS = frozenset()
 GOOD_FINISH = frozenset({None, "stop", "tool_calls"})
 MIN_SUMMARY_CHARS = 20  # shorter "summaries" are too generic to identify a continuation
 
@@ -396,13 +422,37 @@ def load_entries(logs: LogPaths) -> list[dict[str, Any]]:
         for entry in _read_log(path)[0]:
             merged.append((float(entry.get("ts") or 0), index, int(entry.get("seq") or 0), entry))
     merged.sort(key=lambda item: item[:3])
-    return [entry for *_, entry in merged]
+    entries = [entry for *_, entry in merged]
+    responses = {}
+    for entry in entries:
+        if entry.get("protocol") != "openai_responses":
+            continue
+        request = entry.get("request") or {}
+        items = request.get("input") or []
+        if isinstance(items, str):
+            items = [{"role": "user", "content": items}]
+        previous = request.get("previous_response_id")
+        if previous:
+            if previous not in responses:
+                entry["missing_response_history"] = True
+            else:
+                items = responses[previous] + items
+                entry["request"] = {**request, "input": items}
+        response = entry.get("response") or {}
+        if response.get("response_id") and not entry.get("missing_response_history"):
+            responses[response["response_id"]] = items + response.get("output", [])
+    return entries
 
 
 def _normalize(entry: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None, str | None] | None:
     """(messages, tools, response message, finish reason) in the internal shape, or None."""
     request = entry.get("request") or {}
     response = entry.get("response") or {}
+    if entry.get("protocol") == "openai_responses":
+        if entry.get("missing_response_history"):
+            return None
+        messages, tools = normalize_responses_request(request)
+        return messages, tools, response.get("message"), response.get("finish_reason")
     if entry.get("protocol") == "anthropic":
         if not isinstance(request.get("messages"), list):
             return None
@@ -422,6 +472,16 @@ KNOWN_BLOCKS = frozenset({"text", "tool_use", "tool_result", "thinking", "redact
 def _unsupported_blocks(entry: dict[str, Any]) -> tuple[str, ...]:
     """Anthropic block types dropped by the normalisation (e.g. server-side web search): a
     segment holding them would show answers without the steps that produced them."""
+    if entry.get("protocol") == "openai_responses":
+        request, response = entry.get("request") or {}, entry.get("response") or {}
+        items = request.get("input") or []
+        items = items if isinstance(items, list) else []
+        items = items + response.get("output", [])
+        known = {"message", "function_call", "function_call_output", "reasoning"}
+        found = {str(item.get("type")) for item in items if item.get("type", "message") not in known}
+        if any(item.get("encrypted_content") for item in items):
+            found.add("encrypted reasoning context")
+        return tuple(sorted(found))
     if entry.get("protocol") != "anthropic":
         return ()
     contents = [m.get("content") for m in (entry.get("request") or {}).get("messages") or [] if isinstance(m, dict)]
@@ -484,7 +544,7 @@ def call_stats(logs: LogPaths, kinds: tuple[str, ...] = ("agent",)) -> dict[str,
         "n_ok": sum(_entry_ok(e) for e in model),
         "n_failed": len(failed),
         "n_infra_failed": sum(_infra_failure(e) for e in model),
-        "unsupported_protocols": sorted({str(e.get("protocol")) for e in entries} & UNSUPPORTED_PROTOCOLS),
+        "unsupported_protocols": sorted({str(e.get("protocol")) for e in entries} - MODEL_PROTOCOLS - {"other", "probe", "blocked"}),
         "last_failed": bool(model) and not _entry_ok(model[-1]),
         "last_infra_failed": bool(model) and _infra_failure(model[-1]),
         # the same, ignoring calls the client abandoned (e.g. killed at the end of its budget)
@@ -802,191 +862,3 @@ def render_transcript(segments: list[Segment], limit: int = 3000) -> str:
 
 GATEWAY_LOG, WORKSPACE, RESULT = "gateway.jsonl", "workspace", "result.json"
 STATUSES = ("ok", "timeout", "error")
-
-
-async def execute(config: Config, handoff_dir: Path, handoff_id: str, attempt_dir: Path, attempt: str,
-                  model: str | None = None) -> dict[str, Any]:
-    """Run the executor for one attempt; ``attempt_dir/out`` is its result dir. ``model``
-    overrides config.model (e.g. harness.solve_model)."""
-    out = attempt_dir / "out"
-    if out.exists() and not remove_tree(out):
-        raise OSError(f"cannot clear {out}")
-    out.mkdir(parents=True)
-    variables = {"python": sys.executable, **config.template_vars, "handoff": str(handoff_dir.resolve()),
-                 "out": str(out.resolve()), "harness": config.executor.harness, "model": model or config.model or "",
-                 "handoff_id": handoff_id, "attempt": attempt}
-    invocation = render_template(CliTemplate(argv=config.executor.command, stdin=False), variables, None)
-    started = time.time()
-    result = await run_process(invocation, attempt_dir, config.executor.timeout_s,
-                               attempt_dir / "exec.stdout.log", attempt_dir / "exec.stderr.log",
-                               host_env(config, config.executor.env_passthrough))
-    record = {"returncode": result.returncode, "timed_out": result.timed_out, "duration_s": result.duration_s,
-              "started": started, "ended": time.time(), "harness": config.executor.harness, "attempt": attempt}
-    write_json(attempt_dir / "exec.json", record)
-    return record
-
-
-# --- attempt status and turn checks ------------------------------------------------------------
-
-OK, TIMEOUT, AGENT_ERROR, INFRA_ERROR = "ok", "timeout", "agent_error", "infra_error"
-
-
-def _result(out: Path) -> tuple[dict[str, Any] | None, str]:
-    try:
-        data = read_json(out / RESULT)
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-        return None, f"no valid {RESULT}: {type(exc).__name__}"
-    if not isinstance(data, dict) or data.get("status") not in STATUSES:
-        return None, f"{RESULT} has no valid status"
-    return data, ""
-
-
-def _status(out: Path, process: dict[str, Any] | None, stats: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
-    """``infra_error`` (the run itself failed: re-run it), ``agent_error`` / ``timeout`` (a failed
-    attempt) or ``ok``."""
-    if process and process.get("timed_out"):
-        return INFRA_ERROR, "the executor itself timed out", {}
-    result, problem = _result(out)
-    if result is None:
-        return INFRA_ERROR, problem, {}
-    if result["status"] == "error":
-        if stats["last_failed"] and not stats["last_completed_infra_failed"]:
-            # the harness stopped because the model rejected the agent's own request (e.g. a
-            # prompt longer than the context): a failed attempt, not something to re-run
-            return AGENT_ERROR, f"the agent's request was rejected: {stats['last_error']}"[:300], result
-        return INFRA_ERROR, f"the executor reported an error: {result.get('error', '')}"[:300], result
-    if stats["unsupported_protocols"]:
-        return INFRA_ERROR, f"unsupported protocols {stats['unsupported_protocols']}", result
-    if not stats["n_model_calls"]:
-        return INFRA_ERROR, "the gateway log has no model call of the agent", result
-    if stats["last_completed_infra_failed"]:
-        return INFRA_ERROR, f"serving failure: {stats['last_error']}", result
-    if result["status"] == "timeout":
-        return TIMEOUT, "the agent ran out of time", result
-    return OK, "", result
-
-
-_SKILL_LAUNCHED = "Launching skill:"
-_SKILL_BODY = "Base directory for this skill:"
-
-
-def _user_messages(messages: list[dict[str, Any]]) -> list[str]:
-    """Text of each user message, without the skill bodies the harness adds: when the agent
-    calls the Skill tool, the result is "Launching skill: <name>" and the skill's body follows
-    as user text. Only as many bodies as skills were launched are dropped."""
-    out, launched = [], 0
-    for message in messages:
-        role, content = message.get("role"), message.get("content")
-        if role == "tool":
-            launched += text_of(content).startswith(_SKILL_LAUNCHED)
-            continue
-        if role != "user":
-            launched = 0 if role == "assistant" else launched
-            continue
-        parts = content if isinstance(content, list) else [{"type": "text", "text": text_of(content)}]
-        kept = []
-        for part in parts:
-            if launched and isinstance(part, dict) and str(part.get("text") or "").lstrip().startswith(_SKILL_BODY):
-                launched -= 1
-                continue
-            kept.append(part)
-        launched = 0
-        out.append(text_of(kept))
-    return out
-
-
-def _user_turns(segment: Segment, markers: list[str]) -> list[str]:
-    """Residues of the user turns of a segment that came from the user (not tool results,
-    not harness context, not a compaction request or the summary a continuation starts from)."""
-    out = []
-    users = _user_messages(segment.messages)
-    for i, text in enumerate(users):
-        if segment.kind == CONTINUATION and i == 0:
-            continue  # the summary carrier
-        if segment.compacted and i == len(users) - 1 and any(m.lower() in text.lower() for m in markers):
-            continue  # the compaction request
-        if said := residue(text):
-            out.append(said)
-    return out
-
-
-def turn_problems(spec: TaskSpec, instruction: str, segments: list[Segment], result: dict[str, Any],
-                  markers: list[str]) -> tuple[list[str], int]:
-    """(problems, number of turns) of the conversation against its sources."""
-    main = next((s for s in segments if s.kind == MAIN), None)
-    if main is None:
-        return ["no main segment"], 0
-    turns = _user_turns(main, markers)
-    if not turns or turns[0] != residue(instruction):
-        return ["the first user turn is not the task's instruction.md"], 0
-    later = turns[1:] + [t for s in segments if s.kind == CONTINUATION for t in _user_turns(s, markers)]
-    if spec.mode == "single":
-        return ([f"a single-turn task got {len(later)} more user turn(s)"] if later else []), 1
-    replies = sim_replies(segments)
-    injected = [t for t in later if t not in replies]
-    problems = [f"{len(injected)} user turn(s) did not come from the simulated user"] if injected else []
-    n_turns = 1 + len({t for t in later if t in replies})
-    if spec.max_turns is not None and n_turns > spec.max_turns:
-        problems.append(f"{n_turns} turns, more than max_turns={spec.max_turns}")
-    if not result.get("done"):
-        problems.append("the simulated user did not end the dialogue")
-    return problems, n_turns
-
-
-def harness_leaks(segments: list[Segment], patterns: list[str]) -> list[str]:
-    """Trainable segments showing harness internals (gateway routes, placeholder credentials):
-    the agent looked at its own harness; such a conversation must not be trained on."""
-    compiled = [re.compile(p) for p in patterns]
-    out = []
-    for segment in segments:
-        if segment.kind not in TRAINABLE_KINDS:
-            continue
-        text = json.dumps(segment.messages[1:], ensure_ascii=False)  # the system prompt may name the harness
-        hits = sorted({p.pattern for p in compiled if p.search(text)})
-        if hits:
-            out.append(f"segment {segment.index}: shows harness internals ({hits})")
-    return out
-
-
-def missing_mcp_tools(task_dir: Path, segments: list[Segment]) -> list[str]:
-    """MCP servers of the task whose tools never reached the main conversation."""
-    if not (task_dir / MCP_SERVERS).is_file():
-        return []
-    names = {str((t.get("function") or {}).get("name", "")) for s in segments if s.kind == MAIN for t in s.tools}
-    return [f"the tools of MCP server {server!r} never reached the agent (the server did not load)"
-            for server in mcp_servers(task_dir) if not any(server in name for name in names)]
-
-
-def analyse(task_dir: Path, spec: TaskSpec, out: Path, export: ExportConfig,
-            process: dict[str, Any] | None = None) -> tuple[dict[str, Any], list[Segment]]:
-    """(report, segments) of one attempt's result dir."""
-    log = out / GATEWAY_LOG
-    stats = call_stats(log)
-    status, reason, result = _status(out, process, stats)
-    segments = build_segments(log, export.compaction_markers, unparsed_pattern(export.unparsed_tool_call_patterns)) \
-        if log.exists() else []
-    issues: list[str] = []
-    n_turns = 0
-    if status == OK:
-        issues += rollout_issues(segments)
-        instruction = (task_dir / INSTRUCTION).read_text(encoding="utf-8-sig")
-        problems, n_turns = turn_problems(spec, instruction, segments, result, export.compaction_markers)
-        issues += problems
-        if (bad := corrupt_lines(log)):
-            issues.append(f"{bad} unreadable line(s) in {GATEWAY_LOG}")
-        if stats["n_blocked"]:
-            issues.append(f"{stats['n_blocked']} request(s) blocked by the gateway")
-        issues += missing_mcp_tools(task_dir, segments)
-        issues += harness_leaks(segments, export.harness_patterns)
-    report = {
-        "status": status,
-        "reason": reason,
-        "clean": status == OK and not issues,
-        "issues": issues,
-        "turns": n_turns,
-        "result": result,
-        "calls": stats,
-        "segments": summarize(segments),
-        "n_trainable": sum(s.kind in TRAINABLE_KINDS for s in segments),
-    }
-    return report, segments

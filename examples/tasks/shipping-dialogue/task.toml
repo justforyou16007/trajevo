@@ -1,0 +1,7 @@
+schema_version = "1.4"
+artifacts = ["/app/shipping.json"]
+[agent]
+timeout_sec = 600
+[verifier]
+environment_mode = "separate"
+timeout_sec = 60

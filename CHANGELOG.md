@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## 1.0.0
+
+- Replace custom execution, session services and CLI argument templates with Paseo author sessions and native Harbor 0.25 jobs, ACP, MCP and separate verifiers.
+- Ship reusable author/runtime/gateway images and versioned skills in the Python package.
+- Replace legacy configuration with local.example.yaml; keep output directories and complete-trajectory targets in CLI arguments.
+- Preserve immutable task sources, native trial artifacts and full model context; require oracle pass, nop failure and a strict solver pass before training export.
+- Report complete trajectories separately from SFT segments; preserve raw per-role usage and unknown monetary cost explicitly.
+- Support native regrade without solving again, explicit recovery of definite infrastructure failures, and reuse completed evidence.
+- Rewrite Chinese/English READMEs and operational documentation for the new architecture. Old code and configuration are not compatible.
+
+## Pre-1.0 development history
 
 - Let one feedback agent interpret free --prompt requests containing business goals, paths and URLs; remove input-type flags and implicit prompt reuse.
 - Permit business-only production with explicitly recorded reference-check scope; preserve strict errors for missing or changed declared corpora.

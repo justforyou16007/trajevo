@@ -1,0 +1,7 @@
+services:
+  main:
+    build: .
+    command: ["sh", "-c", "sleep infinity"]
+    depends_on: [inventory]
+  inventory:
+    build: ./inventory

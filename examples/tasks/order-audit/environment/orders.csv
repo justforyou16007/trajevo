@@ -1,0 +1,7 @@
+order_id,status,age_days,amount_cents
+A101,pending,7,1250
+A102,shipped,12,900
+A103,pending,9,2750
+A104,pending,6,500
+A105,cancelled,20,700
+A106,pending,0,300

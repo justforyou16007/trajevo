@@ -1,0 +1,10 @@
+{
+  "repository": "https://github.com/harbor-framework/harbor",
+  "commit": "fdba28fc411e47e8765420a1a063b4918fce3def",
+  "release": "0.25.0",
+  "skills": [
+    "create-task",
+    "rewardkit"
+  ],
+  "license": "Apache-2.0"
+}

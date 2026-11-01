@@ -1,14 +1,18 @@
+* text=auto
 .gitattributes text eol=lf
 .gitignore text eol=lf
-*.py text eol=lf
 *.md text eol=lf
 *.yaml text eol=lf
 *.toml text eol=lf
-*.Dockerfile text eol=lf
-skills/**/images/trajevo-mcp text eol=lf
-skills/harbor-upstream.json text eol=lf
-skills/*/LICENSE text eol=lf
-
-# Preserve pinned upstream skill text, including its original trailing spaces.
-skills/create-task/SKILL.md whitespace=-blank-at-eol
-skills/rewardkit/SKILL.md whitespace=-blank-at-eol
+*.json text eol=lf
+*.csv text eol=lf
+*.txt text eol=lf
+MANIFEST.in text eol=lf
+.dockerignore text eol=lf
+src/trajevo/resources/skills/LICENSE.harbor text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.mjs text eol=lf
+*Dockerfile* text eol=lf
+src/trajevo/resources/skills/create-task/SKILL.md whitespace=-blank-at-eol
+src/trajevo/resources/skills/rewardkit/SKILL.md whitespace=-blank-at-eol

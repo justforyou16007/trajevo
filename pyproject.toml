@@ -4,13 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "trajevo"
-version = "0.9.0"
+version = "1.0.0"
 description = "Skill-driven production of validated agent tasks and training trajectories"
 requires-python = ">=3.11"
-dependencies = ["pydantic>=2.5", "pyyaml>=6", "aiohttp>=3.9"]
+dependencies = ["pydantic>=2.5", "pyyaml>=6", "aiohttp>=3.9", "filelock>=3.16"]
 
 [project.optional-dependencies]
 pdf = ["pypdf>=4"]
+tokenizer = ["tokenizers>=0.23"]
 dev = ["pypdf>=4", "pytest>=8", "pytest-asyncio>=0.23", "pytest-cov>=5"]
 
 [project.scripts]
@@ -18,6 +19,12 @@ trajevo = "trajevo.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+trajevo = [".dockerignore", "resources/**/*", "resources/*.md", "resources/*.mjs", "resources/*.py"]
+
+[tool.setuptools.exclude-package-data]
+trajevo = ["**/__pycache__/*", "**/*.pyc"]
 
 
 [tool.pytest.ini_options]

@@ -1,218 +1,153 @@
-"""Command line: ``trajevo data|feedback|run|collect|check-env|leakage|trace|handoff``.
-
-Every command prints JSON. Exit codes: 0 ok, 1 a check said no (reasons in the output),
-2 usage / configuration / tool error (anything unexpected also exits 2, never 1).
-"""
-
+"""Paseo authoring, Harbor evaluation and training export."""
 from __future__ import annotations
 
 import argparse
 import asyncio
 import json
-import logging
-import signal
-import sys
 from pathlib import Path
-from typing import Any
+import sys
+import time
 
-from trajevo.config import ConfigError, ExportConfig, LeakageConfig, load_config
+from filelock import Timeout as LockTimeout
 
-EXIT_OK, EXIT_CHECK, EXIT_ERROR = 0, 1, 2
-
-
-def _emit(data: Any) -> None:
-    print(json.dumps(data, ensure_ascii=False, indent=2))
-
-
-def _verdict(problems: list[str], extra: dict[str, Any] | None = None) -> int:
-    _emit({"ok": not problems, "problems": problems, **(extra or {})})
-    return EXIT_OK if not problems else EXIT_CHECK
+from trajevo.config import ConfigError, load_config
+from trajevo.deployment import Deployment, setup, stop
+from trajevo.export import export_run
+from trajevo.fsutil import copy_tree, read_json, write_json
+from trajevo.pipeline import Pipeline
+from trajevo.prepare import prepare
+from trajevo.state import Store
 
 
-def _cmd_data(args: argparse.Namespace) -> int:
-    """Generate feedback if missing, then author and calibrate tasks by business scenario."""
-    from trajevo.hub import Hub, check_run_root
-    from trajevo.inputs import run_feedback
-    from trajevo.preparation import prepared_inputs
-
-    config = load_config(args.config, out=args.out)
-    check_run_root(config.run_root, args.resume)  # reject collisions before any paid feedback session
-    out: dict[str, Any] = {}
-    if not (config.run_root / 'inputs.json').exists():
-        if args.resume:
-            raise ConfigError('cannot resume: prepared feedback inputs are missing')
-        if config.feedback.exists():
-            raise ConfigError('feedback.md exists without inputs.json: reference it in --prompt with a new --out directory')
-        if args.prompt is None:
-            raise ConfigError('give --prompt to prepare inputs, or reuse a prepared --out directory')
-        record = asyncio.run(run_feedback(config, args.prompt))
-        out['feedback_run'] = {k: record[k] for k in ('ok', 'problems', 'duration_s', 'cost_usd', 'out', 'feedback',
-                                                    'benchmark_texts', 'n_task_texts', 'references')}
-        if not record["ok"]:
-            return _verdict(record["problems"], out)
-    prepared_inputs(config, args.prompt)
-    only = [d for d in args.scenarios.split(",") if d.strip()] if args.scenarios else None
-    out.update(asyncio.run(Hub(config, only=only, resume=args.resume).run()))
-    ok = out["export"].get("target_reached") is not False
-    _emit({"ok": ok, **out})
-    return EXIT_OK if ok else EXIT_CHECK
+def parser() -> argparse.ArgumentParser:
+    root = argparse.ArgumentParser(description=__doc__)
+    root.add_argument("--version", action="version", version="1.0.0")
+    commands = root.add_subparsers(dest="command", required=True)
+    for name in ("setup", "feedback", "data", "resume", "evaluate", "export", "status", "stop"):
+        sub = commands.add_parser(name)
+        if name not in ("status", "stop"):
+            sub.add_argument("--config", default="configs/local.yaml")
+        if name != "setup":
+            sub.add_argument("--out", required=True, type=Path)
+        if name in ("feedback", "data"):
+            sub.add_argument("--prompt", required=name == "feedback")
+        if name in ("data", "evaluate"):
+            sub.add_argument("--target", required=True, type=int, help="qualifying complete solver trajectories")
+        if name == "evaluate":
+            sub.add_argument("--task", required=True, type=Path)
+            sub.add_argument("--user", action="store_true")
+            sub.add_argument("--persona")
+    return root
 
 
-def _cmd_feedback(args: argparse.Namespace) -> int:
-    from trajevo.inputs import run_feedback
-
-    config = load_config(args.config, out=args.out)
-    record = asyncio.run(run_feedback(config, args.prompt))
-    _emit(record)
-    return EXIT_OK if record["ok"] else EXIT_CHECK
-
-
-def _cmd_collect(args: argparse.Namespace) -> int:
-    from trajevo.inputs import run_collect
-
-    config = load_config(args.config, out=Path(args.feedback).resolve().parent)
-    result = asyncio.run(run_collect(config, Path(args.feedback).resolve(), Path(args.out).resolve(), args.n))
-    problems = [p for c in result["collectors"] for p in c.get("problems", [])]
-    return _verdict(problems, result)
-
-
-def _cmd_check_env(args: argparse.Namespace) -> int:
-    from trajevo.tasks import check_env
-
-    return _verdict(check_env(Path(args.task)))
-
-
-def _cmd_leakage(args: argparse.Namespace) -> int:
-    from trajevo.leakage import check_task, index_for
-
-    cfg = load_config(args.config).leakage if args.config else LeakageConfig()
-    if args.inputs:
-        if not args.config:
-            raise ConfigError('--inputs requires --config to validate the prepared input record')
-        from trajevo.preparation import prepared_index
-        index = prepared_index(load_config(args.config, out=args.inputs))
-    elif args.texts:
-        index = index_for(cfg, Path(args.texts))
+async def dispatch(args: argparse.Namespace) -> dict:
+    if args.command in ("status", "stop"):
+        store = Store(args.out)
+        if args.command == "stop":
+            marker = store.root / "private/stop"
+            marker.parent.mkdir(exist_ok=True)
+            marker.touch()
+            try:
+                with store.lock():
+                    await stop(store)
+                    store.data["status"] = "stopped"
+                    store.save()
+            except LockTimeout:
+                return {"status": "stop_requested", "out": str(store.root)}
+        summary = store.root / "export/summary.json"
+        return {"id": store.data["id"], "status": store.data["status"], "out": str(store.root),
+                "actors": {name: {"url": item["url"], "workspace": item["workspace"],
+                    "connection": str(store.root / "private" / f"{name}-connection.json")}
+                    for name, item in store.data["actors"].items()},
+                "summary": read_json(summary) if summary.exists() else None}
+    config = load_config(args.config)
+    if args.command == "setup":
+        return await setup(config)
+    if args.command in ("feedback", "evaluate") or (args.command == "data" and not (args.out / "run.json").exists()):
+        prompt = str(args.task.resolve()) if args.command == "evaluate" else args.prompt
+        if not prompt:
+            raise ConfigError("new data production requires --prompt")
+        target = getattr(args, "target", None)
+        if target is not None and target < 1:
+            raise ConfigError("--target must be positive")
+        store = Store.create(args.out, config, prompt, target)
+        if args.command == "evaluate":
+            store.data["mode"] = "evaluate"
+            store.data["evaluation_request"] = {"task": "task", "simulated_user": args.user, "persona": args.persona}
+            store.save()
     else:
-        raise ConfigError("give --inputs or --texts for the task contamination corpus")
-    report = check_task(Path(args.task), index, cfg)
-    return _verdict(report["reasons"], {k: v for k, v in report.items() if k not in ("passed", "reasons")})
-
-
-def _cmd_trace(args: argparse.Namespace) -> int:
-    from trajevo.tasks import load_spec
-    from trajevo.trajectory import analyse, render_transcript
-
-    export = load_config(args.config).export if args.config else ExportConfig()
-    task = Path(args.task)
-    report, segments = analyse(task, load_spec(task), Path(args.out), export)
-    if args.transcript:
-        Path(args.transcript).write_text(render_transcript(segments), encoding="utf-8")
-    problems = [] if report["clean"] else [report["reason"] or "not clean", *report["issues"]]
-    return _verdict(problems, {"report": report})
-
-
-def _cmd_handoff(args: argparse.Namespace) -> int:
-    from trajevo.tasks import check_env, handoff
-
-    problems = check_env(Path(args.task))
-    if problems:
-        return _verdict(problems)
-    manifest = handoff(Path(args.task), Path(args.out), args.id or "manual")
-    return _verdict([], {"handoff": str(Path(args.out)), "components": [c["kind"] for c in manifest["components"]]})
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="trajevo", description="TrajEvo: generate data, get trajectories, accept")
-    parser.add_argument("-v", "--verbose", action="store_true")
-    sub = parser.add_subparsers(dest="command", required=True)
-
-    p = sub.add_parser("data", help="feedback (if missing) -> one environment per scenario -> calibrated tasks "
-                                    "and their trajectories")
-    p.add_argument("--config", required=True)
-    p.add_argument("--out", required=True, metavar='DIR', help="output root: feedback.md, benchmark_texts/, scenarios/ and export/")
-    p.add_argument("--resume", action="store_true", help="resume the existing run in --out; otherwise require a fresh run")
-    p.add_argument("--scenarios", help="comma-separated scenarios to run (numbers or s01 …; default: all)")
-    p.add_argument('--prompt', help='request text, paths or URLs; relative paths use the invocation directory')
-    p.set_defaults(func=_cmd_data)
-
-    p = sub.add_parser("feedback", help="one skill session -> feedback and task contamination corpus in --out")
-    p.add_argument("--config", required=True)
-    p.add_argument("--out", required=True, metavar='DIR', help="output directory for feedback.md, benchmark_texts/ and logs")
-    p.add_argument('--prompt', required=True, help='request text, paths or URLs; a bare path also works')
-    p.set_defaults(func=_cmd_feedback)
-
-    p = sub.add_parser("collect", help="feedback.md -> materials dir (collect / fetch-* skills)")
-    p.add_argument("--config", required=True)
-    p.add_argument("--feedback", required=True)
-    p.add_argument("--out", required=True)
-    p.add_argument("--n", type=int, default=2, help="collectors in parallel")
-    p.set_defaults(func=_cmd_collect)
-
-    p = sub.add_parser("check-env", help="check a task directory against the environment format")
-    p.add_argument("task")
-    p.set_defaults(func=_cmd_check_env)
-
-    p = sub.add_parser("leakage", help="run the leakage scripts on a task directory")
-    p.add_argument("task")
-    p.add_argument("--config")
-    corpus = p.add_mutually_exclusive_group()
-    corpus.add_argument('--inputs', help='prepared output directory, including reference-check scope')
-    corpus.add_argument('--texts', help='explicit task-text directory instead of --inputs')
-    p.set_defaults(func=_cmd_leakage)
-
-    p = sub.add_parser("trace", help="analyse an executor result dir")
-    p.add_argument("out", help="the executor's result dir (gateway.jsonl, workspace/, result.json)")
-    p.add_argument("--task", required=True)
-    p.add_argument("--config")
-    p.add_argument("--transcript", help="write the judge transcript here")
-    p.set_defaults(func=_cmd_trace)
-
-    p = sub.add_parser("handoff", help="write the handoff dir of a task (public execution inputs; hides tests and reference solutions)")
-    p.add_argument("task")
-    p.add_argument("out")
-    p.add_argument("--id", help="handoff id (opaque; default 'manual')")
-    p.set_defaults(func=_cmd_handoff)
-    return parser
-
-
-def _utf8_streams() -> None:
-    """Every command prints UTF-8 JSON, whatever the console's code page (GBK on Chinese
-    Windows would otherwise crash on the first non-ASCII character)."""
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is not None:
-            reconfigure(encoding="utf-8", errors="replace")
-
-
-def _unwind_on_termination() -> None:
-    """SIGTERM / SIGHUP unwind like Ctrl-C, so running sessions are killed, not orphaned."""
-
-    def handler(_signum: int, _frame: Any) -> None:
-        raise KeyboardInterrupt
-
-    for name in ("SIGTERM", "SIGHUP"):
-        sig = getattr(signal, name, None)
-        if sig is not None:
-            signal.signal(sig, handler)
+        store = Store(args.out)
+        store.check_config(config)
+        if args.command == "data":
+            if store.data["status"] != "prepared":
+                raise ConfigError("existing production requires the resume command")
+            if args.prompt and args.prompt != store.data["prompt"]:
+                raise ConfigError("prompt changed; use a new output directory")
+            if args.target < 1:
+                raise ConfigError("--target must be positive")
+            store.data["target"] = args.target
+            store.save()
+    with store.lock():
+        (store.root / "private/stop").unlink(missing_ok=True)
+        if args.command == "export":
+            return export_run(store, config)
+        pipeline = Pipeline(store, config)
+        pipeline.harbor.retry_failed = args.command == "resume"
+        if args.command == "feedback":
+            started = time.monotonic()
+            try:
+                await pipeline.start()
+                await prepare(store, config, pipeline.deployment)
+            except BaseException:
+                store.data["status"] = "interrupted"
+                raise
+            finally:
+                store.data["elapsed_s"] += time.monotonic() - started
+                store.save()
+                if store.data["status"] == "stopped":
+                    await stop(store)
+            return {"status": store.data["status"], "out": str(store.root), "feedback": str(store.root / "feedback.md")}
+        if args.command == "evaluate" or (args.command == "resume" and store.data.get("mode") == "evaluate"):
+            started = time.monotonic()
+            store.data["scenes"] = [{"id": "manual", "title": "Operator-provided task", "prompt": "Evaluate the supplied task"}]
+            store.data["references"] = {"status": "not_applicable", "reason": "Operator supplied a task, no external original-task corpus declared"}
+            source = store.root / "work/manual/task"
+            if args.command == "evaluate":
+                copy_tree(args.task.resolve(), source)
+            store.save()
+            try:
+                await pipeline.start()
+                store.data["status"] = "evaluating"
+                store.save()
+                report = await pipeline.submit("manual", store.data["evaluation_request"])
+            except BaseException:
+                store.data["status"] = "interrupted"
+                raise
+            finally:
+                store.data["elapsed_s"] += time.monotonic() - started
+                if (store.root / "private/stop").exists():
+                    store.data["status"] = "stopped"
+                    await stop(store)
+                store.save()
+            summary = export_run(store, config)
+            store.data["status"] = "completed" if summary["target_reached"] else "incomplete"
+            store.save()
+            return {"status": store.data["status"], "out": str(store.root), "report": report, **summary}
+        if store.data["target"] is None:
+            raise ConfigError("set a target with data --target before resuming production")
+        summary = await pipeline.produce()
+        return {"status": store.data["status"], "out": str(store.root), **summary}
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING,
-                        format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
-    if argv is None:  # a real process, not a test calling main()
-        _utf8_streams()
-        _unwind_on_termination()
+    args = parser().parse_args(argv)
     try:
-        return args.func(args)
+        result = asyncio.run(dispatch(args))
     except KeyboardInterrupt:
-        raise
-    except Exception as exc:  # noqa: BLE001 - every failure must exit 2, never look like a check verdict
-        logging.getLogger("trajevo").debug("command failed", exc_info=True)
-        _emit({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
-        return EXIT_ERROR
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+        print("Interrupted; state and completed Harbor evidence are preserved.", file=sys.stderr)
+        return 130
+    except (Exception, LockTimeout) as exc:
+        print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 1 if result.get("status") in ("incomplete", "interrupted", "waiting_permission", "budget_exhausted") else 0

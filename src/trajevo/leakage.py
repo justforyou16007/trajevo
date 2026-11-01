@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from trajevo.config import ConfigError, LeakageConfig
-from trajevo.scenarios import contains_benchmark_label
+
 from trajevo.fsutil import FILE, file_digest, walk_tree
 
 _CJK = "぀-ヿ㐀-䶿一-鿿豈-﫿가-힯"
@@ -43,6 +43,12 @@ _OFFICE = {".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp"}
 _VCS_DIR = ".git"
 _IMAGES = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".tif", ".tiff"}
 MAX_TASK_TEXT_BYTES = 64 * 1024 * 1024
+
+
+
+def contains_benchmark_label(text: str, labels: list[str]) -> bool:
+    normalized = "".join(tokens(text))
+    return any("".join(tokens(label)) in normalized for label in labels if "".join(tokens(label)))
 
 
 def tokens(text: str) -> list[str]:
@@ -306,7 +312,7 @@ class LeakageIndex:
 def index_for(cfg: LeakageConfig, texts_dir: Path) -> LeakageIndex:
     index = LeakageIndex.from_texts_dir(texts_dir, cfg.ngram, cfg.min_shared_file_bytes)
     if not any(grams and len(next(iter(grams))) >= cfg.ngram for grams in index.grams):
-        raise ConfigError("benchmark_texts/ has no checkable task texts; the leakage guard cannot run")
+        raise ConfigError("references/texts/ has no checkable task texts; the leakage guard cannot run")
     return index
 
 
@@ -314,8 +320,8 @@ def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8-sig", errors="replace") if path.is_file() else ""
 
 
-def _private_texts(task: Path, cfg: LeakageConfig) -> dict[str, str]:
-    private = {"user_sim.md": _read(task / "user_sim.md")}
+def _private_texts(task: Path, cfg: LeakageConfig, private_paths: Iterable[str] = ()) -> dict[str, str]:
+    private = {name: _read(task / name) for name in ("persona.md", "user_prompt.md", *private_paths)}
     for top in ("tests", "solution"):
         for rel, path, kind in walk_tree(task / top):
             if kind == FILE:
@@ -325,7 +331,7 @@ def _private_texts(task: Path, cfg: LeakageConfig) -> dict[str, str]:
     return {name: text for name, text in private.items() if text.strip()}
 
 
-def _secret_problems(task_dir: Path, agent_texts: dict[str, str], cfg: LeakageConfig) -> list[str]:
+def _secret_problems(task_dir: Path, agent_texts: dict[str, str], cfg: LeakageConfig, private_paths: Iterable[str] = ()) -> list[str]:
     problems = []
     def strings(value: object) -> list[str]:
         if isinstance(value, str):
@@ -335,7 +341,7 @@ def _secret_problems(task_dir: Path, agent_texts: dict[str, str], cfg: LeakageCo
         if isinstance(value, list):
             return [s for v in value for s in strings(v)]
         return []
-    for name, text in _private_texts(task_dir, cfg).items():
+    for name, text in _private_texts(task_dir, cfg, private_paths).items():
         grams = shingles(text, cfg.secret_ngram)
         if len(tokens(text)) < cfg.secret_min_field_tokens:
             continue
@@ -357,18 +363,24 @@ def _secret_problems(task_dir: Path, agent_texts: dict[str, str], cfg: LeakageCo
     return problems
 
 
-def check_task(task_dir: Path, index: LeakageIndex, cfg: LeakageConfig) -> dict[str, Any]:
+def check_task(task_dir: Path, index: LeakageIndex, cfg: LeakageConfig, private_paths: Iterable[str] = ()) -> dict[str, Any]:
     agent_texts = {"instruction.md": _read(task_dir / "instruction.md"),
                    "task.toml": _read(task_dir / "task.toml")}
     public, unchecked = dir_text(task_dir / "environment", cfg.max_text_file_bytes)
     agent_texts["environment"] = public
-    private = _private_texts(task_dir, cfg)
-    all_text = "\n".join([*agent_texts.values(), *private.values()])
+    private = _private_texts(task_dir, cfg, private_paths)
+    extra = {}
+    for relative, path, kind in walk_tree(task_dir):
+        if kind == FILE and relative.split("/")[0] not in ("environment", "tests", "solution") and relative not in agent_texts and relative not in private:
+            text, _ = file_text(path, cfg.max_text_file_bytes)
+            if text:
+                extra[relative] = text
+    all_text = "\n".join([*agent_texts.values(), *private.values(), *extra.values()])
     score, _ = index.closest(all_text)
     shared = index.shared_files(task_dir / "environment")
     reasons = []
-    for name, text in {**agent_texts, **private}.items():
-        if contains_benchmark_label(text, cfg.benchmark_labels):
+    for name, text in {**agent_texts, **private, **extra}.items():
+        if contains_benchmark_label(text, cfg.source_labels):
             reasons.append(f"{name}: benchmark labels belong in host provenance, not authored task content")
     if score > cfg.max_containment:
         reasons.append(f"too similar to a benchmark task (containment {score} > {cfg.max_containment})")
@@ -378,7 +390,7 @@ def check_task(task_dir: Path, index: LeakageIndex, cfg: LeakageConfig) -> dict[
         reasons.append(f"reuses benchmark text verbatim: {shared[:5]}")
     if unchecked and not cfg.allow_unchecked_binaries:
         reasons.append(f"files that cannot be checked (provide a text version): {unchecked[:5]}")
-    reasons += _secret_problems(task_dir, agent_texts, cfg)
+    reasons += _secret_problems(task_dir, agent_texts, cfg, private_paths)
     return {"passed": not reasons, "reasons": reasons, "max_containment": score,
             "unchecked_files": [f"environment/{p}" for p in unchecked]}
 

@@ -32,7 +32,7 @@ PAPER = """<html><head><style>p{}</style><script>var x=1</script></head><body><n
 
 
 def load(name: str, path: str) -> ModuleType:
-    spec = importlib.util.spec_from_file_location(name, REPO / "skills" / path)
+    spec = importlib.util.spec_from_file_location(name, REPO / "src/trajevo/resources/skills" / path)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
