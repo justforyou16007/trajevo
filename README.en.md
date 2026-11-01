@@ -26,7 +26,20 @@ The default model is `deepseek-v4.1-flash-1017`. Each role can select its own mo
 
 Images preinstall pinned CLI versions, acpx, RewardKit and basic tools. The author image also includes Paseo, Harbor and skills. Tasks must build from `harbor.approved_images`; extend that list for your own bases. Initial setup needs network access. See [configuration](configs/README.md).
 
-## Produce data
+## Web dashboard
+
+```bash
+trajevo web
+```
+
+The browser opens `http://127.0.0.1:8787`. Choose New production, enter a prompt, complete-trajectory target, output directory and configuration file, then start.
+View progress, verifier results, feedback, output files and live logs in the same dashboard. Author sessions embed Paseo and can also open in a new window.
+Models, keys and advanced settings come from the selected YAML configuration. Relative paths resolve from the displayed server working directory.
+
+Runs under the working directory's `runs/` folder are discovered automatically. Attach other output directories from the sidebar. Continue prepared feedback with a target, resume existing production or stop it.
+Workers continue when the browser or dashboard server closes; use Stop to end production. The server binds to localhost. Use `trajevo web --port 8788 --no-open` to change the port and skip browser launch.
+
+## Produce data from the CLI
 
 ```bash
 trajevo data --config configs/local.yaml --prompt "datasets/" --target 16 --out runs/demo

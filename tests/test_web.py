@@ -1,0 +1,171 @@
+from __future__ import annotations
+
+import json
+import asyncio
+import subprocess
+import sys
+from pathlib import Path
+
+import aiohttp
+from aiohttp.test_utils import TestClient, TestServer
+import pytest
+
+from trajevo.config import load_config
+from trajevo.fsutil import write_json
+from trajevo.state import Store
+from trajevo.web import create_app, DASHBOARD
+
+
+@pytest.fixture
+async def dashboard(tmp_path):
+    config = tmp_path / "configs/local.yaml"
+    config.parent.mkdir()
+    config.write_text('endpoints:\n  main:\n    upstream: https://example.invalid\n    api_key: example-private-model-key\n')
+    app = create_app(tmp_path)
+    client = TestClient(TestServer(app), cookie_jar=aiohttp.CookieJar(unsafe=True))
+    await client.start_server()
+    await client.get("/")
+    yield client, app[DASHBOARD], tmp_path
+    await client.close()
+
+
+def saved_run(root, name="existing", target=1):
+    return Store.create(root / "runs" / name, load_config(root / "configs/local.yaml"), "Audit original inventory", target)
+
+
+async def test_dashboard_requires_local_session_and_same_origin(dashboard):
+    client, _, root = dashboard
+    response = await client.post('/api/runs', json={"out": "runs/rejected"}, headers={"Origin": "https://outside.example"})
+    assert response.status == 403 and not (root / "runs/rejected").exists()
+    client.session.cookie_jar.clear()
+    assert (await client.get('/api/runs')).status == 403
+    assert (await client.get('/', headers={"Host": "outside.example"})).status == 403
+
+
+async def test_web_launch_preserves_prompt_target_cwd_and_output(dashboard, monkeypatch):
+    client, manager, root = dashboard
+    calls = []
+    class Child:
+        def __init__(self, argv, **options):
+            # The CLI worker must be able to acquire its run lock immediately.
+            with Store(root / 'runs/new-batch').lock():
+                pass
+            calls.append((argv, options))
+        def poll(self):
+            return None
+    monkeypatch.setattr('trajevo.web.subprocess.Popen', Child)
+    body = {"prompt": 'Use "datasets/sample" and invent new situations', "target": 7,
+            "out": "runs/new-batch", "config": "configs/local.yaml"}
+    response = await client.post('/api/runs', json=body)
+    assert response.status == 201
+    data = await response.json()
+    store = Store(root / "runs/new-batch")
+    assert store.data['prompt'] == body['prompt'] and store.data['target'] == 7
+    assert store.data['cwd'] == str(root)
+    assert calls[0][1]['cwd'] == root
+    assert calls[0][0][-1] == str(store.root)
+    assert 'example-private-model-key' not in json.dumps(data)
+    assert (await client.post(f'/api/runs/{data["id"]}/resume', json={})).status == 409
+    assert (await client.post('/api/runs', json=body)).status == 400
+    assert len(calls) == 1
+    await client.close()  # Closing the web server must not terminate the worker.
+    assert manager.children[data['id']].poll() is None
+
+
+async def test_files_are_text_only_and_do_not_expose_private_or_external_paths(dashboard):
+    client, _, root = dashboard
+    store = saved_run(root)
+    write_json(store.root / "private/access.json", {"solver": "proxy-capability-private"})
+    (store.root / "feedback.md").write_text('<script>alert(1)</script> proxy-capability-private')
+    runs = await (await client.get('/api/runs')).json()
+    base = f'/api/runs/{runs[0]["id"]}/files'
+    listing = await (await client.get(base)).json()
+    assert 'private' not in [item['name'] for item in listing['entries']]
+    file = await (await client.get(base, params={"path": "feedback.md"})).json()
+    assert file['content'] == '<script>alert(1)</script> [redacted]'
+    for path in ('private/access.json', '../../configs/local.yaml', '.run.lock'):
+        assert (await client.get(base, params={"path": path})).status == 403
+
+
+async def test_attach_external_output_and_resolve_paths_from_launch_directory(dashboard):
+    client, _, root = dashboard
+    external = Store.create(root.parent / (root.name + '-outside'), load_config(root / 'configs/local.yaml'), 'New request', 2)
+    response = await client.post('/api/attach', json={"out": str(external.root)})
+    assert response.status == 200
+    detail = await (await client.get(f'/api/runs/{external.data["id"]}')).json()
+    assert detail['out'] == str(external.root) and detail['target'] == 2
+    settings = await (await client.get('/api/settings')).json()
+    assert settings['cwd'] == str(root)
+    assert 'example-private-model-key' not in json.dumps(settings)
+
+
+async def test_console_masks_upstream_and_proxy_credentials(dashboard):
+    client, _, root = dashboard
+    store = saved_run(root)
+    write_json(store.root / 'private/issued.json', {'solver/job': 'scope-private-token'})
+    write_json(store.root / 'private/gateway-config/gateway.json', {'endpoints': {'solver': {'api_key': 'upstream-private-key'}}})
+    (store.root / 'private/web-console.log').write_text('Failure scope-private-token upstream-private-key: bad output')
+    await client.get('/api/runs')
+    result = await (await client.get(f'/api/runs/{store.data["id"]}/console')).json()
+    assert result['text'] == 'Failure [redacted] [redacted]: bad output'
+
+
+async def test_stopped_run_uses_existing_cli_stop_semantics(dashboard, monkeypatch):
+    client, _, root = dashboard
+    store = saved_run(root)
+    calls = []
+    async def stopped(current):
+        calls.append(current.root)
+    monkeypatch.setattr('trajevo.cli.stop', stopped)
+    await client.get('/api/runs')
+    response = await client.post(f'/api/runs/{store.data["id"]}/stop', json={})
+    assert response.status == 200
+    assert calls == [store.root] and Store(store.root).data['status'] == 'stopped'
+
+
+async def test_prepared_feedback_can_start_with_target(dashboard, monkeypatch):
+    client, _, root = dashboard
+    store = saved_run(root, target=None)
+    store.data['status'] = 'prepared'
+    store.save()
+    calls = []
+    class Child:
+        def __init__(self, argv, **kwargs): calls.append(argv)
+        def poll(self): return None
+    monkeypatch.setattr('trajevo.web.subprocess.Popen', Child)
+    await client.get('/api/runs')
+    response = await client.post(f'/api/runs/{store.data["id"]}/resume', json={'target': 4})
+    assert response.status == 200
+    assert 'data' in calls[0] and calls[0][-2:] == ['--target', '4']
+
+
+async def test_invalid_config_does_not_return_secrets_in_validation_error(dashboard):
+    client, _, root = dashboard
+    file = root / 'configs/invalid.yaml'
+    file.write_text('endpoints: {main: {upstream: example}}\nroles: {solver: {harness: example-private-model-key}}')
+    response = await client.post('/api/runs', json={'prompt':'Create tasks','out':'runs/invalid','target':1,'config':'configs/invalid.yaml'})
+    assert response.status == 400 and 'example-private-model-key' not in await response.text()
+    assert not (root / 'runs/invalid').exists()
+
+
+async def test_background_worker_module_really_invokes_cli():
+    process = await asyncio.create_subprocess_exec(sys.executable, '-m', 'trajevo.cli', '--version',
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    out, error = await process.communicate()
+    assert process.returncode == 0, error.decode()
+    assert out.decode().strip() == '1.0.0'
+
+
+async def test_real_worker_survives_web_server_closure(dashboard, monkeypatch):
+    client, manager, root = dashboard
+    popen = subprocess.Popen
+    def worker(argv, **kwargs):
+        script = "import time,pathlib; time.sleep(.5); pathlib.Path('worker-finished.txt').write_text('done')"
+        return popen([sys.executable, '-c', script], **kwargs)
+    monkeypatch.setattr('trajevo.web.subprocess.Popen', worker)
+    response = await client.post('/api/runs', json={'prompt':'Create fresh tasks','out':'runs/detached','target':1})
+    identity = (await response.json())['id']
+    await client.close()
+    process = manager.children[identity]
+    await asyncio.to_thread(process.wait, timeout=10)
+    assert (root / 'worker-finished.txt').read_text() == 'done'

@@ -8,6 +8,7 @@ import time
 
 from trajevo.config import Config
 from trajevo.state import Store
+from trajevo.process import hidden_process
 
 
 class Paseo:
@@ -22,7 +23,7 @@ class Paseo:
         self.process = await asyncio.create_subprocess_exec(
             "docker", "exec", "-i", "--user", "paseo", self.actor["container"],
             "node", "/opt/trajevo/paseo.mjs", stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE, stderr=self.errors)
+            stdout=asyncio.subprocess.PIPE, stderr=self.errors, **hidden_process())
         self.reader = asyncio.create_task(self._read())
         return self
 

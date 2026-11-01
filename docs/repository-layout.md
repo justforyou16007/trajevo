@@ -1,5 +1,8 @@
 # 目录、目标与恢复
 
+`trajevo web` 提供本地网页入口，使用相同的 CLI 工作进程和输出格式。网页启动参数和日志保存在该次输出的 private/web.json 与 private/web-console.log。
+网页可关闭后重开，生产继续运行；默认扫描启动目录的 runs/，其他目录可手动打开。网页预览只提供生产目录内的普通文件，私有凭据目录不作为文件浏览入口。
+
 参见根 README 的输出树。所有输入输出路径相对于执行目录；没有 run_root、prompts_dir、iter 或第二个查重输出参数。
 
 `feedback --prompt ... --out ...` 写入同一生产根目录的 feedback.md、references/、分析工作区和 run.json。

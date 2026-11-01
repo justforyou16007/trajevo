@@ -3,8 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
 import time
 from pathlib import Path
+
+
+def hidden_process() -> dict:
+    return {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
 
 def host_env(extra: dict | None = None) -> dict[str, str]:
@@ -19,7 +24,7 @@ def host_env(extra: dict | None = None) -> dict[str, str]:
 async def run(argv: list[str], *, timeout: float = 600, env: dict | None = None,
               log: Path | None = None, pid_file: Path | None = None) -> str:
     process = await asyncio.create_subprocess_exec(*map(str, argv), env=env,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, **hidden_process())
     if pid_file:
         from trajevo.fsutil import write_json
         write_json(pid_file, {"pid": process.pid, "started_at": time.time(), "running": True})

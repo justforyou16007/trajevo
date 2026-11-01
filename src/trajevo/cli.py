@@ -23,6 +23,10 @@ def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(description=__doc__)
     root.add_argument("--version", action="version", version="1.0.0")
     commands = root.add_subparsers(dest="command", required=True)
+    browser = commands.add_parser("web", help="open the local production dashboard")
+    browser.add_argument("--config", default="configs/local.yaml")
+    browser.add_argument("--port", type=int, default=8787)
+    browser.add_argument("--no-open", action="store_true", help="do not open the browser automatically")
     for name in ("setup", "feedback", "data", "resume", "evaluate", "export", "status", "stop"):
         sub = commands.add_parser(name)
         if name not in ("status", "stop"):
@@ -41,6 +45,10 @@ def parser() -> argparse.ArgumentParser:
 
 
 async def dispatch(args: argparse.Namespace) -> dict:
+    if args.command == "web":
+        from trajevo.web import serve
+        await serve(Path.cwd(), args.config, args.port, not args.no_open)
+        return {}
     if args.command in ("status", "stop"):
         store = Store(args.out)
         if args.command == "stop":
@@ -151,3 +159,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 1 if result.get("status") in ("incomplete", "interrupted", "waiting_permission", "budget_exhausted") else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

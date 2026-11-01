@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Add a localhost web dashboard for creating, resuming and stopping production, inspecting progress, artifacts and logs, and viewing Paseo author sessions.
+- Keep production workers independent of the dashboard lifecycle and resolve web form paths from the server's launch directory.
+
 ## 1.0.0
 
 - Replace custom execution, session services and CLI argument templates with Paseo author sessions and native Harbor 0.25 jobs, ACP, MCP and separate verifiers.
