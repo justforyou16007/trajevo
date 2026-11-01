@@ -96,6 +96,8 @@ async def dispatch(args: argparse.Namespace) -> dict:
             store.data["target"] = args.target
             store.save()
     with store.lock():
+        store.data.update(config=config.public(), config_sha256=config.fingerprint())
+        store.save()
         (store.root / "private/stop").unlink(missing_ok=True)
         if args.command == "export":
             return export_run(store, config)

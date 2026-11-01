@@ -169,3 +169,28 @@ async def test_real_worker_survives_web_server_closure(dashboard, monkeypatch):
     process = manager.children[identity]
     await asyncio.to_thread(process.wait, timeout=10)
     assert (root / 'worker-finished.txt').read_text() == 'done'
+
+
+async def test_author_connection_is_automatic_and_requires_dashboard_session(dashboard, monkeypatch):
+    client, _, root = dashboard
+    store = saved_run(root)
+    store.data['actors']['s1'] = {'url': 'http://127.0.0.1:19001', 'workspace': str(store.root / 'work/s1'), 'session': 'session-one'}
+    store.save()
+    calls = []
+    async def connect(current, actor):
+        calls.append((current.root, actor))
+        return 'http://127.0.0.1:19001/trajevo-connect.html#private-bootstrap'
+    monkeypatch.setattr('trajevo.web.author_connection', connect)
+    await client.get('/api/runs')
+    base = f'/api/runs/{store.data["id"]}/actors'
+    response = await client.get(base + '/s1/connection')
+    assert response.status == 200
+    assert (await response.json())['url'].endswith('#private-bootstrap')
+    assert response.headers['Cache-Control'] == 'no-store'
+    assert calls == [(store.root, 's1')]
+    assert (await client.get(base + '/unknown/connection')).status == 404
+    public = await (await client.get(f'/api/runs/{store.data["id"]}')).json()
+    assert 'private-bootstrap' not in json.dumps(public)
+    client.session.cookie_jar.clear()
+    assert (await client.get(base + '/s1/connection')).status == 403
+    assert len(calls) == 1

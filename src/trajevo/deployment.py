@@ -8,6 +8,7 @@ import secrets
 import shutil
 import hmac
 import hashlib
+from urllib.parse import quote
 
 from aiohttp import ClientError, ClientSession
 
@@ -19,6 +20,7 @@ from trajevo.state import Store
 PACKAGE = Path(__file__).resolve().parent
 ASSETS = PACKAGE / "resources"
 GATEWAY_IMAGE = "trajevo-gateway:1.0.0"
+PASEO_CONNECT_PAGE = "/usr/local/lib/node_modules/@getpaseo/server/dist/server/web-ui/trajevo-connect.html"
 
 
 async def inspect(name: str) -> dict | None:
@@ -35,6 +37,25 @@ async def setup(config: Config) -> dict:
         await run(["docker", "build", "-f", str(ASSETS / f"images/{kind}.Dockerfile"),
                    "-t", tag, str(PACKAGE)], timeout=1800)
     return {kind: {"tag": tag, "id": (await inspect(tag))["Id"]} for kind, tag in images}
+
+
+async def author_connection(store: Store, actor_id: str) -> str:
+    """Bootstrap native browser storage at this daemon's own loopback origin."""
+    actor = store.data["actors"][actor_id]
+    item = await inspect(actor["container"])
+    if not item or item.get("Config", {}).get("Labels", {}).get("trajevo.run") != store.data["id"] or not item["State"]["Running"]:
+        raise ValueError("作者容器未运行，请先恢复生产。")
+    # Also works for already running containers created before the dashboard
+    # gained automatic login. New containers mount this public page read-only.
+    try:
+        await run(["docker", "exec", actor["container"], "test", "-f", PASEO_CONNECT_PAGE])
+    except RuntimeError:
+        await run(["docker", "cp", str(ASSETS / "web/paseo-connect.html"), f"{actor['container']}:{PASEO_CONNECT_PAGE}"])
+    connection = read_json(store.root / "private" / f"{actor_id}-connection.json")
+    server_id = (store.root / "private/homes" / actor_id / ".paseo/server-id").read_text(encoding="utf-8").strip()
+    data = {"server_id": server_id, "password": connection["password"],
+            "label": f"TrajEvo {store.root.name} / {actor_id}", "session": actor.get("session")}
+    return connection["url"].rstrip("/") + "/trajevo-connect.html#" + quote(json.dumps(data), safe="")
 
 
 class Deployment:
@@ -156,7 +177,8 @@ class Deployment:
                 await run(["docker", "start", name])
         else:
             mount = ["--mount", f"type=bind,source={work},target=/workspace",
-                     "--mount", f"type=bind,source={home},target=/home/paseo"]
+                     "--mount", f"type=bind,source={home},target=/home/paseo",
+                     "--mount", f"type=bind,source={ASSETS / 'web/paseo-connect.html'},target={PASEO_CONNECT_PAGE},readonly"]
             for index, source in enumerate(sources):
                 mount += ["--mount", f"type=bind,source={source},target=/inputs/{index},readonly"]
                 # Broad user inputs must not accidentally expose this run's credentials.

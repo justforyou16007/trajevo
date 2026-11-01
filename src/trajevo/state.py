@@ -57,7 +57,14 @@ class Store:
         return FileLock(str(self.root / ".run.lock"), timeout=0)
 
     def check_config(self, config: Config) -> None:
-        if self.data["config_sha256"] != config.fingerprint():
+        if self.data["config_sha256"] == config.fingerprint():
+            return
+        def without_time_limits(data):
+            result = dict(data)
+            for section, field in (("paseo", "timeout_s"), ("harbor", "timeout_s"), ("budget", "seconds")):
+                result[section] = {key: value for key, value in data[section].items() if key != field}
+            return result
+        if without_time_limits(self.data["config"]) != without_time_limits(config.public()):
             raise ConfigError("execution configuration changed; use a new --out directory")
 
     def snapshot(self, source: Path, scene: str, name: str, mode: dict | None = None) -> tuple[str, Path]:

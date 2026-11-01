@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Default analysis, author, host Harbor command and overall production time limits to unlimited; allow changing time limits when resuming an existing run.
+- Automatically connect the dashboard to native Paseo conversations using the daemon's own browser storage; keep connection passwords out of HTTP URLs and public run metadata.
 - Add a localhost web dashboard for creating, resuming and stopping production, inspecting progress, artifacts and logs, and viewing Paseo author sessions.
 - Keep production workers independent of the dashboard lifecycle and resolve web form paths from the server's launch directory.
 

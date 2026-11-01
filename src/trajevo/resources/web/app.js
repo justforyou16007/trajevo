@@ -2,6 +2,7 @@ const $ = id => document.getElementById(id);
 const state = {runs: [], selected: null, detail: null, tab: 'overview', actor: null, file: '', directory: '', config: '', polling: false};
 const labels = {new:'准备启动',prepared:'分析完成',producing:'正在生产',evaluating:'正在验证',completed:'已完成',incomplete:'未达目标',interrupted:'已中断',stopped:'已停止',budget_exhausted:'预算耗尽',waiting_permission:'等待权限'};
 let toastTimer;
+let actorRequest = 0;
 function toast(message) { $('toast').textContent=message; $('toast').hidden=false; clearTimeout(toastTimer); toastTimer=setTimeout(()=>$('toast').hidden=true,4500); }
 async function api(path, body) {
   const response=await fetch(path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
@@ -26,7 +27,7 @@ function renderRuns() {
   if(!state.runs.length)$('runs').append(el('p','还没有生产记录','empty-note'));
 }
 async function select(id) {
-  state.selected=id; state.actor=null; state.file=''; state.directory=''; $('paseo').removeAttribute('src'); $('paseo').hidden=true;
+  actorRequest++; state.selected=id; state.actor=null; state.file=''; state.directory=''; $('paseo').removeAttribute('src'); $('paseo').hidden=true;
   $('file-list').replaceChildren();$('file-content').textContent='';$('file-name').textContent='选择文件预览';$('copy-file').hidden=true;
   location.hash=id; renderRuns(); await refreshDetail();if(state.tab==='files')await loadFiles('');if(state.tab==='logs')await loadConsole();
 }
@@ -69,14 +70,18 @@ function renderActors() {
   if(!state.detail.actors.length){$('author-controls').hidden=true;$('author-hint').textContent='分析与作者容器启动后，会话会显示在这里。';return;}
   if(!state.actor)chooseActor((state.detail.actors.find(a=>a.id!=='analysis')||state.detail.actors[0]).id);
 }
-function chooseActor(id) {
+async function chooseActor(id) {
   const actor=state.detail.actors.find(a=>a.id===id); if(!actor)return;
-  try {const url=safeLocalUrl(actor.url); state.actor=id;
-    $('paseo-link').href=url.href; $('author-controls').hidden=false;
-    $('author-hint').textContent=`首次在 Paseo 选择“直接连接”：Host ${url.hostname}，端口 ${url.port||80}，使用右侧复制的连接密码。工作区：${actor.workspace}`;
-    if($('paseo').getAttribute('src')!==url.href)$('paseo').src=url.href;
-    $('paseo').hidden=false; renderActors();
-  }catch(error){toast(error.message);}
+  const request=++actorRequest, run=state.selected; state.actor=id;
+  $('paseo').hidden=true; $('paseo').removeAttribute('src'); $('paseo-link').removeAttribute('href');
+  $('author-controls').hidden=false; $('author-hint').textContent='正在自动连接作者会话…'; renderActors();
+  try {
+    const data=await api(`/api/runs/${run}/actors/${encodeURIComponent(id)}/connection`);
+    if(request!==actorRequest || state.selected!==run)return;
+    const url=safeLocalUrl(data.url);
+    $('paseo-link').href=url.href; $('paseo').src=url.href; $('paseo').hidden=false;
+    $('author-hint').textContent=`已自动配置连接。工作区：${actor.workspace}`;
+  }catch(error){if(request===actorRequest){$('author-hint').textContent=error.message;toast(error.message);}}
 }
 async function loadFiles(path='') {
   const id=state.selected; try {
@@ -102,7 +107,7 @@ $('search').oninput=renderRuns;$('config').onchange=configPreview;$('copy-out').
 document.querySelectorAll('.tab').forEach(button=>button.onclick=()=>showTab(button.dataset.tab));
 document.querySelectorAll('[data-file]').forEach(button=>button.onclick=async()=>{showTab('files',false);await loadFiles('');await loadFiles(button.dataset.file);});
 $('files-root').onclick=()=>loadFiles('');$('copy-file').onclick=()=>copy(`${state.detail.out}/${state.file}`);
-$('copy-password').onclick=async()=>{try{const data=await api(currentUrl(`/actors/${state.actor}/connection`));await copy(data.password);}catch(error){toast(error.message);}};
+$('reconnect-author').onclick=()=>chooseActor(state.actor);
 $('create-form').onsubmit=async event=>{event.preventDefault();$('start-production').disabled=true;$('create-error').hidden=true;try{
   const run=await api('/api/runs',{prompt:$('prompt').value,target:Number($('target').value),out:$('out').value,config:$('config').value});
   $('create-dialog').close();await select(run.id);await poll();toast('生产已启动');

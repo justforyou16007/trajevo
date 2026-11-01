@@ -24,12 +24,14 @@ Minimal baseline for a file-output task (adapt materials and checks freely):
 # task.toml -- root fields come before tables
 schema_version = "1.4"
 artifacts = ["/app/result.json"]
-[agent]
-timeout_sec = 180
 [verifier]
 environment_mode = "separate"
-timeout_sec = 90
 ```
+
+Leave [agent].timeout_sec unset unless the user explicitly requests a timed task;
+Harbor then lets the solver finish without an execution deadline. Do not copy short
+timeouts from format examples. The separate verifier uses Harbor's native default
+(600 seconds); increase verifier.timeout_sec for expensive checks or rubric judges.
 
 ```dockerfile
 # environment/Dockerfile; the context is environment/

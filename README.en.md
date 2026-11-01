@@ -33,7 +33,7 @@ trajevo web
 ```
 
 The browser opens `http://127.0.0.1:8787`. Choose New production, enter a prompt, complete-trajectory target, output directory and configuration file, then start.
-View progress, verifier results, feedback, output files and live logs in the same dashboard. Author sessions embed Paseo and can also open in a new window.
+View progress, verifier results, feedback, output files and live logs in the same dashboard. Author sessions automatically connect to the matching Paseo conversation, including in a new window, without entering a host, port or password.
 Models, keys and advanced settings come from the selected YAML configuration. Relative paths resolve from the displayed server working directory.
 
 Runs under the working directory's `runs/` folder are discovered automatically. Attach other output directories from the sidebar. Continue prepared feedback with a target, resume existing production or stop it.
@@ -49,6 +49,8 @@ The prompt accepts a path, URL, business request or a mixture. Existing local re
 
 `--target 16` requests 16 complete, strictly passed, clean and distinct solver trajectories. A trajectory may yield multiple SFT records, reported separately. Scenario counts are soft expectations. Exhausting the budget preserves partial results and returns exit code 1.
 
+Analysis, author turns, host Harbor commands and overall production have no wall-clock limit by default. Set optional limits in seconds or stop explicitly. Native task verifier and environment build limits still apply; see [configuration](configs/README.md).
+
 To inspect feedback before production:
 
 ```bash
@@ -59,10 +61,10 @@ trajevo resume --config configs/local.yaml --out runs/demo
 trajevo stop --out runs/demo
 ```
 
-One output directory is one production run, without iter folders. Resume explicitly; completed evidence is reused. Use a new output directory for changed prompts or configuration. Rotating an endpoint key does not change configuration identity. Ambiguous unfinished paid trials stop for inspection rather than silently purchasing another attempt.
+One output directory is one production run, without iter folders. Resume explicitly; completed evidence is reused. Use a new output directory for changed prompts or execution configuration. Endpoint keys and time limits may change when resuming in place. Ambiguous unfinished paid trials stop for inspection rather than silently purchasing another attempt.
 
 `status` lists Paseo URLs and host workspaces. Passwords are in `private/*-connection.json`. Inspect sessions in the browser and files in `work/<scene>/`. Services remain available after completion; `stop` stops this run's services while preserving files.
-On the first browser visit, choose Direct connection and enter the URL's host, port and the password above.
+Use the dashboard's Author sessions tab for automatic login. Opening the raw Paseo URL from `status` still allows manual Direct connection using the host, port and password above.
 
 ## Results
 

@@ -110,7 +110,7 @@ class Pipeline:
             if summary["target_reached"]:
                 self.store.data["status"] = "completed"
                 return summary
-            if previous_elapsed + time.monotonic() - started >= self.config.budget.seconds:
+            if self.config.budget.seconds is not None and previous_elapsed + time.monotonic() - started >= self.config.budget.seconds:
                 self.store.data["status"] = "budget_exhausted"
                 return summary
             scenes = self.store.data["scenes"]
@@ -142,7 +142,7 @@ class Pipeline:
                         elapsed = previous_elapsed + time.monotonic() - started
                         self.store.data["elapsed_s"] = elapsed
                         summary = read_json(self.store.root / "export/summary.json")
-                        exhausted = elapsed >= self.config.budget.seconds or len(self.store.data["submissions"]) >= self.config.budget.submissions
+                        exhausted = (self.config.budget.seconds is not None and elapsed >= self.config.budget.seconds) or len(self.store.data["submissions"]) >= self.config.budget.submissions
                         stopped = (self.store.root / "private/stop").exists()
                         exhausted = exhausted or stopped
                         for scene_id, client in clients.items():
@@ -189,7 +189,7 @@ class Pipeline:
                                 break
                             if state.get("status") == "running":
                                 alive = True
-                                if time.time() - actor.get("started_at", time.time()) > self.config.paseo.timeout_s:
+                                if self.config.paseo.timeout_s is not None and time.time() - actor.get("started_at", time.time()) > self.config.paseo.timeout_s:
                                     await client.stop()
                             elif not exhausted and not summary["target_reached"] and actor["turns"] < self.config.budget.author_sessions:
                                 await client.start(f"Continue the scenario. {summary['remaining_trajectories']} qualifying trajectories remain globally. Read host reports, revise failed tasks or create new ones. Use installed skills and finish within the remaining budget.")

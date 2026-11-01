@@ -198,8 +198,8 @@ class Harbor:
                       log=self.store.root / "private/jobs" / f"{job_id}.log", pid_file=pid_file)
         elif not (read_json(directory / "result.json").get("finished_at") if (directory / "result.json").exists() else False):
             running = read_json(pid_file) if pid_file.exists() else {}
-            deadline = time.monotonic() + self.config.harbor.timeout_s
-            while running.get("running") and time.monotonic() < deadline:
+            deadline = time.monotonic() + self.config.harbor.timeout_s if self.config.harbor.timeout_s is not None else None
+            while running.get("running") and (deadline is None or time.monotonic() < deadline):
                 try:
                     os.kill(running["pid"], 0)
                 except OSError:

@@ -95,10 +95,13 @@ async def prepare(store: Store, config: Config, deployment: Deployment) -> bool:
     prompt = (ASSETS / "analysis.md").read_text(encoding="utf-8")
     async with Paseo(store, config, "analysis") as client:
         await client.start(prompt)
-        deadline = time.monotonic() + min(config.paseo.timeout_s, config.budget.seconds)
+        limits = [value for value in (config.paseo.timeout_s,
+            None if config.budget.seconds is None else max(0, config.budget.seconds - store.data.get("elapsed_s", 0)))
+            if value is not None]
+        deadline = time.monotonic() + min(limits) if limits else None
         try:
             await asyncio.sleep(config.paseo.poll_s)
-            while time.monotonic() < deadline:
+            while deadline is None or time.monotonic() < deadline:
                 if (store.root / "private/stop").exists():
                     store.data["status"] = "stopped"
                     store.save()

@@ -8,20 +8,25 @@
 | model | 各角色默认模型 |
 | endpoints | 服务地址、直接 api_key、认证头方式；可配置多个独立服务 |
 | roles | analysis/author/solver/user/judge 各自的 model、endpoint、harness、原生 options |
-| paseo | 作者镜像、网页监听地址/端口、会话超时和轮询间隔 |
+| paseo | 作者镜像、网页监听地址/端口、可选会话超时和轮询间隔 |
 | harbor.command/version | 宿主 Harbor 命令与严格固定版本 |
 | harbor.environment | 原生 Harbor 环境设置，默认 Docker |
 | harbor.gateway_host | 求解容器访问宿主网关的地址；Docker Desktop 默认 host.docker.internal |
 | harbor.concurrency | 同时处理的任务提交数，每项原生试次顺序执行 |
 | harbor.attempts | 每项任务真实 solver 的采样次数，默认 1 |
 | harbor.retries | 原生基础设施重试及独立 verifier 重评预算 |
-| harbor.timeout_s | 单次宿主 Harbor 命令超时 |
+| harbor.timeout_s | 单次宿主 Harbor 命令时限；默认 null，不限时 |
 | harbor.approved_images | 任务允许使用的基础镜像与预构建镜像 |
-| budget | 总生产时限、提交数、每场景作者会话次数上限 |
+| budget | 可选总生产时限、提交数、每场景作者会话次数上限 |
 | leakage | 来源别名、文本重合阈值、私有材料保护参数 |
 | export | 上下文长度上限、可选本地 tokenizer JSON、偏好对开关 |
 
 `--target` 必须由生产命令给出，统计完整合格轨迹。不会默认要求 teacher 多轮通过率处于某个难度区间。
+`paseo.timeout_s`、`harbor.timeout_s`、`budget.seconds` 均默认为 `null`，不因运行时长中断。
+需要限时可填写正数秒；恢复已有生产时允许调整这三个时间设置，其余执行配置仍需一致。
+提交数和作者会话次数预算仍有效，网页或 CLI 的 `stop` 也始终可用。
+Harbor 任务自身的 `task.toml` 仍决定原生阶段时限：生成任务默认不设置 solver 时限；
+verifier 默认 600 秒，耗时检查可在任务中增大；环境构建、服务健康检查等基础设施超时仍有效。
 不提供 tokenizer 时，长度检查使用保守 UTF-8 字节上界，不宣称是准确 token 数。
 
 作者与求解 CLI 由原生适配器按 harness 和任务内容拼接参数；MCP 与用户交互来自任务声明，没有通用 args 模板。

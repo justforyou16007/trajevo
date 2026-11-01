@@ -49,7 +49,7 @@ class PaseoSettings(Settings):
     listen_host: str = "127.0.0.1"
     port: int = Field(default=0, ge=0, le=65535)
     mode: str | None = None
-    timeout_s: float = Field(default=1800, gt=0)
+    timeout_s: float | None = Field(default=None, gt=0)
     poll_s: float = Field(default=1, gt=0)
 
 
@@ -61,12 +61,12 @@ class HarborSettings(Settings):
     concurrency: int = Field(default=2, ge=1)
     attempts: int = Field(default=1, ge=1)
     retries: int = Field(default=1, ge=0)
-    timeout_s: float = Field(default=900, gt=0)
+    timeout_s: float | None = Field(default=None, gt=0)
     approved_images: list[str] = Field(default_factory=lambda: ["trajevo-runtime:24.04"])
 
 
 class Budget(Settings):
-    seconds: float = Field(default=7200, gt=0)
+    seconds: float | None = Field(default=None, gt=0)
     submissions: int = Field(default=32, ge=1)
     author_sessions: int = Field(default=2, ge=1)
 

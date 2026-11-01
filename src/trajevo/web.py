@@ -15,7 +15,7 @@ from aiohttp import web
 from filelock import FileLock, Timeout as LockTimeout
 
 from trajevo.config import ConfigError, load_config
-from trajevo.deployment import ASSETS
+from trajevo.deployment import ASSETS, author_connection
 from trajevo.fsutil import is_link, read_json, write_json
 from trajevo.process import host_env
 from trajevo.state import Store
@@ -275,8 +275,7 @@ def create_app(cwd: Path, config: str = "configs/local.yaml") -> web.Application
         actor = request.match_info["actor"]
         if actor not in store.data["actors"]:
             raise web.HTTPNotFound()
-        data = read_json(store.root / "private" / f"{actor}-connection.json")
-        return web.json_response({"url": data["url"], "password": data["password"]})
+        return web.json_response({"url": await author_connection(store, actor)})
 
     app.add_routes([web.get("/", index), web.get("/assets/{name}", assets), web.get("/api/settings", settings),
         web.get("/api/runs", runs), web.post("/api/runs", create), web.post("/api/attach", attach),

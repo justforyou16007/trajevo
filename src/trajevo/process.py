@@ -21,7 +21,7 @@ def host_env(extra: dict | None = None) -> dict[str, str]:
             "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "NO_COLOR": "1", "TERM": "dumb", **(extra or {})}
 
 
-async def run(argv: list[str], *, timeout: float = 600, env: dict | None = None,
+async def run(argv: list[str], *, timeout: float | None = 600, env: dict | None = None,
               log: Path | None = None, pid_file: Path | None = None) -> str:
     process = await asyncio.create_subprocess_exec(*map(str, argv), env=env,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, **hidden_process())
