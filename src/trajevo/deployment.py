@@ -31,26 +31,33 @@ async def inspect(name: str) -> dict | None:
 
 
 async def setup(config: Config) -> dict:
+    from trajevo.host import setup_host
+    host = await setup_host()
     images = [("runtime", "trajevo-runtime:24.04"), ("author", config.paseo.image), ("gateway", GATEWAY_IMAGE)]
     for kind, tag in images:
         print(f"Building {tag}", flush=True)
         await run(["docker", "build", "-f", str(ASSETS / f"images/{kind}.Dockerfile"),
                    "-t", tag, str(PACKAGE)], timeout=1800)
-    return {kind: {"tag": tag, "id": (await inspect(tag))["Id"]} for kind, tag in images}
+    return {"host_paseo": host, **{kind: {"tag": tag, "id": (await inspect(tag))["Id"]} for kind, tag in images}}
 
 
 async def author_connection(store: Store, actor_id: str) -> str:
     """Bootstrap native browser storage at this daemon's own loopback origin."""
     actor = store.data["actors"][actor_id]
-    item = await inspect(actor["container"])
-    if not item or item.get("Config", {}).get("Labels", {}).get("trajevo.run") != store.data["id"] or not item["State"]["Running"]:
-        raise ValueError("作者容器未运行，请先恢复生产。")
+    if actor.get("location") == "host":
+        from trajevo.host import instance
+        if not instance(store.root / "private/homes" / actor_id / ".paseo"):
+            raise ValueError("宿主分析会话未运行，请先恢复生产。")
     # Also works for already running containers created before the dashboard
     # gained automatic login. New containers mount this public page read-only.
-    try:
-        await run(["docker", "exec", actor["container"], "test", "-f", PASEO_CONNECT_PAGE])
-    except RuntimeError:
-        await run(["docker", "cp", str(ASSETS / "web/paseo-connect.html"), f"{actor['container']}:{PASEO_CONNECT_PAGE}"])
+    else:
+        item = await inspect(actor["container"])
+        if not item or item.get("Config", {}).get("Labels", {}).get("trajevo.run") != store.data["id"] or not item["State"]["Running"]:
+            raise ValueError("作者容器未运行，请先恢复生产。")
+        try:
+            await run(["docker", "exec", actor["container"], "test", "-f", PASEO_CONNECT_PAGE])
+        except RuntimeError:
+            await run(["docker", "cp", str(ASSETS / "web/paseo-connect.html"), f"{actor['container']}:{PASEO_CONNECT_PAGE}"])
     connection = read_json(store.root / "private" / f"{actor_id}-connection.json")
     server_id = (store.root / "private/homes" / actor_id / ".paseo/server-id").read_text(encoding="utf-8").strip()
     data = {"server_id": server_id, "password": connection["password"],
@@ -126,9 +133,9 @@ class Deployment:
                 await asyncio.sleep(0.5)
         raise RuntimeError(f"service did not become ready: {url}")
 
-    def model_env(self, role_name: str, run_id: str, *, inside: bool = False) -> dict[str, str]:
+    def model_env(self, role_name: str, run_id: str, *, inside: bool = False, local: bool = False) -> dict[str, str]:
         role = self.config.role(role_name)
-        host = "127.0.0.1" if role.harness == "terminus-2" else self.config.harbor.gateway_host
+        host = "127.0.0.1" if local or role.harness == "terminus-2" else self.config.harbor.gateway_host
         root = "http://gateway:8100" if inside else (
             f"http://{host}:{self.store.data['services']['gateway']['port']}")
         kind = "sim" if role_name == "user" else "agent"
@@ -144,15 +151,18 @@ class Deployment:
             "OPENAI_BASE_URL": base + "/v1", "OPENAI_API_KEY": token,
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
 
-    async def author(self, actor_id: str, role_name: str, sources: list[Path] = ()) -> dict:
+    async def analysis(self) -> dict:
+        from trajevo.host import analysis
+        return await analysis(self)
+
+    async def author(self, actor_id: str, role_name: str = "author") -> dict:
         name = f"{self.network}-{actor_id}"
         actor = self.store.data["actors"].get(actor_id, {})
         work = self.store.root / "work" / actor_id
         home = self.private / "homes" / actor_id
         work.mkdir(parents=True, exist_ok=True)
         home.mkdir(parents=True, exist_ok=True)
-        skills = ("feedback", "task-texts", "fetch-github", "fetch-hf", "fetch-arxiv") if role_name == "analysis" else (
-            "author-task", "create-task", "rewardkit", "collect", "fetch-github", "fetch-hf", "fetch-arxiv", "mcp-template")
+        skills = ("author-task", "create-task", "rewardkit", "collect", "fetch-github", "fetch-hf", "fetch-arxiv", "mcp-template")
         for folder in (".claude/skills", ".agents/skills"):
             for skill in skills:
                 destination = home / folder / skill
@@ -179,18 +189,6 @@ class Deployment:
             mount = ["--mount", f"type=bind,source={work},target=/workspace",
                      "--mount", f"type=bind,source={home},target=/home/paseo",
                      "--mount", f"type=bind,source={ASSETS / 'web/paseo-connect.html'},target={PASEO_CONNECT_PAGE},readonly"]
-            for index, source in enumerate(sources):
-                mount += ["--mount", f"type=bind,source={source},target=/inputs/{index},readonly"]
-                # Broad user inputs must not accidentally expose this run's credentials.
-                for hidden in (self.config._file, self.store.root):
-                    if hidden and source.is_dir() and hidden.is_relative_to(source):
-                        masked = self.private / ("empty-file" if hidden.is_file() else "empty-directory")
-                        if hidden.is_file():
-                            masked.touch()
-                        else:
-                            masked.mkdir(exist_ok=True)
-                        target = f"/inputs/{index}/{hidden.relative_to(source).as_posix()}"
-                        mount += ["--mount", f"type=bind,source={masked},target={target},readonly"]
             await run(["docker", "run", "-d", "--init", "--name", name, "--network", self.network,
                 "--label", f"trajevo.run={self.store.data['id']}",
                 "-p", f"{self.config.paseo.listen_host}:{self.config.paseo.port or ''}:6767",
@@ -199,7 +197,7 @@ class Deployment:
         port = int(item["NetworkSettings"]["Ports"]["6767/tcp"][0]["HostPort"])
         # Password stays in the private connection file, never the public run manifest.
         write_json(self.private / f"{actor_id}-connection.json", {"url": f"http://127.0.0.1:{port}", "password": password})
-        actor.update(container=name, url=f"http://127.0.0.1:{port}", role=role_name,
+        actor.update(location="container", container=name, url=f"http://127.0.0.1:{port}", role=role_name,
                      workspace=str(work), image_id=item["Image"])
         self.store.data["actors"][actor_id] = actor
         self.store.save()
@@ -208,7 +206,9 @@ class Deployment:
 
 
 async def stop(store: Store) -> None:
-    names = [x["container"] for x in store.data["actors"].values()]
+    from trajevo.host import stop_analysis
+    await stop_analysis(store)
+    names = [x["container"] for x in store.data["actors"].values() if x.get("container")]
     names += [x["container"] for x in store.data["services"].values()]
     for name in names:
         item = await inspect(name)

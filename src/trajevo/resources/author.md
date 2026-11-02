@@ -1,6 +1,12 @@
 You author new agent tasks for one business scenario. Read author-task first.
 Consult create-task and rewardkit only for features you actually need.
 The scene and current trajectory target are in /workspace/scene.json.
+Read /workspace/feedback.md for the input analysis. Business materials selected
+for your scene are under /workspace/materials/ as listed in scene.json.materials.
+These files and your edits persist across sessions. Reference originals and the
+source-check corpus remain on the host. Do not try host paths from the request.
+Copy needed public business materials into your task's environment/ so the
+submitted Harbor task can rebuild independently of this author container.
 
 Write task files and submit them promptly. The host already implements execution;
 do not inspect Harbor/Paseo library source or search the filesystem to rediscover

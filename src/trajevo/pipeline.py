@@ -14,7 +14,7 @@ from trajevo.fsutil import read_json, write_json
 from trajevo.harbor import Harbor, validate_task
 from trajevo.leakage import check_task
 from trajevo.paseo import Paseo
-from trajevo.prepare import prepare, reference_index
+from trajevo.prepare import handoff_author, prepare, reference_index
 from trajevo.state import Store
 from trajevo.targets import scenario_targets
 
@@ -103,9 +103,10 @@ class Pipeline:
         previous_elapsed = self.store.data.get("elapsed_s", 0)
         clients, jobs, handled = {}, {}, set(self.store.data.get("requests", {}))
         try:
-            await self.start()
+            await self.deployment.gateway()
             if not await prepare(self.store, self.config, self.deployment):
                 return export_run(self.store, self.config)
+            await self.harbor.preflight()
             summary = export_run(self.store, self.config)
             if summary["target_reached"]:
                 self.store.data["status"] = "completed"
@@ -120,6 +121,7 @@ class Pipeline:
                 prompt = (ASSETS / "author.md").read_text(encoding="utf-8")
                 for scene in scenes:
                     actor = await self.deployment.author(scene["id"], "author")
+                    handoff_author(self.store, self.config, scene, actor)
                     write_json(Path(actor["workspace"]) / "scene.json", {**scene, "target_trajectories": expectations[scene["id"]],
                         "global_target": self.store.data["target"], "approved_images": self.config.harbor.approved_images,
                         "judge_model": self.config.role("judge").model, "harbor_version": self.config.harbor.version})

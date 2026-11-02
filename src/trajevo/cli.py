@@ -64,7 +64,7 @@ async def dispatch(args: argparse.Namespace) -> dict:
                 return {"status": "stop_requested", "out": str(store.root)}
         summary = store.root / "export/summary.json"
         return {"id": store.data["id"], "status": store.data["status"], "out": str(store.root),
-                "actors": {name: {"url": item["url"], "workspace": item["workspace"],
+                "actors": {name: {"url": item.get("url"), "location": item.get("location", "container"), "workspace": item["workspace"],
                     "connection": str(store.root / "private" / f"{name}-connection.json")}
                     for name, item in store.data["actors"].items()},
                 "summary": read_json(summary) if summary.exists() else None}
@@ -103,10 +103,10 @@ async def dispatch(args: argparse.Namespace) -> dict:
             return export_run(store, config)
         pipeline = Pipeline(store, config)
         pipeline.harbor.retry_failed = args.command == "resume"
-        if args.command == "feedback":
+        if args.command == "feedback" or (args.command == "resume" and store.data["target"] is None):
             started = time.monotonic()
             try:
-                await pipeline.start()
+                await pipeline.deployment.gateway()
                 await prepare(store, config, pipeline.deployment)
             except BaseException:
                 store.data["status"] = "interrupted"

@@ -1,4 +1,4 @@
-"""One exploratory Paseo session prepares scenarios and applicable source texts."""
+"""Host analysis and explicit material handoff to persistent author workspaces."""
 from __future__ import annotations
 
 import asyncio
@@ -9,14 +9,14 @@ import time
 
 from trajevo.config import Config, ConfigError
 from trajevo.deployment import ASSETS, Deployment
-from trajevo.fsutil import read_json, write_json
+from trajevo.fsutil import copy_in, file_digest, is_link, read_json, safe_relative, write_json
 from trajevo.leakage import LeakageIndex
 from trajevo.paseo import Paseo
 from trajevo.state import Store, tree_digest
 
 
 def source_paths(prompt: str, cwd: Path) -> list[Path]:
-    """Discover mountable local references; interpretation stays with the Agent."""
+    """Suggest local inputs; the host Agent can resolve other paths itself."""
     candidates = [prompt.strip()] + re.findall(r'"[^"]+"|\x27[^\x27]+\x27|[^\s,，;；]+', prompt)
     paths = []
     for i, candidate in enumerate(candidates):
@@ -35,6 +35,58 @@ def source_paths(prompt: str, cwd: Path) -> list[Path]:
     if not paths and len(prompt.split()) == 1 and (prompt.startswith((".", "/")) or re.match(r"^[A-Za-z]:[/\\]", prompt)):
         raise ConfigError(f"input path does not exist: {prompt}")
     return paths
+
+
+def material_paths(work: Path, scene: dict) -> list[tuple[str, Path]]:
+    """Only explicitly curated business materials cross into author workspaces."""
+    values = scene.get("materials", [])
+    if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+        raise ConfigError("scene materials must be a list of paths under materials/")
+    result = []
+    for value in values:
+        relative = safe_relative(value)
+        if Path(relative).parts[0] != "materials":
+            raise ConfigError("author materials must be staged under analysis materials/")
+        path = work / relative
+        if not path.resolve().is_relative_to((work / "materials").resolve()) or any(
+                is_link(parent) for parent in (path, *path.parents) if parent.is_relative_to(work)):
+            raise ConfigError("author materials cannot contain links or escape materials/")
+        if not path.is_file() and not path.is_dir():
+            raise ConfigError(f"declared author material does not exist: {relative}")
+        if path.is_dir():
+            tree_digest(path)
+        result.append((relative, path))
+    return result
+
+
+def material_digests(work: Path, scenes: list[dict]) -> dict:
+    return {scene["id"]: {relative: tree_digest(path) if path.is_dir() else file_digest(path)
+        for relative, path in material_paths(work, scene)} for scene in scenes}
+
+
+def handoff_author(store: Store, config: Config, scene: dict, actor: dict) -> None:
+    if actor.get("handoff_complete"):
+        return
+    from trajevo.export import private_values
+    analysis_work = store.root / "work/analysis"
+    selected = material_paths(analysis_work, scene)
+    expected = store.data.get("materials", {}).get(scene["id"], {})
+    actual = material_digests(analysis_work, [scene])[scene["id"]]
+    if actual != expected:
+        raise ConfigError("analysis materials changed after preparation; use a new output directory")
+    feedback = store.root / "feedback.md"
+    files = [feedback] + [file for _, path in selected for file in (path.rglob("*") if path.is_dir() else [path]) if file.is_file()]
+    secrets = [value.encode() for value in private_values(store, config) if value]
+    for file in files:
+        data = file.read_bytes()
+        if any(secret in data for secret in secrets):
+            raise ConfigError("analysis handoff contains an execution credential")
+    destination = Path(actor["workspace"])
+    for relative, path in selected:
+        copy_in(path, destination / relative)
+    shutil.copyfile(feedback, destination / "feedback.md")
+    actor["handoff_complete"] = True
+    store.save()
 
 
 def validate_prepared(work: Path, config: Config | None = None) -> tuple[list[dict], dict]:
@@ -65,6 +117,7 @@ def validate_prepared(work: Path, config: Config | None = None) -> tuple[list[di
         expected = scene.get("expected_trajectories")
         if expected is not None and (isinstance(expected, bool) or not isinstance(expected, int) or expected < 0):
             raise ConfigError("scene expectations must be nonnegative integer counts")
+        material_paths(work, scene)
     if not (work / "feedback.md").is_file():
         raise ConfigError("analysis did not write feedback.md")
     return scenes, references
@@ -87,12 +140,19 @@ async def prepare(store: Store, config: Config, deployment: Deployment) -> bool:
         reference_index(store, config)
         return True
     sources = source_paths(store.data["prompt"], Path(store.data["cwd"]))
-    await deployment.author("analysis", "analysis", sources)
+    store.data["status"] = "analyzing"
+    store.save()
+    await deployment.analysis()
     work = store.root / "work/analysis"
     write_json(work / "request.json", {"prompt": store.data["prompt"], "target_trajectories": store.data["target"],
-        "paths": [{"source": str(p), "read_at": f"/inputs/{i}", "kind": "directory" if p.is_dir() else "file"}
+        "cwd": store.data["cwd"], "workspace": str(work), "execution": "host",
+        "paths": [{"source": str(p), "read_at": str(p), "kind": "directory" if p.is_dir() else "file"}
                   for i, p in enumerate(sources)]})
     prompt = (ASSETS / "analysis.md").read_text(encoding="utf-8")
+    if (store.root / "private/stop").exists():
+        store.data["status"] = "stopped"
+        store.save()
+        return False
     async with Paseo(store, config, "analysis") as client:
         await client.start(prompt)
         limits = [value for value in (config.paseo.timeout_s,
@@ -129,6 +189,6 @@ async def prepare(store: Store, config: Config, deployment: Deployment) -> bool:
         references["sha256"] = tree_digest(destination / "texts")
     write_json(destination / "scope.json", references)
     shutil.copyfile(work / "feedback.md", store.root / "feedback.md")
-    store.data.update(scenes=scenes, references=references, status="prepared")
+    store.data.update(scenes=scenes, references=references, materials=material_digests(work, scenes), status="prepared")
     store.save()
     return True

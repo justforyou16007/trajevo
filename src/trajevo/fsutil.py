@@ -9,6 +9,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,19 @@ def read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
+def _replace_file(source: str | Path, destination: Path) -> None:
+    # Windows readers and virus scanners can briefly deny delete sharing.
+    # Retain the atomic replacement instead of exposing partially written JSON.
+    for attempt in range(10):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 9:
+                raise
+            time.sleep(min(0.02 * (attempt + 1), 0.1))
+
+
 def write_json(path: Path, data: Any) -> None:
     """Atomic: a crash never leaves a half-written record."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -27,7 +41,7 @@ def write_json(path: Path, data: Any) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
+        _replace_file(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
@@ -51,7 +65,7 @@ def write_jsonl(path: Path, rows: Iterable[Any]) -> int:
             for row in rows:
                 fh.write(json.dumps(row, ensure_ascii=False) + "\n")
                 count += 1
-        os.replace(tmp, path)
+        _replace_file(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise

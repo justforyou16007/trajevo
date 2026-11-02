@@ -5,7 +5,7 @@
 用 Agent 根据自由文本、路径或链接分析需求，生成新任务，在真实容器中求解与验证，再导出训练轨迹。
 不限定输入数据集，也不要求预先编写 benchmark 描述文件。
 
-Paseo 管理分析与作者会话，提供本地网页；Harbor 负责参考解、空操作、真实求解、MCP、模拟用户和独立验证环境。
+Paseo 管理宿主分析与持久作者容器的会话，提供本地网页；Harbor 负责参考解、空操作、真实求解、MCP、模拟用户和独立验证环境。
 TrajEvo 只协调生产目标、来源检查、证据保存和训练导出。旧执行器和配置格式已移除。
 
 ## 安装与配置
@@ -29,7 +29,8 @@ trajevo setup --config configs/local.yaml
 judge 默认是 RewardKit 的直接模型调用，`roles.judge.options.judge` 可覆盖其 judge 类型。
 完整配置说明见 [configs](configs/README.md)。
 
-`setup` 预装 Claude Code、Codex、acpx、RewardKit 及基础工具；作者镜像还包含 Paseo、Harbor 和配套技能。
+宿主需要 Node.js、npm，以及 `roles.analysis.harness` 选择的 Claude Code 或 Codex CLI。
+`setup` 将固定版本的宿主 Paseo/SDK 安装到用户缓存，不改动全局 Paseo；镜像预装 Claude Code、Codex、acpx、RewardKit 及基础工具，作者镜像还包含 Paseo、Harbor 和配套技能。
 任务只能基于 `harbor.approved_images` 中的镜像构建，可按需要扩大列表；普通运行会复用镜像和 Docker 缓存。
 版本固定在镜像定义中，首次安装和构建需要联网。
 
@@ -53,7 +54,8 @@ trajevo web
 trajevo data --config configs/local.yaml --prompt "datasets/" --target 16 --out runs/demo
 ```
 
-`--prompt` 可直接写业务需求、链接、本地路径，或混合描述。本地路径自动只读映射给分析会话。
+`--prompt` 可直接写业务需求、链接、本地路径，或混合描述。分析会话在宿主直接读取本地资料，无需映射容器路径。
+相对输入路径以命令执行目录为基准。作者需要的业务文件会与反馈一起交给对应工作区；参考原题、答案和查重库留在宿主。
 所有相对路径均以**执行命令时的工作目录**为基准；输出位置完全由 `--out` 决定。
 `--target 16` 表示 16 条完整、通过严格验证、可训练且去重后的求解轨迹。一次轨迹可能拆成多个 SFT 条目，二者单列统计。
 场景预期数量是软分配；达到总目标才完成，预算用尽会保留结果并返回退出码 1。
@@ -86,8 +88,8 @@ runs/demo/                 --out 指定
   run.json                 状态、配置摘要、场景、提交与镜像身份
   feedback.md              按业务场景组织的探索反馈
   references/              来源范围与适用时的原题查重文本
-  work/analysis/           分析工作区
-  work/<scene>/            持久作者工作区、任务、提交反馈
+  work/analysis/           宿主分析工作区，含 prepared.json 和待交接的 materials/
+  work/<scene>/            持久作者工作区、反馈、选定素材、任务与提交报告
   tasks/<revision>/        不可变任务快照，含环境源码和初始材料
   evaluations/<revision>/  Harbor 原生 jobs/trials、验证、artifact 与 ATIF
   reports/usage.json       各角色原始用量、调用数、耗时；未配置价格时费用为 null

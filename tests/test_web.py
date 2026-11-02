@@ -194,3 +194,22 @@ async def test_author_connection_is_automatic_and_requires_dashboard_session(das
     client.session.cookie_jar.clear()
     assert (await client.get(base + '/s1/connection')).status == 403
     assert len(calls) == 1
+
+
+async def test_interrupted_host_feedback_can_resume_without_a_target(dashboard, monkeypatch):
+    client, _, root = dashboard
+    store = saved_run(root, target=None)
+    store.data['status'] = 'interrupted'
+    store.data['actors']['analysis'] = {'location':'host', 'url':'http://127.0.0.1:19001',
+                                      'workspace':str(store.root/'work/analysis')}
+    store.save()
+    calls = []
+    class Child:
+        def __init__(self, argv, **kwargs): calls.append(argv)
+        def poll(self): return None
+    monkeypatch.setattr('trajevo.web.subprocess.Popen', Child)
+    await client.get('/api/runs')
+    detail = await (await client.get(f'/api/runs/{store.data["id"]}')).json()
+    assert detail['actors'][0]['location'] == 'host'
+    response = await client.post(f'/api/runs/{store.data["id"]}/resume', json={})
+    assert response.status == 200 and 'resume' in calls[0] and '--target' not in calls[0]

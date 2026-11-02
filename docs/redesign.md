@@ -1,11 +1,9 @@
 # Paseo / Harbor 架构
 
-1. 宿主接受 prompt、显式轨迹目标与输出目录。
-2. Paseo 分析会话准备业务场景、反馈和适用时的原题文本。
-3. 独立 Paseo 作者按场景用技能生成任务，通过文件队列提交。
-4. 宿主检查来源并冻结任务；Harbor 运行 oracle、nop 与真实 solver。
-5. 独立 verifier 执行程序检查或 RewardKit rubric；原生 artifacts 保留结果。
-6. 记录网关保留真实模型协议，导出完整合格轨迹及 SFT 切片。
+1. 宿主分析：读取 prompt 与本地/远程资料，保存场景指导、feedback、选定业务素材和适用时的私有原题文本。Paseo 原生会话在宿主运行，不启动分析容器。
+2. 持久作者：每个场景的作者容器接收指导、feedback 和业务素材，持续生成、修订可独立重建的 Harbor 任务包。工作区和 home 挂载到宿主保存。
+3. 提交验收：宿主检查来源和私有材料、冻结任务；Harbor 在独立环境运行 oracle、nop、真实 solver 和 verifier。程序检查或 RewardKit rubric 通过原生验证器执行，报告返回作者继续修订。
+4. 真实轨迹导出：参考解通过、nop 严格失败、solver 严格通过后，检查模型记录完整性、泄漏和重复情况，再导出完整求解轨迹及 SFT 切片。作者会话和参考解不作为 solver 轨迹导出。
 
 Paseo SDK 连接、Harbor JobConfig 与 Gateway 是适配边界。TrajEvo 不保留旧的执行器、会话服务或通用 CLI args 模板。
 生产策略只包含显式预算、来源隔离、严格通过和训练上下文质量，不预设数据集或强制采样难度窗。

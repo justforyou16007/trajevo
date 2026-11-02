@@ -4,11 +4,11 @@
 
 Turn free-form requests, local paths or URLs into new agent tasks, verify them in real containers, and export training trajectories. Inputs are not tied to a particular benchmark.
 
-Paseo manages analysis and author sessions with a local web UI. Harbor owns reference solutions, nop baselines, solver trials, MCP, simulated users and separate verifier environments. TrajEvo coordinates production targets, contamination checks, evidence and exports. Legacy executors and configuration formats have been removed.
+Paseo manages host analysis and persistent author containers with a local web UI. Harbor owns reference solutions, nop baselines, solver trials, MCP, simulated users and separate verifier environments. TrajEvo coordinates production targets, contamination checks, evidence and exports.
 
 ## Setup
 
-Requirements: Python 3.11+, uv, and a Linux Docker engine. Docker Desktop works on Windows; Harbor runs on the host.
+Requirements: Python 3.11+, uv, Node.js/npm, the host Claude Code or Codex CLI selected by `roles.analysis.harness`, and a Linux Docker engine. Docker Desktop works on Windows; Harbor runs on the host.
 
 ```bash
 uv tool install harbor==0.25.0
@@ -24,7 +24,7 @@ trajevo setup --config configs/local.yaml
 
 The default model is `deepseek-v4.1-flash-1017`. Each role can select its own model, endpoint and key. Analysis, author and solver roles support Claude Code or Codex. The simulated user defaults to Harbor's host-side Terminus 2 loop with ACP. RewardKit judges normally call the model directly; `roles.judge.options.judge` overrides the judge type.
 
-Images preinstall pinned CLI versions, acpx, RewardKit and basic tools. The author image also includes Paseo, Harbor and skills. Tasks must build from `harbor.approved_images`; extend that list for your own bases. Initial setup needs network access. See [configuration](configs/README.md).
+`setup` installs pinned host Paseo/SDK packages in the user cache without changing a global Paseo installation. Images preinstall pinned CLI versions, acpx, RewardKit and basic tools; the author image also includes Paseo, Harbor and skills. Tasks must build from `harbor.approved_images`; extend that list for your own bases. Initial setup needs network access. See [configuration](configs/README.md).
 
 ## Web dashboard
 
@@ -45,7 +45,7 @@ Workers continue when the browser or dashboard server closes; use Stop to end pr
 trajevo data --config configs/local.yaml --prompt "datasets/" --target 16 --out runs/demo
 ```
 
-The prompt accepts a path, URL, business request or a mixture. Existing local references are mounted read-only for analysis. **All relative paths resolve from the command's working directory.** Only `--out` sets the output directory.
+The prompt accepts a path, URL, business request or a mixture. Host analysis reads local files directly. Selected business files and feedback are handed to the relevant author workspace; original reference tasks, answers and the source-check corpus remain on the host. **All relative input paths resolve from the command's working directory.** Only `--out` sets the output directory.
 
 `--target 16` requests 16 complete, strictly passed, clean and distinct solver trajectories. A trajectory may yield multiple SFT records, reported separately. Scenario counts are soft expectations. Exhausting the budget preserves partial results and returns exit code 1.
 
@@ -73,7 +73,7 @@ runs/demo/
   run.json                 state, public configuration, submissions, image identities
   feedback.md              exploratory findings organized by business scenario
   references/              source scope and original-task texts when applicable
-  work/analysis/           persistent analysis workspace
+  work/analysis/           host analysis workspace, prepared.json and staged materials/
   work/<scene>/            author files, tasks and submission reports
   tasks/<revision>/        immutable task source, environment and initial materials
   evaluations/<revision>/  native Harbor jobs/trials, verifier output, artifacts, ATIF

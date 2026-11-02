@@ -7,7 +7,8 @@
 
 `feedback --prompt ... --out ...` 写入同一生产根目录的 feedback.md、references/、分析工作区和 run.json。
 `data --target N --out ...` 可直接从 prompt 开始，也可消费已准备的反馈目录。已经开始生产的目录使用独立的 `resume` 命令。
-配置身份检查忽略 endpoint key，允许轮换密钥；其他设置变化需要新的生产目录。
+配置身份检查允许轮换 endpoint key 和调整运行时限；其他执行设置变化需要新的生产目录。
+未完成的 feedback 可以直接 resume，无需先指定生产目标。旧的容器分析会话不能原地转成宿主会话，改用新的输出目录；已完成产物仍保留。
 
 作者通过 `trajevo-task` 写入工作区的 `.trajevo/requests/`，宿主写 `.trajevo/reports/`。
 每个提交按内容、场景和交互模式生成身份；相同内容复用证据，修改内容形成新的不可变快照。
@@ -20,5 +21,5 @@ reports/usage.json 累加各角色模型调用的原始 usage 字段，保留 pr
 
 恢复会复用已完成的原生 job。Verifier/judge 错误可使用原生 regrade，只重评已有 artifact。
 无法确认完成状态的试次不会自动重复求解；检查 private/jobs/ 日志和原生 Harbor job 后处理。
-`stop` 请求停止新提交、收尾正在运行的评估，再停止本次作者与网关；已开始的模型调用仍可能计费。
+`stop` 请求停止新提交、收尾正在运行的评估，再通过原生 Paseo 停止本次宿主分析服务、停止作者与网关；已开始的模型调用仍可能计费。
 进程异常退出后服务可能仍在运行，可用 `status` 检查、`stop` 关闭。stop 会移除本次服务容器和空网络，持久工作区与 home 保留；恢复时重建服务。不会删除其他项目的容器。

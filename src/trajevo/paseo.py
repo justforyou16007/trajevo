@@ -8,7 +8,7 @@ import time
 
 from trajevo.config import Config
 from trajevo.state import Store
-from trajevo.process import hidden_process
+from trajevo.process import hidden_process, host_env
 
 
 class Paseo:
@@ -20,9 +20,18 @@ class Paseo:
 
     async def __aenter__(self) -> Paseo:
         self.errors = (self.store.root / "private" / f"{self.actor_id}-bridge.log").open("ab")
-        self.process = await asyncio.create_subprocess_exec(
-            "docker", "exec", "-i", "--user", "paseo", self.actor["container"],
-            "node", "/opt/trajevo/paseo.mjs", stdin=asyncio.subprocess.PIPE,
+        env = None
+        if self.actor.get("location") == "host":
+            from trajevo.host import tools
+            from trajevo.fsutil import read_json
+            command, client, _ = tools()
+            command = [command[0], str(Path(__file__).parent / "resources/paseo.mjs")]
+            connection = read_json(self.store.root / "private" / f"{self.actor_id}-connection.json")
+            env = host_env({"PASEO_CLIENT_MODULE": client.as_uri(), "PASEO_URL": self.actor["url"].replace("http://", "ws://") + "/ws",
+                            "PASEO_PASSWORD": connection["password"]})
+        else:
+            command = ["docker", "exec", "-i", "--user", "paseo", self.actor["container"], "node", "/opt/trajevo/paseo.mjs"]
+        self.process = await asyncio.create_subprocess_exec(*command, env=env, stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=self.errors, **hidden_process())
         self.reader = asyncio.create_task(self._read())
         return self
@@ -69,7 +78,7 @@ class Paseo:
             result = await self.call("create", options={"config": {
                 "provider": f"{provider}/{role.model}", "options": {k: v for k, v in role.options.items() if k != "env"},
                 "modeId": self.config.paseo.mode or ("bypassPermissions" if provider == "claude" else "full-access"),
-            }, "cwd": "/workspace", "title": f"TrajEvo {self.actor_id}",
+            }, "cwd": self.actor["workspace"] if self.actor.get("location") == "host" else "/workspace", "title": f"TrajEvo {self.actor_id}",
                 "labels": {"run": self.store.data["id"], "role": self.actor["role"]}, "prompt": prompt})
             self.actor["session"] = result["id"]
         self.actor["started_at"] = time.time()

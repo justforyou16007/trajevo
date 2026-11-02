@@ -58,19 +58,19 @@ async def test_analysis_waits_without_a_deadline_but_honors_limits_and_stop(tmp_
             return {"state": {"status": "running" if len(polls) == 1 else "idle"}}
         async def stop(self): stops.append(True)
 
-    async def author(*args): pass
+    async def analysis(*args): pass
     monkeypatch.setattr("trajevo.prepare.Paseo", Client)
     monkeypatch.setattr("trajevo.prepare.time", SimpleNamespace(monotonic=lambda: clock[0]))
     monkeypatch.setattr("trajevo.prepare.asyncio.sleep", sleep)
     if stop_requested:
-        assert not await prepare(store, config, SimpleNamespace(author=author))
+        assert not await prepare(store, config, SimpleNamespace(analysis=analysis))
         assert store.data["status"] == "stopped" and polls == []
     elif limit is None:
-        assert await prepare(store, config, SimpleNamespace(author=author))
+        assert await prepare(store, config, SimpleNamespace(analysis=analysis))
         assert polls == [3600, 7200] and store.data["status"] == "prepared"
     else:
         with pytest.raises(TimeoutError, match="time budget"):
-            await prepare(store, config, SimpleNamespace(author=author))
+            await prepare(store, config, SimpleNamespace(analysis=analysis))
         assert polls == []
     assert stops == [True]
 

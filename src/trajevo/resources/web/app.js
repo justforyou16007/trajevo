@@ -1,6 +1,6 @@
 const $ = id => document.getElementById(id);
 const state = {runs: [], selected: null, detail: null, tab: 'overview', actor: null, file: '', directory: '', config: '', polling: false};
-const labels = {new:'准备启动',prepared:'分析完成',producing:'正在生产',evaluating:'正在验证',completed:'已完成',incomplete:'未达目标',interrupted:'已中断',stopped:'已停止',budget_exhausted:'预算耗尽',waiting_permission:'等待权限'};
+const labels = {new:'准备启动',analyzing:'宿主分析中',prepared:'分析完成',producing:'正在生产',evaluating:'正在验证',completed:'已完成',incomplete:'未达目标',interrupted:'已中断',stopped:'已停止',budget_exhausted:'预算耗尽',waiting_permission:'等待权限'};
 let toastTimer;
 let actorRequest = 0;
 function toast(message) { $('toast').textContent=message; $('toast').hidden=false; clearTimeout(toastTimer); toastTimer=setTimeout(()=>$('toast').hidden=true,4500); }
@@ -48,10 +48,10 @@ function renderDetail(run) {
   $('progress').style.width=`${target?Math.min(100,n/target*100):0}%`; $('stat-sft').textContent=summary.sft_records||0;
   $('stat-submissions').textContent=run.submissions.length; $('stat-time').textContent=duration(run.elapsed_s);
   $('resume').disabled=run.active; $('stop').disabled=run.status==='stopped'&&!run.active;
-  $('resume').textContent=run.status==='prepared'&&target===null?'开始生产':'恢复运行';
+  $('resume').textContent=target===null?(run.status==='prepared'?'开始生产':'继续分析'):'恢复运行';
   let stage=run.status==='completed'?4:run.submissions.length?2:run.actors.some(a=>a.id!=='analysis')?1:0;
   $('stage-text').textContent=badge(run); $('stages').replaceChildren();
-  ['理解输入，准备业务场景','作者创作任务与环境','真实求解与独立验证','筛选轨迹，导出训练数据'].forEach((text,index)=>{const row=el('li',undefined,index<stage?'done':index===stage?'current':''); row.append(el('span',index<stage?'✓':String(index+1).padStart(2,'0')),el('span',text));$('stages').append(row);});
+  ['宿主分析输入，准备场景和素材','持久作者工作区创作与修订','Harbor 求解与内部验收','导出合格的真实求解轨迹'].forEach((text,index)=>{const row=el('li',undefined,index<stage?'done':index===stage?'current':''); row.append(el('span',index<stage?'✓':String(index+1).padStart(2,'0')),el('span',text));$('stages').append(row);});
   $('submissions').replaceChildren();
   for(const sub of run.submissions) {
     const row=el('div',undefined,'submission'); let status=sub.accepted?'已接受':sub.check&&!sub.check.passed?'来源检查未通过':sub.attempts.length?'验证未通过':'等待评估';
@@ -66,9 +66,9 @@ async function refreshDetail() {if(!state.selected)return; const id=state.select
 function safeLocalUrl(value) {const url=new URL(value); if(!['http:','https:'].includes(url.protocol)||!['127.0.0.1','localhost','[::1]'].includes(url.hostname))throw new Error('会话地址必须是本地地址。');return url;}
 function renderActors() {
   if(!state.detail)return; $('actors').replaceChildren();
-  for(const actor of state.detail.actors) {const button=el('button',actor.id==='analysis'?'输入分析':actor.id,actor.id===state.actor?'active':'');button.onclick=()=>chooseActor(actor.id);$('actors').append(button);}
-  if(!state.detail.actors.length){$('author-controls').hidden=true;$('author-hint').textContent='分析与作者容器启动后，会话会显示在这里。';return;}
-  if(!state.actor)chooseActor((state.detail.actors.find(a=>a.id!=='analysis')||state.detail.actors[0]).id);
+  for(const actor of state.detail.actors) {const button=el('button',actor.id==='analysis'?(actor.location==='host'?'输入分析 · 宿主':'输入分析'):actor.id,actor.id===state.actor?'active':'');button.onclick=()=>chooseActor(actor.id);$('actors').append(button);}
+  if(!state.detail.actors.length){$('author-controls').hidden=true;$('author-hint').textContent='宿主分析或作者会话启动后，会显示在这里。';return;}
+  if(!state.actor){const actor=state.detail.actors.find(a=>a.id!=='analysis'&&a.url)||state.detail.actors.find(a=>a.url);if(actor)chooseActor(actor.id);else{$('author-controls').hidden=true;$('author-hint').textContent='会话服务正在启动…';}}
 }
 async function chooseActor(id) {
   const actor=state.detail.actors.find(a=>a.id===id); if(!actor)return;
@@ -80,7 +80,7 @@ async function chooseActor(id) {
     if(request!==actorRequest || state.selected!==run)return;
     const url=safeLocalUrl(data.url);
     $('paseo-link').href=url.href; $('paseo').src=url.href; $('paseo').hidden=false;
-    $('author-hint').textContent=`已自动配置连接。工作区：${actor.workspace}`;
+    $('author-hint').textContent=`${actor.location==='host'?'宿主分析':'持久作者容器'} · 已自动配置连接。工作区：${actor.workspace}`;
   }catch(error){if(request===actorRequest){$('author-hint').textContent=error.message;toast(error.message);}}
 }
 async function loadFiles(path='') {
@@ -114,7 +114,7 @@ $('create-form').onsubmit=async event=>{event.preventDefault();$('start-producti
 }catch(error){showError('create-error',error);}finally{$('start-production').disabled=false;}};
 $('attach').onclick=()=>{$('attach-error').hidden=true;$('attach-dialog').showModal();};$('close-attach').onclick=()=>$('attach-dialog').close();
 $('attach-form').onsubmit=async event=>{event.preventDefault();try{const run=await api('/api/attach',{out:$('attach-out').value});$('attach-dialog').close();await select(run.id);await poll();}catch(error){showError('attach-error',error);}};
-$('resume').onclick=()=>{$('resume-config').value=state.detail.config_path;$('resume-target').value=state.detail.target||1;$('resume-target').disabled=state.detail.target!==null;$('resume-error').hidden=true;$('resume-dialog').showModal();};
+$('resume').onclick=()=>{$('resume-config').value=state.detail.config_path;$('resume-target').value=state.detail.target||1;const needsTarget=state.detail.target===null&&state.detail.status==='prepared';$('resume-target').disabled=!needsTarget;$('resume-target').parentElement.hidden=state.detail.target===null&&!needsTarget;$('resume-error').hidden=true;$('resume-dialog').showModal();};
 $('close-resume').onclick=()=>$('resume-dialog').close();
 $('resume-form').onsubmit=async event=>{event.preventDefault();const button=event.submitter;button.disabled=true;try{await api(currentUrl('/resume'),{config:$('resume-config').value,target:Number($('resume-target').value)});$('resume-dialog').close();await poll();toast('已继续运行');}catch(error){showError('resume-error',error);}finally{button.disabled=false;}};
 $('stop').onclick=async()=>{try{await api(currentUrl('/stop'),{});toast('已请求停止；正在执行的验证会先完成收尾。');await poll();}catch(error){toast(error.message);}};

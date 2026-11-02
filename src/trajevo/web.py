@@ -69,6 +69,7 @@ class Dashboard:
             path = store.root / "private" / name
             if path.is_file():
                 values.extend(read_json(path).values())
+        values.extend(read_json(path).get("password") for path in (store.root / "private").glob("*-connection.json"))
         gateway = store.root / "private/gateway-config/gateway.json"
         if gateway.is_file():
             values.extend(e.get("api_key") for e in read_json(gateway).get("endpoints", {}).values())
@@ -94,8 +95,8 @@ class Dashboard:
             "summary": read_json(summary) if summary.exists() else None,
             "config_path": saved.get("config", self.config)}
         if detail:
-            result["actors"] = [{"id": name, "url": actor["url"], "workspace": actor["workspace"],
-                "session": actor.get("session")} for name, actor in data["actors"].items()]
+            result["actors"] = [{"id": name, "url": actor.get("url"), "workspace": actor["workspace"],
+                "session": actor.get("session"), "location": actor.get("location", "container")} for name, actor in data["actors"].items()]
             result["scenes"] = data["scenes"]
             result["submissions"] = [{"id": name, "scene": item["scene"], "check": item.get("check"),
                 "accepted": item.get("evaluation", {}).get("accepted", False),
@@ -110,8 +111,8 @@ class Dashboard:
         config = load_config(config_path)
         store.check_config(config)
         command = "resume"
-        if store.data["target"] is None:
-            if store.data["status"] != "prepared" or isinstance(target, bool) or not isinstance(target, int) or target < 1:
+        if store.data["target"] is None and store.data["status"] == "prepared":
+            if isinstance(target, bool) or not isinstance(target, int) or target < 1:
                 raise ConfigError("prepared feedback requires a positive trajectory target")
             command = "data"
         args = [sys.executable, "-u", "-m", "trajevo.cli", command, "--config", config_path, "--out", str(store.root)]

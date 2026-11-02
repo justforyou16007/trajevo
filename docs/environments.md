@@ -1,11 +1,17 @@
 # 容器与环境保存
 
-宿主运行 TrajEvo 与固定版本 Harbor。一次生产有一个记录网关、一个分析 Paseo 容器，以及每业务场景一个持久作者 Paseo 容器。
+宿主运行 TrajEvo、分析用的原生 Paseo/Claude Code 或 Codex，以及固定版本 Harbor。
+一次生产有一个记录网关容器，以及每业务场景一个持久作者 Paseo 容器；没有分析容器。
 每个 Harbor 试次按需创建 solver 环境、原生 Compose 声明的服务，以及独立 verifier 环境；数量取决于任务和并发。
 Paseo 只管理创作会话，Harbor 管理做题与验证生命周期。作者容器不挂载 Docker socket，也不共享 solver 环境。
 
 基础镜像预装 Claude Code、Codex、acpx、RewardKit 与基本工具；CLI 版本与原生 Harbor 安装参数一致时复用已有安装。
-新增依赖写入任务 Dockerfile，利用 Docker 缓存复用。作者技能与工具随包安装，setup 只负责构建固定服务镜像。
+新增依赖写入任务 Dockerfile，利用 Docker 缓存复用。作者技能与工具随包安装；setup 安装用户缓存中的宿主 Paseo/SDK，并构建固定服务镜像。
+宿主分析的独立 home 位于 private/homes/analysis/，不会使用个人 Paseo 会话或模型登录配置。网页仍可自动连接该分析会话。
+
+分析直接读取宿主路径；相对用户路径按启动目录解析。业务素材按场景明确选取，保存到 work/analysis/materials/，再交接到 work/<scene>/materials/。
+作者还收到 feedback.md；参考原题、答案、查重库和分析 home 不共享给作者。恢复时保留作者已有修改，不覆盖工作区。
+任务必须把实际依赖的业务文件纳入 environment/ 等提交内容，才能由 Harbor 在独立环境中重建；不能依赖作者容器的临时文件。
 
 任务使用原生 Harbor task.toml、instruction.md、environment/、solution/、tests/。
 Harbor 0.25 的 ACP 安装阶段仍会调用 npm；基础镜像预装对应版本及依赖缓存，并为非 root 用户准备可写前缀。

@@ -44,7 +44,8 @@ def private_values(store: Store, config: Config) -> list[str]:
     values = [e.api_key.get_secret_value() for e in config.endpoints.values() if e.api_key]
     access = store.root / "private/access.json"
     issued = store.root / "private/issued.json"
-    return values + (list(read_json(access).values()) if access.exists() else []) + (list(read_json(issued).values()) if issued.exists() else [])
+    connections = [read_json(path).get("password", "") for path in (store.root / "private").glob("*-connection.json")]
+    return values + connections + (list(read_json(access).values()) if access.exists() else []) + (list(read_json(issued).values()) if issued.exists() else [])
 
 
 def fingerprint(segments: list[dict]) -> str:

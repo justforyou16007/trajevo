@@ -1,8 +1,8 @@
 // Official SDK bridge. JSONL only: no private daemon protocol or agent loop.
 import { createInterface } from "node:readline";
-import { createPaseoClient } from "/usr/local/lib/node_modules/@getpaseo/client/dist/index.js";
+const { createPaseoClient } = await import(process.env.PASEO_CLIENT_MODULE || "/usr/local/lib/node_modules/@getpaseo/client/dist/index.js");
 
-const client = createPaseoClient({url: "ws://127.0.0.1:6767/ws", password: process.env.PASEO_PASSWORD});
+const client = createPaseoClient({url: process.env.PASEO_URL || "ws://127.0.0.1:6767/ws", password: process.env.PASEO_PASSWORD});
 await client.connect();
 async function handle(message) {
   let agent;

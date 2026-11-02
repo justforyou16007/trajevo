@@ -7,8 +7,8 @@
 | --- | --- |
 | model | 各角色默认模型 |
 | endpoints | 服务地址、直接 api_key、认证头方式；可配置多个独立服务 |
-| roles | analysis/author/solver/user/judge 各自的 model、endpoint、harness、原生 options |
-| paseo | 作者镜像、网页监听地址/端口、可选会话超时和轮询间隔 |
+| roles | analysis/author/solver/user/judge 各自的 model、endpoint、harness、原生 options；analysis 使用宿主 CLI |
+| paseo | 作者镜像、作者网页监听地址/端口、分析/作者的可选会话超时和轮询间隔；宿主分析使用独立的随机本机端口 |
 | harbor.command/version | 宿主 Harbor 命令与严格固定版本 |
 | harbor.environment | 原生 Harbor 环境设置，默认 Docker |
 | harbor.gateway_host | 求解容器访问宿主网关的地址；Docker Desktop 默认 host.docker.internal |

@@ -5,7 +5,6 @@ import json
 import asyncio
 import math
 import hashlib
-import os
 import shutil
 from pathlib import Path
 import re
@@ -19,7 +18,7 @@ from trajevo.config import Config, ConfigError
 from trajevo.deployment import Deployment
 from trajevo.fsutil import read_json, write_json
 from trajevo.gateway import wait_drained
-from trajevo.process import host_env, run
+from trajevo.process import host_env, process_alive, run
 from trajevo.state import Store
 
 AGENT_FAILURES = {"AgentTimeoutError", "AgentSafetyRefusalError", "NonZeroAgentExitCodeError"}
@@ -200,20 +199,14 @@ class Harbor:
             running = read_json(pid_file) if pid_file.exists() else {}
             deadline = time.monotonic() + self.config.harbor.timeout_s if self.config.harbor.timeout_s is not None else None
             while running.get("running") and (deadline is None or time.monotonic() < deadline):
-                try:
-                    os.kill(running["pid"], 0)
-                except OSError:
+                if not process_alive(running["pid"]):
                     break
                 await asyncio.sleep(1)
                 running = read_json(pid_file)
             if not pid_file.exists():
                 raise RuntimeError("unfinished Harbor job has no process evidence; inspect it before resuming")
             if running.get("running"):
-                try:
-                    os.kill(running["pid"], 0)
-                except OSError:
-                    pass
-                else:
+                if process_alive(running["pid"]):
                     raise RuntimeError("Harbor job is still running; no second executor was started")
             if not list(directory.glob("*/config.json")):
                 # Native CLI failed before any trial existed: resume pending work, not a second attempt.
