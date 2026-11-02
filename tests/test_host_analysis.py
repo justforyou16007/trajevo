@@ -9,7 +9,7 @@ import pytest
 
 from trajevo.cli import dispatch
 from trajevo.config import Config, ConfigError, Endpoint
-from trajevo.fsutil import read_json, write_json
+from trajevo.fsutil import write_json
 from trajevo.prepare import handoff_author, material_digests, material_paths
 from trajevo.process import process_alive
 from trajevo.state import Store

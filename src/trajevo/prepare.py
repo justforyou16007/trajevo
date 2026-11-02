@@ -153,34 +153,33 @@ async def prepare(store: Store, config: Config, deployment: Deployment) -> bool:
         store.data["status"] = "stopped"
         store.save()
         return False
-    async with Paseo(store, config, "analysis") as client:
-        await client.start(prompt)
-        limits = [value for value in (config.paseo.timeout_s,
-            None if config.budget.seconds is None else max(0, config.budget.seconds - store.data.get("elapsed_s", 0)))
-            if value is not None]
-        deadline = time.monotonic() + min(limits) if limits else None
-        try:
+    client = Paseo(store, config, "analysis")
+    await client.start(prompt)
+    limits = [value for value in (config.paseo.timeout_s,
+        None if config.budget.seconds is None else max(0, config.budget.seconds - store.data.get("elapsed_s", 0)))
+        if value is not None]
+    deadline = time.monotonic() + min(limits) if limits else None
+    try:
+        await asyncio.sleep(config.paseo.poll_s)
+        while deadline is None or time.monotonic() < deadline:
+            if (store.root / "private/stop").exists():
+                store.data["status"] = "stopped"
+                store.save()
+                return False
+            state = await client.poll()
+            if state["pending_permissions"]:
+                store.data["status"] = "waiting_permission"
+                store.save()
+                return False
+            if state["status"] == "error":
+                raise RuntimeError(f"analysis Agent failed: {state['last_error']}")
+            if state["status"] == "idle":
+                break
             await asyncio.sleep(config.paseo.poll_s)
-            while deadline is None or time.monotonic() < deadline:
-                if (store.root / "private/stop").exists():
-                    store.data["status"] = "stopped"
-                    store.save()
-                    return False
-                report = await client.poll()
-                state = report.get("state") or {}
-                if state.get("pendingPermissions"):
-                    store.data["status"] = "waiting_permission"
-                    store.save()
-                    return False
-                if state.get("status") == "error":
-                    raise RuntimeError(f"analysis Agent failed: {state.get('lastError')}")
-                if state.get("status") == "idle":
-                    break
-                await asyncio.sleep(config.paseo.poll_s)
-            else:
-                raise TimeoutError("input analysis exceeded its time budget")
-        finally:
-            await client.stop()
+        else:
+            raise TimeoutError("input analysis exceeded its time budget")
+    finally:
+        await client.stop()
     scenes, references = validate_prepared(work, config)
     destination = store.root / "references"
     destination.mkdir(exist_ok=True)

@@ -36,11 +36,16 @@ def _replace_file(source: str | Path, destination: Path) -> None:
 
 def write_json(path: Path, data: Any) -> None:
     """Atomic: a crash never leaves a half-written record."""
+    write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def write_text(path: Path, text: str) -> None:
+    """Atomic UTF-8 write; replacing a link replaces the link itself, never its target."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=2)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
         _replace_file(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
@@ -113,19 +118,6 @@ def walk_tree(root: Path, *, include_dirs: bool = False) -> list[tuple[str, Path
             kind = LINK if is_link(path) else FILE if path.is_file() else SPECIAL
             out.append((path.relative_to(root).as_posix(), path, kind))
     return sorted(out)
-
-
-def find_named(root: Path, names: Iterable[str]) -> list[str]:
-    """Entries under ``root`` named one of ``names`` (case-insensitive), reported up to that entry."""
-    wanted = {n.casefold() for n in names}
-    found = set()
-    for rel, _, _ in walk_tree(root):
-        parts = rel.split("/")
-        for i, part in enumerate(parts):
-            if part.casefold() in wanted:
-                found.add("/".join(parts[: i + 1]))
-                break
-    return sorted(found)
 
 
 def _make_writable(func: Any, path: str, _exc: Any) -> None:

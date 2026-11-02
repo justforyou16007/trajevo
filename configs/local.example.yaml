@@ -25,6 +25,10 @@ harbor:
   retries: 1                    # Harbor retries eligible infrastructure errors
   timeout_s: null                # no host command deadline; task.toml controls native phases
   approved_images: [trajevo-runtime:24.04]
+  lint_ignore: []               # harbor lint default rules to skip; findings make a package invalid
+  review: true                  # harbor check rubric review before paid trials (judge role model)
+  review_rubric: null           # optional rubric file; null uses Harbor's built-in rubric
+  review_ignore: []             # rubric criteria that may fail without rejecting the task
 budget:
   seconds: null                 # no overall wall-clock deadline; optional seconds
   submissions: 32              # checked revisions; invalid packages/infra errors do not count

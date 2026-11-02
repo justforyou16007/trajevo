@@ -1,6 +1,6 @@
 # 配置
 
-复制 `local.example.yaml` 为 Git 忽略的 `local.yaml`，填写 endpoint 地址与直接 key。旧配置不兼容。
+复制 `local.example.yaml` 为 Git 忽略的 `local.yaml`，填写 endpoint 地址与直接 key。
 配置中没有输出目录；所有路径相对于命令执行目录，`--out` 决定生产根目录。
 
 | 字段 | 用途 |
@@ -18,6 +18,8 @@
 | harbor.retries | 原生基础设施重试及独立 verifier 重评预算 |
 | harbor.timeout_s | 单次宿主 Harbor 命令时限；默认 null，不限时 |
 | harbor.approved_images | 任务允许使用的基础镜像与预构建镜像 |
+| harbor.lint_ignore | 提交时 `harbor lint` 默认规则中要忽略的规则名；有发现即 invalid，不占提交数。替代隔离检查的规则（共享验证器、privileged、宿主挂载等）不可忽略 |
+| harbor.review/review_rubric/review_ignore | 是否在付费试次前运行 `harbor check` 评审（默认开启）、可选 rubric 文件、忽略的评审项；未通过为 rejected |
 | budget | 可选总生产时限、有效修订提交数、每场景作者会话次数上限；格式错误与基础设施错误不占提交数 |
 | leakage | 来源别名、文本重合阈值、私有材料保护参数 |
 | export | 上下文长度上限、可选本地 tokenizer JSON、偏好对开关 |
@@ -36,6 +38,7 @@ verifier 默认 600 秒，耗时检查可在任务中增大；环境构建、服
 分析/作者的 `options.thinking` 对应原生 Paseo `--thinking`；其余求解参数由 Harbor 原生适配器处理。
 Windows 的非标准安装可直接配置 `paseo.command: ['C:/Program Files/nodejs/node.exe', 'C:/tools/paseo/bin/paseo']`，参数按 argv 传递，无需拼 shell 命令。该路径是示例，替换为实际安装位置。
 judge 的 harness 字段不决定直接模型 judge 的类型；用 `roles.judge.options.judge` 设置 RewardKit 模型字符串或 agent judge。
+`harbor check` 评审使用 judge 角色的 harness（claude-code 或 codex）、模型与 endpoint，经网关记录用量；rubric 默认是 Harbor 内置版本，相对路径以命令执行目录为基准。
 
 真实 key 只进入专用网关配置，作者/求解/验证端获得按角色和记录 ID 限定的代理凭据。
 `run.json` 仅保存脱敏配置，`private/` 仍包含敏感原始数据。不要发布整个输出目录。

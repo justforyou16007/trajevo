@@ -1,14 +1,29 @@
 # Changelog
 
-## Unreleased
-
-- Discover existing Paseo installations on PATH with their matching SDK/server dependencies before falling back to the managed cache; report missing components accurately and keep automatic login assets out of global installations.
-- Move analysis to an isolated native Paseo session on the host; read local input paths directly and allow feedback recovery without Harbor preflight or a production target.
+## [1.1.0] - 2026-11-02
+### Features
+- Run `harbor lint` (default rules, `harbor.lint_ignore`) on every submitted revision; findings make the package invalid without using submission budget.
+- Review each revision with `harbor check` before any paid trial, using the judge role through the gateway (`harbor.review`, `review_rubric`, `review_ignore`); a failed review rejects the revision and reports each failed criterion to the author.
+- Write every graded solver rollout, redacted, to the author workspace (`.trajevo/rollouts/<revision>/solver-NNN.md`) and link it from the report; author prompts ask for revisions that follow the real failure.
+- Return 409 instead of 400 when a dashboard launch races another launch of the same run.
+- Run analysis as an isolated native Paseo session on the host through the public Paseo CLI and the user's existing daemon; read local input paths directly and allow feedback recovery without Harbor preflight or a production target.
 - Explicitly hand selected business materials and feedback to persistent author workspaces, while keeping reference originals private; preserve authored edits across resumes.
 - Default analysis, author, host Harbor command and overall production time limits to unlimited; allow changing time limits when resuming an existing run.
-- Automatically connect the dashboard to native Paseo conversations using the daemon's own browser storage; keep connection passwords out of HTTP URLs and public run metadata.
-- Add a localhost web dashboard for creating, resuming and stopping production, inspecting progress, artifacts and logs, and viewing Paseo author sessions.
-- Keep production workers independent of the dashboard lifecycle and resolve web form paths from the server's launch directory.
+- Add a localhost web dashboard for creating, resuming and stopping production, inspecting progress, artifacts and logs, and viewing Paseo sessions; it connects to container authors automatically, keeps connection passwords out of URLs and run metadata, and production workers outlive it.
+### Design Rationale
+- AutoEnvScaling (arXiv 2610.14163) reports that removing solver rollouts from the task author's workspace erases most of the curriculum gain, and uses Harbor's task review to catch errors shared by reference solutions and tests that oracle/nop checks cannot see.
+- Harbor already enforces task layout, separate verifiers, privileged/capability Compose settings and escaping or writable binds; those hand-written rules were removed. TrajEvo keeps only its own policy: reference solution, approved images, host paths/devices/namespaces, external volumes/configs/secrets, interpolation and build contexts (coverage verified against Harbor 0.25).
+- Unscored reviews follow the trial rules: reuse completed evidence, never repurchase implicitly, retry only on explicit resume after the previous executor has ended, and keep the previous evidence; unreadable reports count as unscored.
+- The review agent runs in the prebuilt `trajevo-runtime:24.04` through a Compose overlay, so Harbor's installer finds the pinned Claude Code instead of installing Node and the harness over the network for every review.
+- Transcripts are published into a workspace the author controls: link-containing folders are refused and the file is replaced atomically, never written through an author-planted link. Publication failures are reported beside the verdict instead of hiding it.
+- `harbor.lint_ignore` cannot skip the lint rules that replaced TrajEvo's own isolation checks.
+### Removed
+- Old executor constants, unused leakage/file helpers (`index_for`, `screen_materials`, `find_named`, `unparsed_pattern`) and the unreachable host branch of the author connection.
+- Compatibility with runs that used a managed private Paseo daemon, the no-op Paseo context manager and the SDK-shaped `poll()` result.
+### Notes & Caveats
+- `run.json` schema is now 2: output directories from 1.0 cannot be resumed and are hidden from the dashboard; start a new `--out`.
+- Lint is stricter than the removed rules: writable relative bind mounts are rejected.
+- Reviews are paid agent runs in Harbor's `python:3.13-slim` check container, which `trajevo setup` now pulls up front; disable with `harbor.review: false`. Judge models whose names contain a provider prefix may need a Claude Code compatible endpoint.
 
 ## 1.0.0
 

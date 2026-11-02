@@ -62,6 +62,15 @@ async def test_ambiguous_launch_recovers_by_unique_label_without_purchasing_agai
     assert [item[0] for item in calls] == ["run", "ls"]
 
 
+async def test_poll_reports_flat_session_state(tmp_path, monkeypatch):
+    _, _, client = session(tmp_path)
+    client.actor["session"] = "own-session"
+    async def invoke(argv, **kwargs):
+        return '{"Status":"error","PendingPermissions":["write"],"LastError":"quota"}'
+    monkeypatch.setattr("trajevo.paseo.run", invoke)
+    assert await client.poll() == {"status": "error", "pending_permissions": ["write"], "last_error": "quota"}
+
+
 async def test_stop_targets_only_owned_agent_and_logs_are_plain_text(tmp_path, monkeypatch):
     _, _, client = session(tmp_path)
     client.actor["session"] = "own-session"

@@ -16,9 +16,6 @@ class Paseo:
         self.store, self.config, self.actor_id = store, config, actor_id
         self.actor = store.data["actors"][actor_id]
 
-    async def __aenter__(self) -> Paseo:
-        return self
-
     async def command(self, action: str, *args: str, json_output: bool = True):
         if self.actor.get("location") == "host":
             from trajevo.host import command
@@ -43,7 +40,7 @@ class Paseo:
             return self.actor["session"]
         if self.actor.get("session") and not new_session:
             state = await self.poll()
-            if state["state"]["status"] == "running" or self.actor.get("pending_send"):
+            if state["status"] == "running" or self.actor.get("pending_send"):
                 self.actor.pop("pending_send", None)
                 self.store.save()
                 return self.actor["session"]
@@ -77,8 +74,8 @@ class Paseo:
 
     async def poll(self) -> dict:
         item = await self.command("inspect", self.actor["session"])
-        return {"state": {"status": item["Status"], "pendingPermissions": item.get("PendingPermissions", []),
-                          "lastError": item.get("LastError")}}
+        return {"status": item["Status"], "pending_permissions": item.get("PendingPermissions", []),
+                "last_error": item.get("LastError")}
 
     async def logs(self):
         return await self.command("logs", self.actor["session"], "--tail", "100", json_output=False)
@@ -94,8 +91,5 @@ class Paseo:
                 self.store.save()
         if self.actor.get("session"):
             state = await self.poll()
-            if state["state"]["status"] == "running":
+            if state["status"] == "running":
                 await self.command("stop", self.actor["session"])
-
-    async def __aexit__(self, *_args) -> None:
-        pass

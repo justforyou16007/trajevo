@@ -48,7 +48,8 @@ def host_env(extra: dict | None = None) -> dict[str, str]:
 
 
 async def run(argv: list[str], *, timeout: float | None = 600, env: dict | None = None,
-              log: Path | None = None, pid_file: Path | None = None, separate_stderr: bool = False) -> str:
+              log: Path | None = None, pid_file: Path | None = None, separate_stderr: bool = False,
+              check: bool = True) -> str:
     process = await asyncio.create_subprocess_exec(*map(str, argv), env=env,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE if separate_stderr else asyncio.subprocess.STDOUT,
         **hidden_process())
@@ -75,7 +76,7 @@ async def run(argv: list[str], *, timeout: float | None = 600, env: dict | None 
     if log:
         log.parent.mkdir(parents=True, exist_ok=True)
         log.write_text(diagnostics, encoding="utf-8")
-    if process.returncode:
+    if process.returncode and check:
         error = RuntimeError(f"{argv[0]} {argv[1]} failed ({process.returncode}); " +
                              (f"see {log}" if log else diagnostics[-2000:]))
         error.add_note(diagnostics)

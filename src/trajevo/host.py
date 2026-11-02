@@ -34,8 +34,6 @@ async def setup_host(config) -> dict:
 async def analysis(deployment) -> dict:
     store, config = deployment.store, deployment.config
     actor = store.data["actors"].get("analysis", {})
-    if actor.get("launcher_pid"):
-        raise ConfigError("this run uses an older managed Paseo daemon; use a new --out directory")
     argv = command(config.paseo.command)
     selector = ["--home", config.paseo.home] if config.paseo.home else []
     status = json.loads(await run([*argv, "daemon", "status", *selector, "--json"],
@@ -76,14 +74,5 @@ async def stop_analysis(store) -> None:
     from trajevo.config import Config
     from trajevo.paseo import Paseo
     actor = store.data["actors"].get("analysis", {})
-    # Explicit stop can still release a private daemon previously owned by this run.
-    # This path never selects the user's default/shared daemon.
-    if actor.get("launcher_pid"):
-        home = store.root / "private/homes/analysis/.paseo"
-        if (home / "paseo.pid").is_file():
-            await run(command() + ["daemon", "stop", "--home", str(home), "--force", "--json"],
-                      env=host_env(), timeout=45)
-        return
     if actor.get("external") and (actor.get("session") or actor.get("pending_start")):
-        async with Paseo(store, Config.model_validate(store.data["config"]), "analysis") as client:
-            await client.stop()
+        await Paseo(store, Config.model_validate(store.data["config"]), "analysis").stop()

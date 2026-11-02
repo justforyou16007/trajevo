@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "trajevo"
-version = "1.0.0"
+dynamic = ["version"]
 description = "Skill-driven production of validated agent tasks and training trajectories"
 requires-python = ">=3.11"
 dependencies = ["pydantic>=2.5", "pyyaml>=6", "aiohttp>=3.9", "filelock>=3.16"]
@@ -20,6 +20,9 @@ trajevo = "trajevo.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.dynamic]
+version = {attr = "trajevo.__version__"}
+
 [tool.setuptools.package-data]
 trajevo = [".dockerignore", "resources/**/*", "resources/*.md", "resources/*.mjs", "resources/*.py"]
 
@@ -31,3 +34,4 @@ trajevo = ["**/__pycache__/*", "**/*.pyc"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+markers = ["native_harbor: run the real Harbor lint/review code instead of the passing stubs"]

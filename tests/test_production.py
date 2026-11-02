@@ -200,6 +200,116 @@ async def test_identical_submissions_reuse_evidence_even_before_target_is_met(tm
     assert second["remaining_trajectories"] == 1
 
 
+async def test_author_reads_redacted_solver_transcripts_of_failed_attempts(tmp_path, monkeypatch):
+    store, config = store_at(tmp_path, target=1)
+    task_at(store.root / "work/s1/tasks/audit")
+    pipeline = Pipeline(store, config)
+
+    async def evaluate(key, task, **kwargs):
+        log = store.root / "private/records" / f"{key}.jsonl"
+        recording(log)
+        text = log.read_text(encoding="utf-8").replace("Audit complete", "Tried key upstream-private-key, then gave up")
+        log.write_text(text, encoding="utf-8")
+        return {"accepted": False, "review": {"graded": True, "passed": True, "failed": []},
+                "oracle": {"graded": True, "passed": True}, "nop": {"graded": True, "passed": False},
+                "attempts": [{"graded": True, "passed": False, "log": str(log)}, {"graded": True, "passed": False, "score": 0}]}
+
+    monkeypatch.setattr(pipeline.harbor, "evaluate", evaluate)
+    first = await pipeline.submit("s1", {"task": "tasks/audit"})
+    assert first["status"] == "rejected" and first["evaluation"]["review"]["passed"]
+    attempts = first["evaluation"]["attempts"]
+    assert attempts[0]["transcript"] == f".trajevo/rollouts/{first['task']}/solver-001.md" and "transcript" not in attempts[1]
+    written = store.root / "work/s1" / attempts[0]["transcript"]
+    text = written.read_text(encoding="utf-8")
+    assert "gave up" in text and "Audit these fresh invoices" in text
+    assert "upstream-private-key" not in text and "[redacted]" in text
+    modified = written.stat().st_mtime_ns
+    cached = await pipeline.submit("s1", {"task": "tasks/audit"})
+    assert cached["evaluation"]["attempts"][0]["transcript"] == attempts[0]["transcript"]
+    assert written.stat().st_mtime_ns == modified
+
+
+async def transcript_pipeline(tmp_path, monkeypatch):
+    store, config = store_at(tmp_path, target=1)
+    task_at(store.root / "work/s1/tasks/audit")
+    pipeline = Pipeline(store, config)
+    async def evaluate(key, task, **kwargs):
+        log = store.root / "private/records" / f"{key}.jsonl"
+        recording(log)
+        return {"accepted": False, "review": {"graded": True, "passed": True, "failed": []},
+                "oracle": {"graded": True, "passed": True}, "nop": {"graded": True, "passed": False},
+                "attempts": [{"graded": True, "passed": False, "log": str(log)}]}
+    monkeypatch.setattr(pipeline.harbor, "evaluate", evaluate)
+    first = await pipeline.submit("s1", {"task": "tasks/audit"})
+    return store, pipeline, store.root / "work/s1" / first["evaluation"]["attempts"][0]["transcript"]
+
+
+async def test_transcripts_replace_an_author_planted_file_link_instead_of_following_it(tmp_path, monkeypatch):
+    import os
+    store, pipeline, written = await transcript_pipeline(tmp_path, monkeypatch)
+    secret = store.root / "private/s1-connection.json"
+    write_json(secret, {"password": "author-password"})
+    written.unlink()
+    try:
+        os.symlink(os.path.relpath(secret, written.parent), written)
+    except OSError:
+        pytest.skip("file symlinks are not available to this user")
+    again = await pipeline.submit("s1", {"task": "tasks/audit"})
+    assert again["status"] == "rejected" and "transcript" in again["evaluation"]["attempts"][0]
+    assert read_json(secret) == {"password": "author-password"} and not written.is_symlink()
+
+
+async def test_transcripts_refuse_author_planted_folder_links(tmp_path, monkeypatch):
+    import os
+    import shutil
+    store, pipeline, written = await transcript_pipeline(tmp_path, monkeypatch)
+    folder, outside = written.parent, store.root / "private/planted"
+    outside.mkdir()
+    shutil.rmtree(folder)
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(outside), str(folder))  # junctions need no symlink privilege
+    else:
+        os.symlink(outside, folder, target_is_directory=True)
+    blocked = await pipeline.submit("s1", {"task": "tasks/audit"})
+    assert blocked["status"] == "rejected"
+    assert "inside the author workspace" in blocked["evaluation"]["attempts"][0]["transcript_error"]
+    assert list(outside.iterdir()) == []
+
+
+async def test_attempt_without_a_completed_model_call_reports_no_empty_transcript(tmp_path, monkeypatch):
+    store, config = store_at(tmp_path, target=1)
+    task_at(store.root / "work/s1/tasks/audit")
+    pipeline = Pipeline(store, config)
+    async def evaluate(key, task, **kwargs):
+        log = store.root / "private/records" / f"{key}.jsonl"
+        write_jsonl(log, [{"seq": 0, "ts": 0, "kind": "agent", "protocol": "anthropic", "status": 502, "error": "bad gateway",
+                           "request": {"model": "m", "messages": [{"role": "user", "content": "Audit"}]}}])
+        return {"accepted": False, "review": {"graded": True, "passed": True, "failed": []},
+                "oracle": {"graded": True, "passed": True}, "nop": {"graded": True, "passed": False},
+                "attempts": [{"graded": True, "passed": False, "log": str(log)}]}
+    monkeypatch.setattr(pipeline.harbor, "evaluate", evaluate)
+    attempt = (await pipeline.submit("s1", {"task": "tasks/audit"}))["evaluation"]["attempts"][0]
+    assert "transcript" not in attempt and "no completed model call" in attempt["transcript_error"]
+    assert not (store.root / "work/s1/.trajevo/rollouts").exists()
+
+
+async def test_unwritable_transcript_destination_keeps_the_verdict(tmp_path, monkeypatch):
+    store, config = store_at(tmp_path, target=1)
+    task_at(store.root / "work/s1/tasks/audit")
+    pipeline = Pipeline(store, config)
+    async def evaluate(key, task, **kwargs):
+        log = store.root / "private/records" / f"{key}.jsonl"
+        recording(log)
+        (store.root / "work/s1/.trajevo/rollouts" / key / "solver-001.md").mkdir(parents=True)
+        return {"accepted": False, "review": {"graded": True, "passed": True, "failed": []},
+                "oracle": {"graded": True, "passed": True}, "nop": {"graded": True, "passed": False},
+                "attempts": [{"graded": True, "passed": False, "log": str(log)}]}
+    monkeypatch.setattr(pipeline.harbor, "evaluate", evaluate)
+    result = await pipeline.submit("s1", {"task": "tasks/audit"})
+    assert result["status"] == "rejected" and result["evaluation"]["attempts"][0]["transcript_error"]
+
+
 def test_responses_recording_keeps_tool_calls_and_restores_linked_history(tmp_path):
     tool = {"type": "function", "name": "read_file", "parameters": {"type": "object"}}
     output = [{"type": "function_call", "call_id": "c1", "name": "read_file", "arguments": "{}"}]

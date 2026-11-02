@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 from pathlib import Path
 import secrets
@@ -151,13 +150,14 @@ def create_app(cwd: Path, config: str = "configs/local.yaml") -> web.Application
             raise web.HTTPForbidden(text="open the dashboard before using its API")
         try:
             response = await handler(request)
+        except LockTimeout:
+            # filelock's Timeout is an OSError, so it must be caught first.
+            return web.json_response({"error": "该运行正被其他进程使用。"}, status=409)
         except (ConfigError, ValueError, KeyError, OSError) as exc:
             # Config validation errors can contain user-supplied values; keep the
             # original traceback off the browser API.
             message = "配置无法读取或不匹配，请检查配置文件。" if isinstance(exc, ConfigError) else str(exc)
             return web.json_response({"error": message}, status=400)
-        except LockTimeout:
-            return web.json_response({"error": "该运行正被其他进程使用。"}, status=409)
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -299,8 +299,7 @@ def create_app(cwd: Path, config: str = "configs/local.yaml") -> web.Application
             if cached and time.monotonic() - cached[0] < 10:
                 return web.json_response({"text": cached[1]})
             try:
-                async with Paseo(store, Config.model_validate(store.data["config"]), actor_id) as client:
-                    items = await client.logs()
+                items = await Paseo(store, Config.model_validate(store.data["config"]), actor_id).logs()
             except (RuntimeError, asyncio.TimeoutError):
                 return web.json_response({"error": "会话服务暂时不可用，请检查 Paseo 后重试。"}, status=503)
             text = dashboard.redact(store, items)

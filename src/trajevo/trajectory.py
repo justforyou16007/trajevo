@@ -275,18 +275,14 @@ MAIN, CONTINUATION, COMPACTION, SUBAGENT, AUX = "main", "continuation", "compact
 USERSIM = "usersim"  # calls of the simulated user (gateway kind "sim"): never trained on
 TRAINABLE_KINDS = frozenset({MAIN, CONTINUATION, COMPACTION, SUBAGENT})
 MODEL_PROTOCOLS = frozenset({"openai_chat", "anthropic", "openai_responses"})
-UNSUPPORTED_PROTOCOLS = frozenset()
 GOOD_FINISH = frozenset({None, "stop", "tool_calls"})
 MIN_SUMMARY_CHARS = 20  # shorter "summaries" are too generic to identify a continuation
 
 _WS = re.compile(r"\s+")
-# Raw tool-call text that the server's parser failed to turn into ``tool_calls``: the
-# patterns are model-family specific and come from environment.unparsed_tool_call_patterns.
+# Raw tool-call text that the server's parser failed to turn into ``tool_calls``
+# (model-family specific patterns).
 DEFAULT_UNPARSED = re.compile("|".join(f"(?:{p})" for p in DEFAULT_UNPARSED_TOOL_CALL_PATTERNS))
 
-
-def unparsed_pattern(patterns: list[str]) -> re.Pattern[str] | None:
-    return re.compile("|".join(f"(?:{p})" for p in patterns)) if patterns else None
 # Serving-side failures: proxy auth / routing (401, 403, 404, 407), timeouts, rate limits, 5xx.
 # Other 4xx (400, 413, 422 …) are problems of the request the agent made.
 _INFRA_STATUSES = frozenset({None, 401, 403, 404, 407, 408, 429}) | frozenset(range(500, 600))
@@ -835,7 +831,7 @@ def _render_message(message: dict[str, Any], limit: int, simulated: frozenset[st
 
 
 def render_transcript(segments: list[Segment], limit: int = 3000) -> str:
-    """Chronological, human-readable view for the judge.
+    """Chronological, human-readable view of a solver rollout for its task author.
 
     Auxiliary calls and the simulated user's own calls are left out; user turns that came from
     the simulator are labelled as such.
@@ -856,9 +852,3 @@ def render_transcript(segments: list[Segment], limit: int = 3000) -> str:
             out.append(_render_message(message, limit, simulated))
             out.append("")
     return "\n".join(out)
-
-
-# --- executor ----------------------------------------------------------------------------------
-
-GATEWAY_LOG, WORKSPACE, RESULT = "gateway.jsonl", "workspace", "result.json"
-STATUSES = ("ok", "timeout", "error")

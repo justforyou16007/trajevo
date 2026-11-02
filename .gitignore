@@ -4,12 +4,7 @@ __pycache__/
 .pytest_cache/
 .coverage
 runs/
-runs_dryrun/
-benchmark_texts/
-configs/exec.yaml
 configs/local.yaml
-data/pool/
-phase0_logs/
 .docker/
 
 .codegraph/

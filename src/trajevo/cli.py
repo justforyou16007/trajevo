@@ -10,10 +10,11 @@ import time
 
 from filelock import Timeout as LockTimeout
 
+from trajevo import __version__
 from trajevo.config import ConfigError, load_config
-from trajevo.deployment import Deployment, setup, stop
+from trajevo.deployment import setup, stop
 from trajevo.export import export_run
-from trajevo.fsutil import copy_tree, read_json, write_json
+from trajevo.fsutil import copy_tree, read_json
 from trajevo.pipeline import Pipeline
 from trajevo.prepare import prepare
 from trajevo.state import Store
@@ -21,7 +22,7 @@ from trajevo.state import Store
 
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(description=__doc__)
-    root.add_argument("--version", action="version", version="1.0.0")
+    root.add_argument("--version", action="version", version=__version__)
     commands = root.add_subparsers(dest="command", required=True)
     browser = commands.add_parser("web", help="open the local production dashboard")
     browser.add_argument("--config", default="configs/local.yaml")

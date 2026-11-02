@@ -2,7 +2,18 @@ import os
 
 import pytest
 
+from trajevo.config import Config, ConfigError, Endpoint
 from trajevo.fsutil import read_json, write_json
+from trajevo.state import Store
+
+
+def test_runs_from_an_earlier_format_are_rejected_without_migration(tmp_path):
+    config = Config(endpoints={"main": Endpoint(upstream="https://example.invalid")})
+    store = Store.create(tmp_path / "run", config, "Create tasks", 1)
+    store.data["schema_version"] = 1
+    store.save()
+    with pytest.raises(ConfigError, match="unsupported run format"):
+        Store(store.root)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows delete-sharing behavior")

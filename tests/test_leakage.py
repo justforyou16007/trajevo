@@ -11,7 +11,7 @@ import pytest
 
 from conftest import FIXTURES
 from trajevo.config import LeakageConfig
-from trajevo.leakage import LeakageIndex, check_task, file_text, screen_materials, tokens
+from trajevo.leakage import LeakageIndex, check_task, file_text, tokens
 
 CFG = LeakageConfig()
 EVAL_TEXT = "Migrate the inventory service config to schema v2 and write a short report of what changed"
@@ -183,30 +183,6 @@ def test_dockerfile_is_checked(tmp_path: Path) -> None:
     assert any("contains most of tests/criteria.json" in r for r in check_task(task, UNRELATED, CFG)["reasons"])
 
 
-def test_git_materials_are_screened_through_git(tmp_path: Path) -> None:
-    if shutil.which("git") is None:
-        pytest.skip("git is not installed")
-    index = LeakageIndex.build([("a.txt", EVAL_TEXT)], 8)
-    repo = tmp_path / "m" / "repos" / "tool"
-    repo.mkdir(parents=True)
-
-    def git(*args: str) -> None:
-        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=repo, check=True,
-                       capture_output=True)
-
-    git("init", "-q")
-    (repo / "README.md").write_text("A small tool.", encoding="utf-8")
-    git("add", "-A")
-    git("commit", "-qm", "init")
-    assert screen_materials(tmp_path / "m", index, CFG) == {}  # .git objects are not "binaries"
-    (repo / "old.md").write_text(EVAL_TEXT, encoding="utf-8")
-    git("add", "-A")
-    git("commit", "-qm", "add")
-    (repo / "old.md").unlink()
-    git("commit", "-qam", "remove")
-    assert screen_materials(tmp_path / "m", index, CFG) == {"repos/tool": ["too similar to a benchmark task"]}
-
-
 def test_gb18030_benchmark_texts(tmp_path: Path) -> None:
     (tmp_path / "zh.txt").write_bytes(ZH_BENCH.encode("gb18030"))
     index = LeakageIndex.from_texts_dir(tmp_path, 8, 256)
@@ -247,8 +223,6 @@ def test_binaries_and_archives_are_read(tmp_path: Path) -> None:
     for name in ("log.txt.gz", "bundle.zip"):
         text, ok = file_text(tmp_path / name, 10**6)
         assert ok and EVAL_TEXT.split()[3] in (text or ""), name
-    index = LeakageIndex.build([("bench", EVAL_TEXT)], 8)
-    assert screen_materials(tmp_path, index, LeakageConfig(), skip=()).keys() >= {"bundle.zip", "log.txt.gz", "trace.pcap"}
     # sealed or oversized containers cannot be checked
     (tmp_path / "x.7z").write_bytes(b"7z\xbc\xaf" + bytes(64))
     assert file_text(tmp_path / "x.7z", 10**6) == (None, False)

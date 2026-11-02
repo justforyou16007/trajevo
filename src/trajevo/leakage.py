@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from trajevo.config import ConfigError, LeakageConfig
+from trajevo.config import LeakageConfig
 
 from trajevo.fsutil import FILE, file_digest, walk_tree
 
@@ -309,13 +309,6 @@ class LeakageIndex:
         return False
 
 
-def index_for(cfg: LeakageConfig, texts_dir: Path) -> LeakageIndex:
-    index = LeakageIndex.from_texts_dir(texts_dir, cfg.ngram, cfg.min_shared_file_bytes)
-    if not any(grams and len(next(iter(grams))) >= cfg.ngram for grams in index.grams):
-        raise ConfigError("references/texts/ has no checkable task texts; the leakage guard cannot run")
-    return index
-
-
 def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8-sig", errors="replace") if path.is_file() else ""
 
@@ -393,37 +386,3 @@ def check_task(task_dir: Path, index: LeakageIndex, cfg: LeakageConfig, private_
     reasons += _secret_problems(task_dir, agent_texts, cfg, private_paths)
     return {"passed": not reasons, "reasons": reasons, "max_containment": score,
             "unchecked_files": [f"environment/{p}" for p in unchecked]}
-
-
-def screen_materials(root: Path, index: LeakageIndex, cfg: LeakageConfig,
-                     skip: Iterable[str] = ("manifest.jsonl",)) -> dict[str, list[str]]:
-    """Material, file by file (a git repository as one unit, read through git): path -> reasons
-    (only flagged entries are listed)."""
-    flagged: dict[str, list[str]] = {}
-    skipped = set(skip)
-    repos: set[str] = set()
-    for rel, path, kind in walk_tree(root):
-        repo = _in_git(rel)
-        if repo is not None:
-            if repo not in repos:
-                repos.add(repo)
-                text = git_text(root / repo)
-                reasons = ["cannot be checked"] if text is None and not cfg.allow_unchecked_binaries else []
-                if text and index.closest(text)[0] > cfg.max_containment:
-                    reasons.append("too similar to a benchmark task")
-                if reasons:
-                    flagged[repo.rsplit("/", 1)[0] if "/" in repo else repo] = reasons
-            continue
-        if kind != FILE or rel.rsplit("/", 1)[-1] in skipped:
-            continue
-        text, checkable = file_text(path, cfg.max_text_file_bytes)
-        reasons = []
-        if not checkable and not cfg.allow_unchecked_binaries:
-            reasons.append("cannot be checked")
-        if text and index.closest(text)[0] > cfg.max_containment:
-            reasons.append("too similar to a benchmark task")
-        if hashlib.sha256(_canonical_bytes(path.read_bytes())).hexdigest() in index.files:
-            reasons.append("is a benchmark text")
-        if reasons:
-            flagged[rel] = reasons
-    return flagged

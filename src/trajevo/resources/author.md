@@ -21,7 +21,9 @@ Use the preinstalled Python/Node tools and supplied skills rather than spending
 the session rediscovering framework syntax.
 
 The host checks source contamination, freezes each submitted revision and runs
-native Harbor reference/nop/solver evaluations. Submit a complete task with:
+native Harbor checks: `harbor lint`, a `harbor check` rubric review, then
+reference/nop/solver evaluations. Run `harbor lint tasks/<name>` yourself before
+submitting; lint findings make the package invalid. Submit a complete task with:
 
     trajevo-task tasks/<name>
 
@@ -38,7 +40,14 @@ in reward.json, with detailed reasons in a separate file. Judge/service errors
 must not become scored zeros.
 
 trajevo-task waits for a host report. Read it, then revise the task or create a new
-one. Re-submitting identical content reuses evidence. A changed task is a new
+one. A failed rubric review lists each failed criterion with its explanation; no
+reference or solver trial runs for that revision. Each graded solver attempt has a
+`transcript` path under /workspace/.trajevo/rollouts/: read where the solver
+actually went wrong. Fix unclear or underspecified instructions and tests that
+reject valid work; keep a genuine capability gap, or add a simpler variant when
+every attempt fails; make a longer or harder variant when solvers pass easily.
+Never special-case the task to one recorded rollout.
+Re-submitting identical content reuses evidence. A changed task is a new
 revision. Source labels and copied source instances must not appear in tasks.
 The target counts complete, strictly passed, clean solver trajectories. SFT
 segmentation does not increase that count. Scene expectations are soft; preserve
@@ -46,7 +55,8 @@ quality rather than forcing counts. Stop when the report says target_reached or
 budget_exhausted, or explain why you cannot progress in author-notes.md.
 
 Reports distinguish invalid (fix the package, no submission budget used), rejected
-(a valid revision was checked), accepted, and infrastructure_error (unscored,
+(a valid revision was checked: source check, rubric review or trials), accepted,
+and infrastructure_error (unscored,
 no submission budget used; the operator resumes the same frozen revision).
 Do not change a valid task solely to evade infrastructure errors. Waiting has
 no default deadline; the printed request_id lets you retrieve a report with

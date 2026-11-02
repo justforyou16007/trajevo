@@ -1,10 +1,10 @@
 """Native Harbor jobs and result interpretation. No task execution in this module."""
 from __future__ import annotations
 
-import json
 import asyncio
-import math
 import hashlib
+import json
+import math
 import shutil
 from pathlib import Path
 import re
@@ -15,7 +15,7 @@ import tomllib
 import yaml
 
 from trajevo.config import Config, ConfigError
-from trajevo.deployment import Deployment
+from trajevo.deployment import RUNTIME_IMAGE, Deployment
 from trajevo.fsutil import read_json, write_json
 from trajevo.gateway import wait_drained
 from trajevo.process import host_env, process_alive, run
@@ -25,14 +25,12 @@ AGENT_FAILURES = {"AgentTimeoutError", "AgentSafetyRefusalError", "NonZeroAgentE
 
 
 def validate_task(task: Path, config: Config) -> dict:
-    for relative in ("task.toml", "instruction.md", "solution/solve.sh", "tests/test.sh"):
+    """TrajEvo policy beyond `harbor lint`: references, approved images and host isolation."""
+    for relative in ("solution/solve.sh", "tests/test.sh"):
         if not (task / relative).is_file():
             raise ConfigError(f"task is missing {relative}")
     data = tomllib.loads((task / "task.toml").read_text(encoding="utf-8-sig"))
     verifier = data.get("verifier", {})
-    if verifier.get("environment_mode") == "shared" or not (
-        verifier.get("environment_mode") == "separate" or verifier.get("environment")):
-        raise ConfigError("use an explicit separate verifier environment")
     approved = set(config.harbor.approved_images)
     for file in sorted(task.rglob("*Dockerfile*")):
         if not file.is_file():
@@ -68,9 +66,8 @@ def validate_task(task: Path, config: Config) -> dict:
                 if value.get("file") and not (file.parent / value["file"]).resolve().is_relative_to((task / "environment").resolve()):
                     raise ConfigError("task configs/secrets must remain inside environment/")
         for service in compose.get("services", {}).values():
-            if any(service.get(k) for k in ("privileged", "devices", "cap_add")) or any(
-                service.get(k) == "host" for k in ("network_mode", "pid", "ipc")):
-                raise ConfigError("task Compose services cannot request host privileges")
+            if service.get("devices") or any(service.get(k) == "host" for k in ("network_mode", "pid", "ipc")):
+                raise ConfigError("task Compose services cannot request host devices or namespaces")
             if service.get("image") and service["image"] not in approved:
                 raise ConfigError(f"Compose image is not approved: {service['image']}")
             build = service.get("build")
@@ -120,6 +117,21 @@ def read_trial(path: Path) -> dict:
     return {**base, "graded": True, "passed": passed, "score": score, "rewards": rewards}
 
 
+def _review_result(report: Path, ignore: list[str]) -> dict:
+    try:
+        results = read_json(report).get("results") or []
+    except (ValueError, AttributeError):
+        return {"graded": False, "passed": False, "problem": "review report is unreadable"}
+    if len(results) != 1 or results[0].get("error") or not results[0].get("checks"):
+        problem = results[0].get("error") if len(results) == 1 else None
+        return {"graded": False, "passed": False, "problem": (problem or "review produced no checks")[-2000:]}
+    checks = results[0]["checks"]
+    failed = [{"criterion": name, "explanation": check.get("explanation", "")}
+              for name, check in checks.items() if check.get("outcome") == "fail" and name not in ignore]
+    return {"graded": True, "passed": not failed, "failed": failed,
+            "outcomes": {name: check.get("outcome") for name, check in checks.items()}}
+
+
 class Harbor:
     def __init__(self, store: Store, config: Config, deployment: Deployment):
         self.store, self.config, self.deployment = store, config, deployment
@@ -131,6 +143,23 @@ class Harbor:
             raise ConfigError(f"Harbor {self.config.harbor.version} required; found {version}")
         self.store.data["harbor_version"] = version
         self.store.save()
+
+    async def lint(self, task: Path) -> list[str]:
+        """Harbor's default static task rules; any finding makes the package invalid."""
+        ignore = [arg for rule in self.config.harbor.lint_ignore for arg in ("--ignore", rule)]
+        output = await run(self.config.harbor.command + ["lint", "--json", *ignore, str(task)],
+                           env=host_env(), separate_stderr=True, check=False, timeout=120)
+        try:
+            findings = json.loads(output)
+        except ValueError as exc:
+            raise RuntimeError(f"harbor lint reported no findings list: {output[-500:]}") from exc
+        problems = []
+        for finding in findings:
+            path = Path(finding.get("path") or task)
+            where = path.relative_to(task).as_posix() if path.is_relative_to(task) else path.name
+            line = f":{finding['line']}" if finding.get("line") else ""
+            problems.append(f"{finding['rule']} ({where}{line}): {finding['message']}")
+        return problems
 
     def agent(self, role_name: str, log_id: str) -> tuple[dict, dict]:
         role = self.config.role(role_name)
@@ -146,6 +175,50 @@ class Harbor:
                 "model_api_key_name": key, "model_api_format": "anthropic_messages" if anthropic else "openai_responses",
                 "skip_model_parsing": not external, "kwargs": {**defaults, **{k: v for k, v in role.options.items() if k != "env"}},
                 "env": {**role.options.get("env", {}), key: "${" + key + "}"}}, {key: env[variable]}
+
+    async def review(self, key: str, task: Path) -> dict:
+        """Native `harbor check` rubric review of a frozen revision, before any paid trial."""
+        job_id = f"{key}-review"
+        root = self.store.root / "evaluations" / key
+        directory, report = root / "review", root / "review/check_report.json"
+        control = self.store.root / "private/jobs" / job_id
+        pid_file = control.with_suffix(".pid.json")
+        if directory.exists() and not report.exists():
+            running = read_json(pid_file) if pid_file.exists() else {}
+            if running.get("running") and process_alive(running["pid"]):
+                raise RuntimeError("Harbor review is still running; no second executor was started")
+        if self.retry_failed and directory.exists() and not (report.exists() and _review_result(report, [])["graded"]):
+            # Explicit operator resume authorizes a new review after a finished unscored one; keep the evidence.
+            history = self.store.root / "private/failed-trials" / job_id / str(time.time_ns())
+            history.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(directory, history)
+        if not directory.exists():
+            if (self.store.root / "private/stop").exists():
+                raise RuntimeError("production stop requested; no new Harbor review started")
+            role = self.config.role("judge")
+            env = self.deployment.model_env("judge", job_id)
+            secret = "TRAJEVO_REVIEW_KEY"
+            agent_env = {**env, "ANTHROPIC_API_KEY": "${" + secret + "}", "OPENAI_API_KEY": "${" + secret + "}"}
+            rubric = self.config.harbor.review_rubric
+            # Run the check agent in the prebuilt runtime image: its pinned Claude Code/Codex
+            # satisfy Harbor's installer, so no review downloads its harness again.
+            overlay = control.with_suffix(".compose.yaml")
+            overlay.parent.mkdir(parents=True, exist_ok=True)
+            overlay.write_text(f"services:\n  main:\n    image: {RUNTIME_IMAGE}\n", encoding="utf-8")
+            argv = [*self.config.harbor.command, "check", str(task), "-o", str(root), "--job-name", "review", "-q",
+                    "-a", role.harness, "-m", ("anthropic/" if role.harness == "terminus-2" else "") + role.model,
+                    "--ek", "extra_docker_compose=" + json.dumps([str(overlay)]),
+                    *(["--ak", "version=" + ("2.1.201" if role.harness == "claude-code" else "0.164.0")]
+                      if role.harness != "terminus-2" else []),
+                    *(["-r", str(Path(self.store.data["cwd"]) / rubric)] if rubric else []),
+                    *[arg for name, value in agent_env.items() for arg in ("--ae", f"{name}={value}")]]
+            await run(argv, env=host_env({secret: env["ANTHROPIC_API_KEY"]}), timeout=self.config.harbor.timeout_s,
+                      log=control.with_suffix(".log"), pid_file=pid_file, check=False)
+        if not report.exists():
+            raise RuntimeError(f"incomplete Harbor review: {directory}; no implicit second paid review")
+        result = {**_review_result(report, self.config.harbor.review_ignore), "job": str(directory)}
+        write_json(root / "review.json", result)
+        return result
 
     async def job(self, key: str, task: Path, name: str, *, user: bool = False, persona: str | None = None) -> dict:
         job_id = f"{key}-{name}"
@@ -266,6 +339,10 @@ class Harbor:
         return result
 
     async def evaluate(self, key: str, task: Path, *, user: bool = False, persona: str | None = None) -> dict:
+        review = await self.review(key, task) if self.config.harbor.review else None
+        if review and not (review["graded"] and review["passed"]):
+            # A task that fails its rubric review buys no reference or solver trials.
+            return {"review": review, "attempts": [], "accepted": False, "pass_rate": None}
         oracle = await self.job(key, task, "oracle")
         nop = await self.job(key, task, "nop")
         attempts = []
@@ -274,6 +351,6 @@ class Harbor:
             for index in range(self.config.harbor.attempts):
                 attempts.append(await self.job(key, task, f"solver-{index + 1:03}", user=user, persona=persona))
         graded = [x for x in attempts if x["graded"]]
-        return {"oracle": oracle, "nop": nop, "attempts": attempts,
+        return {"review": review, "oracle": oracle, "nop": nop, "attempts": attempts,
                 "accepted": bool(references_pass and any(x["graded"] and x["passed"] for x in attempts)),
                 "pass_rate": sum(x["passed"] for x in graded) / len(graded) if graded else None}

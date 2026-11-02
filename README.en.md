@@ -24,7 +24,7 @@ trajevo setup --config configs/local.yaml
 
 The default model is `deepseek-v4.1-flash-1017`. Each role can select its own model, endpoint and key. Analysis, author and solver roles support Claude Code or Codex. The simulated user defaults to Harbor's host-side Terminus 2 loop with ACP. RewardKit judges normally call the model directly; `roles.judge.options.judge` overrides the judge type.
 
-Install the Paseo CLI first, for example with `npm install -g @getpaseo/cli`. `setup` checks the installed CLI and builds images; it neither installs a private SDK nor copies Paseo web assets. Set `paseo.command` to an executable argv and `paseo.home` to select a host daemon when needed. Host analysis reuses that daemon, starts it only if stopped, and passes gateway settings per agent. Existing daemons are never restarted or stopped. Images preinstall pinned CLI versions, acpx, RewardKit and basic tools; the author image also includes Paseo, Harbor and skills. Tasks must build from `harbor.approved_images`; extend that list for your own bases. Initial setup needs network access. See [configuration](configs/README.md).
+Install the Paseo CLI first, for example with `npm install -g @getpaseo/cli`. `setup` checks the installed CLI, builds images and pulls `python:3.13-slim`, which `harbor check` reviews run in. Set `paseo.command` to an executable argv and `paseo.home` to select a host daemon when needed. Host analysis reuses that daemon, starts it only if stopped, and passes gateway settings per agent. Existing daemons are never restarted or stopped. Images preinstall pinned CLI versions, acpx, RewardKit and basic tools; the author image also includes Paseo, Harbor and skills. Tasks must build from `harbor.approved_images`; extend that list for your own bases. Initial setup needs network access. See [configuration](configs/README.md).
 
 ## Web dashboard
 
@@ -61,7 +61,7 @@ trajevo resume --config configs/local.yaml --out runs/demo
 trajevo stop --out runs/demo
 ```
 
-One output directory is one production run, without iter folders. Resume explicitly; completed evidence is reused. Use a new output directory for changed prompts or execution configuration. Endpoint keys and time limits may change when resuming in place. Ambiguous unfinished paid trials stop for inspection rather than silently purchasing another attempt.
+One output directory is one production run. Resume explicitly; completed evidence is reused. Use a new output directory for changed prompts or execution configuration. Endpoint keys and time limits may change when resuming in place. Ambiguous unfinished paid trials stop for inspection rather than silently purchasing another attempt.
 Invalid packages do not consume the submission budget. Source-check rejections and graded revisions consume one slot. Infrastructure errors are unscored, do not consume a slot, and pause production; resume the same revision with existing Harbor evidence. Concurrent identical revisions share one evaluation, and cached results remain available at the budget limit.
 
 `status` lists Paseo URLs, session IDs and host workspaces. The host daemon belongs to the user; container passwords are in `private/*-connection.json`. Inspect host activity and automatically connected container sessions in the dashboard, and files in `work/<scene>/`. Services remain available after completion. `stop` cancels this run's analysis agent and removes its owned containers, preserving files and the shared host daemon. Opening a container's raw Paseo URL still permits manual Direct connection.
@@ -74,15 +74,15 @@ runs/demo/
   feedback.md              exploratory findings organized by business scenario
   references/              source scope and original-task texts when applicable
   work/analysis/           host analysis workspace, prepared.json and staged materials/
-  work/<scene>/            request.json, persistent author files, tasks and submission reports
+  work/<scene>/            request.json, persistent author files, tasks, submission reports, solver transcripts
   tasks/<revision>/        immutable task source, environment and initial materials
-  evaluations/<revision>/  native Harbor jobs/trials, verifier output, artifacts, ATIF
+  evaluations/<revision>/  native Harbor review, jobs/trials, verifier output, artifacts, ATIF
   reports/usage.json       raw provider usage, calls and timing by role
   private/                 credentials, session homes, raw model recordings; do not publish
   export/                  tasks, trajectories.jsonl, sft.jsonl, rollouts.jsonl, summary.json
 ```
 
-The oracle must pass, nop must fail strict completion, and at least one real solver attempt must pass. Partial credit is diagnostic. Judge, infrastructure and collection failures are ungraded. Export additionally requires complete recorded model context, including system messages and tools, and rejects contamination, credentials, unsupported context, excessive length and duplicates. ATIF is retained as execution evidence; training context comes from the recording gateway.
+Each submission first passes `harbor lint` (findings make it invalid without using budget) and a `harbor check` rubric review (failure rejects the revision before any paid trial). The oracle must pass, nop must fail strict completion, and at least one real solver attempt must pass. Every graded solver rollout is written, redacted, to the author's `.trajevo/rollouts/` and linked from the report so revisions follow real failures. Partial credit is diagnostic. Judge, infrastructure and collection failures are ungraded. Export additionally requires complete recorded model context, including system messages and tools, and rejects contamination, credentials, unsupported context, excessive length and duplicates. ATIF is retained as execution evidence; training context comes from the recording gateway.
 
 Programmatic checks, RewardKit rubrics and combinations are supported. Task source preserves reproducible environments and initial materials. Declare native artifacts/collect to save final state; containers are not archives. Time and token usage are measured per run. Monetary cost remains `null` when endpoint pricing is unknown.
 

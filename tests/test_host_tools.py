@@ -80,17 +80,19 @@ async def test_unresponsive_docker_fails_before_creating_any_services(tmp_path, 
     assert len(calls) == 1 and "version" in calls[0] and store.data["services"] == {}
 
 
-async def test_explicit_stop_can_release_an_owned_private_daemon_without_selecting_shared_home(tmp_path, monkeypatch):
-    config = Config(endpoints={"main": Endpoint(upstream="https://example.invalid")})
-    store = Store.create(tmp_path / "run", config, "request", 1)
-    store.data["actors"]["analysis"] = {"location":"host", "launcher_pid":123}
-    home = store.root / "private/homes/analysis/.paseo"
-    home.mkdir(parents=True)
-    (home / "paseo.pid").touch()
+@pytest.mark.parametrize("review", [True, False])
+async def test_setup_fetches_the_review_image_only_when_reviews_run(monkeypatch, review):
+    from trajevo import deployment
     calls = []
-    monkeypatch.setattr("trajevo.host.command", lambda: ["paseo"])
     async def invoke(argv, **kwargs):
-        calls.append(argv)
-    monkeypatch.setattr("trajevo.host.run", invoke)
-    await stop_analysis(store)
-    assert calls == [["paseo", "daemon", "stop", "--home", str(home), "--force", "--json"]]
+        calls.append(argv[:2])
+    async def host(config):
+        return {"version": "test"}
+    async def image(name):
+        return {"Id": "sha256:" + name}
+    monkeypatch.setattr("trajevo.deployment.run", invoke)
+    monkeypatch.setattr("trajevo.deployment.inspect", image)
+    monkeypatch.setattr("trajevo.host.setup_host", host)
+    config = Config(endpoints={"main": Endpoint(upstream="https://example.invalid")}, harbor={"review": review})
+    result = await deployment.setup(config)
+    assert (["docker", "pull"] in calls) is review and ("review" in result) is review

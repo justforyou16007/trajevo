@@ -1,5 +1,4 @@
 import asyncio
-from pathlib import Path
 
 import pytest
 
@@ -34,10 +33,8 @@ async def test_resume_retries_all_queued_errors_but_pauses_on_a_new_infrastructu
 
     class Client:
         def __init__(self, *args): pass
-        async def __aenter__(self): return self
-        async def __aexit__(self, *args): pass
         async def poll(self):
-            return {"state":{"status":"running" if len(processed)<2 else "idle"}}
+            return {"status":"running" if len(processed)<2 else "idle", "pending_permissions":[]}
         async def start(self, *args):
             pytest.fail("resume must reattach its existing live author")
         async def stop(self):

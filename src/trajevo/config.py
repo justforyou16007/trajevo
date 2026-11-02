@@ -13,6 +13,11 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SecretStr, model
 DEFAULT_MODEL = "deepseek-v4.1-flash-1017"
 DEFAULT_UNPARSED_TOOL_CALL_PATTERNS = (r"^\s*<tool_call>", r"^\s*<\|tool_call",
                                      r'^\s*\{\s*"name"\s*:\s*"[^"]+"\s*,\s*"arguments"')
+# Harbor lint rules that replace TrajEvo's own isolation checks; they cannot be ignored.
+ISOLATION_LINT_RULES = frozenset({
+    "invalid-task-config", "invalid-task-files", "shared-verifier", "compose-privileged",
+    "compose-additional-capabilities", "compose-writable-bind-mount", "compose-external-bind-mount",
+    "compose-symlink-bind-mount"})
 
 
 class ConfigError(ValueError):
@@ -65,6 +70,16 @@ class HarborSettings(Settings):
     retries: int = Field(default=1, ge=0)
     timeout_s: float | None = Field(default=None, gt=0)
     approved_images: list[str] = Field(default_factory=lambda: ["trajevo-runtime:24.04"])
+    lint_ignore: list[str] = Field(default_factory=list)
+    review: bool = True
+    review_rubric: str | None = None
+    review_ignore: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def keep_isolation_rules(self) -> HarborSettings:
+        if protected := sorted(set(self.lint_ignore) & ISOLATION_LINT_RULES):
+            raise ValueError(f"harbor.lint_ignore cannot skip task isolation rules: {protected}")
+        return self
 
 
 class Budget(Settings):

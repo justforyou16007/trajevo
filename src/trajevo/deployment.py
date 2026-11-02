@@ -20,6 +20,9 @@ from trajevo.state import Store
 PACKAGE = Path(__file__).resolve().parent
 ASSETS = PACKAGE / "resources"
 GATEWAY_IMAGE = "trajevo-gateway:1.0.0"
+RUNTIME_IMAGE = "trajevo-runtime:24.04"
+# Harbor 0.25 declares `harbor check` on this image; its OS is inspected even when overridden.
+REVIEW_IMAGE = "python:3.13-slim"
 PASEO_CONNECT_PAGE = "/usr/local/lib/node_modules/@getpaseo/server/dist/server/web-ui/trajevo-connect.html"
 
 
@@ -33,26 +36,26 @@ async def inspect(name: str) -> dict | None:
 async def setup(config: Config) -> dict:
     from trajevo.host import setup_host
     host = await setup_host(config)
-    images = [("runtime", "trajevo-runtime:24.04"), ("author", config.paseo.image), ("gateway", GATEWAY_IMAGE)]
+    images = [("runtime", RUNTIME_IMAGE), ("author", config.paseo.image), ("gateway", GATEWAY_IMAGE)]
     for kind, tag in images:
         print(f"Building {tag}", flush=True)
         await run(["docker", "build", "-f", str(ASSETS / f"images/{kind}.Dockerfile"),
                    "-t", tag, str(PACKAGE)], timeout=1800)
+    if config.harbor.review:
+        print(f"Pulling {REVIEW_IMAGE}", flush=True)
+        await run(["docker", "pull", REVIEW_IMAGE], timeout=1800)
+        images.append(("review", REVIEW_IMAGE))
     return {"host_paseo": host, **{kind: {"tag": tag, "id": (await inspect(tag))["Id"]} for kind, tag in images}}
 
 
 async def author_connection(store: Store, actor_id: str) -> str:
-    """Bootstrap native browser storage at this daemon's own loopback origin."""
+    """Bootstrap native browser storage at an author daemon's own loopback origin.
+
+    The small bootstrap page is mounted read-only by the author service."""
     actor = store.data["actors"][actor_id]
-    if actor.get("location") == "host":
-        from trajevo.process import process_alive
-        if not actor.get("pid") or not process_alive(actor["pid"]):
-            raise ValueError("宿主分析会话未运行，请先恢复生产。")
-    # The small bootstrap page is mounted read-only by the author service.
-    else:
-        item = await inspect(actor["container"])
-        if not item or item.get("Config", {}).get("Labels", {}).get("trajevo.run") != store.data["id"] or not item["State"]["Running"]:
-            raise ValueError("作者容器未运行，请先恢复生产。")
+    item = await inspect(actor["container"])
+    if not item or item.get("Config", {}).get("Labels", {}).get("trajevo.run") != store.data["id"] or not item["State"]["Running"]:
+        raise ValueError("作者容器未运行，请先恢复生产。")
     connection = read_json(store.root / "private" / f"{actor_id}-connection.json")
     server_id = (store.root / "private/homes" / actor_id / ".paseo/server-id").read_text(encoding="utf-8").strip()
     data = {"server_id": server_id, "password": connection["password"],

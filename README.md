@@ -30,7 +30,7 @@ judge 默认是 RewardKit 的直接模型调用，`roles.judge.options.judge` �
 完整配置说明见 [configs](configs/README.md)。
 
 宿主需安装 Paseo CLI，以及 `roles.analysis.harness` 选择的 Claude Code 或 Codex CLI；npm 安装可用 `npm install -g @getpaseo/cli`。
-`setup` 检查已有 CLI 并构建镜像，不安装私有 SDK，也不复制 Paseo 网页资源。可用 `paseo.command` 指定命令 argv，`paseo.home` 选择宿主服务。
+`setup` 检查已有 CLI、构建镜像，并预先拉取 `harbor check` 评审所用的 `python:3.13-slim`。可用 `paseo.command` 指定命令 argv，`paseo.home` 选择宿主服务。
 分析复用现有 Paseo daemon；尚未启动时调用原生启动命令，每次会话单独传入网关连接配置。不会重启或关闭已有服务。
 镜像预装 Claude Code、Codex、acpx、RewardKit 及基础工具，作者镜像还包含 Paseo、Harbor 和配套技能。
 任务只能基于 `harbor.approved_images` 中的镜像构建，可按需要扩大列表；普通运行会复用镜像和 Docker 缓存。
@@ -74,7 +74,7 @@ trajevo resume --config configs/local.yaml --out runs/demo
 trajevo stop --out runs/demo
 ```
 
-一个目录对应一次生产，无 iter 层。已有生产目录用 `resume`，不会静默重跑已完成任务。
+一个目录对应一次生产。已有生产目录用 `resume`，不会静默重跑已完成任务。
 新提示、新执行配置或新生产批次使用新的输出目录。更换 endpoint 的 key、调整运行时限可以在原目录恢复。
 基础设施错误不会被当作能力得分；不确定是否完成的付费试次会停止并保留证据，避免隐式重复购买。
 格式错误不占提交额度；来源检查失败或有明确评分的任务占一次额度。基础设施错误不占额度，并暂停生产，使用 `resume` 恢复原修订和已有 Harbor 证据。相同修订的并发提交合并，达到额度后仍可返回缓存结果。
@@ -92,15 +92,17 @@ runs/demo/                 --out 指定
   feedback.md              按业务场景组织的探索反馈
   references/              来源范围与适用时的原题查重文本
   work/analysis/           宿主分析工作区，含 prepared.json 和待交接的 materials/
-  work/<scene>/            request.json、持久作者文件、反馈、选定素材、任务与提交报告
+  work/<scene>/            request.json、持久作者文件、反馈、选定素材、任务、提交报告与 solver 轨迹
   tasks/<revision>/        不可变任务快照，含环境源码和初始材料
-  evaluations/<revision>/  Harbor 原生 jobs/trials、验证、artifact 与 ATIF
+  evaluations/<revision>/  Harbor 原生评审、jobs/trials、验证、artifact 与 ATIF
   reports/usage.json       各角色原始用量、调用数、耗时；未配置价格时费用为 null
   private/                 key、会话 home、模型原始记录；禁止公开分享
   export/                  tasks、trajectories.jsonl、sft.jsonl、rollouts.jsonl、summary.json
 ```
 
+提交先过 `harbor lint`（有发现即 invalid，不占额度）和 `harbor check` rubric 评审（未通过为 rejected，不再购买后续试次）。
 oracle 必须完成任务，nop 必须没有完成任务，真实 solver 至少一次严格通过。
+每次评分的 solver 轨迹会脱敏后写入作者工作区 `.trajevo/rollouts/`，报告给出路径，作者据此修订任务。
 部分分用于诊断，不等于通过；judge/服务/采集错误不记作能力零分。
 训练导出还要求真实模型 system、工具定义和调用上下文完整，排除来源泄露、凭据、异常记录、超长和重复轨迹。
 ATIF 保留作执行证据；训练上下文来自记录网关，不凭空补写 system/tools。

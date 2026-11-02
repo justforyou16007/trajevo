@@ -25,6 +25,18 @@ def unrelated_host_key(monkeypatch):
     monkeypatch.setenv("FAKE_UPSTREAM_KEY", "unrelated-host-key")
 
 
+@pytest.fixture(autouse=True)
+def native_checks_pass(request, monkeypatch):
+    """Unit fixtures are minimal tasks; tests marked native_harbor run the real lint/review code."""
+    if "native_harbor" not in request.keywords:
+        async def clean(self, task):
+            return []
+        async def approved(self, key, task):
+            return {"graded": True, "passed": True, "failed": [], "outcomes": {}}
+        monkeypatch.setattr("trajevo.harbor.Harbor.lint", clean)
+        monkeypatch.setattr("trajevo.harbor.Harbor.review", approved)
+
+
 @pytest.fixture
 async def upstream():
     app = fake_upstream.make_app()

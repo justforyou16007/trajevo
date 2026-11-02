@@ -4,12 +4,12 @@ import json
 import asyncio
 import subprocess
 import sys
-from pathlib import Path
 
 import aiohttp
 from aiohttp.test_utils import TestClient, TestServer
 import pytest
 
+from trajevo import __version__
 from trajevo.config import load_config
 from trajevo.fsutil import write_json
 from trajevo.state import Store
@@ -139,6 +139,17 @@ async def test_prepared_feedback_can_start_with_target(dashboard, monkeypatch):
     assert 'data' in calls[0] and calls[0][-2:] == ['--target', '4']
 
 
+async def test_concurrent_launch_is_a_conflict_not_a_bad_request(dashboard, monkeypatch):
+    from filelock import FileLock
+    client, _, root = dashboard
+    store = saved_run(root)
+    monkeypatch.setattr('trajevo.web.subprocess.Popen', lambda *args, **kwargs: pytest.fail("no second worker"))
+    await client.get('/api/runs')
+    with FileLock(str(store.root / '.web-launch.lock')):
+        response = await client.post(f'/api/runs/{store.data["id"]}/resume', json={})
+    assert response.status == 409 and (await response.json())['error'] == '该运行正被其他进程使用。'
+
+
 async def test_invalid_config_does_not_return_secrets_in_validation_error(dashboard):
     client, _, root = dashboard
     file = root / 'configs/invalid.yaml'
@@ -153,7 +164,7 @@ async def test_background_worker_module_really_invokes_cli():
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     out, error = await process.communicate()
     assert process.returncode == 0, error.decode()
-    assert out.decode().strip() == '1.0.0'
+    assert out.decode().strip() == __version__
 
 
 async def test_real_worker_survives_web_server_closure(dashboard, monkeypatch):

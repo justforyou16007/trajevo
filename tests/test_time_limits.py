@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import asyncio
-from pathlib import Path
 import sys
 from types import SimpleNamespace
 
@@ -44,8 +42,6 @@ async def test_analysis_waits_without_a_deadline_but_honors_limits_and_stop(tmp_
 
     class Client:
         def __init__(self, *args): pass
-        async def __aenter__(self): return self
-        async def __aexit__(self, *args): pass
         async def start(self, prompt):
             write_json(work / "prepared.json", {"scenes": [{"id": "s1", "title": "Orders", "prompt": "Audit orders"}],
                 "references": {"status": "not_applicable", "reason": "Original business request"}})
@@ -55,7 +51,7 @@ async def test_analysis_waits_without_a_deadline_but_honors_limits_and_stop(tmp_
                 (store.root / "private/stop").touch()
         async def poll(self):
             polls.append(clock[0])
-            return {"state": {"status": "running" if len(polls) == 1 else "idle"}}
+            return {"status": "running" if len(polls) == 1 else "idle", "pending_permissions": [], "last_error": None}
         async def stop(self): stops.append(True)
 
     async def analysis(*args): pass
