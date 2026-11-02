@@ -8,7 +8,7 @@ Paseo manages host analysis and persistent author containers with a local web UI
 
 ## Setup
 
-Requirements: Python 3.11+, uv, Node.js/npm, the host Claude Code or Codex CLI selected by `roles.analysis.harness`, and a Linux Docker engine. Docker Desktop works on Windows; Harbor runs on the host.
+Requirements: Python 3.11+, uv, Node.js, the host Claude Code or Codex CLI selected by `roles.analysis.harness`, and a Linux Docker engine. npm is needed when installing Paseo. Docker Desktop works on Windows; Harbor runs on the host.
 
 ```bash
 uv tool install harbor==0.25.0
@@ -24,7 +24,7 @@ trajevo setup --config configs/local.yaml
 
 The default model is `deepseek-v4.1-flash-1017`. Each role can select its own model, endpoint and key. Analysis, author and solver roles support Claude Code or Codex. The simulated user defaults to Harbor's host-side Terminus 2 loop with ACP. RewardKit judges normally call the model directly; `roles.judge.options.judge` overrides the judge type.
 
-`setup` installs pinned host Paseo/SDK packages in the user cache without changing a global Paseo installation. Images preinstall pinned CLI versions, acpx, RewardKit and basic tools; the author image also includes Paseo, Harbor and skills. Tasks must build from `harbor.approved_images`; extend that list for your own bases. Initial setup needs network access. See [configuration](configs/README.md).
+An existing Paseo on PATH is preferred, using its matching SDK and web resources. If no complete installation is found, `setup` installs pinned packages in the user cache. Automatic login assets also stay in the user cache, leaving global installations unchanged. Images preinstall pinned CLI versions, acpx, RewardKit and basic tools; the author image also includes Paseo, Harbor and skills. Tasks must build from `harbor.approved_images`; extend that list for your own bases. Initial setup needs network access. See [configuration](configs/README.md).
 
 ## Web dashboard
 

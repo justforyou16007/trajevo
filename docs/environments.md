@@ -6,7 +6,8 @@
 Paseo 只管理创作会话，Harbor 管理做题与验证生命周期。作者容器不挂载 Docker socket，也不共享 solver 环境。
 
 基础镜像预装 Claude Code、Codex、acpx、RewardKit 与基本工具；CLI 版本与原生 Harbor 安装参数一致时复用已有安装。
-新增依赖写入任务 Dockerfile，利用 Docker 缓存复用。作者技能与工具随包安装；setup 安装用户缓存中的宿主 Paseo/SDK，并构建固定服务镜像。
+新增依赖写入任务 Dockerfile，利用 Docker 缓存复用。作者技能与工具随包安装；宿主优先复用 PATH 中已有的 Paseo 及配套依赖，setup 仅在缺少完整安装时安装用户缓存中的 Paseo/SDK，并构建固定服务镜像。
+支持 npm 的嵌套、提升依赖和符号链接布局。SDK 与网页资源从同一个 CLI 安装解析；自动登录页面保存在用户缓存，不要求全局安装目录可写。
 宿主分析的独立 home 位于 private/homes/analysis/，不会使用个人 Paseo 会话或模型登录配置。网页仍可自动连接该分析会话。
 
 分析直接读取宿主路径；相对用户路径按启动目录解析。业务素材按场景明确选取，保存到 work/analysis/materials/，再交接到 work/<scene>/materials/。

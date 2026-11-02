@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Discover existing Paseo installations on PATH with their matching SDK/server dependencies before falling back to the managed cache; report missing components accurately and keep automatic login assets out of global installations.
 - Move analysis to an isolated native Paseo session on the host; read local input paths directly and allow feedback recovery without Harbor preflight or a production target.
 - Explicitly hand selected business materials and feedback to persistent author workspaces, while keeping reference originals private; preserve authored edits across resumes.
 - Default analysis, author, host Harbor command and overall production time limits to unlimited; allow changing time limits when resuming an existing run.

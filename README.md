@@ -29,8 +29,9 @@ trajevo setup --config configs/local.yaml
 judge 默认是 RewardKit 的直接模型调用，`roles.judge.options.judge` 可覆盖其 judge 类型。
 完整配置说明见 [configs](configs/README.md)。
 
-宿主需要 Node.js、npm，以及 `roles.analysis.harness` 选择的 Claude Code 或 Codex CLI。
-`setup` 将固定版本的宿主 Paseo/SDK 安装到用户缓存，不改动全局 Paseo；镜像预装 Claude Code、Codex、acpx、RewardKit 及基础工具，作者镜像还包含 Paseo、Harbor 和配套技能。
+宿主需要 Node.js，以及 `roles.analysis.harness` 选择的 Claude Code 或 Codex CLI；首次安装 Paseo 时还需要 npm。
+优先复用 PATH 中已有的 Paseo 及其配套 SDK、网页资源；没有完整安装时，`setup` 才将固定版本的 Paseo/SDK 安装到用户缓存。
+自动登录页面使用用户缓存，不写入全局 Paseo 安装目录。镜像预装 Claude Code、Codex、acpx、RewardKit 及基础工具，作者镜像还包含 Paseo、Harbor 和配套技能。
 任务只能基于 `harbor.approved_images` 中的镜像构建，可按需要扩大列表；普通运行会复用镜像和 Docker 缓存。
 版本固定在镜像定义中，首次安装和构建需要联网。
 
