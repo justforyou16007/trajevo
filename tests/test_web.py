@@ -213,3 +213,28 @@ async def test_interrupted_host_feedback_can_resume_without_a_target(dashboard, 
     assert detail['actors'][0]['location'] == 'host'
     response = await client.post(f'/api/runs/{store.data["id"]}/resume', json={})
     assert response.status == 200 and 'resume' in calls[0] and '--target' not in calls[0]
+
+
+async def test_external_host_timeline_is_authenticated_cached_and_redacted(dashboard, monkeypatch):
+    client, _, root = dashboard
+    store = saved_run(root)
+    store.data['actors']['analysis'] = {'location':'host', 'external':True, 'role':'analysis',
+        'workspace':str(store.root/'work/analysis'), 'session':'own-session'}
+    write_json(store.root / 'private/issued.json', {'analysis/job':'scope-private-token'})
+    store.save()
+    calls = []
+    async def logs(current):
+        calls.append(current.actor['session'])
+        return 'Read file -> wrote feedback; scope-private-token'
+    monkeypatch.setattr('trajevo.paseo.Paseo.logs', logs)
+    await client.get('/api/runs')
+    base = f'/api/runs/{store.data["id"]}/actors/analysis'
+    connection = await (await client.get(base + '/connection')).json()
+    assert connection == {'timeline':base + '/timeline'}
+    for _ in range(2):
+        response = await client.get(connection['timeline'])
+        assert response.status == 200 and response.headers['Cache-Control'] == 'no-store'
+        assert (await response.json())['text'] == 'Read file -> wrote feedback; [redacted]'
+    assert calls == ['own-session']
+    client.session.cookie_jar.clear()
+    assert (await client.get(connection['timeline'])).status == 403

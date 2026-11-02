@@ -8,7 +8,8 @@
 | model | 各角色默认模型 |
 | endpoints | 服务地址、直接 api_key、认证头方式；可配置多个独立服务 |
 | roles | analysis/author/solver/user/judge 各自的 model、endpoint、harness、原生 options；analysis 使用宿主 CLI |
-| paseo | 作者镜像、作者网页监听地址/端口、分析/作者的可选会话超时和轮询间隔；宿主分析使用独立的随机本机端口 |
+| paseo.command/home | 宿主已安装的 Paseo CLI argv（默认 [paseo]），以及可选的 Paseo home；复用其服务，不拥有或重启已有 daemon |
+| paseo | 作者镜像、作者网页监听地址/端口、分析/作者的可选会话超时和轮询间隔 |
 | harbor.command/version | 宿主 Harbor 命令与严格固定版本 |
 | harbor.environment | 原生 Harbor 环境设置，默认 Docker |
 | harbor.gateway_host | 求解容器访问宿主网关的地址；Docker Desktop 默认 host.docker.internal |
@@ -17,7 +18,7 @@
 | harbor.retries | 原生基础设施重试及独立 verifier 重评预算 |
 | harbor.timeout_s | 单次宿主 Harbor 命令时限；默认 null，不限时 |
 | harbor.approved_images | 任务允许使用的基础镜像与预构建镜像 |
-| budget | 可选总生产时限、提交数、每场景作者会话次数上限 |
+| budget | 可选总生产时限、有效修订提交数、每场景作者会话次数上限；格式错误与基础设施错误不占提交数 |
 | leakage | 来源别名、文本重合阈值、私有材料保护参数 |
 | export | 上下文长度上限、可选本地 tokenizer JSON、偏好对开关 |
 
@@ -32,6 +33,8 @@ verifier 默认 600 秒，耗时检查可在任务中增大；环境构建、服
 作者与求解 CLI 由原生适配器按 harness 和任务内容拼接参数；MCP 与用户交互来自任务声明，没有通用 args 模板。
 `options` 留给原生实现的高级参数；不要通过 options 注入真实 key，使用 endpoints。
 `roles.<role>.options.env` 可设置该角色的非连接环境变量，例如 `CLAUDE_CODE_EFFORT_LEVEL: low` 控制 Claude Code 的思考投入。连接与 key 始终由 endpoints/网关管理。
+分析/作者的 `options.thinking` 对应原生 Paseo `--thinking`；其余求解参数由 Harbor 原生适配器处理。
+Windows 的非标准安装可直接配置 `paseo.command: ['C:/Program Files/nodejs/node.exe', 'C:/tools/paseo/bin/paseo']`，参数按 argv 传递，无需拼 shell 命令。该路径是示例，替换为实际安装位置。
 judge 的 harness 字段不决定直接模型 judge 的类型；用 `roles.judge.options.judge` 设置 RewardKit 模型字符串或 agent judge。
 
 真实 key 只进入专用网关配置，作者/求解/验证端获得按角色和记录 ID 限定的代理凭据。

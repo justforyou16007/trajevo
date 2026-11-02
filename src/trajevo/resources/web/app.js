@@ -1,6 +1,8 @@
 const $ = id => document.getElementById(id);
 const state = {runs: [], selected: null, detail: null, tab: 'overview', actor: null, file: '', directory: '', config: '', polling: false};
-const labels = {new:'准备启动',analyzing:'宿主分析中',prepared:'分析完成',producing:'正在生产',evaluating:'正在验证',completed:'已完成',incomplete:'未达目标',interrupted:'已中断',stopped:'已停止',budget_exhausted:'预算耗尽',waiting_permission:'等待权限'};
+const labels = {new:'准备启动',analyzing:'宿主分析中',prepared:'分析完成',producing:'正在生产',evaluating:'正在验证',completed:'已完成',incomplete:'未达目标',interrupted:'已中断',infrastructure_error:'运行服务异常，可恢复',stopped:'已停止',budget_exhausted:'预算耗尽',waiting_permission:'等待权限'};
+let timelineUrl = null, timelineLoading = false;
+const actorLog = el('pre', '', 'console'); actorLog.hidden=true; $('paseo').after(actorLog);
 let toastTimer;
 let actorRequest = 0;
 function toast(message) { $('toast').textContent=message; $('toast').hidden=false; clearTimeout(toastTimer); toastTimer=setTimeout(()=>$('toast').hidden=true,4500); }
@@ -27,6 +29,7 @@ function renderRuns() {
   if(!state.runs.length)$('runs').append(el('p','还没有生产记录','empty-note'));
 }
 async function select(id) {
+  timelineUrl=null; actorLog.hidden=true;
   actorRequest++; state.selected=id; state.actor=null; state.file=''; state.directory=''; $('paseo').removeAttribute('src'); $('paseo').hidden=true;
   $('file-list').replaceChildren();$('file-content').textContent='';$('file-name').textContent='选择文件预览';$('copy-file').hidden=true;
   location.hash=id; renderRuns(); await refreshDetail();if(state.tab==='files')await loadFiles('');if(state.tab==='logs')await loadConsole();
@@ -54,7 +57,7 @@ function renderDetail(run) {
   ['宿主分析输入，准备场景和素材','持久作者工作区创作与修订','Harbor 求解与内部验收','导出合格的真实求解轨迹'].forEach((text,index)=>{const row=el('li',undefined,index<stage?'done':index===stage?'current':''); row.append(el('span',index<stage?'✓':String(index+1).padStart(2,'0')),el('span',text));$('stages').append(row);});
   $('submissions').replaceChildren();
   for(const sub of run.submissions) {
-    const row=el('div',undefined,'submission'); let status=sub.accepted?'已接受':sub.check&&!sub.check.passed?'来源检查未通过':sub.attempts.length?'验证未通过':'等待评估';
+    const row=el('div',undefined,'submission'); let status=sub.accepted?'已接受':sub.status==='infrastructure_error'?'运行服务异常，可恢复':sub.check&&!sub.check.passed?'来源检查未通过':sub.attempts.length?'验证未通过':'等待评估';
     const detail=sub.check&&!sub.check.passed?(sub.check.reasons||[]).join('；'):sub.attempts.map((a,i)=>`求解 ${i+1}：${a.graded?(a.passed?'通过':`得分 ${a.score}`):'未评分'}${a.trajectory_problems?.length?' · '+a.trajectory_problems.join('；'):''}`).join(' / ')||'提交后将运行参考解、空操作和真实求解。';
     row.append(el('strong',sub.id),el('span',status,`badge ${sub.accepted?'completed':''}`),el('p',detail)); $('submissions').append(row);
   }
@@ -73,16 +76,31 @@ function renderActors() {
 async function chooseActor(id) {
   const actor=state.detail.actors.find(a=>a.id===id); if(!actor)return;
   const request=++actorRequest, run=state.selected; state.actor=id;
+  timelineUrl=null; actorLog.hidden=true;
   $('paseo').hidden=true; $('paseo').removeAttribute('src'); $('paseo-link').removeAttribute('href');
   $('author-controls').hidden=false; $('author-hint').textContent='正在自动连接作者会话…'; renderActors();
   try {
     const data=await api(`/api/runs/${run}/actors/${encodeURIComponent(id)}/connection`);
     if(request!==actorRequest || state.selected!==run)return;
+    if(data.timeline) {
+      timelineUrl=data.timeline; actorLog.hidden=false; $('paseo-link').hidden=true;
+      $('author-hint').textContent=`宿主分析 · 会话记录自动更新。工作区：${actor.workspace}`;
+      await loadTimeline(); return;
+    }
+    $('paseo-link').hidden=false;
     const url=safeLocalUrl(data.url);
     $('paseo-link').href=url.href; $('paseo').src=url.href; $('paseo').hidden=false;
     $('author-hint').textContent=`${actor.location==='host'?'宿主分析':'持久作者容器'} · 已自动配置连接。工作区：${actor.workspace}`;
   }catch(error){if(request===actorRequest){$('author-hint').textContent=error.message;toast(error.message);}}
 }
+async function loadTimeline() {
+  if(!timelineUrl || timelineLoading || state.tab!=='authors')return;
+  const url=timelineUrl; timelineLoading=true;
+  try {const data=await api(url); if(url===timelineUrl)actorLog.textContent=data.text||'等待会话输出…';}
+  catch(error){if(url===timelineUrl)actorLog.textContent=error.message;}
+  finally{timelineLoading=false;}
+}
+setInterval(loadTimeline,10000);
 async function loadFiles(path='') {
   const id=state.selected; try {
     const data=await api(`/api/runs/${id}/files?${new URLSearchParams({path})}`); if(state.selected!==id)return;

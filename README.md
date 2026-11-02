@@ -29,9 +29,10 @@ trajevo setup --config configs/local.yaml
 judge 默认是 RewardKit 的直接模型调用，`roles.judge.options.judge` 可覆盖其 judge 类型。
 完整配置说明见 [configs](configs/README.md)。
 
-宿主需要 Node.js，以及 `roles.analysis.harness` 选择的 Claude Code 或 Codex CLI；首次安装 Paseo 时还需要 npm。
-优先复用 PATH 中已有的 Paseo 及其配套 SDK、网页资源；没有完整安装时，`setup` 才将固定版本的 Paseo/SDK 安装到用户缓存。
-自动登录页面使用用户缓存，不写入全局 Paseo 安装目录。镜像预装 Claude Code、Codex、acpx、RewardKit 及基础工具，作者镜像还包含 Paseo、Harbor 和配套技能。
+宿主需安装 Paseo CLI，以及 `roles.analysis.harness` 选择的 Claude Code 或 Codex CLI；npm 安装可用 `npm install -g @getpaseo/cli`。
+`setup` 检查已有 CLI 并构建镜像，不安装私有 SDK，也不复制 Paseo 网页资源。可用 `paseo.command` 指定命令 argv，`paseo.home` 选择宿主服务。
+分析复用现有 Paseo daemon；尚未启动时调用原生启动命令，每次会话单独传入网关连接配置。不会重启或关闭已有服务。
+镜像预装 Claude Code、Codex、acpx、RewardKit 及基础工具，作者镜像还包含 Paseo、Harbor 和配套技能。
 任务只能基于 `harbor.approved_images` 中的镜像构建，可按需要扩大列表；普通运行会复用镜像和 Docker 缓存。
 版本固定在镜像定义中，首次安装和构建需要联网。
 
@@ -42,7 +43,7 @@ trajevo web
 ```
 
 浏览器自动打开 `http://127.0.0.1:8787`。点击“新建生产”，填写 prompt、目标完整轨迹数、输出目录和配置文件，即可开始。
-在同一网页查看进度、验证结果、反馈、文件预览和实时日志。“作者会话”自动连接对应的 Paseo 对话，也可在新窗口打开，无需手工填写地址或密码。
+在同一网页查看进度、验证结果、反馈、文件预览和实时日志。“作者会话”直接显示宿主分析记录；容器作者自动连接原生 Paseo 页面，也可在新窗口打开，无需手工填写地址或密码。
 模型、key 和高级运行设置使用所选 YAML 配置；界面显示启动目录，所有相对路径均以该目录为基准。
 
 默认发现启动目录下 `runs/` 中的生产记录；其他输出目录可用侧栏“打开已有输出目录”加入。
@@ -76,11 +77,12 @@ trajevo stop --out runs/demo
 一个目录对应一次生产，无 iter 层。已有生产目录用 `resume`，不会静默重跑已完成任务。
 新提示、新执行配置或新生产批次使用新的输出目录。更换 endpoint 的 key、调整运行时限可以在原目录恢复。
 基础设施错误不会被当作能力得分；不确定是否完成的付费试次会停止并保留证据，避免隐式重复购买。
+格式错误不占提交额度；来源检查失败或有明确评分的任务占一次额度。基础设施错误不占额度，并暂停生产，使用 `resume` 恢复原修订和已有 Harbor 证据。相同修订的并发提交合并，达到额度后仍可返回缓存结果。
 
-启动后 `status` 显示每个 Paseo 网页地址及作者工作区；登录密码位于对应的 `private/*-connection.json`。
-使用 `trajevo web` 的“作者会话”会自动登录；单独打开 `status` 的原始 Paseo 地址时仍可手工直接连接。
+启动后 `status` 显示 Paseo 地址、会话 ID 及工作区。宿主 Paseo 由用户管理；容器作者的登录密码位于对应的 `private/*-connection.json`。
+网页直接读取宿主分析会话记录；容器作者页面自动登录，单独打开其原始 Paseo 地址时仍可手工直接连接。
 可在网页中查看会话，也可直接打开宿主的 `work/<scene>/` 查看、编辑作者内容。
-作者服务保留以便检查；`stop` 停止本次生产的服务，保留文件。
+作者服务保留以便检查；`stop` 只取消本次宿主分析会话、移除本次拥有的容器服务，保留文件与共享 Paseo daemon。
 
 ## 输出与验收
 
@@ -90,7 +92,7 @@ runs/demo/                 --out 指定
   feedback.md              按业务场景组织的探索反馈
   references/              来源范围与适用时的原题查重文本
   work/analysis/           宿主分析工作区，含 prepared.json 和待交接的 materials/
-  work/<scene>/            持久作者工作区、反馈、选定素材、任务与提交报告
+  work/<scene>/            request.json、持久作者文件、反馈、选定素材、任务与提交报告
   tasks/<revision>/        不可变任务快照，含环境源码和初始材料
   evaluations/<revision>/  Harbor 原生 jobs/trials、验证、artifact 与 ATIF
   reports/usage.json       各角色原始用量、调用数、耗时；未配置价格时费用为 null

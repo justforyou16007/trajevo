@@ -7,13 +7,13 @@ Use create-task for the native Harbor format and rewardkit for rubric/programmat
 grading. The host runs Harbor 0.25.0. Do not reconstruct an Agent loop or container
 runner. Python, Node, CLI tools and these skills are preinstalled.
 
-Read /workspace/scene.json. Choose the task's tools, supplied skills, interaction,
+Read /workspace/request.json. Choose the task's tools, supplied skills, interaction,
 materials, business entities and difficulty yourself, respecting user requirements.
 Use original instances and answers, not copied or lightly reworded references.
 
 Write tasks/<name>/ with native task.toml, instruction.md, environment/,
 solution/solve.sh and tests/test.sh. Write LF shell scripts. Use an approved base
-from scene.json; task-specific dependencies belong in the Dockerfile. The host
+from request.json.approved_images; task-specific dependencies belong in the Dockerfile. The host
 owns Docker, so submit rather than trying to use a Docker socket.
 The approved runtime has Python 3, Node, git, curl, jq, bash, tmux, Claude Code,
 Codex and RewardKit. WORKDIR is /app. There is no need to inspect framework source.

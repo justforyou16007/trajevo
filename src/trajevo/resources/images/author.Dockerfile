@@ -8,7 +8,6 @@ RUN python3 -m pip install --break-system-packages --no-cache-dir 'pypdf>=4'
 RUN uv tool install --python 3.13 harbor==0.25.0 \
     && uv tool install --python 3.13 harbor-rewardkit==0.2.3
 RUN npm install -g @anthropic-ai/claude-code@2.1.201 @openai/codex@0.164.0 acpx@0.21.1
-COPY resources/paseo.mjs /opt/trajevo/paseo.mjs
 COPY resources/submit.py /usr/local/bin/trajevo-task
 COPY resources/skills /opt/trajevo/skills
 RUN chmod +x /usr/local/bin/trajevo-task

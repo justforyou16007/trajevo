@@ -12,7 +12,7 @@ from urllib.parse import quote
 
 from aiohttp import ClientError, ClientSession
 
-from trajevo.config import Config
+from trajevo.config import Config, ConfigError
 from trajevo.fsutil import read_json, write_json
 from trajevo.process import run
 from trajevo.state import Store
@@ -25,14 +25,14 @@ PASEO_CONNECT_PAGE = "/usr/local/lib/node_modules/@getpaseo/server/dist/server/w
 
 async def inspect(name: str) -> dict | None:
     try:
-        return json.loads(await run(["docker", "inspect", name]))[0]
+        return json.loads(await run(["docker", "inspect", name], timeout=20))[0]
     except RuntimeError:
         return None
 
 
 async def setup(config: Config) -> dict:
     from trajevo.host import setup_host
-    host = await setup_host()
+    host = await setup_host(config)
     images = [("runtime", "trajevo-runtime:24.04"), ("author", config.paseo.image), ("gateway", GATEWAY_IMAGE)]
     for kind, tag in images:
         print(f"Building {tag}", flush=True)
@@ -45,19 +45,14 @@ async def author_connection(store: Store, actor_id: str) -> str:
     """Bootstrap native browser storage at this daemon's own loopback origin."""
     actor = store.data["actors"][actor_id]
     if actor.get("location") == "host":
-        from trajevo.host import instance
-        if not instance(store.root / "private/homes" / actor_id / ".paseo"):
+        from trajevo.process import process_alive
+        if not actor.get("pid") or not process_alive(actor["pid"]):
             raise ValueError("宿主分析会话未运行，请先恢复生产。")
-    # Also works for already running containers created before the dashboard
-    # gained automatic login. New containers mount this public page read-only.
+    # The small bootstrap page is mounted read-only by the author service.
     else:
         item = await inspect(actor["container"])
         if not item or item.get("Config", {}).get("Labels", {}).get("trajevo.run") != store.data["id"] or not item["State"]["Running"]:
             raise ValueError("作者容器未运行，请先恢复生产。")
-        try:
-            await run(["docker", "exec", actor["container"], "test", "-f", PASEO_CONNECT_PAGE])
-        except RuntimeError:
-            await run(["docker", "cp", str(ASSETS / "web/paseo-connect.html"), f"{actor['container']}:{PASEO_CONNECT_PAGE}"])
     connection = read_json(store.root / "private" / f"{actor_id}-connection.json")
     server_id = (store.root / "private/homes" / actor_id / ".paseo/server-id").read_text(encoding="utf-8").strip()
     data = {"server_id": server_id, "password": connection["password"],
@@ -84,6 +79,10 @@ class Deployment:
         return item
 
     async def gateway(self) -> dict:
+        try:
+            await run(["docker", "version", "--format", "{{.Server.Version}}"], timeout=20)
+        except (RuntimeError, asyncio.TimeoutError) as exc:
+            raise ConfigError("Docker engine is unavailable or did not respond within 20s; check Docker before resuming") from exc
         if not await inspect(self.network):
             await run(["docker", "network", "create", "--label", f"trajevo.run={self.store.data['id']}", self.network])
         directory = self.private / "gateway-config"

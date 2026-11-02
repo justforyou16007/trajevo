@@ -1,0 +1,79 @@
+import asyncio
+import json
+import sys
+
+import pytest
+
+from trajevo.config import Config, Endpoint
+from trajevo.fsutil import write_json
+from trajevo.paseo import Paseo
+from trajevo.process import run
+from trajevo.state import Store
+
+
+def session(tmp_path):
+    config = Config(endpoints={"main": Endpoint(upstream="https://example.invalid")},
+                    paseo={"command": [sys.executable, "a path/cli.js"]})
+    store = Store.create(tmp_path / "run", config, "request", 1)
+    store.data["actors"]["analysis"] = {"location": "host", "role": "analysis", "workspace": str(tmp_path)}
+    write_json(store.root / "private/analysis-env.json", {"ANTHROPIC_API_KEY": "scoped-key"})
+    return store, config, Paseo(store, config, "analysis")
+
+
+async def test_cli_json_is_separate_from_stderr_warnings():
+    output = await run([sys.executable, "-c", "import sys; print('warning',file=sys.stderr); print('{}')"], separate_stderr=True)
+    assert json.loads(output) == {}
+
+
+async def test_cli_argv_preserves_prompt_and_environment_and_reattaches_running_session(tmp_path, monkeypatch):
+    store, config, client = session(tmp_path)
+    calls = []
+    async def invoke(argv, **kwargs):
+        calls.append(argv)
+        assert kwargs["separate_stderr"]
+        if "inspect" in argv:
+            return '{"Status":"running","PendingPermissions":[]}'
+        return '{"agentId":"own-session"}'
+    monkeypatch.setattr("trajevo.paseo.run", invoke)
+    prompt = '--task with spaces; $(never execute)'
+    assert await client.start(prompt) == "own-session"
+    assert calls[0][-2:] == ["--", prompt]
+    assert calls[0].index("--json") < calls[0].index("--")
+    assert "ANTHROPIC_API_KEY=scoped-key" in calls[0]
+    assert store.data["actors"]["analysis"].get("pending_start") is None
+    assert await client.start("do not purchase twice") == "own-session"
+    assert len(calls) == 2 and "inspect" in calls[1]
+
+
+async def test_ambiguous_launch_recovers_by_unique_label_without_purchasing_again(tmp_path, monkeypatch):
+    store, _, client = session(tmp_path)
+    calls = []
+    async def invoke(action, *args, **kwargs):
+        calls.append((action, args))
+        if action == "run":
+            raise asyncio.TimeoutError()
+        assert action == "ls" and args[0] == "--all" and args[-1].startswith("launch=")
+        return [{"id": "recovered-session"}]
+    monkeypatch.setattr(client, "command", invoke)
+    with pytest.raises(asyncio.TimeoutError):
+        await client.start("a task")
+    assert store.data["actors"]["analysis"]["pending_start"]
+    assert await client.start("same task") == "recovered-session"
+    assert [item[0] for item in calls] == ["run", "ls"]
+
+
+async def test_stop_targets_only_owned_agent_and_logs_are_plain_text(tmp_path, monkeypatch):
+    _, _, client = session(tmp_path)
+    client.actor["session"] = "own-session"
+    client.actor.update(location="container", container="owned-author")
+    calls = []
+    async def invoke(argv, **kwargs):
+        calls.append(argv)
+        if "inspect" in argv:
+            return '{"Status":"running"}'
+        return 'actual assistant and tool activity' if "logs" in argv else '{}'
+    monkeypatch.setattr("trajevo.paseo.run", invoke)
+    assert await client.logs() == 'actual assistant and tool activity'
+    await client.stop()
+    assert calls[-1] == ["docker", "exec", "--user", "paseo", "owned-author", "paseo", "stop", "--json", "own-session"]
+    assert "--json" not in calls[0] and all("--all" not in argv for argv in calls)

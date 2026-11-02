@@ -1,86 +1,96 @@
-import json
 from pathlib import Path
+import sys
 
 import pytest
 
-from trajevo.config import ConfigError
-from trajevo.host import setup_host, tools, web_assets
+from trajevo.config import Config, ConfigError, Endpoint
+from trajevo.host import command, setup_host, analysis, stop_analysis
+from trajevo.deployment import Deployment
+from trajevo.fsutil import read_json
+from trajevo.state import Store
 
 
-def cli_package(root, version="0.11.2"):
-    root.mkdir(parents=True)
-    (root / "package.json").write_text(json.dumps({"name":"@getpaseo/cli","version":version}))
-    (root / "bin").mkdir()
-    (root / "bin/paseo").write_text("// installed CLI")
-    return root
+def test_external_executable_needs_no_npm_sdk_or_server(monkeypatch):
+    monkeypatch.setattr("trajevo.host.shutil.which", lambda name: "/tools/paseo" if name == "paseo" else None)
+    assert command() == ["/tools/paseo"]
+    with pytest.raises(ConfigError, match="Paseo CLI not found"):
+        command(["missing"])
 
 
-def executable_path(monkeypatch, executable, node="node"):
-    monkeypatch.setattr("trajevo.host.shutil.which", lambda name: node if name=="node" else str(executable) if name=="paseo" and executable else None)
+def test_windows_npm_shim_resolves_only_public_cli(tmp_path, monkeypatch):
+    shim = tmp_path / "paseo.cmd"
+    cli = tmp_path / "node_modules/@getpaseo/cli/bin/paseo"
+    cli.parent.mkdir(parents=True)
+    cli.touch()
+    monkeypatch.setattr("trajevo.host.shutil.which", lambda name: "node.exe" if name == "node" else str(shim))
+    assert command() == ["node.exe", str(cli)]
+    cli.unlink()
+    with pytest.raises(ConfigError, match="paseo.command"):
+        command()
 
 
-def test_global_windows_npm_shim_uses_matching_nested_sdk_without_private_install(tmp_path, monkeypatch):
-    prefix=tmp_path/"npm"
-    root=cli_package(prefix/"node_modules/@getpaseo/cli")
-    shim=prefix/"paseo.cmd"
-    shim.touch()
-    executable_path(monkeypatch,shim)
-    monkeypatch.setattr("trajevo.host.tools_dir",lambda:tmp_path/"not-installed")
-    seen=[]
-    expected=(["node",str(root/"bin/paseo")],root/"node_modules/@getpaseo/client/dist/index.js",root/"web")
-    def resolve(node, candidate):
-        seen.append(candidate)
-        assert candidate==root
-        return expected
-    monkeypatch.setattr("trajevo.host._package_tools",resolve)
-    assert tools()==expected and seen==[root]
+def test_explicit_command_preserves_paths_with_spaces_and_argv():
+    assert command([sys.executable, "a path/bin/paseo"]) == [sys.executable, "a path/bin/paseo"]
 
 
-def test_posix_global_symlink_layout_is_discovered(tmp_path, monkeypatch):
-    root=cli_package(tmp_path/"lib/node_modules/@getpaseo/cli")
-    executable_path(monkeypatch,root/"bin/paseo")
-    expected=(["node",str(root/"bin/paseo")],root/"client",root/"web")
-    monkeypatch.setattr("trajevo.host._package_tools",lambda node,candidate:expected if candidate==root else pytest.fail("wrong package"))
-    assert tools()==expected
+async def test_setup_only_checks_installed_cli(monkeypatch):
+    calls = []
+    async def invoke(argv, **kwargs):
+        calls.append(argv)
+        return "0.14.0\n"
+    monkeypatch.setattr("trajevo.host.run", invoke)
+    config = Config(endpoints={"main": Endpoint(upstream="https://example.invalid")}, paseo={"command": [sys.executable, "cli.js"]})
+    assert (await setup_host(config))["version"] == "0.14.0"
+    assert calls == [[sys.executable, "cli.js", "--version"]]
 
 
-def test_managed_runtime_remains_a_fallback(tmp_path, monkeypatch):
-    cache=tmp_path/"managed"
-    root=cli_package(cache/"node_modules/@getpaseo/cli", "0.14.0")
-    executable_path(monkeypatch,None)
-    monkeypatch.setattr("trajevo.host.tools_dir",lambda:cache)
-    expected=(["node",str(root/"bin/paseo")],root/"client",root/"web")
-    monkeypatch.setattr("trajevo.host._package_tools",lambda node,candidate:expected)
-    assert tools()==expected
+async def test_external_daemon_reused_with_per_session_credentials_and_never_stopped(tmp_path, monkeypatch):
+    config = Config(endpoints={"main": Endpoint(upstream="https://example.invalid", api_key="upstream-secret")},
+                    paseo={"command": [sys.executable, "cli.js"]})
+    store = Store.create(tmp_path / "run", config, "request", 1)
+    store.data["services"]["gateway"] = {"port": 12345}
+    calls = []
+    async def invoke(argv, **kwargs):
+        calls.append(argv)
+        return '{"listen":"127.0.0.1:6767","localDaemon":"running","connectedDaemon":"reachable"}'
+    monkeypatch.setattr("trajevo.host.run", invoke)
+    actor = await analysis(Deployment(store, config))
+    assert actor["external"] and actor["url"] == "http://127.0.0.1:6767"
+    env = read_json(store.root / "private/analysis-env.json")
+    assert env["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1:12345/")
+    assert env["HOME"] == str(store.root / "private/homes/analysis")
+    assert "upstream-secret" not in str(env)
+    assert not (Path(env["HOME"]) / ".paseo").exists()
+    await stop_analysis(store)
+    assert len(calls) == 1 and calls[0][2:4] == ["daemon", "status"]
 
 
-def test_missing_node_and_incomplete_paseo_have_distinct_errors(tmp_path, monkeypatch):
-    shim=tmp_path/"paseo.cmd"
-    executable_path(monkeypatch,shim,node=None)
-    with pytest.raises(ConfigError,match="Node.js is not on PATH"):
-        tools()
-    executable_path(monkeypatch,shim)
-    monkeypatch.setattr("trajevo.host.tools_dir",lambda:tmp_path/"absent")
-    with pytest.raises(ConfigError,match="Paseo is on PATH.*npm package/SDK"):
-        tools()
+async def test_unresponsive_docker_fails_before_creating_any_services(tmp_path, monkeypatch):
+    import asyncio
+    config = Config(endpoints={"main": Endpoint(upstream="https://example.invalid")})
+    store = Store.create(tmp_path / "run", config, "request", 1)
+    calls = []
+    async def invoke(argv, **kwargs):
+        calls.append(argv)
+        assert kwargs["timeout"] == 20
+        raise asyncio.TimeoutError()
+    monkeypatch.setattr("trajevo.deployment.run", invoke)
+    with pytest.raises(ConfigError, match="Docker engine is unavailable"):
+        await Deployment(store, config).gateway()
+    assert len(calls) == 1 and "version" in calls[0] and store.data["services"] == {}
 
 
-async def test_setup_reuses_global_install_and_writes_only_user_cache(tmp_path, monkeypatch):
-    root=cli_package(tmp_path/"global/node_modules/@getpaseo/cli")
-    source=root/"web"
-    source.mkdir()
-    (source/"index.html").write_text("<html>Native Paseo</html>")
-    executable_path(monkeypatch,root/"bin/paseo")
-    monkeypatch.setattr("trajevo.host.tools_dir",lambda:tmp_path/"cache/paseo-0.14.0")
-    monkeypatch.setattr("trajevo.host.tools",lambda:(["node",str(root/"bin/paseo")],root/"client",source))
-    async def forbidden(*args,**kwargs):
-        pytest.fail("existing Paseo must not trigger npm installation")
-    monkeypatch.setattr("trajevo.host.run",forbidden)
-    result=await setup_host()
-    assert result=={"version":"0.11.2","path":str(root)}
-    page=web_assets(source)
-    assert page.is_relative_to(tmp_path/"cache")
-    assert (page/"index.html").read_text()=="<html>Native Paseo</html>"
-    assert (page/"trajevo-connect.html").is_file()
-    assert not (source/"trajevo-connect.html").exists()
-    assert web_assets(source)==page
+async def test_explicit_stop_can_release_an_owned_private_daemon_without_selecting_shared_home(tmp_path, monkeypatch):
+    config = Config(endpoints={"main": Endpoint(upstream="https://example.invalid")})
+    store = Store.create(tmp_path / "run", config, "request", 1)
+    store.data["actors"]["analysis"] = {"location":"host", "launcher_pid":123}
+    home = store.root / "private/homes/analysis/.paseo"
+    home.mkdir(parents=True)
+    (home / "paseo.pid").touch()
+    calls = []
+    monkeypatch.setattr("trajevo.host.command", lambda: ["paseo"])
+    async def invoke(argv, **kwargs):
+        calls.append(argv)
+    monkeypatch.setattr("trajevo.host.run", invoke)
+    await stop_analysis(store)
+    assert calls == [["paseo", "daemon", "stop", "--home", str(home), "--force", "--json"]]

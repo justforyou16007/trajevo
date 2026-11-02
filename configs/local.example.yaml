@@ -13,6 +13,8 @@ roles:
   user: {harness: terminus-2, endpoint: main}  # native host-side user loop keeps private goals off target CLI argv
   judge: {harness: claude-code, endpoint: main}
 paseo:
+  command: [paseo]               # installed public CLI; Windows npm shims resolve automatically
+  home: null                    # optional host Paseo home; default uses your existing daemon
   image: trajevo-author:0.14.0
   port: 0                       # choose a free local port per author
   timeout_s: null                # no analysis/author turn deadline; optional seconds
@@ -25,7 +27,7 @@ harbor:
   approved_images: [trajevo-runtime:24.04]
 budget:
   seconds: null                 # no overall wall-clock deadline; optional seconds
-  submissions: 32
+  submissions: 32              # checked revisions; invalid packages/infra errors do not count
   author_sessions: 2
 leakage:
   source_labels: []              # optional names/aliases to reject in final tasks

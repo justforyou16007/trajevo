@@ -140,7 +140,8 @@ async def dispatch(args: argparse.Namespace) -> dict:
                     await stop(store)
                 store.save()
             summary = export_run(store, config)
-            store.data["status"] = "completed" if summary["target_reached"] else "incomplete"
+            store.data["status"] = "completed" if summary["target_reached"] else (
+                "infrastructure_error" if report.get("retryable") else "incomplete")
             store.save()
             return {"status": store.data["status"], "out": str(store.root), "report": report, **summary}
         if store.data["target"] is None:
@@ -160,7 +161,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 1 if result.get("status") in ("incomplete", "interrupted", "waiting_permission", "budget_exhausted") else 0
+    return 1 if result.get("status") in ("incomplete", "interrupted", "infrastructure_error", "waiting_permission", "budget_exhausted") else 0
 
 
 if __name__ == "__main__":

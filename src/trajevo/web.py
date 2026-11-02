@@ -99,6 +99,7 @@ class Dashboard:
                 "session": actor.get("session"), "location": actor.get("location", "container")} for name, actor in data["actors"].items()]
             result["scenes"] = data["scenes"]
             result["submissions"] = [{"id": name, "scene": item["scene"], "check": item.get("check"),
+                "status": item.get("status"),
                 "accepted": item.get("evaluation", {}).get("accepted", False),
                 "attempts": [{k: a.get(k) for k in ("graded", "passed", "score", "elapsed_s", "trajectory_problems")}
                     for a in item.get("evaluation", {}).get("attempts", [])]} for name, item in data["submissions"].items()]
@@ -276,13 +277,42 @@ def create_app(cwd: Path, config: str = "configs/local.yaml") -> web.Application
         actor = request.match_info["actor"]
         if actor not in store.data["actors"]:
             raise web.HTTPNotFound()
+        if store.data["actors"][actor].get("external"):
+            return web.json_response({"timeline": f"/api/runs/{store.data['id']}/actors/{actor}/timeline"})
         return web.json_response({"url": await author_connection(store, actor)})
+
+    timeline_cache, timeline_locks = {}, {}
+
+    async def timeline(request):
+        from trajevo.config import Config
+        from trajevo.paseo import Paseo
+        store = dashboard.store(request.match_info["id"])
+        actor_id = request.match_info["actor"]
+        actor = store.data["actors"].get(actor_id)
+        if not actor or not actor.get("external"):
+            raise web.HTTPNotFound()
+        if not actor.get("session"):
+            return web.json_response({"text": "会话正在启动…"})
+        key = (store.data["id"], actor_id, actor["session"])
+        async with timeline_locks.setdefault(key, asyncio.Lock()):
+            cached = timeline_cache.get(key)
+            if cached and time.monotonic() - cached[0] < 10:
+                return web.json_response({"text": cached[1]})
+            try:
+                async with Paseo(store, Config.model_validate(store.data["config"]), actor_id) as client:
+                    items = await client.logs()
+            except (RuntimeError, asyncio.TimeoutError):
+                return web.json_response({"error": "会话服务暂时不可用，请检查 Paseo 后重试。"}, status=503)
+            text = dashboard.redact(store, items)
+            timeline_cache[key] = (time.monotonic(), text[-512 * 1024:])
+            return web.json_response({"text": timeline_cache[key][1]})
 
     app.add_routes([web.get("/", index), web.get("/assets/{name}", assets), web.get("/api/settings", settings),
         web.get("/api/runs", runs), web.post("/api/runs", create), web.post("/api/attach", attach),
         web.get("/api/runs/{id}", detail), web.post("/api/runs/{id}/{action:resume|stop}", action),
         web.get("/api/runs/{id}/files", files), web.get("/api/runs/{id}/console", console),
-        web.get("/api/runs/{id}/actors/{actor}/connection", connection)])
+        web.get("/api/runs/{id}/actors/{actor}/connection", connection),
+        web.get("/api/runs/{id}/actors/{actor}/timeline", timeline)])
     return app
 
 

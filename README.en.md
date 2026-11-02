@@ -24,7 +24,7 @@ trajevo setup --config configs/local.yaml
 
 The default model is `deepseek-v4.1-flash-1017`. Each role can select its own model, endpoint and key. Analysis, author and solver roles support Claude Code or Codex. The simulated user defaults to Harbor's host-side Terminus 2 loop with ACP. RewardKit judges normally call the model directly; `roles.judge.options.judge` overrides the judge type.
 
-An existing Paseo on PATH is preferred, using its matching SDK and web resources. If no complete installation is found, `setup` installs pinned packages in the user cache. Automatic login assets also stay in the user cache, leaving global installations unchanged. Images preinstall pinned CLI versions, acpx, RewardKit and basic tools; the author image also includes Paseo, Harbor and skills. Tasks must build from `harbor.approved_images`; extend that list for your own bases. Initial setup needs network access. See [configuration](configs/README.md).
+Install the Paseo CLI first, for example with `npm install -g @getpaseo/cli`. `setup` checks the installed CLI and builds images; it neither installs a private SDK nor copies Paseo web assets. Set `paseo.command` to an executable argv and `paseo.home` to select a host daemon when needed. Host analysis reuses that daemon, starts it only if stopped, and passes gateway settings per agent. Existing daemons are never restarted or stopped. Images preinstall pinned CLI versions, acpx, RewardKit and basic tools; the author image also includes Paseo, Harbor and skills. Tasks must build from `harbor.approved_images`; extend that list for your own bases. Initial setup needs network access. See [configuration](configs/README.md).
 
 ## Web dashboard
 
@@ -33,7 +33,7 @@ trajevo web
 ```
 
 The browser opens `http://127.0.0.1:8787`. Choose New production, enter a prompt, complete-trajectory target, output directory and configuration file, then start.
-View progress, verifier results, feedback, output files and live logs in the same dashboard. Author sessions automatically connect to the matching Paseo conversation, including in a new window, without entering a host, port or password.
+View progress, verifier results, feedback, output files and live logs in the same dashboard. The sessions tab displays host analysis activity directly and automatically connects container authors to their native Paseo page, without entering a host, port or password.
 Models, keys and advanced settings come from the selected YAML configuration. Relative paths resolve from the displayed server working directory.
 
 Runs under the working directory's `runs/` folder are discovered automatically. Attach other output directories from the sidebar. Continue prepared feedback with a target, resume existing production or stop it.
@@ -62,9 +62,9 @@ trajevo stop --out runs/demo
 ```
 
 One output directory is one production run, without iter folders. Resume explicitly; completed evidence is reused. Use a new output directory for changed prompts or execution configuration. Endpoint keys and time limits may change when resuming in place. Ambiguous unfinished paid trials stop for inspection rather than silently purchasing another attempt.
+Invalid packages do not consume the submission budget. Source-check rejections and graded revisions consume one slot. Infrastructure errors are unscored, do not consume a slot, and pause production; resume the same revision with existing Harbor evidence. Concurrent identical revisions share one evaluation, and cached results remain available at the budget limit.
 
-`status` lists Paseo URLs and host workspaces. Passwords are in `private/*-connection.json`. Inspect sessions in the browser and files in `work/<scene>/`. Services remain available after completion; `stop` stops this run's services while preserving files.
-Use the dashboard's Author sessions tab for automatic login. Opening the raw Paseo URL from `status` still allows manual Direct connection using the host, port and password above.
+`status` lists Paseo URLs, session IDs and host workspaces. The host daemon belongs to the user; container passwords are in `private/*-connection.json`. Inspect host activity and automatically connected container sessions in the dashboard, and files in `work/<scene>/`. Services remain available after completion. `stop` cancels this run's analysis agent and removes its owned containers, preserving files and the shared host daemon. Opening a container's raw Paseo URL still permits manual Direct connection.
 
 ## Results
 
@@ -74,7 +74,7 @@ runs/demo/
   feedback.md              exploratory findings organized by business scenario
   references/              source scope and original-task texts when applicable
   work/analysis/           host analysis workspace, prepared.json and staged materials/
-  work/<scene>/            author files, tasks and submission reports
+  work/<scene>/            request.json, persistent author files, tasks and submission reports
   tasks/<revision>/        immutable task source, environment and initial materials
   evaluations/<revision>/  native Harbor jobs/trials, verifier output, artifacts, ATIF
   reports/usage.json       raw provider usage, calls and timing by role

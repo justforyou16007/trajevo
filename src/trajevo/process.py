@@ -48,14 +48,15 @@ def host_env(extra: dict | None = None) -> dict[str, str]:
 
 
 async def run(argv: list[str], *, timeout: float | None = 600, env: dict | None = None,
-              log: Path | None = None, pid_file: Path | None = None) -> str:
+              log: Path | None = None, pid_file: Path | None = None, separate_stderr: bool = False) -> str:
     process = await asyncio.create_subprocess_exec(*map(str, argv), env=env,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, **hidden_process())
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE if separate_stderr else asyncio.subprocess.STDOUT,
+        **hidden_process())
     if pid_file:
         from trajevo.fsutil import write_json
         write_json(pid_file, {"pid": process.pid, "started_at": time.time(), "running": True})
     try:
-        raw, _ = await asyncio.wait_for(process.communicate(), timeout)
+        raw, errors = await asyncio.wait_for(process.communicate(), timeout)
     except BaseException:
         if process.returncode is None:
             process.terminate()
@@ -68,14 +69,15 @@ async def run(argv: list[str], *, timeout: float | None = 600, env: dict | None 
             write_json(pid_file, {"pid": process.pid, "running": False, "returncode": process.returncode})
         raise
     output = raw.decode("utf-8", errors="replace")
+    diagnostics = output + (errors.decode("utf-8", errors="replace") if errors else "")
     if pid_file:
         write_json(pid_file, {"pid": process.pid, "running": False, "returncode": process.returncode})
     if log:
         log.parent.mkdir(parents=True, exist_ok=True)
-        log.write_text(output, encoding="utf-8")
+        log.write_text(diagnostics, encoding="utf-8")
     if process.returncode:
         error = RuntimeError(f"{argv[0]} {argv[1]} failed ({process.returncode}); " +
-                             (f"see {log}" if log else output[-2000:]))
-        error.add_note(output)
+                             (f"see {log}" if log else diagnostics[-2000:]))
+        error.add_note(diagnostics)
         raise error
     return output

@@ -53,6 +53,10 @@ class Store:
     def save(self) -> None:
         write_json(self.path, self.data)
 
+    def used_submissions(self) -> int:
+        return sum(item.get("status") in ("evaluating", "accepted", "rejected")
+                   for item in self.data["submissions"].values())
+
     def lock(self) -> FileLock:
         return FileLock(str(self.root / ".run.lock"), timeout=0)
 

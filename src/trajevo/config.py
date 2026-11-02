@@ -45,6 +45,8 @@ class Role(Settings):
 
 
 class PaseoSettings(Settings):
+    command: list[str] = Field(default_factory=lambda: ["paseo"], min_length=1)
+    home: str | None = None
     image: str = "trajevo-author:0.14.0"
     listen_host: str = "127.0.0.1"
     port: int = Field(default=0, ge=0, le=65535)

@@ -335,3 +335,71 @@ async def test_author_receives_native_root_cause_without_credentials(tmp_path):
                   log=tmp_path / "native.log")
     detail = Pipeline(store, config).diagnostics(caught.value)
     assert "network policy unsupported" in detail and "upstream-private-key" not in detail
+
+
+async def test_invalid_package_and_invalid_queue_json_do_not_consume_submission_budget(tmp_path):
+    store, config = store_at(tmp_path)
+    pipeline = Pipeline(store, config)
+    task = store.root / "work/s1/tasks/invalid"
+    task.mkdir(parents=True)
+    result = await pipeline.submit("s1", {"task": "tasks/invalid"})
+    assert result["status"] == "invalid" and not result["budget_counted"]
+    broken = store.root / "work/s1/.trajevo/requests/broken.json"
+    broken.parent.mkdir(parents=True)
+    broken.write_text("{bad json")
+    assert (await pipeline.submit_file("s1", broken))["status"] == "invalid"
+    assert store.used_submissions() == 0 and store.data["submissions"] == {}
+
+
+async def test_identical_concurrent_submission_and_cached_result_at_budget_limit(tmp_path, monkeypatch):
+    store, config = store_at(tmp_path, target=5)
+    config.budget.submissions = 1
+    task_at(store.root / "work/s1/tasks/audit")
+    pipeline = Pipeline(store, config)
+    calls = []
+    async def evaluate(*args, **kwargs):
+        calls.append(args[0])
+        await asyncio.sleep(.01)
+        return {"accepted": False, "attempts": [], "oracle": {"graded": True, "passed": False},
+                "nop": {"graded": True, "passed": False}}
+    monkeypatch.setattr(pipeline.harbor, "evaluate", evaluate)
+    results = await asyncio.gather(*(pipeline.submit("s1", {"task": "tasks/audit"}) for _ in range(3)))
+    assert len(calls) == 1 and store.used_submissions() == 1
+    assert all(item["status"] == "rejected" for item in results)
+    assert all(item["task"] == results[0]["task"] for item in results)
+
+
+async def test_infrastructure_error_waits_for_explicit_resume_without_consuming_budget(tmp_path, monkeypatch):
+    store, config = store_at(tmp_path)
+    task_at(store.root / "work/s1/tasks/audit")
+    pipeline = Pipeline(store, config)
+    calls = []
+    async def evaluate(*args, **kwargs):
+        calls.append(args[0])
+        if len(calls) == 1:
+            raise RuntimeError("gateway unavailable: upstream-private-key")
+        return {"accepted": False, "attempts": [], "oracle": {"graded": True, "passed": False},
+                "nop": {"graded": True, "passed": False}}
+    monkeypatch.setattr(pipeline.harbor, "evaluate", evaluate)
+    first = await pipeline.submit("s1", {"task": "tasks/audit"})
+    assert first["status"] == "infrastructure_error" and first["retryable"] and not first["budget_counted"]
+    assert "upstream-private-key" not in json.dumps(first) and store.used_submissions() == 0
+    assert (await pipeline.submit("s1", {"task": "tasks/audit"}))["status"] == "infrastructure_error"
+    assert len(calls) == 1
+    pipeline = Pipeline(store, config)  # a new operator-initiated resume
+    pipeline.harbor.retry_failed = True
+    monkeypatch.setattr(pipeline.harbor, "evaluate", evaluate)
+    assert (await pipeline.submit("s1", {"task": "tasks/audit"}))["status"] == "rejected"
+    assert len(calls) == 2 and store.used_submissions() == 1
+
+
+async def test_ungraded_native_result_is_infrastructure_error(tmp_path, monkeypatch):
+    store, config = store_at(tmp_path)
+    task_at(store.root / "work/s1/tasks/audit")
+    pipeline = Pipeline(store, config)
+    async def evaluate(*args, **kwargs):
+        return {"accepted": False, "attempts": [], "oracle": {"graded": False, "passed": False},
+                "nop": {"graded": True, "passed": False}}
+    monkeypatch.setattr(pipeline.harbor, "evaluate", evaluate)
+    report = await pipeline.submit("s1", {"task": "tasks/audit"})
+    assert report["status"] == "infrastructure_error" and store.used_submissions() == 0

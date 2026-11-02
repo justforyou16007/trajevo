@@ -25,53 +25,111 @@ class Pipeline:
         self.deployment = Deployment(store, config)
         self.harbor = Harbor(store, config, self.deployment)
         self.limit = asyncio.Semaphore(config.harbor.concurrency)
+        self.revisions: dict[str, asyncio.Lock] = {}
+        self.attempted: set[str] = set()
+        self.infrastructure_failed = False
 
     async def start(self) -> None:
         await self.harbor.preflight()
         await self.deployment.gateway()
 
+    async def submit_file(self, scene: str, path: Path) -> dict:
+        try:
+            request = read_json(path)
+        except (ValueError, OSError) as exc:
+            return {"status": "invalid", "budget_counted": False, "retryable": False,
+                    "error": self.redact(str(exc)), "accepted": False}
+        return await self.submit(scene, request)
+
+    def record_job(self, request_id: str, job: asyncio.Task) -> None:
+        try:
+            report = job.result()
+        except Exception as exc:
+            report = {"status": "infrastructure_error", "retryable": True, "budget_counted": False,
+                      "error": self.redact(f"{type(exc).__name__}: {exc}"), "diagnostics": self.diagnostics(exc), "accepted": False}
+        scene, name = request_id.split("/")
+        write_json(self.store.root / "work" / scene / ".trajevo/reports" / (name + ".json"), report)
+        self.store.data.setdefault("requests", {})[request_id] = report
+        self.infrastructure_failed |= bool(report.get("retryable"))
+
     async def submit(self, scene: str, request: dict) -> dict:
-        async with self.limit:
-            progress = export_run(self.store, self.config)
-            if progress["target_reached"]:
-                return {"target_reached": True, "remaining_trajectories": 0}
-            if len(self.store.data["submissions"]) >= self.config.budget.submissions:
-                return {"budget_exhausted": True}
-            source = self.store.task(scene, request["task"])
-            slug = re.sub(r"[^a-z0-9_-]", "-", source.name.lower()).strip("-") or "task"
+        try:
+            if not isinstance(request, dict) or not isinstance(request.get("task"), str):
+                raise ValueError("request requires a task directory")
             if not isinstance(request.get("simulated_user", False), bool):
                 raise ValueError("simulated_user must be a JSON boolean")
+            if request.get("persona") is not None and not isinstance(request["persona"], str):
+                raise ValueError("persona must be a relative file path")
+            source = self.store.task(scene, request["task"])
+            slug = re.sub(r"[^a-z0-9_-]", "-", source.name.lower()).strip("-") or "task"
             mode = {"simulated_user": request.get("simulated_user", False), "persona": request.get("persona")}
             key, snapshot = self.store.snapshot(source, scene, slug, mode)
-            submission = self.store.data["submissions"].setdefault(key, {"scene": scene, "snapshot": str(snapshot), "mode": mode})
-            cached = submission.get("evaluation")
-            if self.harbor.retry_failed and cached and any(not a.get("graded") for a in
-                    [cached.get("oracle", {}), cached.get("nop", {}), *cached.get("attempts", [])]):
-                submission.pop("evaluation")
-            if not submission.get("evaluation"):
-                validate_task(snapshot, self.config)
-                for file in snapshot.rglob("*"):
-                    if file.is_file() and any(secret.encode() in file.read_bytes() for secret in private_values(self.store, self.config) if secret):
-                        raise ValueError("submitted task contains an execution credential")
-                persona = mode["persona"]
-                if persona and (not (snapshot / persona).resolve().is_relative_to(snapshot.resolve()) or not (snapshot / persona).is_file()):
-                    raise ValueError("persona must be a file within the submitted task")
-                check = check_task(snapshot, reference_index(self.store, self.config), self.config.leakage, [persona] if persona else ())
-                submission["check"] = check
+            validate_task(snapshot, self.config)
+            for file in snapshot.rglob("*"):
+                if file.is_file() and any(secret.encode() in file.read_bytes() for secret in private_values(self.store, self.config) if secret):
+                    raise ValueError("submitted task contains an execution credential")
+            persona = mode["persona"]
+            if persona and (not (snapshot / persona).resolve().is_relative_to(snapshot.resolve()) or not (snapshot / persona).is_file()):
+                raise ValueError("persona must be a file within the submitted task")
+        except (ValueError, FileNotFoundError, NotADirectoryError, KeyError) as exc:
+            return {"status": "invalid", "budget_counted": False, "retryable": False,
+                    "error": self.redact(str(exc)), "accepted": False}
+        async with self.revisions.setdefault(key, asyncio.Lock()):
+            return await self.evaluate_submission(scene, key, snapshot, mode)
+
+    async def evaluate_submission(self, scene: str, key: str, snapshot: Path, mode: dict) -> dict:
+        async with self.limit:
+            progress = export_run(self.store, self.config)
+            submission = self.store.data["submissions"].get(key)
+            # Return durable evidence before checking limits. A duplicate never buys work.
+            cached_result = submission and submission.get("status") in ("accepted", "rejected", "infrastructure_error")
+            retry = submission and submission.get("status") == "infrastructure_error" and self.harbor.retry_failed and key not in self.attempted
+            if not cached_result or retry:
+                if progress["target_reached"]:
+                    return {"target_reached": True, "remaining_trajectories": 0}
+                if self.store.used_submissions() >= self.config.budget.submissions and not (submission and submission.get("status") == "evaluating"):
+                    return {"budget_exhausted": True}
+            if not submission:
+                submission = {"scene": scene, "snapshot": str(snapshot), "mode": mode}
+                self.store.data["submissions"][key] = submission
+            if not cached_result or retry:
+                self.attempted.add(key)
+                submission["status"] = "evaluating"  # reserve synchronously before any await
+                submission.pop("error", None)
                 self.store.save()
-                if check["passed"]:
-                    evaluation = await self.harbor.evaluate(key, snapshot, user=mode["simulated_user"], persona=mode["persona"])
-                    for attempt in evaluation["attempts"]:
-                        if attempt["graded"] and attempt["passed"]:
-                            segments, problems = trajectory(attempt, self.config, private_values(self.store, self.config))
-                            attempt["trajectory_problems"] = problems or ([] if segments else ["no trainable context"])
-                    evaluation["accepted"] = evaluation["accepted"] and any(
-                        a["passed"] and not a.get("trajectory_problems") for a in evaluation["attempts"])
-                    submission["evaluation"] = evaluation
+                try:
+                    persona = mode["persona"]
+                    check = check_task(snapshot, reference_index(self.store, self.config), self.config.leakage, [persona] if persona else ())
+                    submission["check"] = check
+                    if check["passed"]:
+                        evaluation = await self.harbor.evaluate(key, snapshot, user=mode["simulated_user"], persona=persona)
+                        for attempt in evaluation["attempts"]:
+                            if attempt["graded"] and attempt["passed"]:
+                                segments, problems = trajectory(attempt, self.config, private_values(self.store, self.config))
+                                attempt["trajectory_problems"] = problems or ([] if segments else ["no trainable context"])
+                        evaluation["accepted"] = evaluation["accepted"] and any(
+                            a["passed"] and not a.get("trajectory_problems") for a in evaluation["attempts"])
+                        submission["evaluation"] = evaluation
+                        ungraded = any(not a.get("graded") for a in
+                            [evaluation["oracle"], evaluation["nop"], *evaluation["attempts"]])
+                        submission["status"] = "accepted" if evaluation["accepted"] else ("infrastructure_error" if ungraded else "rejected")
+                    else:
+                        submission["status"] = "rejected"
+                except Exception as exc:
+                    submission.update(status="infrastructure_error", error=self.redact(f"{type(exc).__name__}: {exc}"), diagnostics=self.diagnostics(exc))
+                finally:
                     self.store.save()
             summary = export_run(self.store, self.config)
             return {"task": key, "check": submission.get("check"), "evaluation": self.public_evaluation(submission.get("evaluation", {})),
+                    "status": submission["status"], "budget_counted": submission["status"] != "infrastructure_error",
+                    "retryable": submission["status"] == "infrastructure_error",
+                    **{k: submission[k] for k in ("error", "diagnostics") if k in submission},
                     "target_reached": summary["target_reached"], "remaining_trajectories": summary["remaining_trajectories"]}
+
+    def redact(self, text: str) -> str:
+        for secret in private_values(self.store, self.config):
+            text = text.replace(secret, "[redacted]")
+        return text
 
     def public_evaluation(self, evaluation: dict) -> dict:
         result = {}
@@ -101,7 +159,9 @@ class Pipeline:
     async def produce(self) -> dict:
         started = time.monotonic()
         previous_elapsed = self.store.data.get("elapsed_s", 0)
-        clients, jobs, handled = {}, {}, set(self.store.data.get("requests", {}))
+        clients, jobs = {}, {}
+        handled = {key for key, report in self.store.data.get("requests", {}).items()
+                   if not (report.get("retryable") and self.harbor.retry_failed)}
         try:
             await self.deployment.gateway()
             if not await prepare(self.store, self.config, self.deployment):
@@ -122,7 +182,8 @@ class Pipeline:
                 for scene in scenes:
                     actor = await self.deployment.author(scene["id"], "author")
                     handoff_author(self.store, self.config, scene, actor)
-                    write_json(Path(actor["workspace"]) / "scene.json", {**scene, "target_trajectories": expectations[scene["id"]],
+                    write_json(Path(actor["workspace"]) / "request.json", {"scene": scene, "feedback": "feedback.md",
+                        "target_trajectories": expectations[scene["id"]],
                         "global_target": self.store.data["target"], "approved_images": self.config.harbor.approved_images,
                         "judge_model": self.config.role("judge").model, "harbor_version": self.config.harbor.version})
                     client = await stack.enter_async_context(Paseo(self.store, self.config, scene["id"]))
@@ -144,7 +205,7 @@ class Pipeline:
                         elapsed = previous_elapsed + time.monotonic() - started
                         self.store.data["elapsed_s"] = elapsed
                         summary = read_json(self.store.root / "export/summary.json")
-                        exhausted = (self.config.budget.seconds is not None and elapsed >= self.config.budget.seconds) or len(self.store.data["submissions"]) >= self.config.budget.submissions
+                        exhausted = (self.config.budget.seconds is not None and elapsed >= self.config.budget.seconds) or self.store.used_submissions() >= self.config.budget.submissions
                         stopped = (self.store.root / "private/stop").exists()
                         exhausted = exhausted or stopped
                         for scene_id, client in clients.items():
@@ -153,6 +214,8 @@ class Pipeline:
                                 if directory.is_symlink() or not directory.resolve().is_relative_to(work.resolve()):
                                     raise ValueError("submission queue must stay inside the author workspace")
                             for path in sorted((work / ".trajevo/requests").glob("*.json")):
+                                if self.infrastructure_failed:
+                                    break
                                 if path.is_symlink() or not re.fullmatch(r"[a-zA-Z0-9_-]+", path.stem):
                                     raise ValueError("invalid submission request path")
                                 request_id = f"{scene_id}/{path.stem}"
@@ -160,26 +223,27 @@ class Pipeline:
                                     continue
                                 if len(jobs) >= self.config.harbor.concurrency:
                                     break
-                                if summary["target_reached"] or exhausted:
+                                timed_out = self.config.budget.seconds is not None and elapsed >= self.config.budget.seconds
+                                if summary["target_reached"] or stopped or timed_out:
                                     write_json(work / ".trajevo/reports" / path.name, {"target_reached": summary["target_reached"], "budget_exhausted": exhausted})
                                     handled.add(request_id)
                                     continue
-                                jobs[request_id] = asyncio.create_task(self.submit(scene_id, read_json(path)))
+                                jobs[request_id] = asyncio.create_task(self.submit_file(scene_id, path))
                             for request_id, job in list(jobs.items()):
                                 if not request_id.startswith(scene_id + "/") or not job.done():
                                     continue
-                                try:
-                                    report = job.result()
-                                except Exception as exc:
-                                    report = {"error": str(exc), "diagnostics": self.diagnostics(exc), "accepted": False}
-                                write_json(work / ".trajevo/reports" / (request_id.split("/")[1] + ".json"), report)
-                                self.store.data.setdefault("requests", {})[request_id] = report
+                                self.record_job(request_id, job)
                                 handled.add(request_id)
                                 del jobs[request_id]
                             self.store.save()
                         summary = read_json(self.store.root / "export/summary.json")
+                        exhausted = stopped or (self.config.budget.seconds is not None and elapsed >= self.config.budget.seconds) or self.store.used_submissions() >= self.config.budget.submissions
                         if (summary["target_reached"] or exhausted) and not jobs:
-                            self.store.data["status"] = "stopped" if stopped else ("completed" if summary["target_reached"] else "budget_exhausted")
+                            self.store.data["status"] = "stopped" if stopped else ("completed" if summary["target_reached"] else (
+                                "infrastructure_error" if self.infrastructure_failed else "budget_exhausted"))
+                            break
+                        if not jobs and self.infrastructure_failed:
+                            self.store.data["status"] = "infrastructure_error"
                             break
                         alive = False
                         for scene_id, client in clients.items():
@@ -193,7 +257,7 @@ class Pipeline:
                                 alive = True
                                 if self.config.paseo.timeout_s is not None and time.time() - actor.get("started_at", time.time()) > self.config.paseo.timeout_s:
                                     await client.stop()
-                            elif not exhausted and not summary["target_reached"] and actor["turns"] < self.config.budget.author_sessions:
+                            elif not exhausted and not self.infrastructure_failed and not summary["target_reached"] and actor["turns"] < self.config.budget.author_sessions:
                                 await client.start(f"Continue the scenario. {summary['remaining_trajectories']} qualifying trajectories remain globally. Read host reports, revise failed tasks or create new ones. Use installed skills and finish within the remaining budget.")
                                 actor["turns"] += 1
                                 alive = True
@@ -206,6 +270,8 @@ class Pipeline:
                     # Do not discard pending paid trials when stopping an author session.
                     if jobs:
                         await asyncio.gather(*jobs.values(), return_exceptions=True)
+                        for request_id, job in jobs.items():
+                            self.record_job(request_id, job)
                     for client in clients.values():
                         await client.stop()
         except BaseException:

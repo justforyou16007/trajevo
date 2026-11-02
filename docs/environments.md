@@ -6,12 +6,13 @@
 Paseo 只管理创作会话，Harbor 管理做题与验证生命周期。作者容器不挂载 Docker socket，也不共享 solver 环境。
 
 基础镜像预装 Claude Code、Codex、acpx、RewardKit 与基本工具；CLI 版本与原生 Harbor 安装参数一致时复用已有安装。
-新增依赖写入任务 Dockerfile，利用 Docker 缓存复用。作者技能与工具随包安装；宿主优先复用 PATH 中已有的 Paseo 及配套依赖，setup 仅在缺少完整安装时安装用户缓存中的 Paseo/SDK，并构建固定服务镜像。
-支持 npm 的嵌套、提升依赖和符号链接布局。SDK 与网页资源从同一个 CLI 安装解析；自动登录页面保存在用户缓存，不要求全局安装目录可写。
-宿主分析的独立 home 位于 private/homes/analysis/，不会使用个人 Paseo 会话或模型登录配置。网页仍可自动连接该分析会话。
+新增依赖写入任务 Dockerfile，利用 Docker 缓存复用。作者技能与工具随包安装；setup 检查宿主已有的 Paseo CLI，并构建固定服务镜像。
+Paseo 接入只调用公开的 run/send/inspect/logs/stop 命令，不依赖内部 SDK 或复制网页资源。paseo.command 可指定完整 argv，paseo.home 选择已有宿主服务。
+宿主分析复用该服务，为本次 Agent 单独传入模型网关和 private/homes/analysis/ 中的 CLI home；不会复用个人模型登录配置。网页直接显示该会话记录，stop 只取消本次 Agent，不关闭共享 daemon。
 
 分析直接读取宿主路径；相对用户路径按启动目录解析。业务素材按场景明确选取，保存到 work/analysis/materials/，再交接到 work/<scene>/materials/。
 作者还收到 feedback.md；参考原题、答案、查重库和分析 home 不共享给作者。恢复时保留作者已有修改，不覆盖工作区。
+作者统一读取 request.json 中的场景、材料清单、软目标及运行约定，自行决定规划、工具与任务粒度。
 任务必须把实际依赖的业务文件纳入 environment/ 等提交内容，才能由 Harbor 在独立环境中重建；不能依赖作者容器的临时文件。
 
 任务使用原生 Harbor task.toml、instruction.md、environment/、solution/、tests/。
