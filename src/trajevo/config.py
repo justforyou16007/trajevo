@@ -34,6 +34,10 @@ class Endpoint(Settings):
     auth_header: Literal["both", "bearer", "x-api-key"] = "both"
 
 
+# The desk agent talks to the operator; the rest produce and evaluate tasks inside runs.
+ROLES = ("desk", "analysis", "author", "solver", "user", "judge")
+
+
 class Role(Settings):
     harness: Literal["claude-code", "codex", "terminus-2"] = "claude-code"
     model: str | None = None
@@ -123,14 +127,16 @@ class Config(Settings):
 
     @model_validator(mode="after")
     def check_roles(self) -> Config:
-        if set(self.roles) - {"analysis", "author", "solver", "user", "judge"}:
+        if set(self.roles) - set(ROLES):
             raise ValueError("unknown role name")
-        for name in ("analysis", "author", "solver", "user", "judge"):
+        for name in ROLES:
             role = self.role(name)
             if role.endpoint not in self.endpoints:
                 raise ValueError(f"{name}: unknown endpoint {role.endpoint!r}")
             if name in ("analysis", "author", "solver") and role.harness == "terminus-2":
                 raise ValueError("Terminus is used for the host-side simulated user; choose Claude Code or Codex for authors/solvers")
+        if self.role("desk").harness != "claude-code":
+            raise ValueError("desk: only Claude Code is supported, because paid tools are confirmed through its permission prompts")
         return self
 
     def role(self, name: str) -> Role:
@@ -150,7 +156,10 @@ class Config(Settings):
         return redact(data)
 
     def fingerprint(self) -> str:
-        return hashlib.sha256(json.dumps(self.public(), sort_keys=True).encode()).hexdigest()
+        """Identity of the configuration a run executes with; the desk agent's own role is not part of it."""
+        data = self.public()
+        data["roles"] = {name: role for name, role in data["roles"].items() if name != "desk"}
+        return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
 def load_config(path: str | Path) -> Config:

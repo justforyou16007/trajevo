@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 from aiohttp import ClientError, ClientSession
 
-from trajevo.config import Config, ConfigError
+from trajevo.config import ROLES, Config, ConfigError
 from trajevo.fsutil import read_json, write_json
 from trajevo.process import live_processes, run, terminate_tree
 from trajevo.state import Store
@@ -82,7 +82,7 @@ class Deployment:
         access = self.private / "access.json"
         if not access.exists():
             write_json(access, {role: secrets.token_urlsafe(32) for role in config.roles | dict.fromkeys(
-                ("analysis", "author", "solver", "user", "judge"))})
+                ROLES)})
         self.tokens = read_json(access)
 
     async def owned(self, name: str) -> dict | None:

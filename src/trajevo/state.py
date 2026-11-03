@@ -64,7 +64,7 @@ class Store:
         if self.data["config_sha256"] == config.fingerprint():
             return
         def without_time_limits(data):
-            result = dict(data)
+            result = {**data, "roles": {name: role for name, role in data["roles"].items() if name != "desk"}}
             for section, field in (("paseo", "timeout_s"), ("harbor", "timeout_s"), ("budget", "seconds")):
                 result[section] = {key: value for key, value in data[section].items() if key != field}
             return result

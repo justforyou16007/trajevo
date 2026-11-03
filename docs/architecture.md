@@ -1,18 +1,31 @@
 # Paseo / Harbor 架构
 
-生产是宿主和 agent 之间的消息往来。宿主代码负责调度和可核验的契约；每个 agent 在一个持续的 Paseo 会话里工作，宿主在它空闲时把消息投递进去。
+操作者只和一个总控 agent（desk）对话；生产本身是宿主和 agent 之间的消息往来。宿主代码负责调度和可核验的契约；每个 agent 在一个持续的 Paseo 会话里工作，宿主在它空闲时把消息投递进去。
+
+0. 总控：在用户的宿主 Paseo 里运行，只能调用 `trajevo mcp` 提供的工具（查运行、看方案、请求分析、开始生产、继续、停止、重开场景、复用分析、评估现成任务、给作者带话、取事件），没有 shell，不能改文件。确定性操作（状态校验、启动、停止、预算、不重复购买、脱敏）在工具里；需求澄清、方案讲解和结果解读写在它的 skill 里。开始生产等付费工具由 Claude Code 的权限规则交给操作者点"允许"。宿主观察运行状态的变化，在总控空闲时提醒它取事件。
 
 1. 宿主分析：读取 prompt 与本地/远程资料，保存场景指导、feedback、选定业务素材和适用时的私有原题文本。Paseo 原生会话在宿主运行，不启动分析容器。产出不合格时，错误作为消息发回同一会话，次数有限。
 2. 持久作者：每个场景一个作者容器和一个持续会话，接收指导、feedback 和业务素材，生成、修订可独立重建的 Harbor 任务包。工作区和 home 挂载到宿主保存。角色说明在工作区 CLAUDE.md/AGENTS.md，每轮重新加载；作者笔记（notes/）保存问题、想法与经验，宿主每条消息都附带笔记摘要，上下文被压缩后靠它延续。
 3. 提交验收：作者提交后立即返回。宿主冻结任务，依次运行 `harbor lint`、TrajEvo 镜像与宿主隔离策略、来源与私有材料检查、`harbor check` rubric 评审；之后 Harbor 在独立环境运行 oracle、nop、真实 solver 和 verifier。程序检查或 RewardKit rubric 通过原生验证器执行。评估摘要、脱敏的 solver 轨迹路径和笔记摘要作为下一条消息回到作者会话。
 4. 真实轨迹导出：参考解通过、nop 严格失败、solver 严格通过后，检查模型记录完整性、泄漏和重复情况，再导出完整求解轨迹及 SFT 切片。作者会话和参考解不作为 solver 轨迹导出。
 
-续写由事件驱动：评估报告、操作者消息、达到目标或预算用完；只有作者空闲且无待处理事项时才发有限次数的提醒。操作者只用 `start`/`stop`，网页上可以给 agent 发消息、重开某个场景的会话（新会话从笔记继续），或复用分析开新运行。
+续写由事件驱动：评估报告、操作者消息、达到目标或预算用完；只有作者空闲且无待处理事项时才发有限次数的提醒。操作者的所有操作都经总控的工具完成：工具在后台执行 `trajevo start`（新建、继续、重开场景、复用分析）或 `trajevo stop`；网页只读。
 
 Paseo 公开 CLI、Harbor CLI/JobConfig 与 Gateway 是适配边界。宿主复用外部 Paseo daemon，容器使用原生 Paseo。Harbor 已提供的静态检查与评审直接使用原生命令，TrajEvo 只保留自身策略规则。
 作者输入统一为 request.json、feedback.md、选定材料和宿主消息。代码负责可核验的提交契约与结果事实，Agent 决定内部工作方式并只记录自己的判断。
 运行结束即移除本次的容器和网络（作者等待回答时除外）；状态都在宿主挂载目录，继续时重建容器。
 提交报告区分 invalid、rejected、accepted 和 infrastructure_error。格式和 lint 错误不占额度；评审或试次的基础设施错误暂停生产，继续时重试同一不可变修订并复用已完成的 Harbor 证据，不当作模型失败或另买一次评审或求解。结果不确定的消息投递按已送达处理，不会重发。
 生产策略只包含显式预算、来源隔离、严格通过和训练上下文质量，不预设数据集或强制采样难度窗。
+
+每个事实只有一个写入方：
+
+| 文件 | 唯一写入方 |
+| --- | --- |
+| `runs/<run>/run.json`、`threads/`、`outbox/`、`evaluations/`、`export/` | 该运行的 `trajevo start` 进程（`trajevo stop` 在拿到运行锁时改状态） |
+| `runs/<run>/private/launch.json`、`private/console.log` | 启动该运行的工具（`runs.launch`） |
+| 作者工作区 `work/<scene>/` 的任务、笔记、提交请求 | 该场景作者；角色文件由宿主写入 |
+| `.trajevo/desk/events.jsonl`、`snapshots.json` | `trajevo` 总控进程 |
+| `.trajevo/desk/events-ack.json` | `trajevo mcp`（`events` 工具） |
+| 总控工作区的 `CLAUDE.md`、`.mcp.json`、`.claude/settings.json` | `trajevo` 总控进程 |
 
 复杂任务能力由 Harbor 原生格式提供；各模型服务对 Responses、ACP、MCP、judge 的兼容性仍需实际验证，不能由架构图保证。

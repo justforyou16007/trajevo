@@ -250,7 +250,7 @@ async def test_the_stop_command_ends_background_work_and_leaves_it_retryable(tmp
     async def stop(current, terminate_evaluations=False):
         calls.append(terminate_evaluations)
         return 0
-    monkeypatch.setattr("trajevo.cli.stop", stop)
+    monkeypatch.setattr("trajevo.deployment.stop", stop)
     result = await dispatch(parser().parse_args(["stop", "--out", str(store.root)]))
     submissions = Store(store.root).data["submissions"]
     assert calls == [True] and result["status"] == "stopped"

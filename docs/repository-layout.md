@@ -1,7 +1,7 @@
 # 目录、目标与恢复
 
-`trajevo web` 提供本地网页入口，使用相同的 CLI 工作进程和输出格式。网页启动参数和日志保存在该次输出的 private/web.json 与 private/web-console.log。
-网页可关闭后重开，生产继续运行；默认扫描启动目录的 runs/，其他目录可手动打开。网页预览只提供生产目录内的普通文件，私有凭据目录不作为文件浏览入口。
+`trajevo` 打开总控对话；总控的工具在后台启动 `trajevo start`，启动信息和进程输出保存在该次输出的 private/launch.json 与 private/console.log。总控自身的状态在项目的 `.trajevo/desk/`（会话、事件、快照），不放进 runs/。
+`trajevo web` 只读展示 runs/ 下的运行；网页可随时关闭，生产继续运行。网页预览只提供生产目录内的普通文件，私有凭据目录不作为文件浏览入口。
 
 参见根 README 的输出树。所有输入输出路径相对于执行目录。
 
@@ -23,7 +23,7 @@
 - 作者通过 `trajevo-task` 写入 `.trajevo/requests/` 后立即返回；宿主把完整报告写入 outbox 的 `reports/`，把评估摘要作为 report 消息投递，并把脱敏的 solver 轨迹写入 `rollouts/<revision>/`（作者看到的是 `.trajevo/host/...`）。`trajevo-task --request-id <id>` 读取已有报告，不创建新请求。
 - 作者空闲、没有在评估的提交、没有待发消息、也没声明 done/blocked 时，宿主才发 nudge，连续次数受 `budget.author_nudges` 限制；新的提交会清零。`trajevo-task --status done|blocked|working --note` 写 `.trajevo/status.json`。
 - 达到目标或预算用完时，宿主在每条作者线程记一条 done 并照常停止作者，不再额外开启付费的收尾轮次；如果之后继续运行，done 会随下一条消息送达。
-- 网页上给 agent 发的消息作为 user 类型进入同一线程；生产未运行时排队，下次 start 时投递。
+- 操作者经总控（`message_author`）给 agent 带的话作为 user 类型进入同一线程；生产未运行时排队，下次 start 时投递。
 
 ## 作者笔记
 
@@ -47,4 +47,4 @@ reports/usage.json 累加各角色模型调用的原始 usage 字段，保留 pr
 继续运行会复用已完成的原生评审和 job。Verifier/judge 错误可使用原生 regrade，只重评已有 artifact；未出结论的评审只在显式继续时重做，旧证据移入 private/failed-trials/。
 无法确认完成状态的试次不会自动重复求解；检查 private/jobs/ 日志和原生 Harbor job 后处理。
 `stop` 请求停止新提交、收尾正在运行的评估，再通过原生 Paseo 取消本次宿主分析 Agent、停止作者与网关；共享宿主 Paseo daemon 保留，已开始的模型调用仍可能计费。
-进程异常退出后服务可能仍在运行，可用 `status` 检查、`stop` 关闭。stop 会移除本次服务容器和空网络，持久工作区与 home 保留；继续时重建服务。不会删除其他项目的容器。
+进程异常退出后服务可能仍在运行，可用 `stop` 关闭（或在总控里说停止）。stop 会移除本次服务容器和空网络，持久工作区与 home 保留；继续时重建服务。不会删除其他项目的容器。

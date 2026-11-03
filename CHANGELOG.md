@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.3.0] - 2026-11-03
+### Features
+- `trajevo` opens a desk: one Claude Code agent in the operator's host Paseo that they simply talk to. It clarifies the request, starts an analysis, shows the scene plan, starts production once the operator agrees, relays author questions and explains results.
+- The desk acts only through `trajevo mcp`, a stdio MCP server: runs, run_status, scene_plan, read_file, events, request_analysis, start_production, continue_run, rewind_scene, fork_run, evaluate_task, stop_run and message_author. Tools validate every state transition, launch `trajevo start` detached and redact all output.
+- Paid tools are confirmed by the operator: the desk runs in Claude Code's default permission mode with those tools under `ask`, while shell, file editing and web access are denied.
+- The host watches runs and, while the desk is idle, tells it about new events (analysis finished, task accepted or rejected, author question, run ended); `events` returns each one once.
+- The `trajevo-desk` skill holds the judgement: what to ask, how to present a plan, how to read results and what to suggest next.
+- New `roles.desk` (Claude Code only); it is not part of a run's configuration identity.
+### Design Rationale
+- Deterministic operations are tools whose server enforces the rules, and free judgement lives in skills. The model decides what to do; code decides what counts and what is allowed, and a human click approves spending.
+- Runs keep their engine: every tool goes through `trajevo start`/`stop`, so budgets, evidence reuse, interruption recovery and cleanup are unchanged.
+- MCP over stdio is spawned by the agent harness itself, so the tools work whenever the desk session runs.
+### Removed
+- Dashboard write actions (new run, attach, continue, stop, rewind, fork, operator messages, settings) and their dialogs: `trajevo web` is a read-only progress page.
+- `trajevo status`, `trajevo export` and `trajevo evaluate` (use `run_status`, the automatic export, and `evaluate_task`).
+### Notes & Caveats
+- Closing `trajevo` (Ctrl+C) stops the desk's gateway; runs continue. Run `trajevo` again before chatting with the desk in the Paseo app; it delivers the events from while it was closed.
+- Run files `private/web.json` and `private/web-console.log` are now `private/launch.json` and `private/console.log`.
+- The desk's permission rules live in the user settings of its private Claude home: Claude Code 2.1 drops a project's allow rules until the workspace is trusted, which would make every free tool ask too. Deny rules close the built-in tools (shell, files, web, subagents) and `disableBypassPermissionsMode` keeps the session from skipping prompts.
+- The desk session runs under a private home, so `trajevo` records the operator's home and Paseo paths in `.trajevo/desk/operator-env.json`; runs launched by the tools use them and reach the operator's Paseo daemon instead of trying to start another one.
+- Paseo 0.11 opens a conversation by workspace; the link is built from the daemon's agent record and falls back to the Paseo home page.
+
 ## [1.2.0] - 2026-11-03
 ### Features
 - Drive production as a conversation: each agent keeps one Paseo session and an append-only host thread (`threads/<actor>.jsonl`) of briefs, evaluation reports, operator messages, check-ins, validation errors and a completion notice. Pending messages are merged, redacted and delivered only while the agent is idle (`paseo send --prompt-file`).

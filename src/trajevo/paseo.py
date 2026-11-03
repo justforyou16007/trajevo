@@ -46,10 +46,11 @@ class Paseo:
             return False
         role = self.config.role(self.actor["role"])
         provider = "claude" if role.harness == "claude-code" else "codex"
-        args = ["-d", "--provider", provider, "--model", role.model, "--mode",
-            self.config.paseo.mode or ("bypassPermissions" if provider == "claude" else "full-access"),
+        # An actor may pin its mode: the desk runs in "default" so paid tools ask the operator.
+        mode = self.actor.get("mode") or self.config.paseo.mode or ("bypassPermissions" if provider == "claude" else "full-access")
+        args = ["-d", "--provider", provider, "--model", role.model, "--mode", mode,
             "--cwd", self.actor["workspace"] if self.actor.get("location") == "host" else "/workspace",
-            "--title", f"TrajEvo {self.actor_id}", "--label", f"run={self.store.data['id']}",
+            "--title", self.actor.get("title") or f"TrajEvo {self.actor_id}", "--label", f"run={self.store.data['id']}",
             "--label", f"role={self.actor['role']}"]
         self.actor["pending_start"] = secrets.token_hex(12)
         args.extend(["--label", f"launch={self.actor['pending_start']}"])

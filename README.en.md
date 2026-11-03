@@ -4,11 +4,11 @@
 
 Turn free-form requests, local paths or URLs into new agent tasks, verify them in real containers, and export training trajectories. Inputs are not tied to a particular benchmark.
 
-Paseo manages host analysis and persistent author containers with a local web UI. Harbor owns reference solutions, nop baselines, solver trials, MCP, simulated users and separate verifier environments. TrajEvo coordinates production targets, contamination checks, evidence and exports.
+You talk to a desk agent in your host Paseo; Paseo also manages host analysis and persistent author containers. Harbor owns reference solutions, nop baselines, solver trials, MCP, simulated users and separate verifier environments. TrajEvo coordinates production targets, contamination checks, evidence and exports.
 
 ## Setup
 
-Requirements: Python 3.11+, uv, Node.js, the host Claude Code or Codex CLI selected by `roles.analysis.harness`, and a Linux Docker engine. npm is needed when installing Paseo. Docker Desktop works on Windows; Harbor runs on the host.
+Requirements: Python 3.11+, uv, Node.js, the host Claude Code CLI (used by the desk) plus the CLI selected by `roles.analysis.harness`, and a Linux Docker engine. npm is needed when installing Paseo. Docker Desktop works on Windows; Harbor runs on the host.
 
 ```bash
 uv tool install harbor==0.25.0
@@ -19,57 +19,57 @@ cp configs/local.example.yaml configs/local.yaml
 Set the endpoint and direct API key in `configs/local.yaml`, then build the reusable images:
 
 ```bash
-trajevo setup --config configs/local.yaml
+trajevo setup
 ```
 
 The default model is `deepseek-v4.1-flash-1017`. Each role can select its own model, endpoint and key. Analysis, author and solver roles support Claude Code or Codex. The simulated user defaults to Harbor's host-side Terminus 2 loop with ACP. RewardKit judges normally call the model directly; `roles.judge.options.judge` overrides the judge type.
 
 Install the Paseo CLI first, for example with `npm install -g @getpaseo/cli`. `setup` checks the installed CLI, builds images and pulls `python:3.13-slim`, which `harbor check` reviews run in. Set `paseo.command` to an executable argv and `paseo.home` to select a host daemon when needed. Host analysis reuses that daemon, starts it only if stopped, and passes gateway settings per agent. Existing daemons are never restarted or stopped. Images preinstall pinned CLI versions, acpx, RewardKit and basic tools; the author image also includes Paseo, Harbor and skills. Tasks must build from `harbor.approved_images`; extend that list for your own bases. Initial setup needs network access. See [configuration](configs/README.md).
 
-## Web dashboard
+## Start: talk to the desk
 
 ```bash
-trajevo web
+trajevo
 ```
 
-The browser opens `http://127.0.0.1:8787`. Choose New production, enter a prompt, complete-trajectory target, output directory and configuration file, then start.
-View progress, verifier results, feedback, output files and live logs in the same dashboard. The sessions tab displays host analysis activity directly and automatically connects container authors to their native Paseo page, without entering a host, port or password.
-Models, keys and advanced settings come from the selected YAML configuration. Relative paths resolve from the displayed server working directory.
+Your browser opens the "TrajEvo 总控" (desk) session in your host Paseo. From then on you only talk:
 
-Runs under the working directory's `runs/` folder are discovered automatically. Attach other output directories from the sidebar. Give prepared feedback a target to start production, use Continue to pick an existing run back up, and Stop to end it.
-The sessions tab shows each agent's message thread: the host's brief, evaluation reports and check-ins, plus your own messages. Write to an author there; it receives the message when it is idle. "Rewind scene" ends one scene's session and starts a new one that continues from the author's notes (optionally archiving the workspace); "Reuse analysis" starts a new run from this run's feedback, scenes and materials with a different configuration. Submissions and evaluation evidence are kept and reused.
-Workers continue when the browser or dashboard server closes. The server binds to localhost. Use `trajevo web --port 8788 --no-open` to change the port and skip browser launch.
+1. Describe what you need (business goals, local paths, links, constraints). The desk asks what is missing, then **only analyses** in the background.
+2. When the analysis finishes the desk is notified, shows you the scene plan and asks how many trajectories you want.
+3. Once you agree it calls the paid tool to start production; Paseo shows a permission prompt and you click Accept. Revisions and retries then proceed automatically within the budget.
+4. Accepted or rejected tasks, author questions and the end of a run come back into the conversation. The desk relays author questions and passes your answers back.
+5. Stop, continue, rewind a scene, reuse an analysis with another configuration, or evaluate an existing task: just say so. Paid actions also ask you first.
 
-## Produce data from the CLI
+The desk can only use the tools of `trajevo mcp`: it has no shell, cannot edit files and cannot read the keys in your configuration. Deterministic work (state checks, launching, stopping, budgets, no repeated purchases, redaction) is enforced by those tools; clarifying requests, explaining plans and interpreting results live in its skill. Paid confirmation relies on Claude Code permission rules, so the desk always uses Claude Code (`roles.desk` may choose its model).
+Press Ctrl+C to close the desk: started runs keep going, and running `trajevo` again returns to the same conversation and delivers the events from while it was closed. The desk's model gateway stops with it, so run `trajevo` before chatting in the Paseo app again.
+
+`trajevo web` opens a read-only progress page: runs, verifier results, file previews, message threads and live author container sessions (logged in automatically). Every action happens in the desk conversation.
+
+## Command line (advanced)
+
+The desk's tools run `trajevo start` in the background; you can also run it directly:
 
 ```bash
-trajevo start --config configs/local.yaml --prompt "datasets/" --target 16 --out runs/demo
+trajevo start --prompt "Design original inventory reconciliation tasks using datasets/" --out runs/demo  # no --target: analysis only
+trajevo start --target 16 --out runs/demo     # give the analysed run a target
+trajevo start --out runs/demo                 # continue after an exit or infrastructure error
+trajevo start --out runs/demo --rewind-scene s1 [--reset-workspace]
+trajevo start --config configs/other.yaml --fork-from runs/demo --target 8 --out runs/demo-b
+trajevo stop --out runs/demo
 ```
 
-The prompt accepts a path, URL, business request or a mixture. Host analysis reads local files directly. Selected business files and feedback are handed to the relevant author workspace; original reference tasks, answers and the source-check corpus remain on the host. **All relative input paths resolve from the command's working directory.** Only `--out` sets the output directory.
+`--config` defaults to `configs/local.yaml`. The prompt accepts a path, URL, business request or a mixture. Host analysis reads local files directly. Selected business files and feedback are handed to the relevant author workspace; original reference tasks, answers and the source-check corpus remain on the host. Relative input paths resolve from the working directory the run was created in (the project directory for runs the desk creates).
 
-`--target 16` requests 16 complete, strictly passed, clean and distinct solver trajectories. A trajectory may yield multiple SFT records, reported separately. Scenario counts are soft expectations. Exhausting the budget preserves partial results and returns exit code 1.
+`--target 16` requests 16 complete, strictly passed, clean and distinct solver trajectories. A trajectory may yield multiple SFT records, reported separately. Scenario counts are soft expectations. Exhausting the budget preserves partial results.
 
 Analysis, author turns, host Harbor commands and overall production have no wall-clock limit by default. Set optional limits in seconds or stop explicitly. Native task verifier and environment build limits still apply; see [configuration](configs/README.md).
 
 After start, production is a conversation with the agents. The host validates the analysis output and sends errors back into the same session. Each scene's author keeps one session: `trajevo-task` returns at once and the evaluation report (review verdict, solver transcript paths and the author's notes pack) arrives as the next message. The host checks in only on an idle author with nothing pending, at most `budget.author_nudges` times; authors declare `trajevo-task --status done|blocked`. Authors record problems, ideas and lessons with `trajevo-notes`, which survive context compaction.
 
-The lifecycle is `start` and `stop`:
-
-```bash
-trajevo start --config configs/local.yaml --prompt "Design original inventory reconciliation tasks using datasets/" --out runs/demo  # no --target: analysis only
-trajevo start --config configs/local.yaml --target 16 --out runs/demo     # give the analysed run a target
-trajevo start --config configs/local.yaml --out runs/demo                 # continue after an exit or infrastructure error
-trajevo start --config configs/local.yaml --out runs/demo --rewind-scene s1 [--reset-workspace]
-trajevo start --config configs/other.yaml --fork-from runs/demo --target 8 --out runs/demo-b
-trajevo status --out runs/demo
-trajevo stop --out runs/demo
-```
-
 One output directory is one production run. Continuing reuses completed evidence and delivers undelivered messages once the agent is idle. Use a new output directory (or `--fork-from`) for changed prompts or execution configuration. Endpoint keys and time limits may change in place. Ambiguous unfinished paid trials stop for inspection rather than silently purchasing another attempt; a message whose delivery is uncertain counts as delivered and is never sent twice.
 Invalid packages do not consume the submission budget. Source-check rejections and graded revisions consume one slot. Infrastructure errors are unscored, do not consume a slot, and pause production; the next `start` retries the same revision with existing Harbor evidence. Concurrent identical revisions share one evaluation, and cached results remain available at the budget limit.
 
-`status` lists Paseo URLs, session IDs and host workspaces. The host daemon belongs to the user; container passwords are in `private/*-connection.json`. Inspect host activity and automatically connected container sessions in the dashboard, and files in `work/<scene>/`. When a run ends (including on errors and interruption) its owned containers and network are removed, unless an author is waiting for an answer (`waiting_permission`); base images are kept. Files and the shared host daemon are untouched, threads, notes and reports stay readable, and `start` recreates the containers over the same directories to continue the same session. `stop` also cancels this run's analysis agent. Opening a container's raw Paseo URL still permits manual Direct connection.
+The host daemon belongs to the user; container passwords are in `private/*-connection.json`. Inspect container sessions in the read-only dashboard, and files in `work/<scene>/`. When a run ends (including on errors and interruption) its owned containers and network are removed, unless an author is waiting for an answer (`waiting_permission`); base images are kept. Files and the shared host daemon are untouched, threads, notes and reports stay readable, and `start` recreates the containers over the same directories to continue the same session. `stop` also cancels this run's analysis agent. Opening a container's raw Paseo URL still permits manual Direct connection.
 
 One Ctrl+C stops new evaluations and waits for running ones; a second exits TrajEvo while paid Harbor evaluations finish in the background with the model gateway kept for them. `start` then collects their results without buying them again; `stop` ends them at once and removes the trial containers Harbor left, and the interrupted revision uses no submission budget and is retried when the run continues.
 
@@ -95,10 +95,7 @@ Each submission first passes `harbor lint` (findings make it invalid without usi
 
 Programmatic checks, RewardKit rubrics and combinations are supported. Task source preserves reproducible environments and initial materials. Declare native artifacts/collect to save final state; containers are not archives. Time and token usage are measured per run. Monetary cost remains `null` when endpoint pricing is unknown.
 
-```bash
-trajevo evaluate --config configs/local.yaml --task examples/tasks/order-audit --target 1 --out runs/check
-trajevo export --config configs/local.yaml --out runs/check
-```
+To evaluate an existing Harbor task, tell the desk the task directory and target (for example "evaluate examples/tasks/order-audit, 1 trajectory"); it calls `evaluate_task`. Exports refresh after every evaluation.
 
 MCP, simulated-user and rubric behavior depends on the task and provider. See [environments](docs/environments.md), [feedback](docs/feedback.md), and [layout and recovery](docs/repository-layout.md).
 

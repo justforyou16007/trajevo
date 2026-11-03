@@ -31,9 +31,8 @@ async def setup_host(config) -> dict:
     return {"version": version.strip(), "command": argv}
 
 
-async def analysis(deployment) -> dict:
-    store, config = deployment.store, deployment.config
-    actor = store.data["actors"].get("analysis", {})
+async def daemon_status(config) -> dict:
+    """The user's host Paseo daemon, started if it is stopped; it is never restarted."""
     argv = command(config.paseo.command)
     selector = ["--home", config.paseo.home] if config.paseo.home else []
     status = json.loads(await run([*argv, "daemon", "status", *selector, "--json"],
@@ -44,29 +43,43 @@ async def analysis(deployment) -> dict:
             env=host_env(), separate_stderr=True, timeout=30))
     if status.get("connectedDaemon") != "reachable":
         raise ConfigError("host Paseo is not reachable; inspect `paseo daemon status --json`")
-    work, home = store.root / "work/analysis", store.root / "private/homes/analysis"
+    return status
+
+
+async def host_session(deployment, actor_id: str, role: str, skills: tuple[str, ...], log_id: str) -> dict:
+    """Prepare an agent that runs in the user's host Paseo daemon: its own workspace, home,
+    skills and gateway credentials. The session itself is created by `Paseo.start`."""
+    store, config = deployment.store, deployment.config
+    actor = store.data["actors"].get(actor_id, {})
+    status = await daemon_status(config)
+    work, home = store.root / "work" / actor_id, store.root / "private/homes" / actor_id
     work.mkdir(parents=True, exist_ok=True)
     for folder in (".claude", ".codex"):
         (home / folder).mkdir(parents=True, exist_ok=True)
     for folder in (".claude/skills", ".agents/skills"):
-        for skill in ("feedback", "task-texts", "fetch-github", "fetch-hf", "fetch-arxiv"):
+        for skill in skills:
             target = work / folder / skill
             if not target.exists():
                 shutil.copytree(Path(__file__).parent / "resources/skills" / skill, target)
-    env = {**deployment.model_env("analysis", "analysis-author", local=True),
+    env = {**deployment.model_env(role, log_id, local=True),
         "HOME": str(home), "USERPROFILE": str(home), "CLAUDE_CONFIG_DIR": str(home / ".claude"),
         "CODEX_HOME": str(home / ".codex")}
-    if config.role("analysis").harness == "codex":
+    if config.role(role).harness == "codex":
         (home / ".codex/config.toml").write_text(
-            f'model = {json.dumps(config.role("analysis").model)}\nmodel_provider = "trajevo"\n'
+            f'model = {json.dumps(config.role(role).model)}\nmodel_provider = "trajevo"\n'
             '[model_providers.trajevo]\nname = "TrajEvo gateway"\n'
             f'base_url = {json.dumps(env["OPENAI_BASE_URL"])}\nenv_key = "OPENAI_API_KEY"\nwire_api = "responses"\n', encoding="utf-8")
-    write_json(store.root / "private/analysis-env.json", env)
-    actor.update(location="host", role="analysis", workspace=str(work), home=str(home),
-                 url="http://" + status["listen"], external=True)
-    store.data["actors"]["analysis"] = actor
+    write_json(store.root / "private" / f"{actor_id}-env.json", env)
+    actor.update(location="host", role=role, workspace=str(work), home=str(home),
+                 url="http://" + status["listen"], server_id=status.get("serverId"), paseo_home=status.get("home"), external=True)
+    store.data["actors"][actor_id] = actor
     store.save()
     return actor
+
+
+async def analysis(deployment) -> dict:
+    return await host_session(deployment, "analysis", "analysis",
+                              ("feedback", "task-texts", "fetch-github", "fetch-hf", "fetch-arxiv"), "analysis-author")
 
 
 async def stop_analysis(store) -> None:

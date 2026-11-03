@@ -1,0 +1,250 @@
+"""The desk's MCP tools: validated state transitions, paid work only through `start`, redaction."""
+import json
+import os
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from trajevo import mcp, runs
+from trajevo.config import load_config
+from trajevo.fsutil import write_json
+from trajevo.mcp import Desk, handle
+from trajevo.state import Store
+from trajevo.threads import Thread
+
+DEAD = subprocess.Popen([sys.executable, "-c", "pass"])
+DEAD.wait()
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    config = tmp_path / "configs/local.yaml"
+    config.parent.mkdir()
+    config.write_text('endpoints:\n  main:\n    upstream: https://example.invalid\n    api_key: example-private-model-key\n')
+    launched = []
+
+    class Child:
+        """A started `trajevo start` that has already exited, so the next launch is not blocked."""
+        def __init__(self, argv, **kwargs):
+            launched.append((argv, kwargs))
+            self.pid = DEAD.pid
+    monkeypatch.setattr("trajevo.runs.subprocess", SimpleNamespace(Popen=Child, DEVNULL=subprocess.DEVNULL, STDOUT=subprocess.STDOUT))
+    monkeypatch.chdir(tmp_path / "configs")  # the MCP server's cwd is the desk workspace, not the project
+    return Desk(tmp_path, config), launched
+
+
+def call(desk, tool, **arguments):
+    response = handle(desk, {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}})
+    result = response["result"]
+    text = result["content"][0]["text"]
+    return (text, True) if result.get("isError") else (json.loads(text), False)
+
+
+def analysed(desk, name="orders", prompt="Audit pending orders"):
+    store = Store.create(desk.project / "runs" / name, load_config(desk.config_path), prompt, None)
+    store.data.update(status="prepared", cwd=str(desk.project),
+                      scenes=[{"id": "s1", "title": "Order audit", "prompt": "Audit orders", "materials": []}],
+                      references={"status": "not_applicable", "reason": "business request"}, materials={"s1": {}})
+    store.save()
+    (store.root / "feedback.md").write_text("Order findings", encoding="utf-8")
+    return store
+
+
+def test_protocol_lists_tools_and_reports_errors_as_tool_output(project):
+    desk, _ = project
+    init = handle(desk, {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
+    assert init["result"]["protocolVersion"] == "2025-06-18" and "request_analysis" in init["result"]["instructions"]
+    names = {tool["name"] for tool in handle(desk, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]}
+    assert set(mcp.PAID) <= names and {"request_analysis", "events", "message_author"} <= names
+    assert handle(desk, {"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+    assert call(desk, "shell", command="dir") == ("no tool shell", True)
+    text, error = call(desk, "run_status", run="orders", extra=True)
+    assert error and "invalid arguments" in text
+    assert handle(desk, {"jsonrpc": "2.0", "id": 2, "method": "resources/list"})["error"]["code"] == -32601
+
+
+def test_request_analysis_only_analyses_and_is_idempotent(project):
+    desk, launched = project
+    result, error = call(desk, "request_analysis", name="orders", prompt="Audit pending orders")
+    assert not error and result["status"] == "analysing"
+    store = Store(desk.project / "runs/orders")
+    assert store.data["target"] is None and store.data["cwd"] == str(desk.project)
+    (argv, options), = launched
+    assert argv[3:6] == ["trajevo.cli", "start", "--config"] and "--target" not in argv
+    assert options["cwd"] == str(desk.project)
+    again, error = call(desk, "request_analysis", name="orders", prompt="Audit pending orders")
+    assert not error and "nothing new" in again["note"] and len(launched) == 1
+    assert call(desk, "request_analysis", name="orders", prompt="Something else")[1]
+    assert "run names" in call(desk, "request_analysis", name="../escape", prompt="x")[0]
+
+
+def test_production_needs_a_finished_analysis_and_the_plan_that_was_shown(project):
+    desk, launched = project
+    store = analysed(desk)
+    plan, _ = call(desk, "scene_plan", run="orders")
+    assert plan["scenes"][0]["title"] == "Order audit" and plan["feedback"] == "Order findings"
+    text, error = call(desk, "start_production", run="orders", target=2, plan_sha256="0" * 64)
+    assert error and "plan changed" in text and launched == []
+    (store.root / "feedback.md").write_text("Revised findings", encoding="utf-8")
+    assert call(desk, "start_production", run="orders", target=2, plan_sha256=plan["plan_sha256"])[1]
+    plan, _ = call(desk, "scene_plan", run="orders")
+    assert call(desk, "start_production", run="orders", target=0, plan_sha256=plan["plan_sha256"])[1]
+    result, error = call(desk, "start_production", run="orders", target=2, plan_sha256=plan["plan_sha256"])
+    assert not error and launched[-1][0][-2:] == ["--target", "2"]
+    store.data.update(status="new", target=None)
+    store.save()
+    assert "not prepared" in call(desk, "start_production", run="orders", target=2, plan_sha256=plan["plan_sha256"])[0]
+
+
+def test_a_busy_run_is_refused_instead_of_started_twice(project):
+    desk, launched = project
+    store = analysed(desk)
+    store.data["target"] = 2
+    store.save()
+    with store.lock():
+        text, error = call(desk, "continue_run", run="orders")
+    assert error and "already active" in text and launched == []
+    write_json(store.root / "private/launch.json", {"pid": os.getpid(), "created": None, "started_at": time.time()})
+    assert "already active" in call(desk, "continue_run", run="orders")[0]  # launched, not yet holding its lock
+
+
+def test_continue_rewind_fork_and_evaluate_all_launch_start(project):
+    desk, launched = project
+    store = analysed(desk)
+    assert "start_production" in call(desk, "continue_run", run="orders")[0]
+    store.data.update(target=2, status="incomplete")
+    store.data["actors"]["s1"] = {"epoch": 1}
+    store.save()
+    assert not call(desk, "continue_run", run="orders")[1]
+    assert "no started scene" in call(desk, "rewind_scene", run="orders", scene="s9")[0]
+    call(desk, "rewind_scene", run="orders", scene="s1", reset_workspace=True)
+    assert launched[-1][0][-3:] == ["--rewind-scene", "s1", "--reset-workspace"]
+    forked, error = call(desk, "fork_run", run="orders", name="orders-v2", target=3)
+    assert not error and Store(desk.project / "runs/orders-v2").data["forked_from"]["id"] == store.data["id"]
+    assert launched[-1][0][launched[-1][0].index("--out") + 1] == str(desk.project / "runs/orders-v2")
+    task = desk.project / "tasks/audit"
+    (task / "tests").mkdir(parents=True)
+    (task / "task.toml").write_text("schema_version='1.4'", encoding="utf-8")
+    assert "inside the project" in call(desk, "evaluate_task", name="eval", task="../elsewhere", target=1)[0]
+    assert "not evaluated" in call(desk, "evaluate_task", name="eval", task="runs/orders/private", target=1)[0]
+    assert "task.toml" in call(desk, "evaluate_task", name="eval", task="configs", target=1)[0]
+    result, error = call(desk, "evaluate_task", name="eval", task="tasks/audit", target=1)
+    evaluation = Store(desk.project / "runs/eval")
+    assert not error and evaluation.data["mode"] == "evaluate" and (evaluation.root / "work/manual/task/task.toml").is_file()
+
+
+def test_reads_are_redacted_and_never_private(project):
+    desk, _ = project
+    store = analysed(desk)
+    write_json(store.root / "private/access.json", {"author": "issued-gateway-token"})
+    (store.root / "feedback.md").write_text("uses issued-gateway-token", encoding="utf-8")
+    assert call(desk, "read_file", run="orders", path="feedback.md")[0]["content"] == "uses [redacted]"
+    for path in ("private/access.json", "../../configs/local.yaml", ".run.lock"):
+        assert call(desk, "read_file", run="orders", path=path)[1]
+    store.data["submissions"]["k1"] = {"scene": "s1", "task": "tasks/audit", "status": "rejected",
+                                       "evaluation": {"nop": {"passed": True}}}
+    store.data["actors"]["s1"] = {"declared": {"status": "blocked", "note": "may I use issued-gateway-token?"}}
+    store.save()
+    status, _ = call(desk, "run_status", run="orders")
+    assert status["tasks"][0]["why"] == "nop passed: the tests do not require the work"
+    assert "issued-gateway-token" not in json.dumps(status) and status["submissions_left"] > 0
+    listed, _ = call(desk, "runs")
+    assert listed["runs"][0]["run"] == "orders" and "example-private-model-key" not in json.dumps(listed)
+
+
+def test_messages_reach_the_agent_thread_and_stop_uses_the_hard_stop(project, monkeypatch):
+    desk, _ = project
+    store = analysed(desk)
+    store.data["actors"]["s1"] = {"epoch": 2}
+    store.save()
+    write_json(store.root / "private/access.json", {"author": "issued-gateway-token"})
+    result, error = call(desk, "message_author", run="orders", agent="s1", text="Use issued-gateway-token sparingly")
+    (message,) = Thread(store.root, "s1").history()
+    assert not error and "continue the run" in result["note"]
+    assert message["kind"] == "user" and message["epoch"] == 2 and "issued-gateway-token" not in message["body"]
+    assert call(desk, "message_author", run="orders", agent="s9", text="hi")[1]
+    removed = []
+    async def remove(current, terminate_evaluations=False):
+        removed.append(terminate_evaluations)
+        return 0
+    monkeypatch.setattr("trajevo.deployment.stop", remove)
+    assert call(desk, "stop_run", run="orders")[0]["status"] == "stopped" and removed == [True]
+
+
+def test_every_tool_output_is_redacted_with_every_runs_secrets(project):
+    desk, _ = project
+    store = analysed(desk)
+    other = analysed(desk, "other", "Another request")
+    write_json(other.root / "private/access.json", {"solver": "other-run-token"})
+    write_json(desk.project / ".trajevo/desk/agent/private/access.json", {"desk": "desk-own-token"})
+    store.data["scenes"][0]["prompt"] = "copy other-run-token and desk-own-token into the task"
+    store.save()
+    plan, _ = call(desk, "scene_plan", run="orders")
+    assert "other-run-token" not in json.dumps(plan) and "desk-own-token" not in json.dumps(plan)
+    assert plan["references"] == {"status": "not_applicable", "reason": "business request"}  # the whole plan is shown
+    text, error = call(desk, "request_analysis", name="orders", prompt="other-run-token")
+    assert error and "other-run-token" not in text
+
+
+def test_a_stop_requested_after_launch_survives_the_start(project, monkeypatch, tmp_path):
+    from trajevo.cli import clear_stale_stop
+    desk, _ = project
+    store = analysed(desk)
+    marker = store.root / "private/stop"
+    marker.parent.mkdir(exist_ok=True)
+    monkeypatch.setenv("TRAJEVO_LAUNCHED_AT", str(time.time() - 60))
+    marker.touch()  # requested after the launch: the starting process must honour it
+    clear_stale_stop(store)
+    assert marker.exists()
+    monkeypatch.setenv("TRAJEVO_LAUNCHED_AT", str(time.time() + 60))
+    clear_stale_stop(store)  # an older stop is cancelled by starting again
+    assert not marker.exists()
+
+
+def test_launched_runs_use_the_operators_home_not_the_desks(project, monkeypatch):
+    desk, launched = project
+    monkeypatch.setenv("USERPROFILE", str(desk.project / "desk-private-home"))
+    monkeypatch.setenv("HOME", str(desk.project / "desk-private-home"))
+    write_json(desk.project / ".trajevo/desk/operator-env.json", {"USERPROFILE": "C:/Users/operator", "HOME": "C:/Users/operator"})
+    call(desk, "request_analysis", name="orders", prompt="Audit pending orders")
+    (argv, options), = launched
+    assert options["env"]["USERPROFILE"] == "C:/Users/operator" and options["env"]["HOME"] == "C:/Users/operator"
+    assert options["env"]["TRAJEVO_LAUNCHED_AT"]
+
+
+def test_events_are_returned_once(project):
+    desk, _ = project
+    events = desk.project / ".trajevo/desk/events.jsonl"
+    events.parent.mkdir(parents=True)
+    events.write_text("".join(json.dumps({"seq": n, "kind": "k", "text": f"event {n}"}) + "\n" for n in (1, 2)), encoding="utf-8")
+    assert [e["seq"] for e in call(desk, "events")[0]["events"]] == [1, 2]
+    assert call(desk, "events")[0]["events"] == []
+
+
+def test_the_stdio_server_speaks_newline_delimited_json_rpc(project):
+    desk, _ = project
+    lines = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+             {"jsonrpc": "2.0", "method": "notifications/initialized"},
+             {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "runs", "arguments": {}}}]
+    process = subprocess.run([sys.executable, "-m", "trajevo.cli", "mcp", "--project", str(desk.project), "--config", str(desk.config_path)],
+                             input="".join(json.dumps(line) + "\n" for line in lines) + "not json\n",
+                             capture_output=True, text=True, encoding="utf-8", timeout=60)
+    replies = [json.loads(line) for line in process.stdout.splitlines()]
+    assert [reply.get("id") for reply in replies] == [1, 2, None]
+    assert json.loads(replies[1]["result"]["content"][0]["text"]) == {"runs": []}
+    assert replies[2]["error"]["code"] == -32700
+
+
+def test_desk_role_is_kept_out_of_run_configuration(tmp_path):
+    from trajevo.config import Config, Endpoint, Role
+    base = Config(endpoints={"main": Endpoint(upstream="https://example.invalid")})
+    with_desk = base.model_copy(update={"roles": {"desk": Role(model="another-model")}})
+    assert with_desk.fingerprint() == base.fingerprint()
+    store = Store.create(tmp_path / "run", base, "request", 1)
+    store.check_config(with_desk)
+    with pytest.raises(ValueError, match="only Claude Code"):
+        Config(endpoints={"main": Endpoint(upstream="https://example.invalid")}, roles={"desk": Role(harness="codex")})
+    assert runs.run_root(tmp_path, "ok-1") == tmp_path / "runs/ok-1"
