@@ -8,12 +8,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from trajevo import mcp, runs
-from trajevo.config import load_config
-from trajevo.fsutil import write_json
-from trajevo.mcp import Desk, handle
-from trajevo.state import Store
-from trajevo.threads import Thread
+from trajevo.interfaces import mcp
+
+from trajevo.interfaces import runs
+from trajevo.core.config import load_config
+from trajevo.core.fsutil import write_json
+from trajevo.interfaces.mcp import Desk, handle
+from trajevo.core.state import Store
+from trajevo.agents.threads import Thread
 
 DEAD = subprocess.Popen([sys.executable, "-c", "pass"])
 DEAD.wait()
@@ -31,7 +33,7 @@ def project(tmp_path, monkeypatch):
         def __init__(self, argv, **kwargs):
             launched.append((argv, kwargs))
             self.pid = DEAD.pid
-    monkeypatch.setattr("trajevo.runs.subprocess", SimpleNamespace(Popen=Child, DEVNULL=subprocess.DEVNULL, STDOUT=subprocess.STDOUT))
+    monkeypatch.setattr("trajevo.interfaces.runs.subprocess", SimpleNamespace(Popen=Child, DEVNULL=subprocess.DEVNULL, STDOUT=subprocess.STDOUT))
     monkeypatch.chdir(tmp_path / "configs")  # the MCP server's cwd is the desk workspace, not the project
     return Desk(tmp_path, config), launched
 
@@ -170,7 +172,7 @@ def test_messages_reach_the_agent_thread_and_stop_uses_the_hard_stop(project, mo
     async def remove(current, terminate_evaluations=False):
         removed.append(terminate_evaluations)
         return 0
-    monkeypatch.setattr("trajevo.deployment.stop", remove)
+    monkeypatch.setattr("trajevo.agents.deployment.stop", remove)
     assert call(desk, "stop_run", run="orders")[0]["status"] == "stopped" and removed == [True]
 
 
@@ -239,7 +241,7 @@ def test_the_stdio_server_speaks_newline_delimited_json_rpc(project):
 
 
 def test_desk_role_is_kept_out_of_run_configuration(tmp_path):
-    from trajevo.config import Config, Endpoint, Role
+    from trajevo.core.config import Config, Endpoint, Role
     base = Config(endpoints={"main": Endpoint(upstream="https://example.invalid")})
     with_desk = base.model_copy(update={"roles": {"desk": Role(model="another-model")}})
     assert with_desk.fingerprint() == base.fingerprint()

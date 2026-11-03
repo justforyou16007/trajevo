@@ -4,7 +4,7 @@ import sys
 
 import pytest
 
-from trajevo import notes
+from trajevo.agents import notes
 
 
 def test_notes_replay_append_only_events_and_updates_merge(tmp_path):
@@ -81,7 +81,7 @@ def test_command_line_writes_projections_and_reads_host_facts(tmp_path):
     workspace = tmp_path / "workspace"
     (workspace / ".trajevo/host").mkdir(parents=True)
     (workspace / ".trajevo/host/facts.json").write_text(json.dumps({"progress": "target 1 · qualifying 0"}), encoding="utf-8")
-    run = lambda *args: subprocess.run([sys.executable, "-m", "trajevo.notes", "--dir", str(workspace / "notes"), *args],
+    run = lambda *args: subprocess.run([sys.executable, "-m", "trajevo.agents.notes", "--dir", str(workspace / "notes"), *args],
                                        capture_output=True, text=True, encoding="utf-8")
     created = run("problem", "p1", "--title", "verifier rejects valid json", "--source", "verifier", "--task", "tasks/a")
     assert created.returncode == 0 and "progress: target 1" in created.stdout

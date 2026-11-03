@@ -8,14 +8,14 @@ import time
 
 import pytest
 
-from trajevo import deployment as deployment_module
+from trajevo.agents import deployment as deployment_module
 from trajevo.cli import dispatch, parser, release
-from trajevo.config import Config, Endpoint
-from trajevo.deployment import Deployment
-from trajevo.fsutil import read_json, write_json
-from trajevo.harbor import Harbor
-from trajevo.process import live_processes, process_alive, process_created, run
-from trajevo.state import Store
+from trajevo.core.config import Config, Endpoint
+from trajevo.agents.deployment import Deployment
+from trajevo.core.fsutil import read_json, write_json
+from trajevo.evaluation.harbor import Harbor
+from trajevo.core.process import live_processes, process_alive, process_created, run
+from trajevo.core.state import Store
 
 CONFIG = Config(endpoints={"main": Endpoint(upstream="https://example.invalid")})
 
@@ -101,7 +101,7 @@ async def test_a_stop_request_blocks_resumed_and_retried_launches_too(tmp_path, 
     (store.root / "private/stop").touch()
     async def native(argv, **kwargs):
         pytest.fail("a requested stop must not buy a resumed job")
-    monkeypatch.setattr("trajevo.harbor.run", native)
+    monkeypatch.setattr("trajevo.evaluation.harbor.run", native)
     with pytest.raises(RuntimeError, match="stop requested"):
         await harbor.job("key", tmp_path, "oracle")
 
@@ -117,8 +117,8 @@ async def test_regrades_are_bounded_across_restarts(tmp_path, monkeypatch):
         pytest.fail("no second automatic regrade")
     async def drained(*args, **kwargs):
         return True
-    monkeypatch.setattr("trajevo.harbor.run", native)
-    monkeypatch.setattr("trajevo.harbor.wait_drained", drained)
+    monkeypatch.setattr("trajevo.evaluation.harbor.run", native)
+    monkeypatch.setattr("trajevo.evaluation.harbor.wait_drained", drained)
     assert not (await harbor.job("key", tmp_path, "solver-001"))["graded"]
 
 
@@ -149,8 +149,8 @@ async def test_a_trial_whose_executor_died_is_retried_only_when_the_operator_con
 
     async def drained(*args, **kwargs):
         return True
-    monkeypatch.setattr("trajevo.harbor.run", native)
-    monkeypatch.setattr("trajevo.harbor.wait_drained", drained)
+    monkeypatch.setattr("trajevo.evaluation.harbor.run", native)
+    monkeypatch.setattr("trajevo.evaluation.harbor.wait_drained", drained)
     if not continuing:
         with pytest.raises(RuntimeError, match="continuing the run retries it"):
             await harbor.job("key", tmp_path, "solver-001")
@@ -196,8 +196,8 @@ async def test_cleanup_keeps_the_gateway_for_background_evaluations_unless_told_
     docker = Docker(store)
     async def quiet(current):
         pass
-    monkeypatch.setattr("trajevo.host.stop_analysis", quiet)
-    monkeypatch.setattr("trajevo.deployment.run", docker)
+    monkeypatch.setattr("trajevo.agents.host.stop_analysis", quiet)
+    monkeypatch.setattr("trajevo.agents.deployment.run", docker)
     try:
         running = await deployment_module.stop(store, terminate_evaluations=terminate)
     finally:
@@ -222,9 +222,9 @@ async def test_an_evaluation_that_cannot_be_ended_stays_tracked_with_its_gateway
         pass
     async def stubborn(pid, created=None, wait_s=15):
         return False  # e.g. access denied
-    monkeypatch.setattr("trajevo.host.stop_analysis", quiet)
-    monkeypatch.setattr("trajevo.deployment.run", docker)
-    monkeypatch.setattr("trajevo.deployment.terminate_tree", stubborn)
+    monkeypatch.setattr("trajevo.agents.host.stop_analysis", quiet)
+    monkeypatch.setattr("trajevo.agents.deployment.run", docker)
+    monkeypatch.setattr("trajevo.agents.deployment.terminate_tree", stubborn)
     try:
         with pytest.raises(RuntimeError, match="could not end Harbor process"):
             await deployment_module.stop(store, terminate_evaluations=True)
@@ -250,7 +250,7 @@ async def test_the_stop_command_ends_background_work_and_leaves_it_retryable(tmp
     async def stop(current, terminate_evaluations=False):
         calls.append(terminate_evaluations)
         return 0
-    monkeypatch.setattr("trajevo.deployment.stop", stop)
+    monkeypatch.setattr("trajevo.agents.deployment.stop", stop)
     result = await dispatch(parser().parse_args(["stop", "--out", str(store.root)]))
     submissions = Store(store.root).data["submissions"]
     assert calls == [True] and result["status"] == "stopped"

@@ -2,9 +2,9 @@ import os
 
 import pytest
 
-from trajevo.config import Config, ConfigError, Endpoint
-from trajevo.fsutil import read_json, write_json
-from trajevo.state import Store
+from trajevo.core.config import Config, ConfigError, Endpoint
+from trajevo.core.fsutil import read_json, write_json
+from trajevo.core.state import Store
 
 
 def test_runs_from_an_earlier_format_are_rejected_without_migration(tmp_path):
@@ -28,7 +28,7 @@ def test_state_replacement_retries_transient_windows_reader_conflicts(tmp_path, 
         if len(calls) < 3:
             raise PermissionError("reader has not released delete sharing")
         replace(source, target)
-    monkeypatch.setattr("trajevo.fsutil.os.replace", conflict)
+    monkeypatch.setattr("trajevo.core.fsutil.os.replace", conflict)
     write_json(destination, {"status": "completed"})
     assert read_json(destination) == {"status": "completed"} and len(calls) == 3
     assert list(tmp_path.iterdir()) == [destination]

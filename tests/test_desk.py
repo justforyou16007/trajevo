@@ -3,13 +3,13 @@ import json
 
 import pytest
 
-from trajevo import desk as desk_module
-from trajevo.config import load_config
-from trajevo.desk import Watcher, deliver_events, mcp_servers, prepare_desk, settings
-from trajevo.fsutil import write_json
-from trajevo.mcp import Desk, PAID, handle
-from trajevo.state import Store
-from trajevo.threads import Thread
+from trajevo.interfaces import desk as desk_module
+from trajevo.core.config import load_config
+from trajevo.interfaces.desk import Watcher, deliver_events, mcp_servers, prepare_desk, settings
+from trajevo.core.fsutil import write_json
+from trajevo.interfaces.mcp import Desk, PAID, handle
+from trajevo.core.state import Store
+from trajevo.agents.threads import Thread
 
 
 @pytest.fixture
@@ -112,13 +112,13 @@ async def test_events_reach_the_desk_only_while_it_is_idle_and_survive_a_crash(p
 
 async def test_a_second_desk_process_touches_nothing(project, monkeypatch):
     from filelock import FileLock
-    from trajevo.config import ConfigError
-    from trajevo.desk import run_desk
+    from trajevo.core.config import ConfigError
+    from trajevo.interfaces.desk import run_desk
     root, config = project
     (root / ".trajevo/desk").mkdir(parents=True)
     async def prepare(*args):
         pytest.fail("a second desk must not prepare or clean up the first one's resources")
-    monkeypatch.setattr("trajevo.desk.prepare_desk", prepare)
+    monkeypatch.setattr("trajevo.interfaces.desk.prepare_desk", prepare)
     with FileLock(str(root / ".trajevo/desk/desk.lock")):
         with pytest.raises(ConfigError, match="already open"):
             await run_desk(root, config, open_browser=False)
@@ -135,9 +135,9 @@ async def test_preparing_the_desk_writes_its_tools_role_and_rules(project, monke
     async def poll(self):
         stale.append(self.actor.get("session"))
         raise RuntimeError("agent not found")
-    monkeypatch.setattr("trajevo.desk.Deployment.gateway", gateway)
-    monkeypatch.setattr("trajevo.host.daemon_status", daemon)
-    monkeypatch.setattr("trajevo.desk.Paseo.poll", poll)
+    monkeypatch.setattr("trajevo.interfaces.desk.Deployment.gateway", gateway)
+    monkeypatch.setattr("trajevo.agents.host.daemon_status", daemon)
+    monkeypatch.setattr("trajevo.interfaces.desk.Paseo.poll", poll)
     store, client = await prepare_desk(root, config)
     actor = store.data["actors"]["desk"]
     work = root / ".trajevo/desk/agent/work/desk"
@@ -163,7 +163,7 @@ async def test_preparing_the_desk_writes_its_tools_role_and_rules(project, monke
 
 
 def test_the_link_opens_the_desk_workspace_or_the_paseo_home(tmp_path):
-    from trajevo.desk import session_link
+    from trajevo.interfaces.desk import session_link
     record = tmp_path / "paseo/agents/D-project-desk/agent-1.json"
     record.parent.mkdir(parents=True)
     record.write_text(json.dumps({"id": "agent-1", "workspaceId": "wks_1"}), encoding="utf-8")

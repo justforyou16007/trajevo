@@ -5,6 +5,20 @@
 
 参见根 README 的输出树。所有输入输出路径相对于执行目录。
 
+## 代码目录
+
+`src/trajevo/` 按职责分包，依赖方向为 core ← agents / evaluation / data ← production ← interfaces ← cli。
+
+| 目录 | 职责 |
+| --- | --- |
+| `core/` | 配置、运行状态（run.json）、凭据收集与脱敏、文件与进程工具 |
+| `agents/` | Paseo 会话、宿主会话准备、作者容器与网关服务、消息线程、作者笔记工具（`notes.py` 同时装进作者镜像） |
+| `production/` | 宿主分析与交接、出题与评估循环、场景目标分配 |
+| `evaluation/` | Harbor lint / check / 试次与重评、来源污染检查 |
+| `data/` | 网关记录（`gateway.py`）、协议归一化（`records.py`）、轨迹重建与质检（`trajectory.py`）、训练导出 |
+| `interfaces/` | 运行操作（`runs.py`）、总控的 MCP 工具与会话、只读网页 |
+| `resources/` | `roles/` 角色说明、`tools/` 装进镜像的命令、`skills/`、`images/`、`web/` |
+
 ## start：新建、继续、重开与复用
 
 - 空目录：`start --prompt ...` 新建；不给 `--target` 只做分析，写入 feedback.md、references/、分析工作区和 run.json 后停在 prepared。

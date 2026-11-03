@@ -33,8 +33,8 @@ def native_checks_pass(request, monkeypatch):
             return []
         async def approved(self, key, task):
             return {"graded": True, "passed": True, "failed": [], "outcomes": {}}
-        monkeypatch.setattr("trajevo.harbor.Harbor.lint", clean)
-        monkeypatch.setattr("trajevo.harbor.Harbor.review", approved)
+        monkeypatch.setattr("trajevo.evaluation.harbor.Harbor.lint", clean)
+        monkeypatch.setattr("trajevo.evaluation.harbor.Harbor.review", approved)
 
 
 @pytest.fixture

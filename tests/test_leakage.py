@@ -10,8 +10,8 @@ from pathlib import Path
 import pytest
 
 from conftest import FIXTURES
-from trajevo.config import LeakageConfig
-from trajevo.leakage import LeakageIndex, check_task, file_text, tokens
+from trajevo.core.config import LeakageConfig
+from trajevo.evaluation.leakage import LeakageIndex, check_task, file_text, tokens
 
 CFG = LeakageConfig()
 EVAL_TEXT = "Migrate the inventory service config to schema v2 and write a short report of what changed"

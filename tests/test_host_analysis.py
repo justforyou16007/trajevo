@@ -7,11 +7,11 @@ import sys
 import pytest
 
 from trajevo.cli import dispatch, parser
-from trajevo.config import Config, ConfigError, Endpoint
-from trajevo.fsutil import write_json
-from trajevo.prepare import handoff_author, material_digests, material_paths
-from trajevo.process import process_alive
-from trajevo.state import Store
+from trajevo.core.config import Config, ConfigError, Endpoint
+from trajevo.core.fsutil import write_json
+from trajevo.production.prepare import handoff_author, material_digests, material_paths
+from trajevo.core.process import process_alive
+from trajevo.core.state import Store
 
 
 def handoff_fixture(tmp_path):
@@ -99,9 +99,9 @@ async def test_start_without_target_runs_only_host_analysis(tmp_path, monkeypatc
         store.data["status"] = "prepared"
         store.save()
         return True
-    monkeypatch.setattr("trajevo.deployment.Deployment.gateway", gateway)
-    monkeypatch.setattr("trajevo.deployment.Deployment.author", forbidden)
-    monkeypatch.setattr("trajevo.harbor.Harbor.preflight", forbidden)
+    monkeypatch.setattr("trajevo.agents.deployment.Deployment.gateway", gateway)
+    monkeypatch.setattr("trajevo.agents.deployment.Deployment.author", forbidden)
+    monkeypatch.setattr("trajevo.evaluation.harbor.Harbor.preflight", forbidden)
     monkeypatch.setattr("trajevo.cli.prepare", analysis)
     start = ["start", "--config", str(file), "--out", str(tmp_path / "run")]
     result = await dispatch(parser().parse_args([*start, "--prompt", "Audit orders"]))

@@ -1,1 +1,0 @@
-Reconcile the quarterly ledger against the bank statement, flag every unmatched transaction above the threshold and draft a short memo for the finance lead.

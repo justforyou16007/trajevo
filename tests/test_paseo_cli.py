@@ -4,11 +4,11 @@ import sys
 
 import pytest
 
-from trajevo.config import Config, Endpoint
-from trajevo.fsutil import write_json
-from trajevo.paseo import Paseo
-from trajevo.process import run
-from trajevo.state import Store
+from trajevo.core.config import Config, Endpoint
+from trajevo.core.fsutil import write_json
+from trajevo.agents.paseo import Paseo
+from trajevo.core.process import run
+from trajevo.core.state import Store
 
 
 def session(tmp_path):
@@ -32,7 +32,7 @@ async def test_cli_argv_preserves_prompt_and_environment_and_never_launches_twic
         calls.append(argv)
         assert kwargs["separate_stderr"]
         return '{"agentId":"own-session"}'
-    monkeypatch.setattr("trajevo.paseo.run", invoke)
+    monkeypatch.setattr("trajevo.agents.paseo.run", invoke)
     prompt = '--task with spaces; $(never execute)'
     assert await client.start(prompt) is True and client.actor["session"] == "own-session"
     assert calls[0][-2:] == ["--", prompt]
@@ -49,7 +49,7 @@ async def test_messages_are_sent_as_files_in_the_agent_view(tmp_path, monkeypatc
     async def invoke(argv, **kwargs):
         calls.append(argv)
         return ""
-    monkeypatch.setattr("trajevo.paseo.run", invoke)
+    monkeypatch.setattr("trajevo.agents.paseo.run", invoke)
     client.actor["session"] = "own-session"
     message = tmp_path / ".trajevo/inbox/00001.md"
     await client.send(message)
@@ -97,7 +97,7 @@ async def test_poll_reports_flat_session_state(tmp_path, monkeypatch):
     client.actor["session"] = "own-session"
     async def invoke(argv, **kwargs):
         return '{"Status":"error","PendingPermissions":["write"],"LastError":"quota"}'
-    monkeypatch.setattr("trajevo.paseo.run", invoke)
+    monkeypatch.setattr("trajevo.agents.paseo.run", invoke)
     assert await client.poll() == {"status": "error", "pending_permissions": ["write"], "last_error": "quota"}
 
 
@@ -111,7 +111,7 @@ async def test_stop_targets_only_owned_agent_and_logs_are_plain_text(tmp_path, m
         if "inspect" in argv:
             return '{"Status":"running"}'
         return 'actual assistant and tool activity' if "logs" in argv else '{}'
-    monkeypatch.setattr("trajevo.paseo.run", invoke)
+    monkeypatch.setattr("trajevo.agents.paseo.run", invoke)
     assert await client.logs() == 'actual assistant and tool activity'
     await client.stop()
     assert calls[-1] == ["docker", "exec", "--user", "paseo", "owned-author", "paseo", "stop", "--json", "own-session"]

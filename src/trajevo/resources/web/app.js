@@ -17,7 +17,6 @@ function el(tag, text, className) {const node=document.createElement(tag); if(te
 function badge(run) {return run.active && ['new','prepared','interrupted','stopped'].includes(run.status)?'运行中':labels[run.status]||run.status;}
 function tone(run) {return run.active?'running':run.status==='completed'?'completed':['incomplete','interrupted','budget_exhausted','waiting_permission'].includes(run.status)?'failed':'';}
 function duration(seconds) {if(!seconds)return '—'; const s=Math.floor(seconds); return s>=3600?`${Math.floor(s/3600)}h ${Math.floor(s%3600/60)}m`:`${Math.floor(s/60)}m ${s%60}s`;}
-function currentUrl(suffix='') {return `/api/runs/${state.selected}${suffix}`;}
 async function copy(text) {try {await navigator.clipboard.writeText(text); toast('已复制');}catch {toast('复制失败，请手动选择文本。');}}
 function renderRuns() {
   const query=$('search').value.toLowerCase(); $('runs').replaceChildren();

@@ -1,2 +1,0 @@
-{"task": "bench-001", "domain": "config-migration", "passed": false, "notes": "did not verify output"}
-{"task": "bench-002", "domain": "finance", "passed": true}

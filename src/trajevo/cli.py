@@ -17,13 +17,13 @@ import time
 from filelock import Timeout as LockTimeout
 
 from trajevo import __version__
-from trajevo import runs
-from trajevo.config import Config, ConfigError, load_config
-from trajevo.deployment import setup, stop
-from trajevo.export import export_run
-from trajevo.pipeline import Pipeline
-from trajevo.prepare import prepare
-from trajevo.state import Store
+from trajevo.interfaces import runs
+from trajevo.core.config import Config, ConfigError, load_config
+from trajevo.agents.deployment import setup, stop
+from trajevo.data.export import export_run
+from trajevo.production.pipeline import Pipeline
+from trajevo.production.prepare import prepare
+from trajevo.core.state import Store
 
 STARTED = time.time()
 
@@ -54,10 +54,6 @@ def parser() -> argparse.ArgumentParser:
     return root
 
 
-def fork_run(source: Path, out: Path, config: Config, target: int | None) -> Store:
-    return runs.fork(Store(source), out, config, target)
-
-
 def open_run(args: argparse.Namespace, config: Config) -> tuple[Store, bool]:
     """The run to work on and whether it already existed (and so is being continued)."""
     if args.target is not None and args.target < 1:
@@ -67,7 +63,7 @@ def open_run(args: argparse.Namespace, config: Config) -> tuple[Store, bool]:
     if args.fork_from:
         if args.prompt or args.rewind_scene:
             raise ConfigError("a forked run reuses the source prompt and starts its authors fresh")
-        return fork_run(args.fork_from, args.out, config, args.target), False
+        return runs.fork(Store(args.fork_from), args.out, config, args.target), False
     if not (args.out / "run.json").exists():
         if not args.prompt:
             raise ConfigError("a new run needs --prompt")
@@ -157,13 +153,13 @@ async def run_evaluation(store: Store, config: Config, pipeline: Pipeline) -> di
 
 async def dispatch(args: argparse.Namespace) -> dict:
     if args.command == "web":
-        from trajevo.web import serve
+        from trajevo.interfaces.web import serve
         await serve(Path.cwd(), args.port, not args.no_open)
         return {}
     if args.command == "stop":
         return await runs.stop(args.out)
     if args.command in (None, "desk"):
-        from trajevo.desk import run_desk
+        from trajevo.interfaces.desk import run_desk
         await run_desk(Path.cwd(), Path(getattr(args, "config", "configs/local.yaml")), not getattr(args, "no_open", False))
         return {}
     config = load_config(args.config)
@@ -196,7 +192,7 @@ async def dispatch(args: argparse.Namespace) -> dict:
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     if args.command == "mcp":
-        from trajevo.mcp import serve
+        from trajevo.interfaces.mcp import serve
         return serve(args.project, args.config)
     try:
         result = asyncio.run(dispatch(args))

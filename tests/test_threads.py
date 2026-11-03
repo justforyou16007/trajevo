@@ -3,12 +3,12 @@ import json
 
 import pytest
 
-from trajevo.config import Config, ConfigError, Endpoint
-from trajevo.fsutil import read_json, write_json
-from trajevo.pipeline import Pipeline
-from trajevo.prepare import prepare
-from trajevo.state import Store
-from trajevo.threads import Thread, compose, deliver, observe, report_body, user_body
+from trajevo.core.config import Config, ConfigError, Endpoint
+from trajevo.core.fsutil import read_json, write_json
+from trajevo.production.pipeline import Pipeline
+from trajevo.production.prepare import prepare
+from trajevo.core.state import Store
+from trajevo.agents.threads import Thread, compose, deliver, observe, report_body, user_body
 
 
 class Client:
@@ -79,12 +79,12 @@ async def test_first_delivery_starts_the_session_with_a_pointer_to_the_inbox(tmp
 
 def test_a_just_messaged_agent_counts_as_running_until_it_starts_or_the_grace_ends(monkeypatch):
     actor = {"turn": {"sent_at": 1000.0, "seen_running": False}}
-    monkeypatch.setattr("trajevo.threads.time.time", lambda: 1010.0)
+    monkeypatch.setattr("trajevo.agents.threads.time.time", lambda: 1010.0)
     assert observe(actor, {"status": "idle"}) == "running"
     assert observe(actor, {"status": "running"}) == "running" and actor["turn"]["seen_running"]
     assert observe(actor, {"status": "idle"}) == "idle" and "turn" not in actor
     actor["turn"] = {"sent_at": 1000.0, "seen_running": False}
-    monkeypatch.setattr("trajevo.threads.time.time", lambda: 1100.0)
+    monkeypatch.setattr("trajevo.agents.threads.time.time", lambda: 1100.0)
     assert observe(actor, {"status": "idle"}) == "idle"
 
 
@@ -112,7 +112,7 @@ def production(tmp_path, **budget):
 
 
 def wire(store, config, monkeypatch, client, submit=None, summary=None):
-    monkeypatch.setattr("trajevo.threads.TURN_START_GRACE_S", 0)
+    monkeypatch.setattr("trajevo.agents.threads.TURN_START_GRACE_S", 0)
     pipeline = Pipeline(store, config)
     work = store.root / "work/s1"
     async def ready(*args):
@@ -122,8 +122,8 @@ def wire(store, config, monkeypatch, client, submit=None, summary=None):
                                                          "url": "http://127.0.0.1:1", "handoff_complete": True})
         client.actor = actor
         return actor
-    monkeypatch.setattr("trajevo.pipeline.prepare", ready)
-    monkeypatch.setattr("trajevo.pipeline.Paseo", lambda *args: client)
+    monkeypatch.setattr("trajevo.production.pipeline.prepare", ready)
+    monkeypatch.setattr("trajevo.production.pipeline.Paseo", lambda *args: client)
     monkeypatch.setattr(pipeline.deployment, "gateway", ready)
     monkeypatch.setattr(pipeline.deployment, "author", author)
     monkeypatch.setattr(pipeline.harbor, "preflight", ready)
@@ -189,7 +189,7 @@ async def test_reaching_the_target_records_completion_without_an_extra_paid_turn
         exported["n"] = 2  # the real evaluation refreshes the export once the trajectory is accepted
         export(store, config)
         original(request_id, job)
-    monkeypatch.setattr("trajevo.pipeline.export_run", export)
+    monkeypatch.setattr("trajevo.production.pipeline.export_run", export)
     monkeypatch.setattr(pipeline, "record_job", record)
     await asyncio.wait_for(pipeline.produce(), 5)
     assert store.data["status"] == "completed" and client.stopped == 1
@@ -229,8 +229,8 @@ async def test_analysis_fixes_its_own_output_in_the_same_session_within_the_retr
             client.sent.append(path.read_text(encoding="utf-8"))
             write(True)
         client.start, client.send = start, send
-        monkeypatch.setattr("trajevo.prepare.Paseo", lambda *args: client)
-        monkeypatch.setattr("trajevo.threads.TURN_START_GRACE_S", 0)
+        monkeypatch.setattr("trajevo.production.prepare.Paseo", lambda *args: client)
+        monkeypatch.setattr("trajevo.agents.threads.TURN_START_GRACE_S", 0)
         async def analysis(*args):
             pass
         if expected:
@@ -298,7 +298,7 @@ def test_an_interrupted_thread_line_never_swallows_the_next_event(tmp_path):
 
 
 async def test_unrenderable_notes_fall_back_to_host_facts_and_reports_still_go_out(tmp_path, monkeypatch):
-    from trajevo import notes
+    from trajevo.agents import notes
     store, config = production(tmp_path)
     client = Client()
     pipeline, work = wire(store, config, monkeypatch, client)
@@ -307,7 +307,7 @@ async def test_unrenderable_notes_fall_back_to_host_facts_and_reports_still_go_o
         if others is not None:
             raise KeyError("title")  # whatever an author's notes could break
         return original(nodes, facts)
-    monkeypatch.setattr("trajevo.pipeline.notes.render_pack", fragile)
+    monkeypatch.setattr("trajevo.production.pipeline.notes.render_pack", fragile)
     await asyncio.wait_for(pipeline.produce(), 5)
     assert store.data["status"] == "incomplete" and len(client.started) == 1
     assert "Host check-in" in client.sent[0] and "progress: target 2" in client.sent[0]

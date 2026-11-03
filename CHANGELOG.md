@@ -12,6 +12,7 @@
 - Deterministic operations are tools whose server enforces the rules, and free judgement lives in skills. The model decides what to do; code decides what counts and what is allowed, and a human click approves spending.
 - Runs keep their engine: every tool goes through `trajevo start`/`stop`, so budgets, evidence reuse, interruption recovery and cleanup are unchanged.
 - MCP over stdio is spawned by the agent harness itself, so the tools work whenever the desk session runs.
+- The code is grouped by responsibility into `core`, `agents`, `production`, `evaluation`, `data` and `interfaces`; protocol normalization moved out of `trajectory.py` into `data/records.py`, and credential collection and redaction live once in `core/secrets.py`.
 ### Removed
 - Dashboard write actions (new run, attach, continue, stop, rewind, fork, operator messages, settings) and their dialogs: `trajevo web` is a read-only progress page.
 - `trajevo status`, `trajevo export` and `trajevo evaluate` (use `run_status`, the automatic export, and `evaluate_task`).

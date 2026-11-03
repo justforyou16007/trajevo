@@ -1,13 +1,14 @@
 import pytest
 
-from trajevo import deployment as deployment_module
-from trajevo.cli import apply_target, dispatch, fork_run, open_run, parser, release
-from trajevo.config import Config, ConfigError, Endpoint
-from trajevo.fsutil import read_json, write_json
-from trajevo.pipeline import Pipeline
-from trajevo.prepare import material_digests
-from trajevo.state import Store
-from trajevo.threads import Thread
+from trajevo.agents import deployment as deployment_module
+from trajevo.cli import apply_target, dispatch, open_run, parser, release
+from trajevo.interfaces.runs import fork
+from trajevo.core.config import Config, ConfigError, Endpoint
+from trajevo.core.fsutil import read_json, write_json
+from trajevo.production.pipeline import Pipeline
+from trajevo.production.prepare import material_digests
+from trajevo.core.state import Store
+from trajevo.agents.threads import Thread
 
 CONFIG = Config(endpoints={"main": Endpoint(upstream="https://example.invalid")})
 
@@ -52,7 +53,7 @@ def test_start_options_are_validated_before_any_work(tmp_path):
 
 def test_fork_reuses_the_finished_analysis_without_repeating_it(tmp_path):
     source = analysed(tmp_path)
-    forked = fork_run(source.root, tmp_path / "fork", CONFIG, 4)
+    forked = fork(source, tmp_path / "fork", CONFIG, 4)
     assert forked.data["status"] == "prepared" and forked.data["target"] == 4
     assert forked.data["scenes"] == source.data["scenes"] and forked.data["prompt"] == source.data["prompt"]
     assert forked.data["forked_from"] == {"id": source.data["id"], "out": str(source.root)}
@@ -65,11 +66,11 @@ def test_fork_reuses_the_finished_analysis_without_repeating_it(tmp_path):
 def test_fork_refuses_runs_without_analysis_or_with_changed_materials(tmp_path):
     empty = Store.create(tmp_path / "empty", CONFIG, "Audit orders", 1)
     with pytest.raises(ConfigError, match="no finished analysis"):
-        fork_run(empty.root, tmp_path / "fork-a", CONFIG, 1)
+        fork(empty, tmp_path / "fork-a", CONFIG, 1)
     source = analysed(tmp_path)
     (source.root / "work/analysis/materials/orders.csv").write_text("tampered")
     with pytest.raises(ConfigError, match="materials changed"):
-        fork_run(source.root, tmp_path / "fork-b", CONFIG, 1)
+        fork(source, tmp_path / "fork-b", CONFIG, 1)
     with pytest.raises(ConfigError, match="reuses the source prompt"):
         open_run(args("--out", str(tmp_path / "fork-c"), "--fork-from", str(source.root), "--prompt", "x"), CONFIG)
 
@@ -97,7 +98,7 @@ async def test_rewinding_a_scene_replaces_its_session_and_keeps_notes_and_eviden
         removed.append(actor_id)
     async def running(actor_id):
         return True
-    monkeypatch.setattr("trajevo.pipeline.Paseo", Session)
+    monkeypatch.setattr("trajevo.production.pipeline.Paseo", Session)
     monkeypatch.setattr(pipeline.deployment, "author_running", running)
     monkeypatch.setattr(pipeline.deployment, "remove_author", remove)
     Session.stops.clear()
@@ -124,7 +125,7 @@ async def test_rewinding_a_finished_run_needs_no_container(tmp_path, monkeypatch
     pipeline = Pipeline(store, CONFIG)
     async def released(actor_id):
         return False
-    monkeypatch.setattr("trajevo.pipeline.Paseo", Session)
+    monkeypatch.setattr("trajevo.production.pipeline.Paseo", Session)
     monkeypatch.setattr(pipeline.deployment, "author_running", released)
     Session.stops.clear()
     await pipeline.rewind("s1")
@@ -194,8 +195,8 @@ async def test_stopping_removes_containers_even_when_the_host_daemon_is_unreacha
         if argv[:2] == ["docker", "stop"] and argv[2] == "unrecorded-author":
             raise TimeoutError("stuck")
         return ""
-    monkeypatch.setattr("trajevo.host.stop_analysis", unreachable)
-    monkeypatch.setattr("trajevo.deployment.run", docker)
+    monkeypatch.setattr("trajevo.agents.host.stop_analysis", unreachable)
+    monkeypatch.setattr("trajevo.agents.deployment.run", docker)
     with pytest.raises(RuntimeError, match="daemon is down.*stuck"):
         await deployment_module.stop(store)
     assert ["docker", "stop", "gateway"] in calls and ["docker", "rm", "gateway"] in calls  # the rest still go
@@ -210,7 +211,7 @@ async def test_the_next_session_brief_continues_from_notes(tmp_path, monkeypatch
     async def author(scene, role):
         return store.data["actors"][scene]
     monkeypatch.setattr(pipeline.deployment, "author", author)
-    monkeypatch.setattr("trajevo.pipeline.export_run", lambda *args: {"target_reached": False})
+    monkeypatch.setattr("trajevo.production.pipeline.export_run", lambda *args: {"target_reached": False})
     await pipeline._start_authors(store.data["scenes"], {})
     (brief,) = Thread(store.root, "s1").pending()
     assert brief["epoch"] == 2 and "session 2" in brief["body"] and "notes" in brief["body"]

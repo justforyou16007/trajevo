@@ -6,23 +6,23 @@ from pathlib import Path
 import pytest
 from pydantic import SecretStr
 
-from trajevo.config import Config, ConfigError, Endpoint, Role
-from trajevo.deployment import Deployment
-from trajevo.export import export_run, trajectory
-from trajevo.export import usage_report
-from trajevo.fsutil import read_json, write_json, write_jsonl
-from trajevo.gateway import response_record
-from trajevo.harbor import Harbor, read_trial, validate_task
-from trajevo.pipeline import Pipeline
-from trajevo.prepare import source_paths, validate_prepared
-from trajevo.state import Store
-from trajevo.trajectory import build_segments
-from trajevo.trajectory import normalize_responses_request
-from trajevo.leakage import check_task, LeakageIndex
+from trajevo.core.config import Config, ConfigError, Endpoint, Role
+from trajevo.agents.deployment import Deployment
+from trajevo.data.export import export_run, trajectory
+from trajevo.data.export import usage_report
+from trajevo.core.fsutil import read_json, write_json, write_jsonl
+from trajevo.data.gateway import response_record
+from trajevo.evaluation.harbor import Harbor, read_trial, validate_task
+from trajevo.production.pipeline import Pipeline
+from trajevo.production.prepare import source_paths, validate_prepared
+from trajevo.core.state import Store
+from trajevo.data.trajectory import build_segments
+from trajevo.data.records import normalize_responses_request
+from trajevo.evaluation.leakage import check_task, LeakageIndex
 import hashlib
 import asyncio
 import sys
-from trajevo.process import run
+from trajevo.core.process import run
 
 
 def configuration(**values):
@@ -94,7 +94,7 @@ async def test_author_container_mount_points_exist_before_docker_can_create_them
         return {"State": {"Running": True}, "Image": "sha256:x", "NetworkSettings": {"Ports": {"6767/tcp": [{"HostPort": "16102"}]}}} if launched else None
     async def ready(url):
         pass
-    monkeypatch.setattr("trajevo.deployment.run", docker)
+    monkeypatch.setattr("trajevo.agents.deployment.run", docker)
     monkeypatch.setattr(deployment, "owned", owned)
     monkeypatch.setattr(deployment, "ready", ready)
     await deployment.author("s1")
@@ -192,8 +192,8 @@ async def test_native_harbor_completed_job_is_not_purchased_twice(tmp_path, monk
     async def drained(*args, **kwargs):
         return True
 
-    monkeypatch.setattr("trajevo.harbor.run", native)
-    monkeypatch.setattr("trajevo.harbor.wait_drained", drained)
+    monkeypatch.setattr("trajevo.evaluation.harbor.run", native)
+    monkeypatch.setattr("trajevo.evaluation.harbor.wait_drained", drained)
     task = task_at(tmp_path / "task")
     assert (await adapter.job("key", task, "solver-001"))["passed"]
     assert (await adapter.job("key", task, "solver-001"))["passed"]
@@ -354,8 +354,8 @@ async def test_native_regrade_reuses_saved_solver_artifacts(tmp_path, monkeypatc
         return ""
     async def drained(*args, **kwargs):
         return True
-    monkeypatch.setattr("trajevo.harbor.run", native)
-    monkeypatch.setattr("trajevo.harbor.wait_drained", drained)
+    monkeypatch.setattr("trajevo.evaluation.harbor.run", native)
+    monkeypatch.setattr("trajevo.evaluation.harbor.wait_drained", drained)
     result = await adapter.job("key", task_at(tmp_path / "task"), "solver-001")
     assert result["passed"] and len(calls) == 2
     assert calls[1]["source_jobs"][0]["action"] == "regrade"

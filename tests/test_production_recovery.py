@@ -2,11 +2,11 @@ import asyncio
 
 import pytest
 
-from trajevo.config import Config, Endpoint
-from trajevo.fsutil import read_json, write_json
-from trajevo.pipeline import Pipeline
-from trajevo.state import Store
-from trajevo.threads import Thread
+from trajevo.core.config import Config, Endpoint
+from trajevo.core.fsutil import read_json, write_json
+from trajevo.production.pipeline import Pipeline
+from trajevo.core.state import Store
+from trajevo.agents.threads import Thread
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -22,7 +22,7 @@ async def test_resume_retries_all_queued_errors_but_pauses_on_a_new_infrastructu
     thread = Thread(store.root, "s1")  # the live author already received its brief before the interruption
     thread.mark([thread.queue("brief", "start", 1)], ".trajevo/inbox/00001.md", "sent")
     processed, stopped, sent = [], [], []
-    monkeypatch.setattr("trajevo.threads.TURN_START_GRACE_S", 0)
+    monkeypatch.setattr("trajevo.agents.threads.TURN_START_GRACE_S", 0)
     pipeline = Pipeline(store, config)
     pipeline.harbor.retry_failed = True
 
@@ -52,8 +52,8 @@ async def test_resume_retries_all_queued_errors_but_pauses_on_a_new_infrastructu
         await asyncio.sleep(0)
         return {"status":"infrastructure_error" if fail else "rejected", "retryable":fail}
 
-    monkeypatch.setattr("trajevo.pipeline.prepare", ready)
-    monkeypatch.setattr("trajevo.pipeline.Paseo", Client)
+    monkeypatch.setattr("trajevo.production.pipeline.prepare", ready)
+    monkeypatch.setattr("trajevo.production.pipeline.Paseo", Client)
     monkeypatch.setattr(pipeline.deployment, "gateway", ready)
     monkeypatch.setattr(pipeline.deployment, "author", author)
     monkeypatch.setattr(pipeline.harbor, "preflight", ready)

@@ -5,14 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from trajevo.trajectory import (
-    anthropic_response_record,
-    assemble_anthropic_stream,
-    normalize_assistant,
-    normalize_finish,
-    normalize_request,
-)
-from trajevo.trajectory import MAIN, build_segments, call_stats, render_transcript, response_issues, load_calls
+from trajevo.data.records import anthropic_response_record, assemble_anthropic_stream, normalize_assistant, normalize_finish, normalize_request
+from trajevo.data.trajectory import MAIN, build_segments, call_stats, render_transcript, response_issues, load_calls
 
 
 def _sse(events: list[dict]) -> str:

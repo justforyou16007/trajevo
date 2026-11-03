@@ -10,11 +10,11 @@ from aiohttp.test_utils import TestClient, TestServer
 import pytest
 
 from trajevo import __version__
-from trajevo.config import load_config
-from trajevo.fsutil import write_json
-from trajevo.state import Store
-from trajevo.threads import Thread
-from trajevo.web import create_app
+from trajevo.core.config import load_config
+from trajevo.core.fsutil import write_json
+from trajevo.core.state import Store
+from trajevo.agents.threads import Thread
+from trajevo.interfaces.web import create_app
 
 
 @pytest.fixture
@@ -116,7 +116,7 @@ async def test_a_released_author_is_reported_plainly_not_as_an_error(dashboard, 
     store.save()
     async def inspect(name):
         return None
-    monkeypatch.setattr('trajevo.deployment.inspect', inspect)
+    monkeypatch.setattr('trajevo.agents.deployment.inspect', inspect)
     await client.get('/api/runs')
     response = await client.get(f'/api/runs/{store.data["id"]}/actors/s1/connection')
     assert response.status == 200 and await response.json() == {'released': True}
@@ -131,7 +131,7 @@ async def test_author_connection_is_automatic_and_requires_dashboard_session(das
     async def connect(current, actor):
         calls.append((current.root, actor))
         return 'http://127.0.0.1:19001/trajevo-connect.html#private-bootstrap'
-    monkeypatch.setattr('trajevo.web.author_connection', connect)
+    monkeypatch.setattr('trajevo.interfaces.web.author_connection', connect)
     await client.get('/api/runs')
     base = f'/api/runs/{store.data["id"]}/actors'
     response = await client.get(base + '/s1/connection')
@@ -158,7 +158,7 @@ async def test_external_host_timeline_is_authenticated_cached_and_redacted(dashb
     async def logs(current):
         calls.append(current.actor['session'])
         return 'Read file -> wrote feedback; scope-private-token'
-    monkeypatch.setattr('trajevo.paseo.Paseo.logs', logs)
+    monkeypatch.setattr('trajevo.agents.paseo.Paseo.logs', logs)
     await client.get('/api/runs')
     base = f'/api/runs/{store.data["id"]}/actors/analysis'
     connection = await (await client.get(base + '/connection')).json()

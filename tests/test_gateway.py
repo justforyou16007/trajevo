@@ -12,7 +12,7 @@ from aiohttp import web
 
 import fake_upstream
 from conftest import free_port
-from trajevo.gateway import (
+from trajevo.data.gateway import (
     EndpointConfig,
     Gateway,
     assemble_openai_stream,
@@ -22,7 +22,7 @@ from trajevo.gateway import (
     wait_drained,
 )
 
-from trajevo.fsutil import iter_jsonl
+from trajevo.core.fsutil import read_jsonl
 
 
 async def test_role_capability_cannot_write_another_jobs_recording(upstream, tmp_path):
@@ -84,7 +84,7 @@ async def test_logs_both_protocols_per_run_and_kind(upstream, tmp_path: Path) ->
                 assert (await resp.json())["endpoints"] == ["strong"]
     finally:
         await gateway.stop()
-    entries = list(iter_jsonl(tmp_path / "run1.jsonl"))
+    entries = read_jsonl(tmp_path / "run1.jsonl")
     assert [e["seq"] for e in entries] == [0, 1, 2, 3]
     assert [e["kind"] for e in entries] == ["agent", "agent", "agent", "sim"]
     assert {(e["run_id"], e["endpoint"]) for e in entries} == {("run1", "strong")}
@@ -95,7 +95,7 @@ async def test_logs_both_protocols_per_run_and_kind(upstream, tmp_path: Path) ->
     tool = next(b for b in streamed["message"]["content"] if b["type"] == "tool_use")
     assert tool["input"] == {"path": "result.txt", "content": "done"}
     assert entries[3]["response"]["message"]["content"] == native["content"]
-    assert len(list(iter_jsonl(tmp_path / "run2.jsonl"))) == 1
+    assert len(read_jsonl(tmp_path / "run2.jsonl")) == 1
 
 
 async def test_bad_routes_are_404(upstream, tmp_path: Path) -> None:
@@ -190,7 +190,7 @@ async def test_upstream_down_is_logged_as_502(tmp_path: Path) -> None:
                 assert "gateway" in (await resp.json())["error"]["message"]
     finally:
         await gateway.stop()
-    (entry,) = list(iter_jsonl(tmp_path / "r1.jsonl"))
+    (entry,) = read_jsonl(tmp_path / "r1.jsonl")
     assert entry["status"] == 502 and entry["error"] and entry["response"]["message"] is None
 
 
@@ -234,7 +234,7 @@ async def test_stream_error_event_client_disconnect_and_drain(tmp_path: Path) ->
     finally:
         await gateway.stop()
         await runner.cleanup()
-    first, second = list(iter_jsonl(tmp_path / "r1.jsonl"))
+    first, second = read_jsonl(tmp_path / "r1.jsonl")
     assert first["response"]["error"] == {"message": "engine died"}
     assert second["client_disconnected"] is True
 
@@ -255,7 +255,7 @@ async def test_only_model_paths_are_forwarded_and_models_are_pinned(upstream, tm
                 assert resp.status == 200
     finally:
         await gateway.stop()
-    blocked, listed, probe, pinned = list(iter_jsonl(tmp_path / "r1.jsonl"))
+    blocked, listed, probe, pinned = read_jsonl(tmp_path / "r1.jsonl")
     assert blocked["protocol"] == "blocked" and blocked["status"] == 403 and blocked["path"] == "key/generate"
     assert listed["protocol"] == "blocked" and listed["method"] == "GET"  # logged, not silently dropped
     assert probe["protocol"] == "probe"
@@ -286,4 +286,4 @@ async def test_native_tool_declarations_reach_the_upstream_unchanged(tmp_path,up
     finally:
         await gateway.stop()
     assert app[fake_upstream.REQUESTS][0]['body']['tools'] == body['tools']
-    assert list(iter_jsonl(tmp_path/'check.jsonl'))[0]['protocol'] == 'anthropic'
+    assert read_jsonl(tmp_path/'check.jsonl')[0]['protocol'] == 'anthropic'

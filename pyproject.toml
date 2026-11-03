@@ -24,7 +24,7 @@ where = ["src"]
 version = {attr = "trajevo.__version__"}
 
 [tool.setuptools.package-data]
-trajevo = [".dockerignore", "resources/**/*", "resources/*.md", "resources/*.mjs", "resources/*.py"]
+trajevo = [".dockerignore", "resources/**/*"]
 
 [tool.setuptools.exclude-package-data]
 trajevo = ["**/__pycache__/*", "**/*.pyc"]

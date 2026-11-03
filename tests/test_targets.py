@@ -1,5 +1,5 @@
 from collections import Counter
-from trajevo.targets import balanced_sft, scenario_targets
+from trajevo.production.targets import balanced_sft, scenario_targets
 
 
 def records(scene, count):

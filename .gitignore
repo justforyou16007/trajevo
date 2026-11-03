@@ -13,3 +13,5 @@ configs/local.yaml
 research-results.tsv
 autoresearch-state.json
 autoresearch-lessons.md
+build/
+dist/

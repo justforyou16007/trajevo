@@ -4,11 +4,11 @@ import sys
 
 import pytest
 
-from trajevo.config import Config, Endpoint
-from trajevo.deployment import Deployment
-from trajevo.harbor import Harbor
-from trajevo.pipeline import Pipeline
-from trajevo.state import Store
+from trajevo.core.config import Config, Endpoint
+from trajevo.agents.deployment import Deployment
+from trajevo.evaluation.harbor import Harbor
+from trajevo.production.pipeline import Pipeline
+from trajevo.core.state import Store
 
 from conftest import REPO
 
@@ -141,7 +141,7 @@ async def test_review_without_a_report_is_never_repurchased_implicitly(tmp_path)
 
 async def test_explicit_resume_never_replaces_a_review_that_is_still_running(tmp_path):
     import os
-    from trajevo.fsutil import write_json
+    from trajevo.core.fsutil import write_json
     command, log = fake_check(tmp_path, "pass")
     store, config = production(tmp_path, command=command, timeout_s=1)  # the wait for it is bounded
     harbor = Harbor(store, config, Deployment(store, config))

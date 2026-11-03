@@ -4,17 +4,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from trajevo.trajectory import (
-    AUX,
-    COMPACTION,
-    CONTINUATION,
-    MAIN,
-    SUBAGENT,
-    build_segments,
-    render_transcript,
-    signature,
-    summarize,
-)
+from trajevo.data.trajectory import AUX, COMPACTION, CONTINUATION, MAIN, SUBAGENT, build_segments, render_transcript, signature, summarize
 
 TOOLS = [{"type": "function", "function": {"name": "sh"}}]
 MARKERS = ["summarize the conversation"]
@@ -157,7 +147,7 @@ def _log_entries(path: Path, entries: list[dict]) -> Path:
 
 
 def test_truncated_and_failed_calls_are_flagged(tmp_path: Path) -> None:
-    from trajevo.trajectory import call_stats, rollout_issues
+    from trajevo.data.trajectory import call_stats, rollout_issues
 
     a1 = call("sh", {"cmd": "ls"})
     req1 = {"messages": [SYS, user("task")], "tools": TOOLS}
@@ -176,7 +166,7 @@ def test_truncated_and_failed_calls_are_flagged(tmp_path: Path) -> None:
 
 
 def test_stream_error_and_mid_action_end(tmp_path: Path) -> None:
-    from trajevo.trajectory import rollout_issues
+    from trajevo.data.trajectory import rollout_issues
 
     a1 = call("sh", {"cmd": "ls"})
     req = {"messages": [SYS, user("task")], "tools": TOOLS}
@@ -227,7 +217,7 @@ def test_title_call_quoting_a_marker_is_aux_not_compaction(tmp_path: Path) -> No
 
 
 def test_history_turns_are_checked_too(tmp_path: Path) -> None:
-    from trajevo.trajectory import rollout_issues
+    from trajevo.data.trajectory import rollout_issues
 
     raw = say('<tool_call>{"name": "sh", "arguments": {}}</tool_call>')
     a2 = call("sh", {"cmd": "ls"})
@@ -246,7 +236,7 @@ def test_history_turns_are_checked_too(tmp_path: Path) -> None:
 
 
 def test_subagent_cut_off_mid_action_is_flagged(tmp_path: Path) -> None:
-    from trajevo.trajectory import rollout_issues
+    from trajevo.data.trajectory import rollout_issues
 
     m1, s1 = call("task", {"p": "sub"}, "m"), call("sh", {"cmd": "grep"}, "s")
     log = write_log(tmp_path / "g.jsonl", [
@@ -259,7 +249,7 @@ def test_subagent_cut_off_mid_action_is_flagged(tmp_path: Path) -> None:
 
 
 def test_call_stats_separates_client_errors(tmp_path: Path) -> None:
-    from trajevo.trajectory import call_stats
+    from trajevo.data.trajectory import call_stats
 
     req = {"messages": [SYS, user("task")], "tools": TOOLS}
     log = _log_entries(tmp_path / "g.jsonl", [
@@ -277,7 +267,7 @@ def _chat_entry(seq: int, ts: float, kind: str, messages: list, response: dict, 
 
 
 def test_sim_log_merges_into_usersim_chains(tmp_path: Path) -> None:
-    from trajevo.trajectory import USERSIM, rollout_issues, sim_replies
+    from trajevo.data.trajectory import USERSIM, rollout_issues, sim_replies
 
     a1, a2 = call("sh", {"cmd": "ls"}), say("report written")
     follow = "Please also add a summary table"
@@ -304,7 +294,7 @@ def test_sim_log_merges_into_usersim_chains(tmp_path: Path) -> None:
 
 
 def test_call_stats_only_counts_requested_kinds(tmp_path: Path) -> None:
-    from trajevo.trajectory import call_stats
+    from trajevo.data.trajectory import call_stats
 
     log = tmp_path / "g.jsonl"
     log.write_text("".join(json.dumps(e) + "\n" for e in [
@@ -319,7 +309,7 @@ def test_call_stats_only_counts_requested_kinds(tmp_path: Path) -> None:
 
 
 def test_unsupported_blocks_and_foreign_models_are_not_trained(tmp_path: Path) -> None:
-    from trajevo.trajectory import rollout_issues
+    from trajevo.data.trajectory import rollout_issues
 
     tools = [{"name": "sh", "input_schema": {"type": "object"}}]
 

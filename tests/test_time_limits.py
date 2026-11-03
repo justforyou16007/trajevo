@@ -5,11 +5,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from trajevo.config import Config, ConfigError, Endpoint
-from trajevo.fsutil import write_json
-from trajevo.prepare import prepare
-from trajevo.process import run
-from trajevo.state import Store
+from trajevo.core.config import Config, ConfigError, Endpoint
+from trajevo.core.fsutil import write_json
+from trajevo.production.prepare import prepare
+from trajevo.core.process import run
+from trajevo.core.state import Store
 
 
 def configuration():
@@ -58,9 +58,9 @@ async def test_analysis_waits_without_a_deadline_but_honors_limits_and_stop(tmp_
         async def stop(self): stops.append(True)
 
     async def analysis(*args): pass
-    monkeypatch.setattr("trajevo.prepare.Paseo", Client)
-    monkeypatch.setattr("trajevo.prepare.time", SimpleNamespace(monotonic=lambda: clock[0]))
-    monkeypatch.setattr("trajevo.prepare.asyncio.sleep", sleep)
+    monkeypatch.setattr("trajevo.production.prepare.Paseo", Client)
+    monkeypatch.setattr("trajevo.production.prepare.time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr("trajevo.production.prepare.asyncio.sleep", sleep)
     if stop_requested:
         assert not await prepare(store, config, SimpleNamespace(analysis=analysis))
         assert store.data["status"] == "stopped" and polls == []
