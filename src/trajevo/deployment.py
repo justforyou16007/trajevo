@@ -251,7 +251,7 @@ def harbor_projects(store: Store) -> list[str]:
 
 async def stop(store: Store, terminate_evaluations: bool = False) -> int:
     """Remove what this run owns, found by label so a container created just before an interruption
-    goes too, plus Harbor environments its killed trials left. One failure does not keep the rest
+    goes too, plus the Harbor environments (containers, networks, built images) its killed trials left. One failure does not keep the rest
     running; all failures are raised at the end.
 
     Harbor evaluations an interrupted process left running in the background keep the gateway they
@@ -296,6 +296,10 @@ async def stop(store: Store, terminate_evaluations: bool = False) -> int:
         for project, name in (line.split(" ", 1) for line in listing.splitlines() if " " in line):
             if projects and project.startswith(projects):
                 await docker("network", "rm", name)
+        # Compose names the images it builds `<project>-<service>`; `docker images` cannot print labels.
+        for image in (await docker("images", "--filter", compose, "--format", "{{.Repository}}:{{.Tag}}") or "").split():
+            if projects and image.startswith(projects):
+                await docker("rmi", image)
         for name in (await docker("network", "ls", "--filter", label, "--format", "{{.Name}}") or "").split():
             await docker("network", "rm", name)
     if failures:

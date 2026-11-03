@@ -178,10 +178,13 @@ class Docker:
             return "audit__ab12cd3__env audit__ab12cd3__env_default\nother-task__zz__env other-task__zz__env_default\n"
         if argv[1:3] == ["network", "ls"]:
             return f"trajevo-{run_id}\n"
+        if argv[1] == "images":
+            assert "label=com.docker.compose.project" in argv  # only images Compose built
+            return "audit__ab12cd3__env-main:latest\nother-task__zz__env-main:latest\n"
         return ""
 
     def removed(self):
-        return [argv[-1] for argv in self.calls if argv[1] == "rm" or argv[1:3] == ["network", "rm"]]
+        return [argv[-1] for argv in self.calls if argv[1] in ("rm", "rmi") or argv[1:3] == ["network", "rm"]]
 
 
 @pytest.mark.parametrize("terminate", [False, True])
@@ -203,7 +206,8 @@ async def test_cleanup_keeps_the_gateway_for_background_evaluations_unless_told_
     if terminate:
         assert running == 0 and not read_json(store.root / "private/jobs/key-oracle.pid.json")["running"]
         assert docker.removed() == [f"trajevo-{run_id}-s1", f"trajevo-{run_id}-gateway", "audit__ab12cd3__env-main-1",
-                                    "audit__ab12cd3__env_default", f"trajevo-{run_id}"]  # another task's environment stays
+                                    "audit__ab12cd3__env_default", "audit__ab12cd3__env-main:latest",
+                                    f"trajevo-{run_id}"]  # another task's environment stays
     else:
         assert running == 1 and docker.removed() == [f"trajevo-{run_id}-s1"]
 
