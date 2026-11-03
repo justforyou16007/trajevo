@@ -81,6 +81,26 @@ def test_host_user_and_container_solver_get_reachable_gateway_addresses(tmp_path
     assert deployment.model_env("author", "author-job", inside=True)["ANTHROPIC_BASE_URL"].startswith("http://gateway:")
 
 
+async def test_author_container_mount_points_exist_before_docker_can_create_them_as_root(tmp_path, monkeypatch):
+    store, config = store_at(tmp_path)
+    deployment, launched = Deployment(store, config), []
+    async def docker(argv, **kwargs):
+        if argv[1] == "run":
+            # Docker would create a missing mount point root-owned and lock the author out of .trajevo.
+            launched.append((store.root / "work/s1/.trajevo/host").is_dir())
+            assert f"source={store.root / 'outbox/s1'},target=/workspace/.trajevo/host,readonly" in " ".join(argv)
+        return ""
+    async def owned(name):
+        return {"State": {"Running": True}, "Image": "sha256:x", "NetworkSettings": {"Ports": {"6767/tcp": [{"HostPort": "16102"}]}}} if launched else None
+    async def ready(url):
+        pass
+    monkeypatch.setattr("trajevo.deployment.run", docker)
+    monkeypatch.setattr(deployment, "owned", owned)
+    monkeypatch.setattr(deployment, "ready", ready)
+    await deployment.author("s1")
+    assert launched == [True]
+
+
 def test_snapshot_is_content_addressed_and_interaction_mode_is_part_of_identity(tmp_path):
     store, _ = store_at(tmp_path)
     source = task_at(store.root / "work/s1/tasks/audit")
@@ -218,8 +238,8 @@ async def test_author_reads_redacted_solver_transcripts_of_failed_attempts(tmp_p
     first = await pipeline.submit("s1", {"task": "tasks/audit"})
     assert first["status"] == "rejected" and first["evaluation"]["review"]["passed"]
     attempts = first["evaluation"]["attempts"]
-    assert attempts[0]["transcript"] == f".trajevo/rollouts/{first['task']}/solver-001.md" and "transcript" not in attempts[1]
-    written = store.root / "work/s1" / attempts[0]["transcript"]
+    assert attempts[0]["transcript"] == f".trajevo/host/rollouts/{first['task']}/solver-001.md" and "transcript" not in attempts[1]
+    written = store.root / "outbox/s1/rollouts" / first["task"] / "solver-001.md"  # host-owned, read-only to the author
     text = written.read_text(encoding="utf-8")
     assert "gave up" in text and "Audit these fresh invoices" in text
     assert "upstream-private-key" not in text and "[redacted]" in text
@@ -229,9 +249,18 @@ async def test_author_reads_redacted_solver_transcripts_of_failed_attempts(tmp_p
     assert written.stat().st_mtime_ns == modified
 
 
-async def transcript_pipeline(tmp_path, monkeypatch):
+async def test_links_planted_in_the_workspace_cannot_redirect_host_output(tmp_path, monkeypatch):
+    import os
     store, config = store_at(tmp_path, target=1)
     task_at(store.root / "work/s1/tasks/audit")
+    outside = store.root / "private/planted"
+    outside.mkdir(parents=True)
+    trajevo = store.root / "work/s1/.trajevo"
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(outside), str(trajevo))  # junctions need no symlink privilege
+    else:
+        os.symlink(outside, trajevo, target_is_directory=True)
     pipeline = Pipeline(store, config)
     async def evaluate(key, task, **kwargs):
         log = store.root / "private/records" / f"{key}.jsonl"
@@ -240,41 +269,9 @@ async def transcript_pipeline(tmp_path, monkeypatch):
                 "oracle": {"graded": True, "passed": True}, "nop": {"graded": True, "passed": False},
                 "attempts": [{"graded": True, "passed": False, "log": str(log)}]}
     monkeypatch.setattr(pipeline.harbor, "evaluate", evaluate)
-    first = await pipeline.submit("s1", {"task": "tasks/audit"})
-    return store, pipeline, store.root / "work/s1" / first["evaluation"]["attempts"][0]["transcript"]
-
-
-async def test_transcripts_replace_an_author_planted_file_link_instead_of_following_it(tmp_path, monkeypatch):
-    import os
-    store, pipeline, written = await transcript_pipeline(tmp_path, monkeypatch)
-    secret = store.root / "private/s1-connection.json"
-    write_json(secret, {"password": "author-password"})
-    written.unlink()
-    try:
-        os.symlink(os.path.relpath(secret, written.parent), written)
-    except OSError:
-        pytest.skip("file symlinks are not available to this user")
-    again = await pipeline.submit("s1", {"task": "tasks/audit"})
-    assert again["status"] == "rejected" and "transcript" in again["evaluation"]["attempts"][0]
-    assert read_json(secret) == {"password": "author-password"} and not written.is_symlink()
-
-
-async def test_transcripts_refuse_author_planted_folder_links(tmp_path, monkeypatch):
-    import os
-    import shutil
-    store, pipeline, written = await transcript_pipeline(tmp_path, monkeypatch)
-    folder, outside = written.parent, store.root / "private/planted"
-    outside.mkdir()
-    shutil.rmtree(folder)
-    if os.name == "nt":
-        import _winapi
-        _winapi.CreateJunction(str(outside), str(folder))  # junctions need no symlink privilege
-    else:
-        os.symlink(outside, folder, target_is_directory=True)
-    blocked = await pipeline.submit("s1", {"task": "tasks/audit"})
-    assert blocked["status"] == "rejected"
-    assert "inside the author workspace" in blocked["evaluation"]["attempts"][0]["transcript_error"]
-    assert list(outside.iterdir()) == []
+    report = await pipeline.submit("s1", {"task": "tasks/audit"})
+    assert report["status"] == "rejected" and report["evaluation"]["attempts"][0]["transcript"].startswith(".trajevo/host/")
+    assert list(outside.iterdir()) == [] and (store.root / "outbox/s1/rollouts").is_dir()
 
 
 async def test_attempt_without_a_completed_model_call_reports_no_empty_transcript(tmp_path, monkeypatch):
@@ -291,7 +288,7 @@ async def test_attempt_without_a_completed_model_call_reports_no_empty_transcrip
     monkeypatch.setattr(pipeline.harbor, "evaluate", evaluate)
     attempt = (await pipeline.submit("s1", {"task": "tasks/audit"}))["evaluation"]["attempts"][0]
     assert "transcript" not in attempt and "no completed model call" in attempt["transcript_error"]
-    assert not (store.root / "work/s1/.trajevo/rollouts").exists()
+    assert not (store.root / "outbox/s1/rollouts").exists()
 
 
 async def test_unwritable_transcript_destination_keeps_the_verdict(tmp_path, monkeypatch):
@@ -301,7 +298,7 @@ async def test_unwritable_transcript_destination_keeps_the_verdict(tmp_path, mon
     async def evaluate(key, task, **kwargs):
         log = store.root / "private/records" / f"{key}.jsonl"
         recording(log)
-        (store.root / "work/s1/.trajevo/rollouts" / key / "solver-001.md").mkdir(parents=True)
+        (store.root / "outbox/s1/rollouts" / key / "solver-001.md").mkdir(parents=True)
         return {"accepted": False, "review": {"graded": True, "passed": True, "failed": []},
                 "oracle": {"graded": True, "passed": True}, "nop": {"graded": True, "passed": False},
                 "attempts": [{"graded": True, "passed": False, "log": str(log)}]}

@@ -21,7 +21,12 @@ from trajevo.gateway import wait_drained
 from trajevo.process import host_env, process_alive, run
 from trajevo.state import Store
 
+# `harbor check` caps its reviewer at the 30 minutes in its own task template. TrajEvo deadlines are
+# optional (harbor.timeout_s bounds the whole command), so a slow judge is not cut off either.
+REVIEW_TIMEOUT_MULTIPLIER = 1000
 AGENT_FAILURES = {"AgentTimeoutError", "AgentSafetyRefusalError", "NonZeroAgentExitCodeError"}
+JUDGE_ERROR = ("reward-details.json reports an error: `error`/`errors` keys mean the grader itself failed; "
+               "record why an output is wrong or missing under another key, e.g. `reason`")
 
 
 def validate_task(task: Path, config: Config) -> dict:
@@ -98,7 +103,7 @@ def read_trial(path: Path) -> dict:
         return base
     details = path / "verifier/reward-details.json"
     if details.exists() and judge_error(read_json(details)):
-        return {**base, "problem": "judge reported an error"}
+        return {**base, "problem": JUDGE_ERROR}
     rewards = (data.get("verifier_result") or {}).get("rewards")
     if not isinstance(rewards, dict) or not rewards or any(
         isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in rewards.values()
@@ -176,6 +181,28 @@ class Harbor:
                 "skip_model_parsing": not external, "kwargs": {**defaults, **{k: v for k, v in role.options.items() if k != "env"}},
                 "env": {**role.options.get("env", {}), key: "${" + key + "}"}}, {key: env[variable]}
 
+    async def _wait_for(self, pid_file: Path, what: str) -> None:
+        """Wait for a detached Harbor command that an interrupted TrajEvo process left running, so its
+        paid work is collected instead of bought again. `harbor.timeout_s` bounds the wait."""
+        deadline = None if self.config.harbor.timeout_s is None else time.monotonic() + self.config.harbor.timeout_s
+        while True:
+            running = read_json(pid_file) if pid_file.exists() else {}
+            if not (running.get("running") and process_alive(running["pid"], running.get("created"))):
+                return
+            if deadline is not None and time.monotonic() >= deadline:
+                raise RuntimeError(f"{what} is still running; no second executor was started")
+            await asyncio.sleep(1)
+
+    def _may_buy(self, what: str) -> None:
+        """Every paid launch, first attempts and retries alike, honours a requested stop."""
+        if (self.store.root / "private/stop").exists():
+            raise RuntimeError(f"production stop requested; no new Harbor {what} started")
+
+    def _archive(self, directory: Path, job_id: str) -> None:
+        history = self.store.root / "private/failed-trials" / job_id / str(time.time_ns())
+        history.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(directory, history)
+
     async def review(self, key: str, task: Path) -> dict:
         """Native `harbor check` rubric review of a frozen revision, before any paid trial."""
         job_id = f"{key}-review"
@@ -183,18 +210,13 @@ class Harbor:
         directory, report = root / "review", root / "review/check_report.json"
         control = self.store.root / "private/jobs" / job_id
         pid_file = control.with_suffix(".pid.json")
-        if directory.exists() and not report.exists():
-            running = read_json(pid_file) if pid_file.exists() else {}
-            if running.get("running") and process_alive(running["pid"]):
-                raise RuntimeError("Harbor review is still running; no second executor was started")
+        # Wait even before Harbor creates its directory: an interrupted launch may still be starting up.
+        await self._wait_for(pid_file, "Harbor review")
         if self.retry_failed and directory.exists() and not (report.exists() and _review_result(report, [])["graded"]):
             # Explicit operator resume authorizes a new review after a finished unscored one; keep the evidence.
-            history = self.store.root / "private/failed-trials" / job_id / str(time.time_ns())
-            history.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(directory, history)
+            self._archive(directory, job_id)
         if not directory.exists():
-            if (self.store.root / "private/stop").exists():
-                raise RuntimeError("production stop requested; no new Harbor review started")
+            self._may_buy("review")
             role = self.config.role("judge")
             env = self.deployment.model_env("judge", job_id)
             secret = "TRAJEVO_REVIEW_KEY"
@@ -205,7 +227,9 @@ class Harbor:
             overlay = control.with_suffix(".compose.yaml")
             overlay.parent.mkdir(parents=True, exist_ok=True)
             overlay.write_text(f"services:\n  main:\n    image: {RUNTIME_IMAGE}\n", encoding="utf-8")
-            argv = [*self.config.harbor.command, "check", str(task), "-o", str(root), "--job-name", "review", "-q",
+            base = control.with_suffix(".job.json")
+            write_json(base, {"agent_timeout_multiplier": REVIEW_TIMEOUT_MULTIPLIER})
+            argv = [*self.config.harbor.command, "check", str(task), "-o", str(root), "--job-name", "review", "-q", "-c", str(base),
                     "-a", role.harness, "-m", ("anthropic/" if role.harness == "terminus-2" else "") + role.model,
                     "--ek", "extra_docker_compose=" + json.dumps([str(overlay)]),
                     *(["--ak", "version=" + ("2.1.201" if role.harness == "claude-code" else "0.164.0")]
@@ -213,7 +237,7 @@ class Harbor:
                     *(["-r", str(Path(self.store.data["cwd"]) / rubric)] if rubric else []),
                     *[arg for name, value in agent_env.items() for arg in ("--ae", f"{name}={value}")]]
             await run(argv, env=host_env({secret: env["ANTHROPIC_API_KEY"]}), timeout=self.config.harbor.timeout_s,
-                      log=control.with_suffix(".log"), pid_file=pid_file, check=False)
+                      log=control.with_suffix(".log"), pid_file=pid_file, check=False, detach=True)
         if not report.exists():
             raise RuntimeError(f"incomplete Harbor review: {directory}; no implicit second paid review")
         result = {**_review_result(report, self.config.harbor.review_ignore), "job": str(directory)}
@@ -262,33 +286,33 @@ class Harbor:
         write_json(control, payload)
         started = time.monotonic()
         pid_file = control.with_suffix(".pid.json")
-        if not directory.exists():
-            if (self.store.root / "private/stop").exists():
-                raise RuntimeError("production stop requested; no new Harbor job started")
-            await run(self.config.harbor.command + ["run", "--config", str(control), "--yes"],
-                      env=host_env(model_env), timeout=self.config.harbor.timeout_s,
-                      log=self.store.root / "private/jobs" / f"{job_id}.log", pid_file=pid_file)
-        elif not (read_json(directory / "result.json").get("finished_at") if (directory / "result.json").exists() else False):
-            running = read_json(pid_file) if pid_file.exists() else {}
-            deadline = time.monotonic() + self.config.harbor.timeout_s if self.config.harbor.timeout_s is not None else None
-            while running.get("running") and (deadline is None or time.monotonic() < deadline):
-                if not process_alive(running["pid"]):
-                    break
-                await asyncio.sleep(1)
-                running = read_json(pid_file)
+        paid = {"env": host_env(model_env), "timeout": self.config.harbor.timeout_s, "pid_file": pid_file, "detach": True}
+
+        def finished() -> bool:
+            return (directory / "result.json").exists() and bool(read_json(directory / "result.json").get("finished_at"))
+
+        # A previous TrajEvo process may have left this job running, possibly still starting up.
+        await self._wait_for(pid_file, "Harbor job")
+        if directory.exists() and not finished():
             if not pid_file.exists():
                 raise RuntimeError("unfinished Harbor job has no process evidence; inspect it before resuming")
-            if running.get("running"):
-                if process_alive(running["pid"]):
-                    raise RuntimeError("Harbor job is still running; no second executor was started")
-            if not list(directory.glob("*/config.json")):
-                # Native CLI failed before any trial existed: resume pending work, not a second attempt.
-                await run(self.config.harbor.command + ["jobs", "resume", "-p", str(directory)],
-                          env=host_env(model_env), timeout=self.config.harbor.timeout_s,
-                          log=control.with_suffix(".resume.log"), pid_file=pid_file)
+            if not finished():
+                if not list(directory.glob("*/config.json")):
+                    # Native CLI failed before any trial existed: resume pending work, not a second attempt.
+                    self._may_buy("job")
+                    await run(self.config.harbor.command + ["jobs", "resume", "-p", str(directory)],
+                              log=control.with_suffix(".resume.log"), **paid)
+                elif self.retry_failed:
+                    # Its executor died mid-trial (stopped or killed); continuing authorizes buying it again.
+                    self._archive(directory, job_id)
+        if not directory.exists():
+            self._may_buy("job")
+            await run(self.config.harbor.command + ["run", "--config", str(control), "--yes"],
+                      log=self.store.root / "private/jobs" / f"{job_id}.log", **paid)
         paths = sorted(p.parent for p in directory.glob("*/result.json"))
         if not (directory / "result.json").exists() or len(paths) != 1:
-            raise RuntimeError(f"incomplete Harbor job: {directory}; no implicit second paid attempt")
+            raise RuntimeError(f"incomplete Harbor job: {directory}; no implicit second paid attempt "
+                               "(continuing the run retries it)")
         result = read_trial(paths[0])
         kind = (result.get("exception") or {}).get("exception_type", "")
         if self.retry_failed and not result["graded"] and kind and not any(x in kind for x in ("Verifier", "Reward")):
@@ -296,21 +320,23 @@ class Harbor:
             # Keep the native evidence that Harbor's error filter removes.
             history = self.store.root / "private/failed-trials" / job_id / str(time.time_ns())
             shutil.copytree(paths[0], history)
+            self._may_buy("job")
             await run(self.config.harbor.command + ["jobs", "resume", "-p", str(directory), "-f", kind],
-                      env=host_env(model_env), timeout=self.config.harbor.timeout_s,
-                      log=control.with_suffix(".resume.log"), pid_file=pid_file)
+                      log=control.with_suffix(".resume.log"), **paid)
             paths = sorted(p.parent for p in directory.glob("*/result.json"))
             if len(paths) != 1:
                 raise RuntimeError("native retry did not produce exactly one trial")
             result = read_trial(paths[0])
         regrades = sorted(root.glob(name + "-regrade-*"))
         for previous in regrades:
+            await self._wait_for(control.with_name(job_id + previous.name[len(name):] + ".pid.json"), "Harbor regrade")
             trials = list(previous.glob("*/result.json"))
             if len(trials) == 1 and (previous / "result.json").exists():
                 result = read_trial(trials[0].parent)
-        for index in range(max(self.config.harbor.retries, int(self.retry_failed))):
+        # `harbor.retries` regrades in total across restarts; an explicit continue authorizes one more.
+        for index in range(max(self.config.harbor.retries - len(regrades), int(self.retry_failed))):
             kind = (result.get("exception") or {}).get("exception_type", "")
-            can_regrade = not result["graded"] and ("Verifier" in kind or "Reward" in kind or "judge" in result.get("problem", ""))
+            can_regrade = not result["graded"] and ("Verifier" in kind or "Reward" in kind or result.get("problem") == JUDGE_ERROR)
             if not can_regrade:
                 break
             regrade_name = f"{name}-regrade-{len(regrades) + index + 1:03}"
@@ -318,9 +344,9 @@ class Harbor:
                        "source_jobs": [{"type": "local", "action": "regrade", "path": str(directory)}]}
             regrade_config = control.with_name(job_id + f"-regrade-{len(regrades) + index + 1:03}.json")
             write_json(regrade_config, regrade)
+            self._may_buy("regrade")
             await run(self.config.harbor.command + ["run", "--config", str(regrade_config), "--yes"],
-                      env=host_env(model_env), timeout=self.config.harbor.timeout_s,
-                      log=regrade_config.with_suffix(".log"))
+                      log=regrade_config.with_suffix(".log"), **{**paid, "pid_file": regrade_config.with_suffix(".pid.json")})
             trials = list((root / regrade_name).glob("*/result.json"))
             if len(trials) != 1:
                 raise RuntimeError("native regrade did not produce one result")

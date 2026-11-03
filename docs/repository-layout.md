@@ -5,24 +5,46 @@
 
 参见根 README 的输出树。所有输入输出路径相对于执行目录。
 
-`feedback --prompt ... --out ...` 写入同一生产根目录的 feedback.md、references/、分析工作区和 run.json。
-`data --target N --out ...` 可直接从 prompt 开始，也可消费已准备的反馈目录。已经开始生产的目录使用独立的 `resume` 命令。
-配置身份检查允许轮换 endpoint key 和调整运行时限；其他执行设置变化需要新的生产目录。
-未完成的 feedback 可以直接 resume，无需先指定生产目标。run.json 带格式版本；其他版本 TrajEvo 创建的目录不能恢复，改用新的输出目录，已有产物仍保留。
+## start：新建、继续、重开与复用
 
-作者通过 `trajevo-task` 写入工作区的 `.trajevo/requests/`，宿主写 `.trajevo/reports/`，并把脱敏的 solver 轨迹写入 `.trajevo/rollouts/<revision>/`。
+- 空目录：`start --prompt ...` 新建；不给 `--target` 只做分析，写入 feedback.md、references/、分析工作区和 run.json 后停在 prepared。
+- 已有目录：`start` 继续。prepared 目录可补 `--target` 开始出题；已有目标的运行不能改目标。继续即授权重试明确的基础设施错误。
+- `--rewind-scene <id>`：停止并归档该场景当前会话，会话段号（epoch）加 1，新会话的首条消息附带笔记摘要；工作区默认保留，`--reset-workspace` 会把工作区移入 private/archive/ 后重新交接材料，旧工作区里排队或待重试的请求随之放弃（相同内容重新提交仍复用已有证据）。提交与评估证据不受影响。
+- `--fork-from <run>`：新目录复用另一运行已完成的分析（反馈、场景、原题文本、素材及摘要），跳过分析，可用不同配置出题；run.json 记录 forked_from。
+- 配置身份检查允许轮换 endpoint key 和调整运行时限；其他执行设置变化需要新的生产目录或 `--fork-from`。
+- run.json 带格式版本；其他版本 TrajEvo 创建的目录不能恢复，改用新的输出目录，已有产物仍保留。
+
+## 与 agent 的消息往来
+
+- threads/<actor>.jsonl 只追加地记录宿主发给每个 agent 的消息（brief、report、user、nudge、validation、done）及送达状态。消息只在 agent 空闲时投递：多条待发消息合并、脱敏后写成一个文件，首次用它启动会话，之后用 `paseo send --prompt-file` 发到同一会话。
+- 宿主写给作者的文件（收件箱、报告、solver 轨迹、facts.json）都在宿主自有的 outbox/<scene>/，只读挂载到作者容器的 `/workspace/.trajevo/host/`；作者无法通过在工作区放置链接改变宿主的写入位置。
+- 投递失败（CLI 明确报错）会重新排队；结果不确定的投递按已送达处理，不会重发。刚投递的消息有 30 秒让 agent 开始运行，期间不算空闲。
+- 作者角色说明写入工作区 CLAUDE.md 和 AGENTS.md，由 harness 每轮重新加载；分析工作区同理。
+- 作者通过 `trajevo-task` 写入 `.trajevo/requests/` 后立即返回；宿主把完整报告写入 outbox 的 `reports/`，把评估摘要作为 report 消息投递，并把脱敏的 solver 轨迹写入 `rollouts/<revision>/`（作者看到的是 `.trajevo/host/...`）。`trajevo-task --request-id <id>` 读取已有报告，不创建新请求。
+- 作者空闲、没有在评估的提交、没有待发消息、也没声明 done/blocked 时，宿主才发 nudge，连续次数受 `budget.author_nudges` 限制；新的提交会清零。`trajevo-task --status done|blocked|working --note` 写 `.trajevo/status.json`。
+- 达到目标或预算用完时，宿主在每条作者线程记一条 done 并照常停止作者，不再额外开启付费的收尾轮次；如果之后继续运行，done 会随下一条消息送达。
+- 网页上给 agent 发的消息作为 user 类型进入同一线程；生产未运行时排队，下次 start 时投递。
+
+## 作者笔记
+
+- `trajevo-notes problem|idea|lesson <slug> ... [--update]` 只追加地写 work/<scene>/notes/events.jsonl，并重新生成 notes.md 与 pack.md；不要手改。
+- 宿主生成笔记摘要（pack）时，修订状态和进度只取自 run.json，同时写一份 outbox 的 `facts.json` 供作者本地 `trajevo-notes show` 使用；作者文字作为数据处理，单行截断，整条消息投递前脱敏。笔记损坏时退回只含宿主事实的摘要，不影响报告送达。摘要不超过 2000 字符，超长按优先级整行丢弃。
+
+## 提交、评估与导出
+
 作者的统一入口为 work/<scene>/request.json，包含场景指导、材料路径、软目标和运行约定；feedback.md 与业务素材同目录保存。
-提交等待默认不限时。命令立即打印 request_id，可用 `trajevo-task tasks/<name> --request-id <id>` 读取已有报告，不创建新请求。
 每个提交按内容、场景和交互模式生成身份；相同内容复用证据，修改内容形成新的不可变快照。
-invalid 为格式/路径/`harbor lint` 等输入错误，修正后重交；rejected 为有效修订未通过来源检查、rubric 评审或试次验收；accepted 为合格结果；infrastructure_error 为未评分的执行问题，保留证据并等待显式 resume。前后两类不占修订额度，同一修订的并发请求合并处理。
+invalid 为格式/路径/`harbor lint` 等输入错误，修正后重交；rejected 为有效修订未通过来源检查、rubric 评审或试次验收；accepted 为合格结果；infrastructure_error 为未评分的执行问题，保留证据，下次 start 时重试。前后两类不占修订额度，同一修订的并发请求合并处理。
 Harbor 在 evaluations/ 中保存原生 job/trial。
 
 export/summary.json 分开统计目标轨迹、可用轨迹、最终完整轨迹、SFT 条目、过滤原因及场景分配。
-目标达成后不重新启动作者；并发额外结果保存在证据中，导出按总量和场景软预期选择。
+并发额外结果保存在证据中，导出按总量和场景软预期选择。
 reports/usage.json 累加各角色模型调用的原始 usage 字段，保留 provider 命名，缓存字段可能与总量重叠。
 无定价配置时费用为 null，不能据此认为免费。
 
-恢复会复用已完成的原生评审和 job。Verifier/judge 错误可使用原生 regrade，只重评已有 artifact；未出结论的评审只在显式 resume 时重做，旧证据移入 private/failed-trials/。
+## 恢复与停止
+
+继续运行会复用已完成的原生评审和 job。Verifier/judge 错误可使用原生 regrade，只重评已有 artifact；未出结论的评审只在显式继续时重做，旧证据移入 private/failed-trials/。
 无法确认完成状态的试次不会自动重复求解；检查 private/jobs/ 日志和原生 Harbor job 后处理。
 `stop` 请求停止新提交、收尾正在运行的评估，再通过原生 Paseo 取消本次宿主分析 Agent、停止作者与网关；共享宿主 Paseo daemon 保留，已开始的模型调用仍可能计费。
-进程异常退出后服务可能仍在运行，可用 `status` 检查、`stop` 关闭。stop 会移除本次服务容器和空网络，持久工作区与 home 保留；恢复时重建服务。不会删除其他项目的容器。
+进程异常退出后服务可能仍在运行，可用 `status` 检查、`stop` 关闭。stop 会移除本次服务容器和空网络，持久工作区与 home 保留；继续时重建服务。不会删除其他项目的容器。

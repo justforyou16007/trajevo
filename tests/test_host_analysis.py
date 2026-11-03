@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-from argparse import Namespace
 from pathlib import Path
 import subprocess
 import sys
 
 import pytest
 
-from trajevo.cli import dispatch
+from trajevo.cli import dispatch, parser
 from trajevo.config import Config, ConfigError, Endpoint
 from trajevo.fsutil import write_json
 from trajevo.prepare import handoff_author, material_digests, material_paths
@@ -86,14 +85,14 @@ def test_process_liveness_probe_never_terminates_the_process():
     assert not process_alive(child.pid)
 
 
-async def test_feedback_runs_host_analysis_without_harbor_preflight(tmp_path, monkeypatch):
+async def test_start_without_target_runs_only_host_analysis(tmp_path, monkeypatch):
     file = tmp_path / "local.yaml"
     file.write_text("endpoints: {main: {upstream: 'https://example.invalid'}}")
     calls = []
     async def gateway(deployment):
         calls.append("gateway")
     async def forbidden(*args):
-        pytest.fail("feedback must not start Harbor or an analysis container")
+        pytest.fail("analysis must not start Harbor or an author container")
     async def analysis(store, config, deployment):
         calls.append("host-analysis")
         (store.root / "feedback.md").write_text("Order audit")
@@ -104,11 +103,12 @@ async def test_feedback_runs_host_analysis_without_harbor_preflight(tmp_path, mo
     monkeypatch.setattr("trajevo.deployment.Deployment.author", forbidden)
     monkeypatch.setattr("trajevo.harbor.Harbor.preflight", forbidden)
     monkeypatch.setattr("trajevo.cli.prepare", analysis)
-    result = await dispatch(Namespace(command="feedback", config=file, out=tmp_path / "run", prompt="Audit orders"))
+    start = ["start", "--config", str(file), "--out", str(tmp_path / "run")]
+    result = await dispatch(parser().parse_args([*start, "--prompt", "Audit orders"]))
     assert result["status"] == "prepared" and calls == ["gateway", "host-analysis"]
-    # A partially completed feedback run resumes without a production target.
+    # A partially completed analysis continues with the same command and no target.
     store = Store(tmp_path / "run")
     store.data["status"] = "interrupted"
     store.save()
-    result = await dispatch(Namespace(command="resume", config=file, out=store.root))
+    result = await dispatch(parser().parse_args(start))
     assert result["status"] == "prepared" and calls == ["gateway", "host-analysis"] * 2

@@ -1,4 +1,6 @@
-You prepare a production run from a user's free-form request. Read the installed
+You prepare a production run from a user's free-form request. This file is your standing role;
+the host talks to you through messages (a start brief, operator remarks, and validation errors
+when your outputs need fixing). Read the installed
 feedback/task-texts skills and use other skills only when useful. Interpret paths,
 URLs, business requirements and evaluation evidence yourself. Do not reproduce
 reference tasks. You run on the HOST, not in a container. Your cwd is the analysis
@@ -44,6 +46,8 @@ materials, never this whole workspace or original task corpus.
 Preserve the user's explicit constraints in that guidance, including input row
 counts, allowed tools, requested outputs and scope; do not expand a small request
 into a much larger task or turn optional ideas into mandatory requirements.
+A request for terminal output only can be kept as stated: authors grade it from the
+solver's logs.
 Counts are optional soft expectations. The user request and requested total are
 in request.json. Use installed tools; avoid re-researching framework
 internals. Finish once feedback.md, prepared.json and applicable texts are ready.

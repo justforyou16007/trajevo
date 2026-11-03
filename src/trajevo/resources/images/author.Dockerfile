@@ -9,5 +9,6 @@ RUN uv tool install --python 3.13 harbor==0.25.0 \
     && uv tool install --python 3.13 harbor-rewardkit==0.2.3
 RUN npm install -g @anthropic-ai/claude-code@2.1.201 @openai/codex@0.164.0 acpx@0.21.1
 COPY resources/submit.py /usr/local/bin/trajevo-task
+COPY notes.py /usr/local/bin/trajevo-notes
 COPY resources/skills /opt/trajevo/skills
-RUN chmod +x /usr/local/bin/trajevo-task
+RUN chmod +x /usr/local/bin/trajevo-task /usr/local/bin/trajevo-notes

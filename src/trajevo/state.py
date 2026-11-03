@@ -13,7 +13,7 @@ from filelock import FileLock
 from trajevo.config import Config, ConfigError
 from trajevo.fsutil import DIRECTORY, FILE, copy_tree, read_json, remove_tree, walk_tree, write_json
 
-SCHEMA = 2
+SCHEMA = 3
 
 
 def tree_digest(root: Path) -> str:

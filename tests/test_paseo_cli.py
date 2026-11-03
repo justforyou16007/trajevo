@@ -25,24 +25,54 @@ async def test_cli_json_is_separate_from_stderr_warnings():
     assert json.loads(output) == {}
 
 
-async def test_cli_argv_preserves_prompt_and_environment_and_reattaches_running_session(tmp_path, monkeypatch):
+async def test_cli_argv_preserves_prompt_and_environment_and_never_launches_twice(tmp_path, monkeypatch):
     store, config, client = session(tmp_path)
     calls = []
     async def invoke(argv, **kwargs):
         calls.append(argv)
         assert kwargs["separate_stderr"]
-        if "inspect" in argv:
-            return '{"Status":"running","PendingPermissions":[]}'
         return '{"agentId":"own-session"}'
     monkeypatch.setattr("trajevo.paseo.run", invoke)
     prompt = '--task with spaces; $(never execute)'
-    assert await client.start(prompt) == "own-session"
+    assert await client.start(prompt) is True and client.actor["session"] == "own-session"
     assert calls[0][-2:] == ["--", prompt]
     assert calls[0].index("--json") < calls[0].index("--")
     assert "ANTHROPIC_API_KEY=scoped-key" in calls[0]
     assert store.data["actors"]["analysis"].get("pending_start") is None
-    assert await client.start("do not purchase twice") == "own-session"
-    assert len(calls) == 2 and "inspect" in calls[1]
+    assert await client.start("do not purchase twice") is False
+    assert len(calls) == 1
+
+
+async def test_messages_are_sent_as_files_in_the_agent_view(tmp_path, monkeypatch):
+    store, _, client = session(tmp_path)
+    calls = []
+    async def invoke(argv, **kwargs):
+        calls.append(argv)
+        return ""
+    monkeypatch.setattr("trajevo.paseo.run", invoke)
+    client.actor["session"] = "own-session"
+    message = tmp_path / ".trajevo/inbox/00001.md"
+    await client.send(message)
+    assert calls[-1][-5:] == ["send", "--no-wait", "own-session", "--prompt-file", str(message)]
+    assert "--json" not in calls[-1]
+    client.actor.update(location="container", container="owned-author", workspace=str(tmp_path))
+    await client.send(message)
+    assert calls[-1][:6] == ["docker", "exec", "--user", "paseo", "owned-author", "paseo"]
+    assert calls[-1][-2:] == ["--prompt-file", "/workspace/.trajevo/inbox/00001.md"]
+    await client.send(store.root / "outbox/analysis/inbox/00002.md")  # host-owned, mounted read-only
+    assert calls[-1][-2:] == ["--prompt-file", "/workspace/.trajevo/host/inbox/00002.md"]
+
+
+async def test_launch_label_without_a_session_allows_a_fresh_launch(tmp_path, monkeypatch):
+    store, _, client = session(tmp_path)
+    calls = []
+    async def invoke(action, *args, **kwargs):
+        calls.append(action)
+        return [] if action == "ls" else {"agentId": "fresh-session"}
+    monkeypatch.setattr(client, "command", invoke)
+    client.actor["pending_start"] = "launch-that-never-started"
+    assert await client.start("brief") is True and client.actor["session"] == "fresh-session"
+    assert calls == ["ls", "run"]
 
 
 async def test_ambiguous_launch_recovers_by_unique_label_without_purchasing_again(tmp_path, monkeypatch):
@@ -58,7 +88,7 @@ async def test_ambiguous_launch_recovers_by_unique_label_without_purchasing_agai
     with pytest.raises(asyncio.TimeoutError):
         await client.start("a task")
     assert store.data["actors"]["analysis"]["pending_start"]
-    assert await client.start("same task") == "recovered-session"
+    assert await client.start("same task") is False and client.actor["session"] == "recovered-session"
     assert [item[0] for item in calls] == ["run", "ls"]
 
 

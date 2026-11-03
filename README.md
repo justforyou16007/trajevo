@@ -47,13 +47,15 @@ trajevo web
 模型、key 和高级运行设置使用所选 YAML 配置；界面显示启动目录，所有相对路径均以该目录为基准。
 
 默认发现启动目录下 `runs/` 中的生产记录；其他输出目录可用侧栏“打开已有输出目录”加入。
-已有反馈可在“开始生产”中指定目标，已有生产可恢复或停止。关闭网页或网页服务后，已启动的生产进程继续运行；需要结束生产时使用“停止”。
+已有反馈可在“开始生产”中指定目标；已有生产点“继续运行”接着做，点“停止”结束。关闭网页或网页服务后，已启动的生产进程继续运行。
+“作者会话”里每个 agent 都有一条消息往来：宿主发给它的 brief、评估报告、提醒，以及你发的消息。可以直接在这里给某个作者发消息，它空闲时收到。
+“重开场景”结束某个场景的当前会话，开一个新会话从作者笔记接着做（可选同时归档工作区）；“复用分析”沿用本次的反馈、场景和素材，用新的配置开一个新运行。已有提交和评估证据都会保留、复用。
 网页服务只监听本机。可用 `trajevo web --port 8788 --no-open` 指定端口并关闭自动打开浏览器。
 
 ## 从命令行生产
 
 ```bash
-trajevo data --config configs/local.yaml --prompt "datasets/" --target 16 --out runs/demo
+trajevo start --config configs/local.yaml --prompt "datasets/" --target 16 --out runs/demo
 ```
 
 `--prompt` 可直接写业务需求、链接、本地路径，或混合描述。分析会话在宿主直接读取本地资料，无需映射容器路径。
@@ -64,35 +66,42 @@ trajevo data --config configs/local.yaml --prompt "datasets/" --target 16 --out 
 分析、作者、宿主 Harbor 命令和整轮生产默认不限运行时长；需要时可配置正数秒或主动停止。
 任务自身的原生验证与环境构建时限仍有效，详见[配置说明](configs/README.md)。
 
-也可以先查看反馈，再在同一目录开始生成：
+启动后就是和 agent 的消息往来：分析 agent 写完反馈后宿主校验，有问题把错误发回同一个会话；每个场景的作者在同一个会话里持续工作，`trajevo-task` 提交后立即返回，评估报告（含评审结论、solver 轨迹路径和作者笔记摘要）作为下一条消息送达。作者空闲且没有待处理事项时宿主才发提醒，次数由 `budget.author_nudges` 限制；作者可用 `trajevo-task --status done|blocked` 声明完成或受阻。作者用 `trajevo-notes` 记录问题、想法和经验，上下文被压缩后靠笔记延续。
+
+生命周期只有 `start` 和 `stop`：
 
 ```bash
-trajevo feedback --config configs/local.yaml --prompt "围绕库存对账生成任务，参考 datasets/" --out runs/demo
-trajevo data --config configs/local.yaml --target 16 --out runs/demo
+trajevo start --config configs/local.yaml --prompt "围绕库存对账生成任务，参考 datasets/" --out runs/demo   # 不给 --target：只做分析
+trajevo start --config configs/local.yaml --target 16 --out runs/demo     # 已分析的目录补目标后开始出题
+trajevo start --config configs/local.yaml --out runs/demo                 # 继续已有运行（进程退出、基础设施错误后）
+trajevo start --config configs/local.yaml --out runs/demo --rewind-scene s1 [--reset-workspace]
+trajevo start --config configs/other.yaml --fork-from runs/demo --target 8 --out runs/demo-b
 trajevo status --out runs/demo
-trajevo resume --config configs/local.yaml --out runs/demo
 trajevo stop --out runs/demo
 ```
 
-一个目录对应一次生产。已有生产目录用 `resume`，不会静默重跑已完成任务。
-新提示、新执行配置或新生产批次使用新的输出目录。更换 endpoint 的 key、调整运行时限可以在原目录恢复。
-基础设施错误不会被当作能力得分；不确定是否完成的付费试次会停止并保留证据，避免隐式重复购买。
-格式错误不占提交额度；来源检查失败或有明确评分的任务占一次额度。基础设施错误不占额度，并暂停生产，使用 `resume` 恢复原修订和已有 Harbor 证据。相同修订的并发提交合并，达到额度后仍可返回缓存结果。
+一个目录对应一次生产。继续运行不会静默重跑已完成任务，未送达的消息会在 agent 空闲时补发。
+新提示、新执行配置或新生产批次使用新的输出目录（或 `--fork-from` 复用分析）。更换 endpoint 的 key、调整运行时限可以在原目录继续。
+基础设施错误不会被当作能力得分；不确定是否完成的付费试次会停止并保留证据，避免隐式重复购买。不确定是否送达的消息按已送达处理，不会重发。
+格式错误不占提交额度；来源检查失败或有明确评分的任务占一次额度。基础设施错误不占额度，并暂停生产，再次 `start` 时重试原修订并复用已有 Harbor 证据。相同修订的并发提交合并，达到额度后仍可返回缓存结果。
 
 启动后 `status` 显示 Paseo 地址、会话 ID 及工作区。宿主 Paseo 由用户管理；容器作者的登录密码位于对应的 `private/*-connection.json`。
 网页直接读取宿主分析会话记录；容器作者页面自动登录，单独打开其原始 Paseo 地址时仍可手工直接连接。
 可在网页中查看会话，也可直接打开宿主的 `work/<scene>/` 查看、编辑作者内容。
-作者服务保留以便检查；`stop` 只取消本次宿主分析会话、移除本次拥有的容器服务，保留文件与共享 Paseo daemon。
+运行结束后（包括出错和中断）自动移除本次拥有的容器和网络，只有作者在等待回答（`waiting_permission`）时保留；基础镜像保留。文件和共享 Paseo daemon 不受影响，消息记录、笔记和报告仍可查看，再次 `start` 会按原目录重建容器并继续原会话。`stop` 还会取消本次宿主分析会话。
+按一次 Ctrl+C 不再接新评估，等正在跑的评估完成；再按一次则 TrajEvo 退出，但已付费的 Harbor 评估继续在后台跑完，模型网关为它们保留。之后 `start` 收取结果而不重复购买；`stop` 立即结束这些评估并清掉 Harbor 留下的试次容器，被中断的修订不占提交额度，继续运行时重试。
 
 ## 输出与验收
 
 ```text
 runs/demo/                 --out 指定
   run.json                 状态、配置摘要、场景、提交与镜像身份
+  threads/                 每个 agent 的消息往来（brief、报告、提醒、你的消息）及送达状态
+  outbox/<agent>/          宿主写给 agent 的收件箱、报告、solver 轨迹与 facts.json（只读挂载到作者的 .trajevo/host/）
   feedback.md              按业务场景组织的探索反馈
   references/              来源范围与适用时的原题查重文本
   work/analysis/           宿主分析工作区，含 prepared.json 和待交接的 materials/
-  work/<scene>/            request.json、持久作者文件、反馈、选定素材、任务、提交报告与 solver 轨迹
+  work/<scene>/            CLAUDE.md/AGENTS.md 角色说明、request.json、作者文件、notes/ 笔记、任务与提交请求
   tasks/<revision>/        不可变任务快照，含环境源码和初始材料
   evaluations/<revision>/  Harbor 原生评审、jobs/trials、验证、artifact 与 ATIF
   reports/usage.json       各角色原始用量、调用数、耗时；未配置价格时费用为 null
@@ -102,7 +111,7 @@ runs/demo/                 --out 指定
 
 提交先过 `harbor lint`（有发现即 invalid，不占额度）和 `harbor check` rubric 评审（未通过为 rejected，不再购买后续试次）。
 oracle 必须完成任务，nop 必须没有完成任务，真实 solver 至少一次严格通过。
-每次评分的 solver 轨迹会脱敏后写入作者工作区 `.trajevo/rollouts/`，报告给出路径，作者据此修订任务。
+每次评分的 solver 轨迹会脱敏后写入作者只读的 `.trajevo/host/rollouts/`（宿主侧为 outbox/），报告给出路径，作者据此修订任务。
 部分分用于诊断，不等于通过；judge/服务/采集错误不记作能力零分。
 训练导出还要求真实模型 system、工具定义和调用上下文完整，排除来源泄露、凭据、异常记录、超长和重复轨迹。
 ATIF 保留作执行证据；训练上下文来自记录网关，不凭空补写 system/tools。

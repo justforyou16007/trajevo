@@ -29,7 +29,7 @@ function renderRuns() {
   if(!state.runs.length)$('runs').append(el('p','还没有生产记录','empty-note'));
 }
 async function select(id) {
-  timelineUrl=null; actorLog.hidden=true;
+  timelineUrl=null; actorLog.hidden=true; $('thread-panel').hidden=true;
   actorRequest++; state.selected=id; state.actor=null; state.file=''; state.directory=''; $('paseo').removeAttribute('src'); $('paseo').hidden=true;
   $('file-list').replaceChildren();$('file-content').textContent='';$('file-name').textContent='选择文件预览';$('copy-file').hidden=true;
   location.hash=id; renderRuns(); await refreshDetail();if(state.tab==='files')await loadFiles('');if(state.tab==='logs')await loadConsole();
@@ -50,8 +50,8 @@ function renderDetail(run) {
   $('stat-trajectories').replaceChildren(document.createTextNode(String(n)),el('small',` / ${target??'—'}`));
   $('progress').style.width=`${target?Math.min(100,n/target*100):0}%`; $('stat-sft').textContent=summary.sft_records||0;
   $('stat-submissions').textContent=run.submissions.length; $('stat-time').textContent=duration(run.elapsed_s);
-  $('resume').disabled=run.active; $('stop').disabled=run.status==='stopped'&&!run.active;
-  $('resume').textContent=target===null?(run.status==='prepared'?'开始生产':'继续分析'):'恢复运行';
+  $('resume').disabled=run.active; $('stop').disabled=run.status==='stopped'&&!run.active; $('fork').disabled=!run.scenes.length;
+  $('resume').textContent=target===null?(run.status==='prepared'?'开始生产':'继续分析'):'继续运行';
   let stage=run.status==='completed'?4:run.submissions.length?2:run.actors.some(a=>a.id!=='analysis')?1:0;
   $('stage-text').textContent=badge(run); $('stages').replaceChildren();
   ['宿主分析输入，准备场景和素材','持久作者工作区创作与修订','Harbor 求解与内部验收','导出合格的真实求解轨迹'].forEach((text,index)=>{const row=el('li',undefined,index<stage?'done':index===stage?'current':''); row.append(el('span',index<stage?'✓':String(index+1).padStart(2,'0')),el('span',text));$('stages').append(row);});
@@ -79,6 +79,7 @@ async function chooseActor(id) {
   timelineUrl=null; actorLog.hidden=true;
   $('paseo').hidden=true; $('paseo').removeAttribute('src'); $('paseo-link').removeAttribute('href');
   $('author-controls').hidden=false; $('author-hint').textContent='正在自动连接作者会话…'; renderActors();
+  $('thread-panel').hidden=false; $('rewind').hidden=$('rewind-reset-label').hidden=id==='analysis'; loadThread();
   try {
     const data=await api(`/api/runs/${run}/actors/${encodeURIComponent(id)}/connection`);
     if(request!==actorRequest || state.selected!==run)return;
@@ -86,6 +87,11 @@ async function chooseActor(id) {
       timelineUrl=data.timeline; actorLog.hidden=false; $('paseo-link').hidden=true;
       $('author-hint').textContent=`宿主分析 · 会话记录自动更新。工作区：${actor.workspace}`;
       await loadTimeline(); return;
+    }
+    if(data.released) {
+      $('paseo-link').hidden=true;
+      $('author-hint').textContent=state.detail.active?'作者容器正在启动…':'运行已结束，容器已清理。消息记录仍可查看，继续运行会恢复这个会话。';
+      return;
     }
     $('paseo-link').hidden=false;
     const url=safeLocalUrl(data.url);
@@ -101,6 +107,27 @@ async function loadTimeline() {
   finally{timelineLoading=false;}
 }
 setInterval(loadTimeline,10000);
+const kinds={brief:'开始',report:'评估报告',user:'你的消息',nudge:'宿主提醒',validation:'修正要求',done:'生产结束'};
+let threadLoading=false;
+async function loadThread() {
+  if(!state.selected||!state.actor||state.tab!=='authors'||threadLoading)return;
+  const run=state.selected, actor=state.actor; threadLoading=true;
+  try {
+    const data=await api(`/api/runs/${run}/actors/${encodeURIComponent(actor)}/thread`);
+    if(run!==state.selected||actor!==state.actor)return;
+    $('thread').replaceChildren();
+    for(const message of data.messages.slice().reverse()) {
+      const item=el('li',undefined,`thread-item ${message.kind}`);
+      const delivered=message.phase==='sent'||message.phase==='sending';
+      const head=el('div',undefined,'thread-head'); head.append(el('strong',kinds[message.kind]||message.kind),el('span',`#${message.seq} · 第 ${message.epoch} 段会话 · ${new Date(message.ts*1000).toLocaleString('zh-CN')}`),el('span',delivered?'已送达':message.phase==='failed'?'送达失败，将重试':'等待 agent 空闲',`badge ${delivered?'completed':''}`));
+      const body=el('pre',message.body,'thread-body'); item.append(head,body); $('thread').append(item);
+    }
+    if(!data.messages.length)$('thread').append(el('p','还没有消息。','empty-note'));
+    const declared=data.declared; $('thread-status').textContent=data.waiting_permission?'会话里有待确认的权限或问题，请在 Paseo 页面处理':declared?(declared.status==='done'?'作者已声明完成':'作者已声明受阻')+(declared.note?`：${declared.note}`:''):'';
+  }catch(error){if(run===state.selected)$('thread-status').textContent=error.message;}
+  finally{threadLoading=false;}
+}
+setInterval(loadThread,5000);
 async function loadFiles(path='') {
   const id=state.selected; try {
     const data=await api(`/api/runs/${id}/files?${new URLSearchParams({path})}`); if(state.selected!==id)return;
@@ -136,5 +163,17 @@ $('resume').onclick=()=>{$('resume-config').value=state.detail.config_path;$('re
 $('close-resume').onclick=()=>$('resume-dialog').close();
 $('resume-form').onsubmit=async event=>{event.preventDefault();const button=event.submitter;button.disabled=true;try{await api(currentUrl('/resume'),{config:$('resume-config').value,target:Number($('resume-target').value)});$('resume-dialog').close();await poll();toast('已继续运行');}catch(error){showError('resume-error',error);}finally{button.disabled=false;}};
 $('stop').onclick=async()=>{try{await api(currentUrl('/stop'),{});toast('已请求停止；正在执行的验证会先完成收尾。');await poll();}catch(error){toast(error.message);}};
+$('message-form').onsubmit=async event=>{event.preventDefault();const text=$('message-text').value.trim();if(!text||!state.actor)return;$('send-message').disabled=true;
+  try{await api(currentUrl(`/actors/${encodeURIComponent(state.actor)}/thread`),{text});$('message-text').value='';toast(state.detail.active?'已加入队列，agent 空闲时送达':'已加入队列，下次继续运行时送达');await loadThread();}
+  catch(error){toast(error.message);}finally{$('send-message').disabled=false;}};
+$('rewind').onclick=async()=>{const scene=state.actor;if(!scene||scene==='analysis')return;const reset=$('rewind-reset').checked;
+  if(!confirm(`重开场景 ${scene}？当前会话会结束，新会话从笔记继续${reset?'，工作区会归档后重新交接材料':''}。已有提交和评估证据保留。`))return;
+  try{await api(currentUrl('/rewind'),{scene,reset_workspace:reset});$('rewind-reset').checked=false;toast(`已重开 ${scene}`);await poll();}catch(error){toast(error.message);}};
+$('fork').onclick=()=>{$('fork-out').value=`${state.detail.out.replace(/[\\/]+$/,'')}-fork-${new Date().toISOString().replace(/[-:]/g,'').replace('T','-').slice(0,15)}`;$('fork-target').value=state.detail.target||1;$('fork-config').value=state.detail.config_path;$('fork-error').hidden=true;$('fork-dialog').showModal();};
+$('close-fork').onclick=()=>$('fork-dialog').close();
+$('fork-form').onsubmit=async event=>{event.preventDefault();const button=event.submitter;button.disabled=true;try{
+  const run=await api(currentUrl('/fork'),{out:$('fork-out').value,target:Number($('fork-target').value),config:$('fork-config').value});
+  $('fork-dialog').close();await poll();await select(run.id);toast('已复用分析开始新运行');
+}catch(error){showError('fork-error',error);}finally{button.disabled=false;}};
 window.addEventListener('hashchange',()=>{const id=location.hash.slice(1);if(id&&id!==state.selected&&state.runs.some(run=>run.id===id))select(id).catch(error=>toast(error.message));else if(!id){state.selected=null;state.detail=null;$('detail').hidden=true;$('empty').hidden=false;$('paseo').removeAttribute('src');renderRuns();}});
 (async()=>{try{const settings=await api('/api/settings');state.config=settings.config;$('config').value=settings.config;$('cwd').textContent=settings.cwd;$('cwd').title=settings.cwd;await configPreview();await poll();const id=location.hash.slice(1);if(state.runs.some(r=>r.id===id))await select(id);}catch(error){toast(error.message);}setInterval(poll,2500);})();

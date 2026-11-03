@@ -8,11 +8,12 @@ import shutil
 import time
 
 from trajevo.config import Config, ConfigError
-from trajevo.deployment import ASSETS, Deployment
-from trajevo.fsutil import copy_in, file_digest, is_link, read_json, safe_relative, write_json
+from trajevo.deployment import ASSETS, Deployment, outbox
+from trajevo.fsutil import copy_in, copy_tree, file_digest, is_link, read_json, safe_relative, write_inside, write_json
 from trajevo.leakage import LeakageIndex
 from trajevo.paseo import Paseo
 from trajevo.state import Store, tree_digest
+from trajevo.threads import Thread, deliver, observe
 
 
 def source_paths(prompt: str, cwd: Path) -> list[Path]:
@@ -135,6 +136,10 @@ def reference_index(store: Store, config: Config) -> LeakageIndex:
     return LeakageIndex.from_texts_dir(root, config.leakage.ngram, config.leakage.min_shared_file_bytes)
 
 
+ANALYSIS_BRIEF = ("Your role is in CLAUDE.md / AGENTS.md in this workspace. Read request.json and prepare "
+                  "feedback.md, prepared.json and any applicable reference texts and materials.")
+
+
 async def prepare(store: Store, config: Config, deployment: Deployment) -> bool:
     if store.data.get("references"):
         reference_index(store, config)
@@ -148,39 +153,63 @@ async def prepare(store: Store, config: Config, deployment: Deployment) -> bool:
         "cwd": store.data["cwd"], "workspace": str(work), "execution": "host",
         "paths": [{"source": str(p), "read_at": str(p), "kind": "directory" if p.is_dir() else "file"}
                   for i, p in enumerate(sources)]})
-    prompt = (ASSETS / "analysis.md").read_text(encoding="utf-8")
+    role = (ASSETS / "analysis.md").read_text(encoding="utf-8")
+    for name in ("CLAUDE.md", "AGENTS.md"):
+        write_inside(work, name, role)
+    actor = store.data["actors"].setdefault("analysis", {})
+    epoch = actor.setdefault("epoch", 1)
+    thread = Thread(store.root, "analysis")
+    if not thread.has("brief", epoch):
+        thread.queue("brief", ANALYSIS_BRIEF, epoch)
+    store.save()
     if (store.root / "private/stop").exists():
         store.data["status"] = "stopped"
         store.save()
         return False
     client = Paseo(store, config, "analysis")
-    await client.start(prompt)
+    from trajevo.export import private_values
+    def redact(text: str) -> str:
+        for secret in filter(None, private_values(store, config)):
+            text = text.replace(secret, "[redacted]")
+        return text
     limits = [value for value in (config.paseo.timeout_s,
         None if config.budget.seconds is None else max(0, config.budget.seconds - store.data.get("elapsed_s", 0)))
         if value is not None]
     deadline = time.monotonic() + min(limits) if limits else None
     try:
-        await asyncio.sleep(config.paseo.poll_s)
         while deadline is None or time.monotonic() < deadline:
             if (store.root / "private/stop").exists():
                 store.data["status"] = "stopped"
                 store.save()
                 return False
-            state = await client.poll()
+            state = await client.poll() if actor.get("session") else {"status": "idle", "pending_permissions": []}
             if state["pending_permissions"]:
                 store.data["status"] = "waiting_permission"
                 store.save()
                 return False
             if state["status"] == "error":
                 raise RuntimeError(f"analysis Agent failed: {state['last_error']}")
-            if state["status"] == "idle":
-                break
+            if observe(actor, state) != "running":
+                if await deliver(thread, client, actor, outbox(store, "analysis"), redact=redact):
+                    store.save()
+                else:
+                    try:
+                        scenes, references = validate_prepared(work, config)
+                        break
+                    except (ConfigError, OSError, ValueError, KeyError) as exc:
+                        # The same session fixes its own output, a bounded number of times.
+                        if actor.get("validations", 0) >= config.budget.analysis_retries:
+                            raise ConfigError(f"analysis output is still invalid: {exc}") from exc
+                        actor["validations"] = actor.get("validations", 0) + 1
+                        thread.queue("validation", f"The host could not accept your output: {exc}\n\n"
+                                     "Fix feedback.md / prepared.json / references and end your turn.", epoch)
+                        store.save()
+                        continue
             await asyncio.sleep(config.paseo.poll_s)
         else:
             raise TimeoutError("input analysis exceeded its time budget")
     finally:
         await client.stop()
-    scenes, references = validate_prepared(work, config)
     destination = store.root / "references"
     destination.mkdir(exist_ok=True)
     if references["status"] == "ready":
@@ -191,3 +220,26 @@ async def prepare(store: Store, config: Config, deployment: Deployment) -> bool:
     store.data.update(scenes=scenes, references=references, materials=material_digests(work, scenes), status="prepared")
     store.save()
     return True
+
+
+def fork_analysis(source: Store, store: Store) -> None:
+    """Start authoring from another run's finished analysis; the analysis is not repeated."""
+    references = source.data.get("references")
+    if not references or not source.data.get("scenes"):
+        raise ConfigError("the source run has no finished analysis to reuse")
+    texts = source.root / "references/texts"
+    if references["status"] == "ready" and tree_digest(texts) != references.get("sha256"):
+        raise ConfigError("the source run's reference corpus changed; it cannot be reused")
+    materials = source.root / "work/analysis/materials"
+    if materials.is_dir():
+        copy_tree(materials, store.root / "work/analysis/materials")
+    if references["status"] == "ready":
+        copy_tree(texts, store.root / "references/texts")
+    write_json(store.root / "references/scope.json", references)
+    shutil.copyfile(source.root / "feedback.md", store.root / "feedback.md")
+    scenes = source.data["scenes"]
+    if material_digests(store.root / "work/analysis", scenes) != source.data["materials"]:
+        raise ConfigError("the source run's analysis materials changed; they cannot be reused")
+    store.data.update(scenes=scenes, references=references, materials=source.data["materials"], status="prepared",
+                      forked_from={"id": source.data["id"], "out": str(source.root)})
+    store.save()

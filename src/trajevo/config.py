@@ -52,7 +52,7 @@ class Role(Settings):
 class PaseoSettings(Settings):
     command: list[str] = Field(default_factory=lambda: ["paseo"], min_length=1)
     home: str | None = None
-    image: str = "trajevo-author:0.14.0"
+    image: str = "trajevo-author:0.15.0"
     listen_host: str = "127.0.0.1"
     port: int = Field(default=0, ge=0, le=65535)
     mode: str | None = None
@@ -85,7 +85,8 @@ class HarborSettings(Settings):
 class Budget(Settings):
     seconds: float | None = Field(default=None, gt=0)
     submissions: int = Field(default=32, ge=1)
-    author_sessions: int = Field(default=2, ge=1)
+    author_nudges: int = Field(default=2, ge=0)
+    analysis_retries: int = Field(default=2, ge=0)
 
 
 class LeakageConfig(Settings):

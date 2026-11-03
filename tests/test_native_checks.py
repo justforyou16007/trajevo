@@ -102,6 +102,8 @@ async def test_failed_review_rejects_the_revision_before_any_paid_trial(tmp_path
     assert any(arg.startswith("ANTHROPIC_BASE_URL=http://host.docker.internal:8100/r/") for arg in call["argv"])
     overlay = json.loads(call["argv"][call["argv"].index("--ek") + 1].split("=", 1)[1])
     assert "image: trajevo-runtime:24.04" in open(overlay[0], encoding="utf-8").read()
+    base = json.loads(open(call["argv"][call["argv"].index("-c") + 1], encoding="utf-8").read())
+    assert base == {"agent_timeout_multiplier": 1000}  # Harbor's 30-minute reviewer cap is lifted
 
 
 async def test_passing_review_is_reused_without_a_second_paid_check(tmp_path):
@@ -141,7 +143,7 @@ async def test_explicit_resume_never_replaces_a_review_that_is_still_running(tmp
     import os
     from trajevo.fsutil import write_json
     command, log = fake_check(tmp_path, "pass")
-    store, config = production(tmp_path, command=command)
+    store, config = production(tmp_path, command=command, timeout_s=1)  # the wait for it is bounded
     harbor = Harbor(store, config, Deployment(store, config))
     (store.root / "evaluations/key/review").mkdir(parents=True)
     write_json(store.root / "private/jobs/key-review.pid.json", {"pid": os.getpid(), "running": True})

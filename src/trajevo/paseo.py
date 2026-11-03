@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import secrets
-import time
 
 from trajevo.config import Config
 from trajevo.fsutil import read_json
@@ -29,48 +29,56 @@ class Paseo:
             separate_stderr=True, log=self.store.root / "private" / f"{self.actor_id}-cli.log")
         return json.loads(output) if json_output else output
 
-    async def start(self, prompt: str, *, new_session: bool = False) -> str:
+    async def start(self, prompt: str) -> bool:
+        """Create this actor's session once. True when this call launched it with ``prompt``;
+        False when an existing session was found, so the prompt still has to be sent."""
         if self.actor.get("pending_start"):
             matches = await self.command("ls", "--all", "--label", f"launch={self.actor['pending_start']}")
-            if len(matches) != 1:
+            if len(matches) > 1:
                 raise RuntimeError("Paseo launch outcome is uncertain; inspect the launch label before creating another paid session")
-            self.actor["session"] = matches[0]["id"]
             self.actor.pop("pending_start")
-            self.store.save()
-            return self.actor["session"]
-        if self.actor.get("session") and not new_session:
-            state = await self.poll()
-            if state["status"] == "running" or self.actor.get("pending_send"):
-                self.actor.pop("pending_send", None)
+            if matches:
+                self.actor["session"] = matches[0]["id"]
                 self.store.save()
-                return self.actor["session"]
-            self.actor["pending_send"] = True
-            self.store.save()
-            await self.command("send", "--no-wait", self.actor["session"], "--", prompt)
-            self.actor.pop("pending_send")
-        else:
-            role = self.config.role(self.actor["role"])
-            provider = "claude" if role.harness == "claude-code" else "codex"
-            args = ["-d", "--provider", provider, "--model", role.model, "--mode",
-                self.config.paseo.mode or ("bypassPermissions" if provider == "claude" else "full-access"),
-                "--cwd", self.actor["workspace"] if self.actor.get("location") == "host" else "/workspace",
-                "--title", f"TrajEvo {self.actor_id}", "--label", f"run={self.store.data['id']}",
-                "--label", f"role={self.actor['role']}"]
-            self.actor["pending_start"] = secrets.token_hex(12)
-            args.extend(["--label", f"launch={self.actor['pending_start']}"])
-            if role.options.get("thinking"):
-                args.extend(["--thinking", str(role.options["thinking"])])
-            if self.actor.get("location") == "host":
-                session_env = read_json(self.store.root / "private" / f"{self.actor_id}-env.json")
-                for name, value in session_env.items():
-                    args.extend(["--env", f"{name}={value}"])
-            self.store.save()
-            result = await self.command("run", *args, "--", prompt)
-            self.actor["session"] = result["agentId"]
-            self.actor.pop("pending_start")
-        self.actor["started_at"] = time.time()
+                return False
+            self.store.save()  # no session carries the label: the earlier launch never started
+        if self.actor.get("session"):
+            return False
+        role = self.config.role(self.actor["role"])
+        provider = "claude" if role.harness == "claude-code" else "codex"
+        args = ["-d", "--provider", provider, "--model", role.model, "--mode",
+            self.config.paseo.mode or ("bypassPermissions" if provider == "claude" else "full-access"),
+            "--cwd", self.actor["workspace"] if self.actor.get("location") == "host" else "/workspace",
+            "--title", f"TrajEvo {self.actor_id}", "--label", f"run={self.store.data['id']}",
+            "--label", f"role={self.actor['role']}"]
+        self.actor["pending_start"] = secrets.token_hex(12)
+        args.extend(["--label", f"launch={self.actor['pending_start']}"])
+        if role.options.get("thinking"):
+            args.extend(["--thinking", str(role.options["thinking"])])
+        if self.actor.get("location") == "host":
+            session_env = read_json(self.store.root / "private" / f"{self.actor_id}-env.json")
+            for name, value in session_env.items():
+                args.extend(["--env", f"{name}={value}"])
         self.store.save()
-        return self.actor["session"]
+        result = await self.command("run", *args, "--", prompt)
+        self.actor["session"] = result["agentId"]
+        self.actor.pop("pending_start")
+        self.store.save()
+        return True
+
+    def agent_path(self, path: Path) -> str:
+        """Where the agent sees a host file of its workspace or outbox."""
+        if self.actor.get("location") == "host":
+            return str(path)
+        from trajevo.deployment import AGENT_OUTBOX
+        own = self.store.root / "outbox" / self.actor_id
+        if path.is_relative_to(own):
+            return f"{AGENT_OUTBOX}/{path.relative_to(own).as_posix()}"
+        return "/workspace/" + path.relative_to(Path(self.actor["workspace"])).as_posix()
+
+    async def send(self, path: Path) -> None:
+        await self.command("send", "--no-wait", self.actor["session"], "--prompt-file", self.agent_path(path),
+                           json_output=False)
 
     async def poll(self) -> dict:
         item = await self.command("inspect", self.actor["session"])

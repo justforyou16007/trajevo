@@ -52,6 +52,24 @@ def write_text(path: Path, text: str) -> None:
         raise
 
 
+def write_inside(root: Path, relative: str, text: str) -> Path:
+    """Write into a directory another party controls (an agent workspace) without following
+    any link it planted; raises ValueError when the destination leaves ``root``."""
+    path = root / relative
+    folders = [root / Path(relative).parents[i] for i in range(len(Path(relative).parents) - 1)]
+    def contained() -> bool:
+        return not any(is_link(folder) for folder in folders) and (
+            not path.parent.exists() or path.parent.resolve().is_relative_to(root.resolve()))
+    if not contained():
+        raise ValueError(f"{relative} must stay inside {root.name}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not contained():
+        raise ValueError(f"{relative} must stay inside {root.name}")
+    if is_link(path) or not path.is_file() or path.read_bytes() != text.encode("utf-8"):
+        write_text(path, text)
+    return path
+
+
 def iter_jsonl(path: Path) -> Iterator[Any]:
     if not path.exists():
         return

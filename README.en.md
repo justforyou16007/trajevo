@@ -36,13 +36,14 @@ The browser opens `http://127.0.0.1:8787`. Choose New production, enter a prompt
 View progress, verifier results, feedback, output files and live logs in the same dashboard. The sessions tab displays host analysis activity directly and automatically connects container authors to their native Paseo page, without entering a host, port or password.
 Models, keys and advanced settings come from the selected YAML configuration. Relative paths resolve from the displayed server working directory.
 
-Runs under the working directory's `runs/` folder are discovered automatically. Attach other output directories from the sidebar. Continue prepared feedback with a target, resume existing production or stop it.
-Workers continue when the browser or dashboard server closes; use Stop to end production. The server binds to localhost. Use `trajevo web --port 8788 --no-open` to change the port and skip browser launch.
+Runs under the working directory's `runs/` folder are discovered automatically. Attach other output directories from the sidebar. Give prepared feedback a target to start production, use Continue to pick an existing run back up, and Stop to end it.
+The sessions tab shows each agent's message thread: the host's brief, evaluation reports and check-ins, plus your own messages. Write to an author there; it receives the message when it is idle. "Rewind scene" ends one scene's session and starts a new one that continues from the author's notes (optionally archiving the workspace); "Reuse analysis" starts a new run from this run's feedback, scenes and materials with a different configuration. Submissions and evaluation evidence are kept and reused.
+Workers continue when the browser or dashboard server closes. The server binds to localhost. Use `trajevo web --port 8788 --no-open` to change the port and skip browser launch.
 
 ## Produce data from the CLI
 
 ```bash
-trajevo data --config configs/local.yaml --prompt "datasets/" --target 16 --out runs/demo
+trajevo start --config configs/local.yaml --prompt "datasets/" --target 16 --out runs/demo
 ```
 
 The prompt accepts a path, URL, business request or a mixture. Host analysis reads local files directly. Selected business files and feedback are handed to the relevant author workspace; original reference tasks, answers and the source-check corpus remain on the host. **All relative input paths resolve from the command's working directory.** Only `--out` sets the output directory.
@@ -51,30 +52,38 @@ The prompt accepts a path, URL, business request or a mixture. Host analysis rea
 
 Analysis, author turns, host Harbor commands and overall production have no wall-clock limit by default. Set optional limits in seconds or stop explicitly. Native task verifier and environment build limits still apply; see [configuration](configs/README.md).
 
-To inspect feedback before production:
+After start, production is a conversation with the agents. The host validates the analysis output and sends errors back into the same session. Each scene's author keeps one session: `trajevo-task` returns at once and the evaluation report (review verdict, solver transcript paths and the author's notes pack) arrives as the next message. The host checks in only on an idle author with nothing pending, at most `budget.author_nudges` times; authors declare `trajevo-task --status done|blocked`. Authors record problems, ideas and lessons with `trajevo-notes`, which survive context compaction.
+
+The lifecycle is `start` and `stop`:
 
 ```bash
-trajevo feedback --config configs/local.yaml --prompt "Design original inventory reconciliation tasks using datasets/" --out runs/demo
-trajevo data --config configs/local.yaml --target 16 --out runs/demo
+trajevo start --config configs/local.yaml --prompt "Design original inventory reconciliation tasks using datasets/" --out runs/demo  # no --target: analysis only
+trajevo start --config configs/local.yaml --target 16 --out runs/demo     # give the analysed run a target
+trajevo start --config configs/local.yaml --out runs/demo                 # continue after an exit or infrastructure error
+trajevo start --config configs/local.yaml --out runs/demo --rewind-scene s1 [--reset-workspace]
+trajevo start --config configs/other.yaml --fork-from runs/demo --target 8 --out runs/demo-b
 trajevo status --out runs/demo
-trajevo resume --config configs/local.yaml --out runs/demo
 trajevo stop --out runs/demo
 ```
 
-One output directory is one production run. Resume explicitly; completed evidence is reused. Use a new output directory for changed prompts or execution configuration. Endpoint keys and time limits may change when resuming in place. Ambiguous unfinished paid trials stop for inspection rather than silently purchasing another attempt.
-Invalid packages do not consume the submission budget. Source-check rejections and graded revisions consume one slot. Infrastructure errors are unscored, do not consume a slot, and pause production; resume the same revision with existing Harbor evidence. Concurrent identical revisions share one evaluation, and cached results remain available at the budget limit.
+One output directory is one production run. Continuing reuses completed evidence and delivers undelivered messages once the agent is idle. Use a new output directory (or `--fork-from`) for changed prompts or execution configuration. Endpoint keys and time limits may change in place. Ambiguous unfinished paid trials stop for inspection rather than silently purchasing another attempt; a message whose delivery is uncertain counts as delivered and is never sent twice.
+Invalid packages do not consume the submission budget. Source-check rejections and graded revisions consume one slot. Infrastructure errors are unscored, do not consume a slot, and pause production; the next `start` retries the same revision with existing Harbor evidence. Concurrent identical revisions share one evaluation, and cached results remain available at the budget limit.
 
-`status` lists Paseo URLs, session IDs and host workspaces. The host daemon belongs to the user; container passwords are in `private/*-connection.json`. Inspect host activity and automatically connected container sessions in the dashboard, and files in `work/<scene>/`. Services remain available after completion. `stop` cancels this run's analysis agent and removes its owned containers, preserving files and the shared host daemon. Opening a container's raw Paseo URL still permits manual Direct connection.
+`status` lists Paseo URLs, session IDs and host workspaces. The host daemon belongs to the user; container passwords are in `private/*-connection.json`. Inspect host activity and automatically connected container sessions in the dashboard, and files in `work/<scene>/`. When a run ends (including on errors and interruption) its owned containers and network are removed, unless an author is waiting for an answer (`waiting_permission`); base images are kept. Files and the shared host daemon are untouched, threads, notes and reports stay readable, and `start` recreates the containers over the same directories to continue the same session. `stop` also cancels this run's analysis agent. Opening a container's raw Paseo URL still permits manual Direct connection.
+
+One Ctrl+C stops new evaluations and waits for running ones; a second exits TrajEvo while paid Harbor evaluations finish in the background with the model gateway kept for them. `start` then collects their results without buying them again; `stop` ends them at once and removes the trial containers Harbor left, and the interrupted revision uses no submission budget and is retried when the run continues.
 
 ## Results
 
 ```text
 runs/demo/
   run.json                 state, public configuration, submissions, image identities
+  threads/                 each agent's message thread (briefs, reports, check-ins, your messages) with delivery state
+  outbox/<agent>/          host-written inbox, reports, solver transcripts and facts.json (read-only .trajevo/host/ for authors)
   feedback.md              exploratory findings organized by business scenario
   references/              source scope and original-task texts when applicable
   work/analysis/           host analysis workspace, prepared.json and staged materials/
-  work/<scene>/            request.json, persistent author files, tasks, submission reports, solver transcripts
+  work/<scene>/            CLAUDE.md/AGENTS.md role, request.json, author files, notes/, tasks and submission requests
   tasks/<revision>/        immutable task source, environment and initial materials
   evaluations/<revision>/  native Harbor review, jobs/trials, verifier output, artifacts, ATIF
   reports/usage.json       raw provider usage, calls and timing by role
@@ -82,7 +91,7 @@ runs/demo/
   export/                  tasks, trajectories.jsonl, sft.jsonl, rollouts.jsonl, summary.json
 ```
 
-Each submission first passes `harbor lint` (findings make it invalid without using budget) and a `harbor check` rubric review (failure rejects the revision before any paid trial). The oracle must pass, nop must fail strict completion, and at least one real solver attempt must pass. Every graded solver rollout is written, redacted, to the author's `.trajevo/rollouts/` and linked from the report so revisions follow real failures. Partial credit is diagnostic. Judge, infrastructure and collection failures are ungraded. Export additionally requires complete recorded model context, including system messages and tools, and rejects contamination, credentials, unsupported context, excessive length and duplicates. ATIF is retained as execution evidence; training context comes from the recording gateway.
+Each submission first passes `harbor lint` (findings make it invalid without using budget) and a `harbor check` rubric review (failure rejects the revision before any paid trial). The oracle must pass, nop must fail strict completion, and at least one real solver attempt must pass. Every graded solver rollout is written, redacted, to the author's read-only `.trajevo/host/rollouts/` (`outbox/` on the host) and linked from the report so revisions follow real failures. Partial credit is diagnostic. Judge, infrastructure and collection failures are ungraded. Export additionally requires complete recorded model context, including system messages and tools, and rejects contamination, credentials, unsupported context, excessive length and duplicates. ATIF is retained as execution evidence; training context comes from the recording gateway.
 
 Programmatic checks, RewardKit rubrics and combinations are supported. Task source preserves reproducible environments and initial materials. Declare native artifacts/collect to save final state; containers are not archives. Time and token usage are measured per run. Monetary cost remains `null` when endpoint pricing is unknown.
 

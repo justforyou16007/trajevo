@@ -42,13 +42,16 @@ async def test_analysis_waits_without_a_deadline_but_honors_limits_and_stop(tmp_
 
     class Client:
         def __init__(self, *args): pass
+        def agent_path(self, path): return str(path)
         async def start(self, prompt):
+            store.data["actors"]["analysis"]["session"] = "analysis-session"
             write_json(work / "prepared.json", {"scenes": [{"id": "s1", "title": "Orders", "prompt": "Audit orders"}],
                 "references": {"status": "not_applicable", "reason": "Original business request"}})
             (work / "feedback.md").write_text("Original order auditing scenarios")
             if stop_requested:
                 (store.root / "private").mkdir(exist_ok=True)
                 (store.root / "private/stop").touch()
+            return True  # launched with this prompt
         async def poll(self):
             polls.append(clock[0])
             return {"status": "running" if len(polls) == 1 else "idle", "pending_permissions": [], "last_error": None}

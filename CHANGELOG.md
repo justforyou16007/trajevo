@@ -1,5 +1,38 @@
 # Changelog
 
+## [1.2.0] - 2026-11-03
+### Features
+- Drive production as a conversation: each agent keeps one Paseo session and an append-only host thread (`threads/<actor>.jsonl`) of briefs, evaluation reports, operator messages, check-ins, validation errors and a completion notice. Pending messages are merged, redacted and delivered only while the agent is idle (`paseo send --prompt-file`).
+- Host-owned outbox `<run>/outbox/<actor>/` holds message files, full reports, solver transcripts and `facts.json`; container authors see it read-only at `/workspace/.trajevo/host`, so an author cannot rewrite the evidence it is shown.
+- `trajevo-task` returns immediately; reports arrive as messages. Authors declare `--status done|blocked|working`, which stops or resumes check-ins; `blocked --note` is how an author asks the operator a question (the dashboard shows it and the operator replies in the thread).
+- Author notes: `trajevo-notes problem|idea|lesson|show` keeps an append-only judgement log with generated `notes.md` and a ≤2000-character pack appended to every host message, combining host-owned results with the author's open problems, rejected ideas and lessons (and other scenes' lessons as data).
+- Standing roles are written to each workspace's `CLAUDE.md`/`AGENTS.md`, which Claude Code and Codex reload every turn.
+- Analysis output that fails validation is sent back to the same session up to `budget.analysis_retries` times.
+- Terminal-output tasks need no output file: the author-task skill ships `terminal_output.py` and a `[[verifier.collect]]` hook that hands the solver's ATIF trajectory (or the reference's `oracle.txt`) to the separate verifier.
+- Reports state why a stage was not graded (grader exception, `reward-details.json` error, verifier problem).
+- One lifecycle command: `trajevo start` creates, continues (with explicit infrastructure retry), analyses only (no `--target`), rewinds one scene (`--rewind-scene [--reset-workspace]`) or reuses another run's analysis (`--fork-from`). The dashboard adds per-agent message threads with a send box, scene rewind and analysis reuse.
+### Design Rationale
+- The previous loop sent a fixed "Continue" prompt whenever an author went idle and counted it as a turn, while authors blocked on report waits that their harness killed after minutes. Event-driven messages make every continuation carry new information and remove the waits entirely.
+- Memory is an append-only event log rendered into pages and a short deterministic pack; the host supplies results and the agent records only judgement, so a compacted or replaced session continues from facts it cannot misstate.
+- Scene rewind replaces a session but keeps content-addressed submissions and Harbor evidence, so nothing paid is repeated; configuration changes reuse analysis through a new run instead of mutating an existing one.
+- The `harbor check` reviewer no longer stops at the 30 minutes in Harbor's check template; `harbor.timeout_s` remains the optional deadline. A slow judge reviewing a complex checker hit that cap and paused production as an infrastructure error.
+- Interrupting TrajEvo no longer kills paid Harbor work: Harbor runs detached, writing to its log file, so a second Ctrl+C leaves it running and the next `start` waits for it and collects the result. `stop` is the hard stop that ends it, removes the Harbor trial environments it leaves, and marks the revision unscored. A trial whose executor died is retried only when the operator continues the run; it used to stay stuck as an infrastructure error forever.
+- Runs remove their containers and network when they end, because leftovers exhaust Docker's address pool; everything needed to continue is on host mounts.
+### Removed
+- `trajevo feedback`, `data` and `resume` (use `start`), the blocking wait in `trajevo-task`, and `budget.author_sessions` (replaced by `budget.author_nudges`, which counts consecutive unproductive check-ins and resets on each submission).
+### Notes & Caveats
+- `run.json` schema is now 3 and the author image is `trajevo-author:0.15.0`: run `trajevo setup`; 1.1 output directories cannot be continued.
+- The native Paseo page is unavailable after a run ends; threads, notes, reports and transcripts remain. Only `waiting_permission` keeps its containers, and a hard-killed process cleans up on its next `start`.
+- The terminal-output recipe prefers command output and falls back to agent replies, because replies often wrap or summarise a correct answer; it does not cover simulated-user runs, and a solver whose logs cannot be collected scores 0 rather than an infrastructure error.
+- Background evaluations are found through their pid files; on Windows each records its process creation time, so a reused pid is never waited on or killed. A hard stop that cannot end a process reports it and keeps tracking it. Every paid launch, including resumes, infrastructure retries and regrades, honours a requested stop, and `harbor.retries` bounds regrades across restarts rather than per restart. `harbor.timeout_s` still terminates a detached evaluation at its deadline.
+- A message whose delivery outcome is uncertain counts as delivered; a just-messaged agent has 30 seconds to start its turn before it counts as idle.
+- When production ends, the completion notice is queued in every author thread but no extra paid turn is started; it is delivered only if the run is continued. Running authors are stopped as before.
+- An author waiting on a permission prompt (for example `AskUserQuestion`) no longer ends the run while other evaluations are in flight; the run ends as `waiting_permission` only once nothing else can progress. The author role forbids `AskUserQuestion` and points to `--status blocked`.
+- A `reward-details.json` with an `error` key marks a grader failure and makes that stage ungraded; tasks must use other keys for ordinary details.
+- If the author's notes cannot be rendered, messages fall back to a facts-only pack instead of stalling delivery. Empty private values are ignored during redaction.
+- `--reset-workspace` archives the workspace and discards that scene's queued-but-undelivered requests; submissions already recorded are kept.
+- Messages typed directly into the native Paseo page bypass the host thread and are not recorded there.
+
 ## [1.1.0] - 2026-11-02
 ### Features
 - Run `harbor lint` (default rules, `harbor.lint_ignore`) on every submitted revision; findings make the package invalid without using submission budget.

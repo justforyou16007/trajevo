@@ -26,7 +26,7 @@
       <div class="welcome-steps"><span>01 输入与分析</span><span>02 任务创作</span><span>03 求解与验证</span><span>04 训练导出</span></div>
     </section>
     <section id="detail" hidden>
-      <div class="run-header"><div><div class="run-meta"><span class="eyebrow">PRODUCTION RUN</span><span id="run-badge" class="badge"></span></div><h1 id="run-name"></h1><button class="path-copy" id="copy-out" title="复制输出目录"></button></div><div class="header-actions"><button class="secondary" id="resume">恢复运行</button><button class="danger" id="stop">停止</button></div></div>
+      <div class="run-header"><div><div class="run-meta"><span class="eyebrow">PRODUCTION RUN</span><span id="run-badge" class="badge"></span></div><h1 id="run-name"></h1><button class="path-copy" id="copy-out" title="复制输出目录"></button></div><div class="header-actions"><button class="secondary" id="fork" title="沿用本次分析结果，换配置开一个新运行">复用分析</button><button class="secondary" id="resume">继续运行</button><button class="danger" id="stop">停止</button></div></div>
       <div class="stats">
         <article><span>合格完整轨迹</span><strong id="stat-trajectories">0 <small>/ 1</small></strong><div class="progress"><i id="progress"></i></div></article>
         <article><span>SFT 条目</span><strong id="stat-sft">0</strong><small>完整轨迹拆分后的训练条目</small></article>
@@ -42,6 +42,14 @@
       <section id="authors" class="tab-panel" hidden>
         <div class="panel author-bar"><div id="actors" class="actor-list"></div><div class="author-controls" id="author-controls" hidden><a id="paseo-link" target="_blank" rel="noopener noreferrer">新窗口打开 ↗</a><button id="reconnect-author" class="secondary">重新连接</button></div></div>
         <p class="muted" id="author-hint">作者启动后，会话会显示在这里。</p>
+        <article class="panel thread-panel" id="thread-panel" hidden>
+          <div class="panel-heading"><h2>消息往来</h2><span id="thread-status"></span></div>
+          <ol id="thread" class="thread"></ol>
+          <form id="message-form" class="message-form">
+            <textarea id="message-text" rows="3" maxlength="8000" placeholder="给这个 agent 发一条消息，它空闲时会收到…"></textarea>
+            <div class="message-actions"><label class="rewind-reset" id="rewind-reset-label"><input type="checkbox" id="rewind-reset"> 同时归档工作区</label><button type="button" class="danger" id="rewind">重开场景</button><button type="submit" class="primary" id="send-message">发送</button></div>
+          </form>
+        </article>
         <iframe id="paseo" title="Paseo 作者会话" hidden sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads"></iframe>
       </section>
       <section id="files" class="tab-panel" hidden>
@@ -58,6 +66,11 @@
     <div class="form-error" id="create-error" role="alert" hidden></div><div class="dialog-footer"><span>模型 key 从配置读取</span><button class="primary" type="submit" id="start-production">启动生产 ↗</button></div>
   </form></dialog>
   <dialog id="attach-dialog"><form id="attach-form"><div class="dialog-head"><h2>打开已有生产</h2><button type="button" class="close" id="close-attach" aria-label="关闭">×</button></div><label for="attach-out">输出目录</label><input id="attach-out" required placeholder="runs/my-production"><p class="field-help">选择包含 run.json 的目录。不会重新执行任务。</p><div class="form-error" id="attach-error" role="alert" hidden></div><div class="dialog-footer"><span></span><button class="primary" type="submit">打开</button></div></form></dialog>
-  <dialog id="resume-dialog"><form id="resume-form"><div class="dialog-head"><h2>继续这次生产</h2><button type="button" class="close" id="close-resume" aria-label="关闭">×</button></div><label for="resume-config">运行配置</label><input id="resume-config" required><label for="resume-target">目标完整轨迹数 <span>已准备的反馈可在此设置目标</span></label><input id="resume-target" type="number" min="1" step="1" required><p class="field-help">复用已有任务与评估证据，使用与原运行一致的配置。</p><div class="form-error" id="resume-error" role="alert" hidden></div><div class="dialog-footer"><span></span><button class="primary" type="submit">继续生产 ↗</button></div></form></dialog>
+  <dialog id="resume-dialog"><form id="resume-form"><div class="dialog-head"><h2>继续这次生产</h2><button type="button" class="close" id="close-resume" aria-label="关闭">×</button></div><label for="resume-config">运行配置</label><input id="resume-config" required><label for="resume-target">目标完整轨迹数 <span>已准备的反馈可在此设置目标</span></label><input id="resume-target" type="number" min="1" step="1" required><p class="field-help">复用已有任务与评估证据，使用与原运行一致的配置。</p><div class="form-error" id="resume-error" role="alert" hidden></div><div class="dialog-footer"><span></span><button class="primary" type="submit">继续运行 ↗</button></div></form></dialog>
+  <dialog id="fork-dialog"><form id="fork-form"><div class="dialog-head"><div><span class="eyebrow">REUSE ANALYSIS</span><h2>复用分析开新运行</h2></div><button type="button" class="close" id="close-fork" aria-label="关闭">×</button></div><p class="muted">沿用本次的反馈、场景和素材，跳过分析，用新的配置重新出题。</p>
+    <label for="fork-out">新的输出目录</label><input id="fork-out" required>
+    <label for="fork-target">目标完整轨迹数</label><input id="fork-target" type="number" min="1" step="1" required>
+    <label for="fork-config">运行配置</label><input id="fork-config" required>
+    <div class="form-error" id="fork-error" role="alert" hidden></div><div class="dialog-footer"><span>原运行不受影响</span><button class="primary" type="submit">开始 ↗</button></div></form></dialog>
   <div id="toast" role="status" hidden></div>
 </body></html>

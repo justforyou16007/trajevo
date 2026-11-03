@@ -9,7 +9,7 @@
 | endpoints | 服务地址、直接 api_key、认证头方式；可配置多个独立服务 |
 | roles | analysis/author/solver/user/judge 各自的 model、endpoint、harness、原生 options；analysis 使用宿主 CLI |
 | paseo.command/home | 宿主已安装的 Paseo CLI argv（默认 [paseo]），以及可选的 Paseo home；复用其服务，不拥有或重启已有 daemon |
-| paseo | 作者镜像、作者网页监听地址/端口、分析/作者的可选会话超时和轮询间隔 |
+| paseo | 作者镜像（含 `trajevo-task`、`trajevo-notes`，默认 trajevo-author:0.15.0）、作者网页监听地址/端口、分析/作者的可选单轮超时和轮询间隔 |
 | harbor.command/version | 宿主 Harbor 命令与严格固定版本 |
 | harbor.environment | 原生 Harbor 环境设置，默认 Docker |
 | harbor.gateway_host | 求解容器访问宿主网关的地址；Docker Desktop 默认 host.docker.internal |
@@ -20,14 +20,14 @@
 | harbor.approved_images | 任务允许使用的基础镜像与预构建镜像 |
 | harbor.lint_ignore | 提交时 `harbor lint` 默认规则中要忽略的规则名；有发现即 invalid，不占提交数。替代隔离检查的规则（共享验证器、privileged、宿主挂载等）不可忽略 |
 | harbor.review/review_rubric/review_ignore | 是否在付费试次前运行 `harbor check` 评审（默认开启）、可选 rubric 文件、忽略的评审项；未通过为 rejected |
-| budget | 可选总生产时限、有效修订提交数、每场景作者会话次数上限；格式错误与基础设施错误不占提交数 |
+| budget | 可选总生产时限、有效修订提交数；`author_nudges` 是作者空闲且无待处理事项时的连续提醒次数（新提交清零），`analysis_retries` 是分析产出不合格时发回同一会话修正的次数；格式错误与基础设施错误不占提交数 |
 | leakage | 来源别名、文本重合阈值、私有材料保护参数 |
 | export | 上下文长度上限、可选本地 tokenizer JSON、偏好对开关 |
 
-`--target` 必须由生产命令给出，统计完整合格轨迹。不会默认要求 teacher 多轮通过率处于某个难度区间。
+`--target` 由 `trajevo start` 给出，统计完整合格轨迹。不会默认要求 teacher 多轮通过率处于某个难度区间。
 `paseo.timeout_s`、`harbor.timeout_s`、`budget.seconds` 均默认为 `null`，不因运行时长中断。
-需要限时可填写正数秒；恢复已有生产时允许调整这三个时间设置，其余执行配置仍需一致。
-提交数和作者会话次数预算仍有效，网页或 CLI 的 `stop` 也始终可用。
+需要限时可填写正数秒；继续已有生产时允许调整这三个时间设置，其余执行配置仍需一致（否则用 `--fork-from` 复用分析开新目录）。
+提交数和提醒次数预算仍有效，网页或 CLI 的 `stop` 也始终可用。
 Harbor 任务自身的 `task.toml` 仍决定原生阶段时限：生成任务默认不设置 solver 时限；
 verifier 默认 600 秒，耗时检查可在任务中增大；环境构建、服务健康检查等基础设施超时仍有效。
 不提供 tokenizer 时，长度检查使用保守 UTF-8 字节上界，不宣称是准确 token 数。

@@ -18,6 +18,7 @@ from trajevo.deployment import ASSETS, author_connection
 from trajevo.fsutil import is_link, read_json, write_json
 from trajevo.process import host_env
 from trajevo.state import Store
+from trajevo.threads import Thread, user_body
 
 
 class Dashboard:
@@ -94,8 +95,10 @@ class Dashboard:
             "summary": read_json(summary) if summary.exists() else None,
             "config_path": saved.get("config", self.config)}
         if detail:
-            result["actors"] = [{"id": name, "url": actor.get("url"), "workspace": actor["workspace"],
-                "session": actor.get("session"), "location": actor.get("location", "container")} for name, actor in data["actors"].items()]
+            result["actors"] = [{"id": name, "url": actor.get("url"), "workspace": actor.get("workspace"),
+                "session": actor.get("session"), "location": actor.get("location", "container"),
+                "epoch": actor.get("epoch", 1), "declared": (actor.get("declared") or {}).get("status"),
+                "waiting_permission": bool(actor.get("waiting_permission"))} for name, actor in data["actors"].items()]
             result["scenes"] = data["scenes"]
             result["submissions"] = [{"id": name, "scene": item["scene"], "check": item.get("check"),
                 "status": item.get("status"),
@@ -104,19 +107,17 @@ class Dashboard:
                     for a in item.get("evaluation", {}).get("attempts", [])]} for name, item in data["submissions"].items()]
         return result
 
-    def launch(self, store: Store, config_path: str, target: int | None = None) -> None:
+    def launch(self, store: Store, config_path: str, target: int | None = None, extra: tuple[str, ...] = ()) -> None:
+        """Run `trajevo start` for this run in a detached worker that outlives the dashboard."""
         if self.busy(store):
             raise web.HTTPConflict(text="this run is already active")
         config_path = str(self.path(config_path))
         config = load_config(config_path)
         store.check_config(config)
-        command = "resume"
+        args = [sys.executable, "-u", "-m", "trajevo.cli", "start", "--config", config_path, "--out", str(store.root), *extra]
         if store.data["target"] is None and store.data["status"] == "prepared":
             if isinstance(target, bool) or not isinstance(target, int) or target < 1:
                 raise ConfigError("prepared feedback requires a positive trajectory target")
-            command = "data"
-        args = [sys.executable, "-u", "-m", "trajevo.cli", command, "--config", config_path, "--out", str(store.root)]
-        if command == "data":
             args += ["--target", str(target)]
         with FileLock(str(store.root / ".web-launch.lock"), timeout=0):
             if self.busy(store):
@@ -125,11 +126,15 @@ class Dashboard:
                                                         "elapsed_at_start": store.data.get("elapsed_s", 0)})
             log = store.root / "private/web-console.log"
             with log.open("ab", buffering=0) as stream:
-                stream.write(f"\n--- {command} {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n".encode())
+                stream.write(f"\n--- start {' '.join(extra)} {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n".encode())
                 options = {"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
                 child = subprocess.Popen(args, cwd=self.cwd, env=host_env({"PYTHONUNBUFFERED": "1"}),
                     stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT, **options)
             self.children[store.data["id"]] = child
+
+    def saved_config(self, store: Store) -> str:
+        meta = store.root / "private/web.json"
+        return (read_json(meta).get("config") if meta.exists() else None) or self.config
 
 
 DASHBOARD = web.AppKey("dashboard", Dashboard)
@@ -218,18 +223,57 @@ def create_app(cwd: Path, config: str = "configs/local.yaml") -> web.Application
     async def action(request):
         store = dashboard.store(request.match_info["id"])
         body = await request.json()
-        if request.match_info["action"] == "resume":
-            meta = store.root / "private/web.json"
-            saved = read_json(meta).get("config") if meta.exists() else None
-            dashboard.launch(store, body.get("config") or saved or dashboard.config, body.get("target"))
-        elif request.match_info["action"] == "stop":
+        name = request.match_info["action"]
+        if name == "resume":
+            dashboard.launch(store, body.get("config") or dashboard.saved_config(store), body.get("target"))
+        elif name == "rewind":
+            scene = body.get("scene")
+            if not isinstance(scene, str) or scene not in {s["id"] for s in store.data["scenes"]}:
+                raise ValueError("请选择要重开的场景。")
+            extra = ("--rewind-scene", scene, *(("--reset-workspace",) if body.get("reset_workspace") is True else ()))
+            dashboard.launch(store, body.get("config") or dashboard.saved_config(store), extra=extra)
+        elif name == "fork":
+            from trajevo.cli import fork_run
+            out, target = body.get("out"), body.get("target")
+            if not isinstance(out, str) or not out.strip():
+                raise ValueError("请填写新的输出目录。")
+            if isinstance(target, bool) or not isinstance(target, int) or target < 1:
+                raise ValueError("目标轨迹数量必须为正整数。")
+            config_path = str(dashboard.path(body.get("config") or dashboard.saved_config(store)))
+            config = load_config(config_path)
+            try:
+                forked = fork_run(store.root, dashboard.path(out), config, target)
+            except ConfigError as exc:  # run-state errors, not configuration values: safe to show
+                raise ValueError(str(exc)) from exc
+            forked.data["cwd"] = str(dashboard.cwd)
+            forked.save()
+            dashboard.register(forked.root)
+            dashboard.launch(forked, config_path)
+            return web.json_response(dashboard.describe(forked), status=201)
+        else:
             # Use exactly the CLI stop semantics, including draining paid trials.
             from argparse import Namespace
             from trajevo.cli import dispatch
             await dispatch(Namespace(command="stop", out=store.root))
-        else:
-            raise web.HTTPNotFound()
         return web.json_response(dashboard.describe(Store(store.root)))
+
+    async def thread(request):
+        store = dashboard.store(request.match_info["id"])
+        actor_id = request.match_info["actor"]
+        actor = store.data["actors"].get(actor_id)
+        if actor is None:
+            raise web.HTTPNotFound()
+        if request.method == "POST":
+            body = await request.json()
+            if not isinstance(body.get("text"), str):
+                raise ValueError("请输入要发给作者的内容。")
+            Thread(store.root, actor_id).queue("user", user_body(dashboard.redact(store, body["text"])), actor.get("epoch", 1))
+        messages = [{**{k: m.get(k) for k in ("seq", "kind", "ts", "epoch", "phase", "delivered_at")},
+                     "body": dashboard.redact(store, m.get("body") or "")[-4000:]}
+                    for m in Thread(store.root, actor_id).history()]
+        declared = actor.get("declared")
+        return web.json_response({"messages": messages, "waiting_permission": bool(actor.get("waiting_permission")),
+                                  "declared": {**declared, "note": dashboard.redact(store, declared.get("note", ""))} if declared else None})
 
     def public_path(store, value):
         path = store.root / value
@@ -279,7 +323,8 @@ def create_app(cwd: Path, config: str = "configs/local.yaml") -> web.Application
             raise web.HTTPNotFound()
         if store.data["actors"][actor].get("external"):
             return web.json_response({"timeline": f"/api/runs/{store.data['id']}/actors/{actor}/timeline"})
-        return web.json_response({"url": await author_connection(store, actor)})
+        url = await author_connection(store, actor)
+        return web.json_response({"url": url} if url else {"released": True})
 
     timeline_cache, timeline_locks = {}, {}
 
@@ -308,9 +353,10 @@ def create_app(cwd: Path, config: str = "configs/local.yaml") -> web.Application
 
     app.add_routes([web.get("/", index), web.get("/assets/{name}", assets), web.get("/api/settings", settings),
         web.get("/api/runs", runs), web.post("/api/runs", create), web.post("/api/attach", attach),
-        web.get("/api/runs/{id}", detail), web.post("/api/runs/{id}/{action:resume|stop}", action),
+        web.get("/api/runs/{id}", detail), web.post("/api/runs/{id}/{action:resume|stop|rewind|fork}", action),
         web.get("/api/runs/{id}/files", files), web.get("/api/runs/{id}/console", console),
         web.get("/api/runs/{id}/actors/{actor}/connection", connection),
+        web.get("/api/runs/{id}/actors/{actor}/thread", thread), web.post("/api/runs/{id}/actors/{actor}/thread", thread),
         web.get("/api/runs/{id}/actors/{actor}/timeline", timeline)])
     return app
 

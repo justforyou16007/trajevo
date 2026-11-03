@@ -57,6 +57,9 @@ the privately derived expected answer and writes numeric
 `{"task_completed_correctly": 0 or 1}` to /logs/verifier/reward.json.
 A missing/wrong solver output is score 0. Missing checker dependencies, missing
 required input artifacts, service or judge errors should raise instead.
+Do not put `error`/`errors` keys in reward-details.json for a wrong or missing
+output: the host reads them as a grader failure and leaves the trial unscored.
+Use a key such as `reason` for the explanation.
 The host runs oracle, nop and solver automatically after submission; you do not
 need to launch Harbor or create a solver trajectory inside the author container.
 Use the default public network baseline unless the host explicitly supports the
@@ -82,18 +85,40 @@ target-visible files. Keep private tool data in separate Compose services/build
 contexts; main must not COPY or mount those private directories. Collect service
 state with native verifier.collect hooks and service-specific artifacts.
 
+When the deliverable is terminal output, do not require a file and do not build terminal
+capture. Grade the solver's logs: copy terminal_output.py from this skill's directory into
+tests/ and add this hook to task.toml, with no other artifact needed for that output:
+
+    [[verifier.collect]]
+    command = "mkdir -p /logs/artifacts/solver; for f in trajectory.json oracle.txt; do p=/logs/agent/$f; if [ -f $p ] && [ ! -L $p ]; then cp $p /logs/artifacts/solver/; break; fi; done; true"
+
+In the check, give `printed_lines` a regex for every line the answer may contain. It returns those
+lines from the newest command output that has any, otherwise from the newest reply, otherwise []
+(a nop has no logs, so it scores 0). Grade only these lines; never parse the raw log, because
+solvers often wrap a correct answer in prose or code fences:
+
+    from terminal_output import printed_lines
+    lines = printed_lines(r"SO-\d+|Total: \d+\.\d{2}")
+
+Task instructions and the commands themselves are not part of the logs it reads, so format
+examples and printed scripts cannot match. This does not cover simulated-user (`--user`) runs,
+whose logs differ: require a file there.
+
 Use tests for exact state/output requirements. Rubrics are appropriate for
 semantic criteria; use RewardKit and save detailed reasons separately. Write
 numeric task_completed_correctly (0 or 1), and optional partial_credit in [0,1].
 Judge/API/infra errors are not task failures and must not silently become zeros.
 
 Check the reference solution and incorrect/missing outputs locally where possible.
-Submit with `trajevo-task tasks/<name>`. For simulated users, keep a private
-persona.md and use `--user --persona persona.md`. Harbor owns the ACP interaction.
-Read the returned report and fix the actual weakness or create a new task. The
-reference must pass; nop must fail strict completion; solver data must strictly pass with a
-complete, clean recording. Do not optimize for a particular benchmark label.
+Submit with `trajevo-task tasks/<name>`; it returns at once. For simulated users, keep a
+private persona.md and use `--user --persona persona.md`. Harbor owns the ACP interaction.
+The evaluation report arrives later as a host message: read it, the solver transcripts it
+lists and the verifier output, then fix the actual weakness or create a new task. Record what
+you learn with `trajevo-notes`. The reference must pass; nop must fail strict completion;
+solver data must strictly pass with a complete, clean recording. Do not optimize for a
+particular benchmark label.
 
 No default pass-rate window is imposed. Scene counts are soft expectations. Each
 complete qualifying solver trial counts once regardless of training segmentation.
-Stop when the host reports target_reached or budget_exhausted.
+Stop when the host reports that production finished, or declare the scene finished with
+`trajevo-task --status done --note "<why>"`.

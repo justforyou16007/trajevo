@@ -13,6 +13,7 @@ from trajevo import __version__
 from trajevo.config import load_config
 from trajevo.fsutil import write_json
 from trajevo.state import Store
+from trajevo.threads import Thread
 from trajevo.web import create_app, DASHBOARD
 
 
@@ -114,8 +115,9 @@ async def test_stopped_run_uses_existing_cli_stop_semantics(dashboard, monkeypat
     client, _, root = dashboard
     store = saved_run(root)
     calls = []
-    async def stopped(current):
+    async def stopped(current, terminate_evaluations=False):
         calls.append(current.root)
+        assert terminate_evaluations  # the dashboard's stop is the CLI's hard stop
     monkeypatch.setattr('trajevo.cli.stop', stopped)
     await client.get('/api/runs')
     response = await client.post(f'/api/runs/{store.data["id"]}/stop', json={})
@@ -136,7 +138,7 @@ async def test_prepared_feedback_can_start_with_target(dashboard, monkeypatch):
     await client.get('/api/runs')
     response = await client.post(f'/api/runs/{store.data["id"]}/resume', json={'target': 4})
     assert response.status == 200
-    assert 'data' in calls[0] and calls[0][-2:] == ['--target', '4']
+    assert 'start' in calls[0] and calls[0][-2:] == ['--target', '4']
 
 
 async def test_concurrent_launch_is_a_conflict_not_a_bad_request(dashboard, monkeypatch):
@@ -148,6 +150,55 @@ async def test_concurrent_launch_is_a_conflict_not_a_bad_request(dashboard, monk
     with FileLock(str(store.root / '.web-launch.lock')):
         response = await client.post(f'/api/runs/{store.data["id"]}/resume', json={})
     assert response.status == 409 and (await response.json())['error'] == '该运行正被其他进程使用。'
+
+
+async def test_operator_messages_join_the_agent_thread_until_it_is_idle(dashboard):
+    client, _, root = dashboard
+    store = saved_run(root)
+    store.data['actors']['s1'] = {'workspace': str(store.root / 'work/s1'), 'epoch': 2}
+    store.save()
+    write_json(store.root / 'private/access.json', {'author': 'issued-gateway-token'})
+    Thread(store.root, 's1').queue('report', 'solver used issued-gateway-token', 2)
+    await client.get('/api/runs')
+    base = f'/api/runs/{store.data["id"]}/actors'
+    response = await client.post(base + '/s1/thread', json={'text': 'Please add a harder variant'})
+    assert response.status == 200
+    report, message = (await response.json())['messages']
+    assert message['kind'] == 'user' and message['epoch'] == 2 and message['phase'] is None
+    assert 'harder variant' in message['body'] and 'issued-gateway-token' not in report['body']
+    assert (await client.post(base + '/s1/thread', json={'text': '   '})).status == 400
+    assert (await client.post(base + '/s9/thread', json={'text': 'hello'})).status == 404
+    client.session.cookie_jar.clear()
+    assert (await client.post(base + '/s1/thread', json={'text': 'hello'})).status == 403
+    assert len(Thread(store.root, 's1').history()) == 2
+
+
+async def test_rewind_and_fork_run_through_start(dashboard, monkeypatch):
+    client, manager, root = dashboard
+    store = saved_run(root)
+    store.data.update(scenes=[{'id': 's1', 'title': 'Orders', 'prompt': 'Audit orders', 'materials': []}],
+                      references={'status': 'not_applicable', 'reason': 'business request'}, materials={'s1': {}})
+    store.save()
+    (store.root / 'feedback.md').write_text('Order findings')
+    calls = []
+    class Child:
+        def __init__(self, argv, **kwargs): calls.append(argv)
+        def poll(self): return None
+    monkeypatch.setattr('trajevo.web.subprocess.Popen', Child)
+    await client.get('/api/runs')
+    url = f'/api/runs/{store.data["id"]}'
+    assert (await client.post(url + '/rewind', json={'scene': 's9'})).status == 400
+    response = await client.post(url + '/rewind', json={'scene': 's1', 'reset_workspace': True})
+    assert response.status == 200 and calls[-1][-3:] == ['--rewind-scene', 's1', '--reset-workspace'] and 'start' in calls[-1]
+    manager.children.clear()
+    response = await client.post(url + '/fork', json={'out': 'runs/forked', 'target': 3})
+    assert response.status == 201
+    forked = await response.json()
+    assert forked['id'] != store.data['id'] and forked['target'] == 3 and forked['status'] == 'prepared'
+    assert calls[-1][calls[-1].index('--out') + 1] == str(root / 'runs/forked') and 'start' in calls[-1]
+    assert Store(root / 'runs/forked').data['forked_from']['id'] == store.data['id']
+    duplicate = await client.post(url + '/fork', json={'out': 'runs/forked', 'target': 3})
+    assert duplicate.status == 400 and 'must be empty' in (await duplicate.json())['error']
 
 
 async def test_invalid_config_does_not_return_secrets_in_validation_error(dashboard):
@@ -180,6 +231,19 @@ async def test_real_worker_survives_web_server_closure(dashboard, monkeypatch):
     process = manager.children[identity]
     await asyncio.to_thread(process.wait, timeout=10)
     assert (root / 'worker-finished.txt').read_text() == 'done'
+
+
+async def test_a_released_author_is_reported_plainly_not_as_an_error(dashboard, monkeypatch):
+    client, _, root = dashboard
+    store = saved_run(root)
+    store.data['actors']['s1'] = {'container': 'gone', 'location': 'container'}
+    store.save()
+    async def inspect(name):
+        return None
+    monkeypatch.setattr('trajevo.deployment.inspect', inspect)
+    await client.get('/api/runs')
+    response = await client.get(f'/api/runs/{store.data["id"]}/actors/s1/connection')
+    assert response.status == 200 and await response.json() == {'released': True}
 
 
 async def test_author_connection_is_automatic_and_requires_dashboard_session(dashboard, monkeypatch):
@@ -223,7 +287,7 @@ async def test_interrupted_host_feedback_can_resume_without_a_target(dashboard, 
     detail = await (await client.get(f'/api/runs/{store.data["id"]}')).json()
     assert detail['actors'][0]['location'] == 'host'
     response = await client.post(f'/api/runs/{store.data["id"]}/resume', json={})
-    assert response.status == 200 and 'resume' in calls[0] and '--target' not in calls[0]
+    assert response.status == 200 and 'start' in calls[0] and '--target' not in calls[0]
 
 
 async def test_external_host_timeline_is_authenticated_cached_and_redacted(dashboard, monkeypatch):

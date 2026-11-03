@@ -8,13 +8,14 @@ import secrets
 import shutil
 import hmac
 import hashlib
+import re
 from urllib.parse import quote
 
 from aiohttp import ClientError, ClientSession
 
 from trajevo.config import Config, ConfigError
 from trajevo.fsutil import read_json, write_json
-from trajevo.process import run
+from trajevo.process import live_processes, run, terminate_tree
 from trajevo.state import Store
 
 PACKAGE = Path(__file__).resolve().parent
@@ -24,6 +25,14 @@ RUNTIME_IMAGE = "trajevo-runtime:24.04"
 # Harbor 0.25 declares `harbor check` on this image; its OS is inspected even when overridden.
 REVIEW_IMAGE = "python:3.13-slim"
 PASEO_CONNECT_PAGE = "/usr/local/lib/node_modules/@getpaseo/server/dist/server/web-ui/trajevo-connect.html"
+AGENT_OUTBOX = "/workspace/.trajevo/host"
+
+
+def outbox(store: Store, actor_id: str) -> Path:
+    """The host-owned directory of files the host writes for one agent (read-only to authors)."""
+    path = store.root / "outbox" / actor_id
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 async def inspect(name: str) -> dict | None:
@@ -48,14 +57,15 @@ async def setup(config: Config) -> dict:
     return {"host_paseo": host, **{kind: {"tag": tag, "id": (await inspect(tag))["Id"]} for kind, tag in images}}
 
 
-async def author_connection(store: Store, actor_id: str) -> str:
-    """Bootstrap native browser storage at an author daemon's own loopback origin.
+async def author_connection(store: Store, actor_id: str) -> str | None:
+    """Bootstrap native browser storage at an author daemon's own loopback origin, or None when
+    this author has no running container.
 
     The small bootstrap page is mounted read-only by the author service."""
     actor = store.data["actors"][actor_id]
     item = await inspect(actor["container"])
     if not item or item.get("Config", {}).get("Labels", {}).get("trajevo.run") != store.data["id"] or not item["State"]["Running"]:
-        raise ValueError("作者容器未运行，请先恢复生产。")
+        return None
     connection = read_json(store.root / "private" / f"{actor_id}-connection.json")
     server_id = (store.root / "private/homes" / actor_id / ".paseo/server-id").read_text(encoding="utf-8").strip()
     data = {"server_id": server_id, "password": connection["password"],
@@ -162,7 +172,9 @@ class Deployment:
         actor = self.store.data["actors"].get(actor_id, {})
         work = self.store.root / "work" / actor_id
         home = self.private / "homes" / actor_id
-        work.mkdir(parents=True, exist_ok=True)
+        # The outbox mount point is created here: if Docker had to create it, the author's own
+        # .trajevo directory would be root-owned and it could not submit.
+        (work / AGENT_OUTBOX.removeprefix("/workspace/")).mkdir(parents=True, exist_ok=True)
         home.mkdir(parents=True, exist_ok=True)
         skills = ("author-task", "create-task", "rewardkit", "collect", "fetch-github", "fetch-hf", "fetch-arxiv", "mcp-template")
         for folder in (".claude/skills", ".agents/skills"):
@@ -189,6 +201,9 @@ class Deployment:
                 await run(["docker", "start", name])
         else:
             mount = ["--mount", f"type=bind,source={work},target=/workspace",
+                     # Host-written messages, reports and transcripts live outside the author's
+                     # writable tree, so nothing the author plants can redirect a host write.
+                     "--mount", f"type=bind,source={outbox(self.store, actor_id)},target={AGENT_OUTBOX},readonly",
                      "--mount", f"type=bind,source={home},target=/home/paseo",
                      "--mount", f"type=bind,source={ASSETS / 'web/paseo-connect.html'},target={PASEO_CONNECT_PAGE},readonly"]
             await run(["docker", "run", "-d", "--init", "--name", name, "--network", self.network,
@@ -206,19 +221,83 @@ class Deployment:
         await self.ready(actor["url"])
         return actor
 
+    async def author_running(self, actor_id: str) -> bool:
+        item = await self.owned(f"{self.network}-{actor_id}")
+        return bool(item and item["State"]["Running"])
 
-async def stop(store: Store) -> None:
-    from trajevo.host import stop_analysis
-    await stop_analysis(store)
-    names = [x["container"] for x in store.data["actors"].values() if x.get("container")]
-    names += [x["container"] for x in store.data["services"].values()]
-    for name in names:
-        item = await inspect(name)
-        if item and item.get("Config", {}).get("Labels", {}).get("trajevo.run") == store.data["id"]:
+    async def remove_author(self, actor_id: str) -> None:
+        """Remove one owned author container; its next start mounts a fresh workspace."""
+        name = f"{self.network}-{actor_id}"
+        item = await self.owned(name)
+        if item:
             if item["State"]["Running"]:
                 await run(["docker", "stop", name], timeout=60)
             await run(["docker", "rm", name])
-    network = f"trajevo-{store.data['id']}"
-    item = await inspect(network)
-    if item and item.get("Labels", {}).get("trajevo.run") == store.data["id"] and not item.get("Containers"):
-        await run(["docker", "network", "rm", network])
+
+
+def harbor_projects(store: Store) -> list[str]:
+    """Compose project prefixes of this run's Harbor trials. Harbor names a trial's environments
+    `<trial>__env` and `<trial>__verifier__...`, lowercased; a trial killed before its own cleanup
+    leaves them behind, unlabelled by TrajEvo."""
+    names = set()
+    for base, depth in ((store.root / "evaluations", 3), (store.root / "private/failed-trials", 3),
+                        (store.root / "private/failed-trials", 4)):
+        for path in base.glob("/".join(["*"] * depth)) if base.is_dir() else []:
+            if path.is_dir() and "__" in path.name:
+                name = re.sub(r"[^a-z0-9_-]", "-", path.name.lower())
+                names.add(("" if re.match(r"[a-z0-9]", name) else "0") + name + "__")
+    return sorted(names)
+
+
+async def stop(store: Store, terminate_evaluations: bool = False) -> int:
+    """Remove what this run owns, found by label so a container created just before an interruption
+    goes too, plus Harbor environments its killed trials left. One failure does not keep the rest
+    running; all failures are raised at the end.
+
+    Harbor evaluations an interrupted process left running in the background keep the gateway they
+    call models through, unless `terminate_evaluations` ends them. Returns how many still run."""
+    from trajevo.host import stop_analysis
+    label = f"label=trajevo.run={store.data['id']}"
+    failures = []
+    try:
+        await stop_analysis(store)
+    except Exception as exc:
+        failures.append(f"{type(exc).__name__}: {exc}")
+
+    async def docker(*argv: str) -> str | None:
+        try:
+            return await run(["docker", *argv], timeout=60)
+        except Exception as exc:
+            failures.append(f"{type(exc).__name__}: {exc}")
+            return None
+
+    evaluations = live_processes(store.root / "private/jobs")
+    if terminate_evaluations:
+        survivors = []
+        for item in evaluations:
+            if await terminate_tree(item["pid"], item.get("created")):
+                write_json(item["pid_file"], {"pid": item["pid"], "running": False, "terminated": True})
+            else:  # still tracked, and its gateway stays, so nothing buys its work again behind it
+                failures.append(f"could not end Harbor process {item['pid']}")
+                survivors.append(item)
+        evaluations = survivors
+    gateway = f"trajevo-{store.data['id']}-gateway"
+    for name in (await docker("ps", "-a", "--filter", label, "--format", "{{.Names}}") or "").split():
+        if not (evaluations and name == gateway) and await docker("stop", name) is not None:
+            await docker("rm", name)
+    if not evaluations:
+        projects = tuple(harbor_projects(store))
+        compose = "label=com.docker.compose.project"
+        listing = await docker("ps", "-a", "--filter", compose, "--format", '{{.Label "com.docker.compose.project"}} {{.Names}}') or ""
+        for project, name in (line.split(" ", 1) for line in listing.splitlines() if " " in line):
+            if projects and project.startswith(projects):
+                await docker("rm", "-f", name)
+        listing = await docker("network", "ls", "--filter", compose, "--format", '{{.Label "com.docker.compose.project"}} {{.Name}}') or ""
+        for project, name in (line.split(" ", 1) for line in listing.splitlines() if " " in line):
+            if projects and project.startswith(projects):
+                await docker("network", "rm", name)
+        for name in (await docker("network", "ls", "--filter", label, "--format", "{{.Name}}") or "").split():
+            await docker("network", "rm", name)
+    if failures:
+        raise RuntimeError("; ".join(failures))
+    return len(evaluations)
