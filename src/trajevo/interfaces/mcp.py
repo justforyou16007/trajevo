@@ -121,7 +121,8 @@ class Desk:
             "tasks": [{"revision": key, "scene": item.get("scene"), "task": item.get("task"), "status": item.get("status"),
                        "why": runs.redact(store, describe(item))} for key, item in data["submissions"].items()],
             "agents": [{"id": name, "declared": {**declared, "note": runs.redact(store, declared.get("note", ""))} if declared else None,
-                        "waiting_for_permission": bool(actor.get("waiting_permission"))}
+                         "waiting_for_permission": bool(actor.get("waiting_permission")),
+                         "model_error_exhausted": bool(actor.get("model_error_exhausted"))}
                        for name, actor in data["actors"].items() for declared in [actor.get("declared")]],
             "background_evaluations": len(live_processes(store.root / "private/jobs")),
         }

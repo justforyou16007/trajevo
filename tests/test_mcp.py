@@ -147,10 +147,12 @@ def test_reads_are_redacted_and_never_private(project):
         assert call(desk, "read_file", run="orders", path=path)[1]
     store.data["submissions"]["k1"] = {"scene": "s1", "task": "tasks/audit", "status": "rejected",
                                        "evaluation": {"nop": {"passed": True}}}
-    store.data["actors"]["s1"] = {"declared": {"status": "blocked", "note": "may I use issued-gateway-token?"}}
+    store.data["actors"]["s1"] = {"declared": {"status": "blocked", "note": "may I use issued-gateway-token?"},
+                                  "model_error_exhausted": True}
     store.save()
     status, _ = call(desk, "run_status", run="orders")
     assert status["tasks"][0]["why"] == "nop passed: the tests do not require the work"
+    assert status["agents"][0]["model_error_exhausted"]
     assert "issued-gateway-token" not in json.dumps(status) and status["submissions_left"] > 0
     listed, _ = call(desk, "runs")
     assert listed["runs"][0]["run"] == "orders" and "example-private-model-key" not in json.dumps(listed)

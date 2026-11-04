@@ -126,6 +126,9 @@ def wire(store, config, monkeypatch, client, submit=None, summary=None):
     monkeypatch.setattr("trajevo.production.pipeline.Paseo", lambda *args: client)
     monkeypatch.setattr(pipeline.deployment, "gateway", ready)
     monkeypatch.setattr(pipeline.deployment, "author", author)
+    async def author_running(scene):
+        return False
+    monkeypatch.setattr(pipeline.deployment, "author_running", author_running)
     monkeypatch.setattr(pipeline.harbor, "preflight", ready)
     if submit:
         monkeypatch.setattr(pipeline, "submit", submit)
@@ -514,3 +517,207 @@ async def test_an_author_that_never_answers_still_ends_the_run(tmp_path, monkeyp
     with pytest.raises(asyncio.TimeoutError):
         await asyncio.wait_for(pipeline.produce(), 5)
     assert store.data["status"] == "interrupted"
+
+
+async def test_the_last_check_in_finishes_its_turn_before_another_scene_starts(tmp_path, monkeypatch):
+    store, config = production(tmp_path)
+    config.paseo.max_authors = 1
+    store.data["scenes"].append({"id": "s2", "title": "Returns", "prompt": "Reconcile returns", "materials": []})
+    client = Client()
+    pipeline, work = wire(store, config, monkeypatch, client)
+    monkeypatch.setattr("trajevo.agents.threads.TURN_START_GRACE_S", 30)
+    actor = store.data["actors"]["s1"] = {"session": "session", "epoch": 1, "nudges": 0}
+    client.actor = actor
+    thread = Thread(store.root, "s1")
+    thread.mark([thread.queue("brief", "start", 1)], "inbox/00001.md", "sent")
+    clients, started, stopped = {"s1": client}, [], []
+    async def start(scenes, clients):
+        started.extend(s["id"] for s in scenes)
+    async def stop(scene):
+        stopped.append(scene)
+    monkeypatch.setattr(pipeline, "_start_authors", start)
+    monkeypatch.setattr(pipeline.deployment, "stop_author", stop)
+    summary = {"target_reached": False, "remaining_trajectories": 2}
+
+    await pipeline._tend_authors(clients, summary, False, {})  # delivers the last allowed nudge
+    assert actor["nudges"] == config.budget.author_nudges and len(client.sent) == 1
+    assert not await pipeline._fill_slots(clients, {})
+    assert not started and not stopped and client.stopped == 0
+    await pipeline._tend_authors(clients, summary, False, {})  # Paseo still reports idle during startup
+    assert not await pipeline._fill_slots(clients, {})
+    client.status = "running"
+    await pipeline._tend_authors(clients, summary, False, {})
+    # A declaration can be written before the agent has finished its final work.
+    write_json(work / ".trajevo/status.json", {"status": "done", "note": "covered"})
+    assert not await pipeline._fill_slots(clients, {})
+    assert actor["turn"]["seen_running"]
+    client.status = "idle"
+    await pipeline._tend_authors(clients, summary, False, {})
+    assert await pipeline._fill_slots(clients, {})
+    assert started == ["s2"] and stopped == ["s1"] and client.stopped == 1
+
+
+@pytest.mark.parametrize("other_status", ["idle", "running", "permission", "timeout"])
+async def test_resume_adopts_all_live_authors_and_drains_excess_before_new_turns(tmp_path, monkeypatch, other_status):
+    store, config = production(tmp_path)
+    config.paseo.max_authors = 1  # the previous process allowed two
+    store.data["scenes"] = [{"id": f"s{n}", "title": f"Scene {n}", "prompt": "Reconcile orders", "materials": []}
+                            for n in (1, 2, 3)]
+    pipeline, _ = wire(store, config, monkeypatch, Client())
+    live, connected, stopped, clients = {"s1", "s2"}, [], [], {}
+    for scene in ("s1", "s2"):
+        store.data["actors"][scene] = {"location": "container", "container": scene, "role": "author",
+            "workspace": str(store.root / "work" / scene), "url": "u", "handoff_complete": True,
+            "session": "session-" + scene, "epoch": 1}
+        thread = Thread(store.root, scene)
+        thread.mark([thread.queue("brief", "start", 1)], "inbox/00001.md", "sent")
+    class Author(Client):
+        def __init__(self, store_, config_, scene):
+            super().__init__("running" if scene == "s1" else other_status)
+            self.scene = scene
+        async def poll(self):
+            if self.status == "timeout":
+                raise asyncio.TimeoutError()
+            state = await super().poll()
+            if self.status == "permission":
+                state["pending_permissions"] = ["question"]
+            return state
+    async def running(scene):
+        return scene in live
+    async def author(scene, role):
+        connected.append(scene)
+        live.add(scene)
+        return store.data["actors"][scene]
+    async def stop(scene):
+        stopped.append(scene)
+        live.remove(scene)
+    monkeypatch.setattr("trajevo.production.pipeline.Paseo", Author)
+    monkeypatch.setattr(pipeline.deployment, "author_running", running)
+    monkeypatch.setattr(pipeline.deployment, "author", author)
+    monkeypatch.setattr(pipeline.deployment, "stop_author", stop)
+
+    assert await pipeline._fill_slots(clients, {})
+    assert connected == ["s1", "s2"] and set(clients) == live == {"s1", "s2"}
+    await pipeline._tend_authors(clients, {"target_reached": False, "remaining_trajectories": 2}, False, {})
+    assert not await pipeline._fill_slots(clients, {})
+    assert connected == ["s1", "s2"] and not any(c.sent for c in clients.values())
+    assert clients["s1"].stopped == 0
+    if other_status == "idle":
+        assert live == {"s1"} and stopped == ["s2"] and clients["s2"].stopped == 1
+    else:  # active work, permissions and uncertain polls retain their place until observed idle
+        assert live == {"s1", "s2"} and stopped == []
+        clients["s2"].status = "idle"
+        await pipeline._tend_authors(clients, {"target_reached": False, "remaining_trajectories": 2}, False, {})
+        assert live == {"s1"} and stopped == ["s2"]
+
+
+@pytest.mark.parametrize("pending_report", [False, True])
+async def test_exhausted_author_model_retries_pause_only_that_author_until_continue(tmp_path, monkeypatch, pending_report):
+    from trajevo.agents.threads import MODEL_ERROR_RESUMES
+    store, config = production(tmp_path)
+    config.paseo.max_authors = 1
+    store.data["scenes"].append({"id": "s2", "title": "Returns", "prompt": "Reconcile returns", "materials": []})
+    client = Client()
+    pipeline, work = wire(store, config, monkeypatch, client)
+    actor = store.data["actors"]["s1"] = {"location": "container", "role": "author", "workspace": str(work),
+        "url": "u", "handoff_complete": True, "session": "session", "epoch": 1,
+        "model_errors": MODEL_ERROR_RESUMES, "model_error_seq": MODEL_ERROR_RESUMES}
+    client.actor = actor
+    thread = Thread(store.root, "s1")
+    thread.mark([thread.queue("brief", "start", 1)], "inbox/00001.md", "sent")
+    if pending_report:
+        thread.queue("report", "The earlier evaluation finished", 1)
+    call(store.root, "s1", 529, MODEL_ERROR_RESUMES + 1)
+    stopped, connected, clients = [], [], {"s1": client}
+    async def stop(scene):
+        stopped.append(scene)
+    async def author(scene, role):
+        connected.append(scene)
+        return store.data["actors"].setdefault(scene, {"location": "container", "role": role,
+            "workspace": str(store.root / "work" / scene), "url": "u", "handoff_complete": True})
+    monkeypatch.setattr(pipeline.deployment, "stop_author", stop)
+    monkeypatch.setattr(pipeline.deployment, "author", author)
+    summary = {"target_reached": False, "remaining_trajectories": 2}
+
+    await pipeline._tend_authors(clients, summary, False, {})
+    assert not client.sent and actor.get("nudges", 0) == 0
+    assert actor["model_error_exhausted"] and stopped == ["s1"]
+    assert [m["kind"] for m in thread.pending()] == (["report"] if pending_report else [])
+    assert await pipeline._fill_slots(clients, {})
+    assert connected == ["s2"]  # a failed service for s1 does not prevent another scene from progressing
+    assert not await pipeline._fill_slots(clients, {})
+    assert actor["model_errors"] == MODEL_ERROR_RESUMES  # slot rotation is not permission to reset retries
+
+    resumed = Pipeline(store, config)  # explicit continue creates a new production process
+    resumed_client = Client()
+    monkeypatch.setattr("trajevo.production.pipeline.Paseo", lambda *args: resumed_client)
+    monkeypatch.setattr(resumed.deployment, "author", author)
+    resumed_clients = {}
+    await resumed._start_authors([store.data["scenes"][0]], resumed_clients)
+    assert "model_errors" not in actor and not actor.get("model_error_exhausted")
+    await resumed._tend_authors(resumed_clients, summary, False, {})
+    assert len(resumed_client.sent) == 1 and "Interrupted by a model service error" in resumed_client.sent[0]
+    await resumed._start_authors([store.data["scenes"][0]], resumed_clients)
+    assert actor["model_errors"] == 1  # reacquiring a place within this process keeps the retry count
+
+
+async def test_model_retry_exhaustion_finishes_other_scenes_and_reports_infrastructure_error(tmp_path, monkeypatch):
+    from trajevo.agents.threads import MODEL_ERROR_RESUMES
+    store, config = production(tmp_path)
+    config.paseo.max_authors = 1
+    store.data["scenes"].append({"id": "s2", "title": "Returns", "prompt": "Reconcile returns", "materials": []})
+    pipeline, _ = wire(store, config, monkeypatch, Client())
+    authors, stopped = {}, []
+    class Author(Client):
+        def __init__(self, store_, config_, scene):
+            super().__init__()
+            self.scene, self.actor, self.calls = scene, store.data["actors"][scene], 0
+            authors[scene] = self
+        def turn(self):
+            self.calls += 1
+            if self.scene == "s1":
+                call(store.root, self.scene, 529, self.calls)
+            else:
+                write_json(store.root / "work" / self.scene / ".trajevo/status.json", {"status": "done", "note": "covered"})
+        async def start(self, prompt):
+            launched = await super().start(prompt)
+            self.turn()
+            return launched
+        async def send(self, path):
+            await super().send(path)
+            self.turn()
+    async def author(scene, role):
+        return store.data["actors"].setdefault(scene, {"location": "container", "role": role,
+            "workspace": str(store.root / "work" / scene), "url": "u", "handoff_complete": True})
+    async def stop(scene):
+        stopped.append(scene)
+    monkeypatch.setattr("trajevo.production.pipeline.Paseo", Author)
+    monkeypatch.setattr(pipeline.deployment, "author", author)
+    monkeypatch.setattr(pipeline.deployment, "stop_author", stop)
+    await asyncio.wait_for(pipeline.produce(), 5)
+    assert authors["s1"].calls == MODEL_ERROR_RESUMES + 1 and authors["s2"].calls == 1
+    assert [m["kind"] for m in Thread(store.root, "s1").history()] == ["brief"] + ["resume"] * MODEL_ERROR_RESUMES
+    assert stopped == ["s1"] and store.data["status"] == "infrastructure_error"
+    assert store.data["actors"]["s1"]["model_error_exhausted"]
+    assert store.data["actors"]["s2"]["declared"]["status"] == "done"
+
+
+async def test_failure_to_stop_an_excess_container_pauses_before_sending_messages(tmp_path, monkeypatch):
+    store, config = production(tmp_path)
+    config.paseo.max_authors = 1
+    store.data["scenes"].append({"id": "s2", "title": "Returns", "prompt": "Reconcile returns", "materials": []})
+    pipeline, _ = wire(store, config, monkeypatch, Client())
+    clients = {scene: Client() for scene in ("s1", "s2")}
+    store.data["actors"].update({scene: {"location": "container", "session": "session-" + scene} for scene in clients})
+    async def running(scene):
+        return True
+    async def start(scenes, connected):
+        connected.update({s["id"]: clients[s["id"]] for s in scenes})
+    async def cannot_stop(scene):
+        raise RuntimeError("Docker did not stop the container")
+    monkeypatch.setattr(pipeline.deployment, "author_running", running)
+    monkeypatch.setattr(pipeline, "_start_authors", start)
+    monkeypatch.setattr(pipeline.deployment, "stop_author", cannot_stop)
+    await asyncio.wait_for(pipeline.produce(), 5)
+    assert pipeline.infrastructure_failed and not any(c.sent for c in clients.values())
+    assert store.data["status"] == "infrastructure_error"

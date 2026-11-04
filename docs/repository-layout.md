@@ -28,6 +28,8 @@
 - 配置身份检查允许轮换 endpoint key 和调整运行时限；其他执行设置变化需要新的生产目录或 `--fork-from`。
 - run.json 带格式版本；其他版本 TrajEvo 创建的目录不能恢复，改用新的输出目录，已有产物仍保留。
 
+继续时先接管所有仍在运行的作者容器，再按 `paseo.max_authors` 补位。降低上限后，已有作者在当前轮结束且没有运行中的评估时让出位置，待发消息保留；正在工作、等待权限或暂时无法确认状态的作者继续受宿主管理，期间不新增超额作者。最后一条提醒送达后也要等这一轮结束，才能把位置交给其他场景。
+
 ## 与 agent 的消息往来
 
 - threads/<actor>.jsonl 只追加地记录宿主发给每个 agent 的消息（brief、report、user、nudge、validation、done）及送达状态。消息只在 agent 空闲时投递：多条待发消息合并、脱敏后写成一个文件，首次用它启动会话，之后用 `paseo send --prompt-file` 发到同一会话。
@@ -36,6 +38,7 @@
 - 作者角色说明写入工作区 CLAUDE.md 和 AGENTS.md，由 harness 每轮重新加载；分析工作区同理。
 - 作者通过 `trajevo-task` 写入 `.trajevo/requests/` 后立即返回；宿主把完整报告写入 outbox 的 `reports/`，把评估摘要作为 report 消息投递，并把脱敏的 solver 轨迹写入 `rollouts/<revision>/`（作者看到的是 `.trajevo/host/...`）。`trajevo-task --request-id <id>` 读取已有报告，不创建新请求。
 - 作者空闲、没有在评估的提交、没有待发消息、也没声明 done/blocked 时，宿主才发 nudge，连续次数受 `budget.author_nudges` 限制；新的提交会清零。`trajevo-task --status done|blocked|working --note` 写 `.trajevo/status.json`。
+- 作者因模型服务错误连续续接 3 次仍失败时，只暂停该作者并保留待发消息，不再用提醒或评估报告开启新轮次；其他场景和已开始的评估继续。无事可推进且目标未达成时，运行以 `infrastructure_error` 结束；`run_status.agents[].model_error_exhausted` 标出受影响的作者。显式继续才重新允许续接，场景间轮换位置不会重置次数。
 - 达到目标或预算用完时，宿主在每条作者线程记一条 done 并照常停止作者，不再额外开启付费的收尾轮次；如果之后继续运行，done 会随下一条消息送达。
 - 操作者经总控（`message_author`）给 agent 带的话作为 user 类型进入同一线程；生产未运行时排队，下次 start 时投递。
 

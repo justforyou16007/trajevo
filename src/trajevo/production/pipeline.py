@@ -79,8 +79,11 @@ class Pipeline:
         self.harbor = Harbor(store, config, self.deployment)
         # Each author has at most `harbor.concurrency` evaluations, and so Harbor environments, at a time.
         self.limits: dict[str, asyncio.Semaphore] = {}
-        # Authors whose container was stopped to give their place to another scene (`paseo.max_authors`).
+        # Stopped author containers retain their sessions, workspaces and pending messages.
         self.retired: set[str] = set()
+        self.restored_authors = False
+        # A failed model service pauses only its author until an explicit continue.
+        self.failed_authors: set[str] = set()
         self.revisions: dict[str, asyncio.Lock] = {}
         self.attempted: set[str] = set()
         self.infrastructure_failed = False
@@ -305,7 +308,8 @@ class Pipeline:
         """Whether a scene's author has nothing left to do now: its session worked, no message or
         evaluation waits, and it declared itself done or blocked or was checked in on enough."""
         actor = self.store.data["actors"].get(scene_id)
-        if not actor or not actor.get("session") or Thread(self.store.root, scene_id).pending():
+        if (not actor or not actor.get("session") or actor.get("turn") or actor.get("waiting_permission")
+                or actor.get("slow_rounds") or Thread(self.store.root, scene_id).pending()):
             return False
         if any(request_id.startswith(scene_id + "/") for request_id in jobs):
             return False
@@ -317,10 +321,23 @@ class Pipeline:
     async def _fill_slots(self, clients: dict[str, Paseo], jobs: dict) -> bool:
         """Run at most `paseo.max_authors` author containers: start, in plan order, the scenes whose
         author has something to do, and restart a stopped author a message is waiting for. A finished
-        author gives its place only when another scene is waiting for one. Returns whether one started."""
+        author gives its place only when another scene is waiting for one. On resume, adopt every live
+        author before filling places; excess authors yield as they become idle. Returns whether one started."""
+        if not self.restored_authors:
+            self.restored_authors = True
+            restored = []
+            for scene in self.store.data["scenes"]:
+                actor = self.store.data["actors"].get(scene["id"])
+                if (scene["id"] not in clients and actor and actor.get("location") == "container"
+                        and await self.deployment.author_running(scene["id"])):
+                    restored.append(scene)
+            if restored:
+                await self._start_authors(restored, clients)
+                return True  # poll all recovered sessions before deciding which can give up a place
         running = [scene_id for scene_id in clients if scene_id not in self.retired]
         waiting = [scene for scene in self.store.data["scenes"]
-                   if scene["id"] not in running and not self._finished(scene["id"], jobs)]
+                   if scene["id"] not in running and scene["id"] not in self.failed_authors
+                   and not self._finished(scene["id"], jobs)]
         for scene_id in [s for s in running if self._finished(s, jobs)][:max(0, len(waiting) - self.config.paseo.max_authors + len(running))]:
             if await self._retire(scene_id, clients[scene_id]):
                 running.remove(scene_id)
@@ -331,7 +348,7 @@ class Pipeline:
         return bool(started)
 
     async def _retire(self, scene_id: str, client: Paseo) -> bool:
-        """Stop a finished author and its container to give its place to another scene; its session,
+        """Stop an idle author and its container to give its place to another scene; its session,
         workspace and home stay, and a later message starts it again. Returns whether it stopped."""
         try:
             await client.stop()
@@ -359,7 +376,9 @@ class Pipeline:
             for name in ("CLAUDE.md", "AGENTS.md"):  # standing role, reloaded by the harness every turn
                 write_inside(work, name, role)
             epoch = actor.setdefault("epoch", 1)
-            actor.pop("model_errors", None)  # starting again is the operator's go-ahead to resume once more
+            if scene["id"] not in clients:  # only the first attachment in this process follows operator go-ahead
+                actor.pop("model_errors", None)
+                actor.pop("model_error_exhausted", None)
             clients[scene["id"]] = Paseo(self.store, self.config, scene["id"])
             if not reached and not Thread(self.store.root, scene["id"]).has("brief", epoch):
                 self._tell(scene["id"], "brief", brief_body(epoch))
@@ -401,7 +420,7 @@ class Pipeline:
         alive = waiting = False
         finishing = exhausted or summary["target_reached"] or self.infrastructure_failed
         for scene_id, client in list(clients.items()):
-            if scene_id in self.retired:
+            if scene_id in self.retired or scene_id in self.failed_authors:
                 continue
             actor = self.store.data["actors"][scene_id]
             try:
@@ -427,11 +446,27 @@ class Pipeline:
                     await client.stop()
                 continue
             thread = Thread(self.store.root, scene_id)
-            if not finishing and not thread.pending() and self._declared(scene_id) is None:
+            evaluating = any(request_id.startswith(scene_id + "/") for request_id in jobs)
+            if (not finishing and not evaluating
+                    and sum(s not in self.retired for s in clients) > self.config.paseo.max_authors):
+                # Lowering the limit never cancels a paid turn. An idle excess author gives up its
+                # place before receiving another message; pending messages stay in its thread.
+                if await self._retire(scene_id, client):
+                    alive = True
+                else:
+                    self.infrastructure_failed = True
+                    return alive, waiting  # cannot enforce the lower limit: pause before buying another turn
+                continue
+            if not finishing and self._declared(scene_id) is None:
                 # A turn a failed model call ended is resumed; it is not idleness to check in on. An
                 # author that declared itself done or blocked on the operator is left as it is.
-                resume_after_failure(thread, self.store.root, scene_id, actor)
-            evaluating = any(request_id.startswith(scene_id + "/") for request_id in jobs)
+                if resume_after_failure(thread, self.store.root, scene_id, actor) == "exhausted":
+                    self.failed_authors.add(scene_id)
+                    actor["model_error_exhausted"] = True
+                    print(f"Author {scene_id}: model service retries exhausted; continue the run to retry.", file=sys.stderr)
+                    await self._retire(scene_id, client)
+                    self.store.save()
+                    continue
             if (not finishing and not evaluating and not thread.pending() and self._declared(scene_id) is None
                     and actor.get("nudges", 0) < self.config.budget.author_nudges):
                 remaining = summary["remaining_trajectories"]
@@ -532,7 +567,8 @@ class Pipeline:
                         alive = await self._fill_slots(clients, jobs) or alive
                     if not alive and not jobs:
                         # Nothing else can progress: hand back to the operator.
-                        self.store.data["status"] = "waiting_permission" if waiting else "incomplete"
+                        self.store.data["status"] = "waiting_permission" if waiting else (
+                            "infrastructure_error" if self.infrastructure_failed or self.failed_authors else "incomplete")
                         break
                     await asyncio.sleep(self.config.paseo.poll_s)
             finally:
