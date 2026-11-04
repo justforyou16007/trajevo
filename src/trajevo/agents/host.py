@@ -46,13 +46,14 @@ async def daemon_status(config) -> dict:
     return status
 
 
-async def host_session(deployment, actor_id: str, role: str, skills: tuple[str, ...], log_id: str) -> dict:
+async def host_session(deployment, actor_id: str, role: str, skills: tuple[str, ...], log_id: str,
+                       work: Path | None = None) -> dict:
     """Prepare an agent that runs in the user's host Paseo daemon: its own workspace, home,
     skills and gateway credentials. The session itself is created by `Paseo.start`."""
     store, config = deployment.store, deployment.config
     actor = store.data["actors"].get(actor_id, {})
     status = await daemon_status(config)
-    work, home = store.root / "work" / actor_id, store.root / "private/homes" / actor_id
+    work, home = work or store.root / "work" / actor_id, store.root / "private/homes" / actor_id
     work.mkdir(parents=True, exist_ok=True)
     for folder in (".claude", ".codex"):
         (home / folder).mkdir(parents=True, exist_ok=True)
@@ -78,8 +79,22 @@ async def host_session(deployment, actor_id: str, role: str, skills: tuple[str, 
 
 
 async def analysis(deployment) -> dict:
-    return await host_session(deployment, "analysis", "analysis",
-                              ("feedback", "task-texts", "fetch-github", "fetch-hf", "fetch-arxiv"), "analysis-author")
+    store, config = deployment.store, deployment.config
+    actor = await host_session(deployment, "analysis", "analysis",
+                               ("feedback", "task-texts", "fetch-github", "fetch-hf", "fetch-arxiv"), "analysis-author",
+                               store.analysis_workspace)
+    project = (store.data.get("desk") or {}).get("project")
+    if project and not actor.get("paseo_workspace"):
+        # Started from a desk conversation: list the analysis under the desk's Paseo project, named
+        # after the run, instead of as a project of its own.
+        argv = command(config.paseo.command)
+        selector = ["--home", config.paseo.home] if config.paseo.home else []
+        created = json.loads(await run([*argv, "workspace", "create", *selector, "--path", actor["workspace"], "--project", project,
+                                        "--isolation", "local", "--title", f"{store.root.name} · 分析", "--json"],
+                                       env=host_env(), separate_stderr=True, timeout=60))
+        actor.update(paseo_workspace=created["workspaceId"], title=f"{store.root.name} 分析")
+        store.save()
+    return actor
 
 
 async def stop_analysis(store) -> None:

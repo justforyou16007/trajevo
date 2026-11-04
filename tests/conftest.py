@@ -23,6 +23,8 @@ def free_port() -> int:
 @pytest.fixture(autouse=True)
 def unrelated_host_key(monkeypatch):
     monkeypatch.setenv("FAKE_UPSTREAM_KEY", "unrelated-host-key")
+    # Tests may run inside a Paseo agent; a desk conversation is only what a test sets up.
+    monkeypatch.delenv("PASEO_AGENT_ID", raising=False)
 
 
 @pytest.fixture(autouse=True)

@@ -19,7 +19,7 @@ def args(*argv):
 
 def analysed(tmp_path, name="source"):
     store = Store.create(tmp_path / name, CONFIG, "Audit orders from datasets/", 2)
-    work = store.root / "work/analysis"
+    work = store.analysis_workspace
     (work / "materials").mkdir(parents=True)
     (work / "materials/orders.csv").write_text("id,total\n1,15\n")
     scenes = [{"id": "s1", "title": "Orders", "prompt": "Audit orders", "materials": ["materials/orders.csv"]}]
@@ -57,7 +57,7 @@ def test_fork_reuses_the_finished_analysis_without_repeating_it(tmp_path):
     assert forked.data["status"] == "prepared" and forked.data["target"] == 4
     assert forked.data["scenes"] == source.data["scenes"] and forked.data["prompt"] == source.data["prompt"]
     assert forked.data["forked_from"] == {"id": source.data["id"], "out": str(source.root)}
-    assert (forked.root / "work/analysis/materials/orders.csv").read_text() == "id,total\n1,15\n"
+    assert (forked.analysis_workspace / "materials/orders.csv").read_text() == "id,total\n1,15\n"
     assert (forked.root / "feedback.md").read_text() == "Order auditing findings"
     assert read_json(forked.root / "references/scope.json")["status"] == "not_applicable"
     assert forked.data["actors"] == {} and forked.data["submissions"] == {}
@@ -68,7 +68,7 @@ def test_fork_refuses_runs_without_analysis_or_with_changed_materials(tmp_path):
     with pytest.raises(ConfigError, match="no finished analysis"):
         fork(empty, tmp_path / "fork-a", CONFIG, 1)
     source = analysed(tmp_path)
-    (source.root / "work/analysis/materials/orders.csv").write_text("tampered")
+    (source.analysis_workspace / "materials/orders.csv").write_text("tampered")
     with pytest.raises(ConfigError, match="materials changed"):
         fork(source, tmp_path / "fork-b", CONFIG, 1)
     with pytest.raises(ConfigError, match="reuses the source prompt"):

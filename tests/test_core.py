@@ -24,3 +24,13 @@ def test_run_secrets_cover_every_credential_a_run_holds(tmp_path):
     assert "upstream-key" in run_secrets(tmp_path, config)
     assert redact(tmp_path, "gateway-token and upstream-key", config) == "[redacted] and [redacted]"
     assert scrub("abc-long abc", {"abc", "abc-long"}) == "[redacted] [redacted]"  # the longer one first
+
+
+def test_the_analysis_workspace_is_named_after_the_run(tmp_path):
+    from trajevo.core.state import Store
+    config = Config(endpoints={"main": Endpoint(upstream="https://example.invalid")})
+    store = Store.create(tmp_path / "order-audit", config, "Audit orders", None)
+    # Paseo lists a session under its directory name, so each run's analysis is recognisable there.
+    assert store.analysis_workspace == store.root / "work/order-audit-analysis"
+    store.data["actors"]["analysis"] = {"workspace": str(tmp_path / "elsewhere")}
+    assert store.analysis_workspace == tmp_path / "elsewhere"  # a started session keeps its directory

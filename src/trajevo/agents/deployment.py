@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import secrets
 import shutil
+import socket
 import hmac
 import hashlib
 import re
@@ -33,6 +34,12 @@ def outbox(store: Store, actor_id: str) -> Path:
     path = store.root / "outbox" / actor_id
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
 
 
 async def inspect(name: str) -> dict | None:
@@ -74,8 +81,11 @@ async def author_connection(store: Store, actor_id: str) -> str | None:
 
 
 class Deployment:
-    def __init__(self, store: Store, config: Config):
-        self.store, self.config = store, config
+    def __init__(self, store: Store, config: Config, persistent: bool = False, roles: tuple[str, ...] | None = None):
+        """`persistent` keeps the gateway running across reboots and restarts on one fixed port (the
+        desk's, which a Paseo provider names); a run's gateway is removed when the run ends. `roles`
+        limits the gateway to those roles, so other roles' settings never restart it."""
+        self.store, self.config, self.persistent, self.roles = store, config, persistent, roles
         self.private = store.root / "private"
         self.private.mkdir(exist_ok=True)
         self.network = f"trajevo-{store.data['id']}"
@@ -101,6 +111,8 @@ class Deployment:
         directory = self.private / "gateway-config"
         endpoints = {}
         for name, token in self.tokens.items():
+            if self.roles and name not in self.roles:
+                continue
             role = self.config.role(name)
             endpoint = self.config.endpoints[role.endpoint]
             endpoints[name] = {"upstream": endpoint.upstream, "model": role.model,
@@ -114,14 +126,21 @@ class Deployment:
         records.mkdir(exist_ok=True)
         name = f"{self.network}-gateway"
         item = await self.owned(name)
+        previous_port = self.store.data["services"].get("gateway", {}).get("port", "")
+        if item and self.persistent and not item["HostConfig"]["PortBindings"]["8100/tcp"][0]["HostPort"]:
+            # Docker gives a container published on port 0 another port at every restart.
+            await run(["docker", "rm", "-f", name])
+            item = None
         if item:
             if changed and item["State"]["Running"]:
                 await run(["docker", "restart", name])
             elif not item["State"]["Running"]:
                 await run(["docker", "start", name])
         else:
-            previous_port = self.store.data["services"].get("gateway", {}).get("port", "")
-            await run(["docker", "run", "-d", "--init", "--name", name, "--network", self.network,
+            if self.persistent and not previous_port:
+                previous_port = free_port()
+            await run(["docker", "run", "-d", "--init", *(["--restart", "unless-stopped"] if self.persistent else []),
+                       "--name", name, "--network", self.network,
                        "--network-alias", "gateway", "--label", f"trajevo.run={self.store.data['id']}",
                        "-p", f"127.0.0.1:{previous_port}:8100", "--mount", f"type=bind,source={directory},target=/config,readonly",
                        "--mount", f"type=bind,source={records},target=/records", GATEWAY_IMAGE])

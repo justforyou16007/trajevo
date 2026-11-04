@@ -17,7 +17,7 @@ from trajevo.core.state import Store
 def handoff_fixture(tmp_path):
     config = Config(endpoints={"main": Endpoint(upstream="https://example.invalid", api_key="private-key-for-host-tests")})
     store = Store.create(tmp_path / "run", config, "Audit orders", 1)
-    work = store.root / "work/analysis"
+    work = store.analysis_workspace
     (work / "materials").mkdir(parents=True)
     (work / "materials/orders.csv").write_text("id,amount\none,15\n")
     (work / "references/texts").mkdir(parents=True)
@@ -47,7 +47,7 @@ def test_only_selected_business_materials_and_feedback_reach_author(tmp_path):
 
 def test_changed_handoff_material_is_not_silently_substituted(tmp_path):
     store, config, scene, actor = handoff_fixture(tmp_path)
-    (store.root / "work/analysis/materials/orders.csv").write_text("changed after analysis")
+    (store.analysis_workspace / "materials/orders.csv").write_text("changed after analysis")
     with pytest.raises(ConfigError, match="changed after preparation"):
         handoff_author(store, config, scene, actor)
     assert not (Path(actor["workspace"]) / "materials").exists()
@@ -70,7 +70,7 @@ def test_material_selection_cannot_expose_other_host_files(tmp_path, value):
     store, _, scene, _ = handoff_fixture(tmp_path)
     scene["materials"] = [value]
     with pytest.raises(ValueError):
-        material_paths(store.root / "work/analysis", scene)
+        material_paths(store.analysis_workspace, scene)
 
 
 def test_process_liveness_probe_never_terminates_the_process():

@@ -116,3 +116,30 @@ async def test_stop_targets_only_owned_agent_and_logs_are_plain_text(tmp_path, m
     await client.stop()
     assert calls[-1] == ["docker", "exec", "--user", "paseo", "owned-author", "paseo", "stop", "--json", "own-session"]
     assert "--json" not in calls[0] and all("--all" not in argv for argv in calls)
+
+
+async def test_an_analysis_started_from_the_desk_is_a_workspace_of_the_desk_project(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from trajevo.agents import host
+    store, config, _ = session(tmp_path)
+    store.data["desk"] = {"agent": "agent-a", "project": "prj_desk"}
+    store.data["actors"].pop("analysis")
+    async def daemon(current):
+        return {"listen": "127.0.0.1:6767", "serverId": "srv_1", "home": str(tmp_path / "paseo")}
+    calls = []
+    async def invoke(argv, **kwargs):
+        calls.append(argv)
+        return '{"workspaceId":"wks_analysis"}' if "workspace" in argv else '{"agentId":"analysis-session"}'
+    monkeypatch.setattr(host, "daemon_status", daemon)
+    monkeypatch.setattr(host, "run", invoke)
+    monkeypatch.setattr("trajevo.agents.paseo.run", invoke)
+    deployment = SimpleNamespace(store=store, config=config, model_env=lambda *args, **kwargs: {"ANTHROPIC_API_KEY": "scoped-key"})
+    actor = await host.analysis(deployment)
+    created = calls[0]
+    assert created[created.index("--project") + 1] == "prj_desk" and created[created.index("--path") + 1] == str(store.analysis_workspace)
+    assert created[created.index("--title") + 1] == "run · 分析"
+    assert actor["paseo_workspace"] == "wks_analysis"
+    await host.analysis(deployment)
+    assert len(calls) == 1  # one workspace per run
+    await Paseo(store, config, "analysis").start("analyse")
+    assert calls[-1][calls[-1].index("--workspace") + 1] == "wks_analysis" and "--cwd" not in calls[-1]

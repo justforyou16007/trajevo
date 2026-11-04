@@ -5,7 +5,7 @@
 用 Agent 根据自由文本、路径或链接分析需求，生成新任务，在真实容器中求解与验证，再导出训练轨迹。
 不限定输入数据集，也不要求预先编写 benchmark 描述文件。
 
-你在宿主 Paseo 里和总控 agent 对话；Paseo 同时管理宿主分析与持久作者容器的会话；Harbor 负责参考解、空操作、真实求解、MCP、模拟用户和独立验证环境。
+你在宿主 Paseo 的 `trajevo-desk` 项目里和总控 agent 对话；Paseo 同时管理宿主分析与持久作者容器的会话；Harbor 负责参考解、空操作、真实求解、MCP、模拟用户和独立验证环境。
 TrajEvo 只协调生产目标、来源检查、证据保存和训练导出。旧执行器和配置格式已移除。
 
 ## 安装与配置
@@ -18,11 +18,19 @@ uv tool install .
 cp configs/local.example.yaml configs/local.yaml
 ```
 
-在 `configs/local.yaml` 填写模型服务地址和直接使用的 key，然后构建一次基础镜像：
+在 `configs/local.yaml` 填写模型服务地址和直接使用的 key，然后在项目目录执行一次：
 
 ```bash
 trajevo setup
 ```
+
+它构建基础镜像，并在宿主 Paseo 里准备总控：
+- 总控目录 `desk.home`（默认 `~/.trajevo/desk`，必须在 git 仓库之外）；
+- 总控专用、开机自启的模型网关；
+- 名为 "TrajEvo" 的 provider（写入 Paseo 的 `config.json`，原文件备份为 `config.json.bak`，其他配置不变，然后执行 `paseo reload`，不重启 daemon）；
+- `trajevo-desk` 项目和第一个 workspace。
+
+可重复执行；改了配置或升级 TrajEvo 后重跑即可。一个总控只服务一个项目，一个 Paseo 只有一个总控。
 
 默认模型为 `deepseek-v4.1-flash-1017`。desk（总控）、analysis、author、solver、user、judge 可以分别选模型、endpoint 和 key。
 分析、作者与求解支持 `claude-code` 或 `codex`；模拟用户默认使用 Harbor 的宿主侧 `terminus-2`，通过 ACP 与目标交互。
@@ -30,7 +38,7 @@ judge 默认是 RewardKit 的直接模型调用，`roles.judge.options.judge` �
 完整配置说明见 [configs](configs/README.md)。
 
 宿主需安装 Paseo CLI、Claude Code（总控使用），以及 `roles.analysis.harness` 选择的 CLI；npm 安装可用 `npm install -g @getpaseo/cli`。
-`setup` 检查已有 CLI、构建镜像，并预先拉取 `harbor check` 评审所用的 `python:3.13-slim`。可用 `paseo.command` 指定命令 argv，`paseo.home` 选择宿主服务。
+`setup` 还会检查已有 CLI，并预先拉取 `harbor check` 评审所用的 `python:3.13-slim`。可用 `paseo.command` 指定命令 argv，`paseo.home` 选择宿主服务。
 分析复用现有 Paseo daemon；尚未启动时调用原生启动命令，每次会话单独传入网关连接配置。不会重启或关闭已有服务。
 镜像预装 Claude Code、Codex、acpx、RewardKit 及基础工具，作者镜像还包含 Paseo、Harbor 和配套技能。
 任务只能基于 `harbor.approved_images` 中的镜像构建，可按需要扩大列表；普通运行会复用镜像和 Docker 缓存。
@@ -38,21 +46,20 @@ judge 默认是 RewardKit 的直接模型调用，`roles.judge.options.judge` �
 
 ## 开始使用：和总控对话
 
-```bash
-trajevo
-```
-
-浏览器打开宿主 Paseo 里的"TrajEvo 总控"会话，之后只需要在这里说话：
+打开 Paseo，进入 `trajevo-desk` 项目，在 workspace 里选 "TrajEvo" provider 新建对话（`trajevo` 会打印并打开第一个 workspace 的页面）。终端里不需要开着任何进程。之后只需要在这里说话：
 
 1. 描述需求（业务目标、本地路径、链接、约束都可以），总控按需追问，然后在后台**只做分析**。
-2. 分析完成后总控收到通知，把场景方案给你看，问要几条轨迹。
+2. 分析会话出现在同一个项目里，名为 `<运行名> · 分析`，想看过程可以点开。分析完成后总控收到通知，把场景方案给你看，问要几条轨迹。
 3. 你同意后它调用付费工具开始生产，Paseo 会弹出权限请求，由你点"接受"。之后修订和重试在预算内自动进行。
-4. 任务通过或被拒、作者的问题、运行结束都会推回对话。作者的问题由总控转述，你的回答由它转回去。
+4. 任务通过或被拒、作者的问题、运行结束，由该运行的后台进程推回发起它的那个对话。作者的问题由总控转述，你的回答由它转回去。
 5. 停止、继续、重开某个场景、换配置复用分析、评估一个现成任务，都直接说；付费操作同样要你点"接受"。
 
 总控只能使用 `trajevo mcp` 提供的工具，没有 shell，也不能改文件，读不到配置里的 key。确定性操作（状态校验、启动、停止、预算、不重复购买、脱敏）都在工具里由代码保证；需求澄清、方案讲解、结果解读写在它的 skill 里。
-付费确认依赖 Claude Code 的权限规则，因此总控固定使用 Claude Code（`roles.desk` 可另选模型）。
-按 Ctrl+C 关闭总控：已启动的运行继续在后台进行；再次执行 `trajevo` 回到同一个会话，并补发关闭期间的事件。总控关闭时它的模型网关也停止，所以在 Paseo App 里继续聊之前先执行 `trajevo`。
+付费确认依赖 Claude Code 的权限规则，因此总控固定使用 Claude Code。
+总控经自己的网关调用模型：改 `roles.desk.model` 后，下一个新开的对话自动生效（它启动工具时会按新配置重启网关），重跑 `trajevo setup` 则立即生效。
+
+有新需求就在 `trajevo-desk` 下新开一个 workspace：每个 workspace 是独立的对话，只收到自己发起或继续的运行的事件；`runs`、`run_status` 仍能看到项目里的所有运行。
+对话关闭期间漏掉的提醒不会丢：事件记在各运行的 `events.jsonl`，回到对话时总控会先取一次。
 
 `trajevo web` 打开只读的进度页：运行列表、验证结果、文件预览、消息往来和作者容器的实时会话（自动登录）。所有操作都在总控对话里完成。
 
@@ -93,10 +100,11 @@ trajevo stop --out runs/demo
 runs/demo/                 --out 指定
   run.json                 状态、配置摘要、场景、提交与镜像身份
   threads/                 每个 agent 的消息往来（brief、报告、提醒、你的消息）及送达状态
+  events.jsonl             推给总控对话的事件（分析完成、任务结果、作者提问、运行结束）
   outbox/<agent>/          宿主写给 agent 的收件箱、报告、solver 轨迹与 facts.json（只读挂载到作者的 .trajevo/host/）
   feedback.md              按业务场景组织的探索反馈
   references/              来源范围与适用时的原题查重文本
-  work/analysis/           宿主分析工作区，含 prepared.json 和待交接的 materials/
+  work/<运行名>-analysis/  宿主分析工作区，含 prepared.json 和待交接的 materials/
   work/<scene>/            CLAUDE.md/AGENTS.md 角色说明、request.json、作者文件、notes/ 笔记、任务与提交请求
   tasks/<revision>/        不可变任务快照，含环境源码和初始材料
   evaluations/<revision>/  Harbor 原生评审、jobs/trials、验证、artifact 与 ATIF

@@ -50,6 +50,13 @@ class Store:
         })
         return cls(root)
 
+    @property
+    def analysis_workspace(self) -> Path:
+        """Where host analysis works. Named after the run, because Paseo lists a session under the
+        last part of its directory and every run's analysis would otherwise read "analysis"."""
+        recorded = self.data["actors"].get("analysis", {}).get("workspace")
+        return Path(recorded) if recorded else self.root / "work" / f"{self.root.name}-analysis"
+
     def save(self) -> None:
         write_json(self.path, self.data)
 
@@ -64,7 +71,8 @@ class Store:
         if self.data["config_sha256"] == config.fingerprint():
             return
         def without_time_limits(data):
-            result = {**data, "roles": {name: role for name, role in data["roles"].items() if name != "desk"}}
+            result = {key: value for key, value in data.items() if key != "desk"}  # the desk is not part of a run
+            result["roles"] = {name: role for name, role in data["roles"].items() if name != "desk"}
             for section, field in (("paseo", "timeout_s"), ("harbor", "timeout_s"), ("budget", "seconds")):
                 result[section] = {key: value for key, value in data[section].items() if key != field}
             return result

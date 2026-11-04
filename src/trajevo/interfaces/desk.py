@@ -1,55 +1,62 @@
-"""The desk: one long-lived agent in the user's host Paseo that the operator talks to.
+"""The desk: a Paseo project, `trajevo-desk`, whose every conversation is a TrajEvo desk agent.
 
-`trajevo` prepares its workspace (role, skill, MCP tools, permission rules), starts or reuses its
-session, opens it in the browser, then watches runs and tells the desk about events while it is
-idle. The desk acts only through `trajevo mcp`; paid tools ask the operator in Paseo.
+`trajevo setup` prepares the desk directory (role, skill, MCP tools, permission rules) outside any
+git repository, starts the desk's own model gateway, which keeps running, and registers the
+"TrajEvo" provider and the project in the user's host Paseo. The operator then opens a workspace
+of that project and talks; no TrajEvo process has to stay in the foreground. The desk acts only
+through `trajevo mcp`; paid tools ask the operator in Paseo, and each run reports its events back
+to the conversation that started it (`interfaces/notify.py`).
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
-import time
-import webbrowser
 
-from trajevo.interfaces import runs
-from filelock import FileLock, Timeout as LockTimeout
+from filelock import FileLock
 
-from trajevo.core.config import ConfigError, load_config
-from trajevo.agents.deployment import ASSETS, Deployment, outbox, stop
-from trajevo.core.fsutil import append_jsonl, read_json, read_jsonl, write_inside, write_json
-from trajevo.interfaces.mcp import DESK, PAID, TOOLS
-from trajevo.agents.paseo import Paseo
+from trajevo.agents.deployment import ASSETS, Deployment
+from trajevo.agents.host import command, daemon_status
+from trajevo.core.config import Config, ConfigError
+from trajevo.core.fsutil import read_json, write_inside, write_json
+from trajevo.core.process import host_env, run
 from trajevo.core.state import Store
-from trajevo.agents.threads import Thread, deliver, observe
+from trajevo.interfaces.mcp import PAID, TOOLS
 
-ENDED = ("completed", "incomplete", "budget_exhausted", "infrastructure_error", "stopped", "interrupted", "waiting_permission")
-VERDICTS = ("accepted", "rejected", "infrastructure_error")
-WELCOME = ("The operator just opened the TrajEvo desk. Greet them in their language in two or three "
-           "sentences: what TrajEvo produces and that you start with their request. Then ask what they need.")
-
-
+PROVIDER = "trajevo"
 # Every built-in tool that reads, writes, runs or fetches anything; the desk uses its MCP tools and skill only.
 DENIED = ("Bash", "TaskOutput", "TaskStop", "Read", "Glob", "Grep", "Write", "Edit", "NotebookEdit",
           "WebFetch", "WebSearch", "Task", "Agent")
+# What the desk's Claude needs from its gateway environment; never the OpenAI pair or role options.
+MODEL_ENV = ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+             "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+
+
+def tool_names() -> tuple[list[str], list[str]]:
+    names = [f"mcp__trajevo__{tool['name']}" for tool in TOOLS]
+    return ([name for name in names if name.rsplit("__", 1)[1] not in PAID],
+            [name for name in names if name.rsplit("__", 1)[1] in PAID])
 
 
 def settings() -> dict:
     """The desk may use its tools and its skill; paid tools ask; nothing else is allowed, and the
-    session can never be switched to a mode that skips the asking."""
-    names = [f"mcp__trajevo__{tool['name']}" for tool in TOOLS]
+    session can never be switched to a mode that skips the asking: neither bypass nor auto mode,
+    whose classifier would answer the prompts (Paseo starts Claude conversations in auto mode)."""
+    free, paid = tool_names()
     return {"enabledMcpjsonServers": ["trajevo"],
-            "permissions": {"allow": [name for name in names if name.rsplit("__", 1)[1] not in PAID] + ["Skill"],
-                            "ask": [name for name in names if name.rsplit("__", 1)[1] in PAID],
-                            "deny": list(DENIED), "defaultMode": "default",
-                            "disableBypassPermissionsMode": "disable"}}
+            "permissions": {"allow": free + ["Skill"], "ask": paid, "deny": list(DENIED), "defaultMode": "default",
+                            "disableBypassPermissionsMode": "disable", "disableAutoMode": "disable"}}
 
 
-# The desk session runs with its own private home; the runs its tools launch must use the operator's,
-# where their Paseo daemon, Docker and tool configuration live. Paths only, no credentials.
-OPERATOR_ENV = ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PASEO_HOME", "DOCKER_CONFIG", "DOCKER_HOST", "DOCKER_CONTEXT")
+def fallback_settings() -> dict:
+    """Project scope of the desk directory. Claude Code ignores a project's allow rules until the
+    directory is trusted but keeps its deny and ask rules, so even a plain Claude session opened
+    here cannot run commands or edit files, and paid tools still ask."""
+    return {"enabledMcpjsonServers": ["trajevo"],
+            "permissions": {"ask": tool_names()[1], "deny": list(DENIED), "defaultMode": "default",
+                            "disableBypassPermissionsMode": "disable", "disableAutoMode": "disable"}}
 
 
 def mcp_servers(project: Path, config_path: Path) -> dict:
@@ -57,168 +64,166 @@ def mcp_servers(project: Path, config_path: Path) -> dict:
                                        "args": ["-m", "trajevo.cli", "mcp", "--project", str(project), "--config", str(config_path)]}}}
 
 
-def snapshot(store: Store) -> dict:
-    data = store.data
-    return {"status": data["status"],
-            "tasks": {key: item.get("status") for key, item in data["submissions"].items()},
-            "blocked": {name: (actor.get("declared") or {}).get("note", "") for name, actor in data["actors"].items()
-                        if (actor.get("declared") or {}).get("status") == "blocked"}}
+def git_root(path: Path) -> Path | None:
+    for parent in (path, *path.parents):
+        if (parent / ".git").exists():
+            return parent
+    return None
 
 
-def changes(store: Store, before: dict, after: dict) -> list[tuple[str, str]]:
-    """Events worth the desk's attention between two snapshots of one run, as (kind, text)."""
-    from trajevo.production.pipeline import describe
-    run, found = store.root.name, []
-    if after["status"] != before.get("status"):
-        if after["status"] == "prepared":
-            titles = "; ".join(s.get("title", s["id"]) for s in store.data["scenes"])
-            found.append(("analysis_finished", f"{run}: analysis finished with {len(store.data['scenes'])} scene(s): {titles}. "
-                                               "Show scene_plan to the user and ask whether to start production and with how many trajectories."))
-        elif after["status"] in ENDED:
-            summary = store.root / "export/summary.json"
-            qualifying = read_json(summary).get("n_trajectories", 0) if summary.exists() else 0
-            found.append(("run_ended", f"{run}: run ended with status {after['status']} "
-                                       f"({qualifying}/{store.data['target'] or '-'} qualifying trajectories)."))
-    for key, status in after["tasks"].items():
-        if status in VERDICTS and status != before.get("tasks", {}).get(key):
-            item = store.data["submissions"][key]
-            found.append(("task_" + status, f"{run}: {item.get('task') or key} {status}: {describe(item)}"))
-    for agent, note in after["blocked"].items():
-        if note != before.get("blocked", {}).get(agent):
-            found.append(("author_question", f"{run}: author {agent} is blocked and asks: {note}"))
-    return [(kind, runs.redact(store, text)) for kind, text in found]
-
-
-class Watcher:
-    """Turns run state changes into desk events. Sole writer of events.jsonl and snapshots.json."""
-    def __init__(self, project: Path):
-        self.project, self.root = project, project / DESK
-        self.path, self.saved = self.root / "events.jsonl", self.root / "snapshots.json"
-
-    def scan(self) -> list[dict]:
-        first = not self.saved.exists()
-        previous = read_json(self.saved) if not first else {}
-        current, new = {}, []
-        for store in runs.runs(self.project):
-            identity = store.data["id"]
-            current[identity] = snapshot(store)
-            if not first:  # the first scan only records history; it is not news
-                new.extend(changes(store, previous.get(identity, {}), current[identity]))
-        seq = self.last_seq()
-        events = [{"seq": seq + index + 1, "ts": time.time(), "kind": kind, "text": text} for index, (kind, text) in enumerate(new)]
-        if events:
-            append_jsonl(self.path, events)
-        write_json(self.saved, current)
-        return events
-
-    def journal(self) -> list[dict]:
-        return [event for event in read_jsonl(self.path) if isinstance(event.get("seq"), int)]
-
-    def last_seq(self) -> int:
-        events = self.journal()
-        return events[-1]["seq"] if events else 0
-
-
-def desk_store(project: Path, config) -> Store:
-    root = project / DESK / "agent"
+def desk_store(config: Config) -> Store:
+    """State of the desk's gateway (tokens, records), inside the desk directory."""
+    root = config.desk.path() / ".trajevo/state"
     store = Store(root) if (root / "run.json").exists() else Store.create(root, config, "TrajEvo desk", None)
     # The desk follows the current configuration; runs keep their own.
-    store.data.update(config=config.public(), config_sha256=config.fingerprint(), cwd=str(project), status="desk")
+    store.data.update(config=config.public(), config_sha256=config.fingerprint(), status="desk")
     store.save()
     return store
 
 
-async def prepare_desk(project: Path, config_path: Path) -> tuple[Store, Paseo]:
-    from trajevo.agents.host import host_session
-    config = load_config(config_path)
-    store = desk_store(project, config)
-    # Read by `trajevo mcp` on every launch: a running tool server picks up a changed environment too.
-    write_json(project / DESK / "operator-env.json", {name: os.environ[name] for name in OPERATOR_ENV if os.environ.get(name)})
-    deployment = Deployment(store, config)
-    await deployment.gateway()
-    actor = await host_session(deployment, "desk", "desk", ("trajevo-desk",), "desk")
-    actor.update(mode="default", title="TrajEvo 总控")
-    store.save()
-    work = Path(actor["workspace"])
+async def ensure_gateway(config: Config) -> Deployment:
+    """Start the desk's gateway, or restart it when the configuration (the desk model) changed. It
+    keeps running across reboots; the Paseo provider reaches it on a port that never changes."""
+    root = config.desk.path() / ".trajevo"
+    root.mkdir(parents=True, exist_ok=True)
+    # Every new desk conversation starts a tool server that runs this; one at a time touches Docker.
+    with FileLock(str(root / "gateway.lock"), timeout=300):
+        deployment = Deployment(desk_store(config), config, persistent=True, roles=("desk",))
+        await deployment.gateway()
+    return deployment
+
+
+def check_place(home: Path, project: Path, paseo_home: Path) -> None:
+    """One desk serves one project, and one desk uses the Paseo provider: setting up another
+    project or another desk must not silently take over the first one's conversations."""
+    inside = git_root(home)
+    if inside:
+        raise ConfigError(f"desk.home ({home}) is inside the git repository {inside}; choose a directory outside any repository")
+    tools = home / ".mcp.json"
+    args = read_json(tools).get("mcpServers", {}).get("trajevo", {}).get("args", []) if tools.exists() else []
+    if "--project" in args and not same_path(args[args.index("--project") + 1], project):
+        raise ConfigError(f"the desk at {home} serves the project {args[args.index('--project') + 1]}; "
+                          "set another desk.home for this project")
+    path = paseo_home / "config.json"
+    entry = (read_json(path).get("agents", {}).get("providers", {}).get(PROVIDER) or {}) if path.exists() else {}
+    other = entry.get("env", {}).get("CLAUDE_CONFIG_DIR")
+    other_home = Path(other).parent.parent if other else None  # <desk>/.trajevo/claude
+    if other_home and not same_path(str(other_home), home) and (other_home / ".trajevo/state/run.json").exists():
+        raise ConfigError(f"the Paseo provider {PROVIDER!r} belongs to the desk at {other_home}; "
+                          "use that desk.home, or delete that desk first")
+
+
+def write_desk(home: Path, project: Path, config_path: Path) -> None:
     role = (ASSETS / "roles/desk.md").read_text(encoding="utf-8")
     for name in ("CLAUDE.md", "AGENTS.md"):
-        write_inside(work, name, role)
-    write_inside(work, ".mcp.json", json.dumps(mcp_servers(project, config_path), indent=2))
-    # User scope of the desk's own Claude home: Claude Code ignores a project's allow rules until
-    # the workspace is trusted, and this file is outside anything the desk could touch.
-    write_json(Path(actor["home"]) / ".claude/settings.json", settings())
-    client = Paseo(store, config, "desk")
-    if actor.get("session"):
-        try:
-            await client.poll()
-        except RuntimeError:  # the operator deleted the session in Paseo: start a new one
-            actor.setdefault("previous_sessions", []).append(actor.pop("session"))
-            store.save()
-    return store, client
+        write_inside(home, name, role)
+    write_inside(home, ".mcp.json", json.dumps(mcp_servers(project, config_path), indent=2))
+    write_inside(home, ".claude/settings.json", json.dumps(fallback_settings(), indent=2))
+    skill = home / ".claude/skills/trajevo-desk"
+    if skill.exists():
+        shutil.rmtree(skill)
+    shutil.copytree(ASSETS / "skills/trajevo-desk", skill)
+    # User scope of the desk's own Claude configuration directory: outside anything the desk can
+    # touch, and the only scope whose allow rules apply in an untrusted directory.
+    write_json(home / ".trajevo/claude/settings.json", settings())
 
 
-def session_link(actor: dict) -> str:
-    """The Paseo page of the desk conversation. Paseo addresses it by workspace, which only the
-    daemon's own agent record names; without it the operator lands on the Paseo home page."""
-    base = actor["url"].rstrip("/")
-    home, session = actor.get("paseo_home"), actor.get("session")
-    for record in Path(home).glob(f"agents/*/{session}.json") if home and session else []:
-        try:
-            workspace = json.loads(record.read_text(encoding="utf-8")).get("workspaceId")
-        except (OSError, ValueError):
-            continue
-        if workspace and actor.get("server_id"):
-            return f"{base}/h/{actor['server_id']}/workspace/{workspace}"
-    return base + "/"
+def provider(deployment: Deployment, home: Path) -> dict:
+    model = deployment.config.role("desk").model
+    env = deployment.model_env("desk", "desk", local=True)
+    return {"extends": "claude", "label": "TrajEvo",
+            "env": {**{name: env[name] for name in MODEL_ENV}, "CLAUDE_CONFIG_DIR": str(home / ".trajevo/claude")},
+            "models": [{"id": model, "label": model, "isDefault": True}],
+            "disallowedTools": list(DENIED),
+            # Paseo's own agent tools would let the desk start agents outside these rules.
+            "paseoTools": {"enabled": False}}
 
 
-async def deliver_events(store: Store, client: Paseo, watcher: Watcher) -> None:
-    """Once the desk is idle, tell it about journal events it has neither been told about nor fetched
-    with `events` meanwhile. Notification state comes from the journal, so events written just
-    before a crash are still announced."""
-    actor = store.data["actors"]["desk"]
-    if observe(actor, await client.poll()) != "idle":
-        return
-    ack = watcher.root / "events-ack.json"
-    seen = max(actor.get("notified_seq", 0), read_json(ack).get("seq", 0) if ack.exists() else 0)
-    events = [event for event in watcher.journal() if event["seq"] > seen]
-    thread = Thread(store.root, "desk")
-    if events:
-        lines = "\n".join(f"- {event['text']}" for event in events[:10])
-        more = f"\n- (+{len(events) - 10} more)" if len(events) > 10 else ""
-        thread.queue("report", f"{len(events)} new TrajEvo event(s):\n{lines}{more}\n\nCall the `events` tool for the full list, "
-                     "then tell the user what matters and what you suggest next.", 1)
-        actor["notified_seq"] = events[-1]["seq"]
-        store.save()
-    if thread.pending():
-        await deliver(thread, client, actor, outbox(store, "desk"))
-        store.save()
+def merge_provider(paseo_home: Path, entry: dict) -> bool:
+    """Set the TrajEvo provider in Paseo's config.json, keeping everything else as it is. Returns
+    whether the file changed; the previous file is kept as config.json.bak."""
+    path = paseo_home / "config.json"
+    data = read_json(path) if path.exists() else {}
+    providers = data.setdefault("agents", {}).setdefault("providers", {})
+    if providers.get(PROVIDER) == entry:
+        return False
+    if path.exists():
+        shutil.copy2(path, path.with_name("config.json.bak"))
+    providers[PROVIDER] = entry
+    write_json(path, data)
+    return True
 
 
-async def run_desk(project: Path, config_path: Path, open_browser: bool = True) -> None:
-    project, config_path = project.resolve(), (project / config_path).resolve()
-    (project / DESK).mkdir(parents=True, exist_ok=True)
-    try:
-        owner = FileLock(str(project / DESK / "desk.lock"), timeout=0)
-        owner.acquire()
-    except LockTimeout:
-        raise ConfigError("the desk is already open in another `trajevo` process") from None
-    try:
-        store, client = await prepare_desk(project, config_path)
-        try:
-            await client.start(WELCOME)
-            link = session_link(store.data["actors"]["desk"])
-            print(f"TrajEvo desk: {link}  (the conversation is titled \"TrajEvo 总控\")\nProject: {project}\n"
-                  "Press Ctrl+C to close the desk; runs keep going and `trajevo` reopens the same conversation.", flush=True)
-            if open_browser:
-                await asyncio.to_thread(webbrowser.open, link)
-            watcher = Watcher(project)
-            poll = max(store.data["config"]["paseo"].get("poll_s", 3), 3)
-            while True:
-                watcher.scan()
-                await deliver_events(store, client, watcher)
-                await asyncio.sleep(poll)
-        finally:
-            await stop(store)  # the desk's gateway; the session stays in Paseo for next time
-    finally:
-        owner.release()
+class PaseoCli:
+    def __init__(self, config: Config):
+        self.argv = command(config.paseo.command)
+        self.selector = ["--home", config.paseo.home] if config.paseo.home else []
+
+    async def __call__(self, *args: str, json_output: bool = True):
+        output = await run([*self.argv, *args[:2], *self.selector, *(["--json"] if json_output else []), *args[2:]],
+                           env=host_env(), separate_stderr=True, timeout=60)
+        return json.loads(output) if json_output else output
+
+
+def same_path(left: str, right: Path) -> bool:
+    return os.path.normcase(str(Path(left).resolve())) == os.path.normcase(str(right))
+
+
+async def register(paseo: PaseoCli, home: Path, title: str, known: str | None = None) -> dict:
+    """The desk's Paseo project and a first workspace; anything already there is reused, the
+    workspace `trajevo` opens (`known`) first."""
+    def find(projects):
+        return next((item for item in projects if same_path(item["path"], home)), None)
+    project = find(await paseo("project", "ls"))
+    if project is None:
+        await paseo("project", "create", str(home))
+        project = find(await paseo("project", "ls"))
+        if project is None:
+            raise RuntimeError(f"Paseo did not register {home} as a project")
+    if project["name"] != title:
+        await paseo("project", "rename", project["projectId"], title, json_output=False)
+    desks = [item for item in await paseo("workspace", "ls") if same_path(item["cwd"], home)]
+    workspace = next((item for item in desks if item["workspaceId"] == known), desks[0] if desks else None)
+    if workspace is None:
+        workspace = await paseo("workspace", "create", "--path", str(home), "--project", project["projectId"],
+                                "--isolation", "local", "--title", "TrajEvo")
+    return {"project": project["projectId"], "workspace": workspace["workspaceId"]}
+
+
+async def setup_desk(project: Path, config_path: Path, config: Config) -> dict:
+    status = await daemon_status(config)
+    paseo_home = Path(status.get("home") or config.paseo.home or Path.home() / ".paseo")
+    paseo_home.mkdir(parents=True, exist_ok=True)
+    # One setup at a time per Paseo, so two cannot both pass the ownership checks.
+    with FileLock(str(paseo_home / "trajevo-setup.lock"), timeout=600):
+        return await register_desk(project.resolve(), config_path, config, status, paseo_home)
+
+
+async def register_desk(project: Path, config_path: Path, config: Config, status: dict, paseo_home: Path) -> dict:
+    home, paseo = config.desk.path(), PaseoCli(config)
+    check_place(home, project, paseo_home)
+    home.mkdir(parents=True, exist_ok=True)
+    write_desk(home, project, config_path.resolve())
+    deployment = await ensure_gateway(config)
+    merge_provider(paseo_home, provider(deployment, home))
+    # Every time, so a reload that failed before is not skipped; the daemon keeps running.
+    await paseo("reload", json_output=False)
+    store = deployment.store
+    ids = await register(paseo, home, config.desk.title, (store.data.get("paseo") or {}).get("workspace"))
+    store.data["paseo"] = {**ids, "url": "http://" + status["listen"], "server_id": status.get("serverId")}
+    store.save()
+    return {"desk": str(home), "project": config.desk.title, "link": link(config)}
+
+
+def link(config: Config) -> str | None:
+    """The Paseo page of the desk's first workspace, once `trajevo setup` registered it."""
+    path = config.desk.path() / ".trajevo/state/run.json"
+    paseo = read_json(path).get("paseo") if path.exists() else None
+    if not paseo:
+        return None
+    return f"{paseo['url'].rstrip('/')}/h/{paseo['server_id']}/workspace/{paseo['workspace']}"
+
+
+def desk_project(config: Config) -> str | None:
+    path = config.desk.path() / ".trajevo/state/run.json"
+    return ((read_json(path).get("paseo") or {}) if path.exists() else {}).get("project")

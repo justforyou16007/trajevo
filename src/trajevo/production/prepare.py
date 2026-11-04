@@ -69,7 +69,7 @@ def material_digests(work: Path, scenes: list[dict]) -> dict:
 def handoff_author(store: Store, config: Config, scene: dict, actor: dict) -> None:
     if actor.get("handoff_complete"):
         return
-    analysis_work = store.root / "work/analysis"
+    analysis_work = store.analysis_workspace
     selected = material_paths(analysis_work, scene)
     expected = store.data.get("materials", {}).get(scene["id"], {})
     actual = material_digests(analysis_work, [scene])[scene["id"]]
@@ -148,7 +148,7 @@ async def prepare(store: Store, config: Config, deployment: Deployment) -> bool:
     store.data["status"] = "analyzing"
     store.save()
     await deployment.analysis()
-    work = store.root / "work/analysis"
+    work = store.analysis_workspace
     write_json(work / "request.json", {"prompt": store.data["prompt"], "target_trajectories": store.data["target"],
         "cwd": store.data["cwd"], "workspace": str(work), "execution": "host",
         "paths": [{"source": str(p), "read_at": str(p), "kind": "directory" if p.is_dir() else "file"}
@@ -227,15 +227,15 @@ def fork_analysis(source: Store, store: Store) -> None:
     texts = source.root / "references/texts"
     if references["status"] == "ready" and tree_digest(texts) != references.get("sha256"):
         raise ConfigError("the source run's reference corpus changed; it cannot be reused")
-    materials = source.root / "work/analysis/materials"
+    materials = source.analysis_workspace / "materials"
     if materials.is_dir():
-        copy_tree(materials, store.root / "work/analysis/materials")
+        copy_tree(materials, store.analysis_workspace / "materials")
     if references["status"] == "ready":
         copy_tree(texts, store.root / "references/texts")
     write_json(store.root / "references/scope.json", references)
     shutil.copyfile(source.root / "feedback.md", store.root / "feedback.md")
     scenes = source.data["scenes"]
-    if material_digests(store.root / "work/analysis", scenes) != source.data["materials"]:
+    if material_digests(store.analysis_workspace, scenes) != source.data["materials"]:
         raise ConfigError("the source run's analysis materials changed; they cannot be reused")
     store.data.update(scenes=scenes, references=references, materials=source.data["materials"], status="prepared",
                       forked_from={"id": source.data["id"], "out": str(source.root)})

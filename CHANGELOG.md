@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.4.0] - 2026-11-04
+### Features
+- The desk is a Paseo project, `trajevo-desk`. `trajevo setup` prepares its directory (`desk.home`, default `~/.trajevo/desk`, outside any git repository), starts its model gateway and registers the "TrajEvo" provider and the project in the host Paseo. Every workspace of the project is a separate desk conversation; nothing has to run in a terminal.
+- The desk calls its model through its own gateway, which keeps running across reboots on a fixed port. Changing `roles.desk.model` takes effect in the next new conversation (its tool server restarts the gateway with the current configuration) or at once with `trajevo setup`.
+- Each run records the conversation that started or continued it (`run.json` `desk`). The run's own `trajevo start` process writes its events to `runs/<run>/events.jsonl` and, once that conversation can take a message, tells it; `events` returns only that conversation's events, once.
+- An analysis started from the desk is a workspace of the desk project named `<run> · 分析`, so each run's analysis is recognisable in Paseo; its directory is `work/<run>-analysis`.
+- `trajevo` without a command prints and opens the desk's first workspace.
+- `uv.lock` is committed.
+### Design Rationale
+- Events come from the process that works on the run, so a desk needs no watcher of its own. Each event names the conversation it was recorded for, so a run that changes hands never shows one conversation the other's events. The journal is the only record: a notice is derived from the events not yet announced or read, and one whose sending failed or was cut off is sent again (a repeated notice costs a short desk turn; a lost one could leave an author's question unanswered).
+- The process records the last change while it still holds the run, then frees it (`launch.json` `running: false`) and only announces what is recorded, so the desk can continue the run at once and two processes never record the same change. It stops waiting when the conversation is deleted or archived, when a later process for the same conversation takes the run over, or after a day; the desk fetches the journal when the operator returns.
+- Paseo forces a child agent into its parent's directory, so the analysis is not a child of the desk conversation but its own workspace under the desk project.
+- The provider and the desk's Claude configuration directory carry the rules: Claude Code ignores a project's allow rules until a directory is trusted, so allow, ask and deny live in the user settings of the desk's own `CLAUDE_CONFIG_DIR`, and the desk directory's project settings keep deny and ask as a fallback for a plain Claude session opened there.
+### Removed
+- The foreground desk process (`trajevo desk`, its watcher, `desk.lock`, the welcome message) and `.trajevo/desk/` in the project, including `operator-env.json`: the provider changes no home directory, so runs launched by the tools already see the operator's Paseo and Docker.
+### Notes & Caveats
+- `trajevo setup` rewrites only the `trajevo` provider in Paseo's `config.json`, keeps the previous file as `config.json.bak` and runs `paseo reload`; the daemon is not restarted.
+- The provider's environment holds the desk's gateway token, which reaches only that gateway; upstream keys stay in the gateway configuration.
+- A conversation that was closed in Paseo is woken by the next notice.
+- The desk's gateway serves only the desk role and keeps one host port across restarts; changing another role's settings never restarts it. A gateway an earlier version published on a random port is recreated on the port the provider names.
+- One desk serves one project, and one desk owns the `trajevo` provider: `trajevo setup` refuses to rebind a desk to another project or to take the provider from another existing desk.
+- Paseo starts Claude conversations in auto mode, whose classifier would answer permission prompts; the desk's settings disable auto mode (and bypass), and Paseo's own agent tools are disabled for the provider.
+
 ## [1.3.0] - 2026-11-03
 ### Features
 - `trajevo` opens a desk: one Claude Code agent in the operator's host Paseo that they simply talk to. It clarifies the request, starts an analysis, shows the scene plan, starts production once the operator agrees, relays author questions and explains results.

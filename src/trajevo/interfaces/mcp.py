@@ -9,19 +9,20 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
+import threading
 import time
 
 from trajevo.interfaces import runs
 from trajevo.core.config import ConfigError, load_config
-from trajevo.core.fsutil import read_json, read_jsonl, write_json
+from trajevo.core.fsutil import read_json
 from trajevo.core.process import live_processes
 from trajevo.core.secrets import run_secrets, scrub
 from trajevo.core.state import Store
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
-DESK = Path(".trajevo/desk")
 TEXT_LIMIT = 64 * 1024
 # Tools that start or resume paid work. The desk's settings require operator approval for these.
 PAID = ("start_production", "continue_run", "rewind_scene", "fork_run", "evaluate_task")
@@ -30,7 +31,7 @@ INSTRUCTIONS = (
     "Clarify the request with the user, then call request_analysis. When an event says the analysis "
     "finished, show scene_plan to the user and ask how many trajectories they want; start_production "
     "only after they agree. Paid tools ask the user for approval. Call events when the host tells you "
-    "there are new events, and report what matters in plain language.")
+    "there are new events or the user comes back, and report what matters in plain language.")
 
 
 def _run(name: str) -> dict:
@@ -47,7 +48,7 @@ TOOLS = [
     {"name": "read_file", "description": "Read a text file inside a run (for example feedback.md, export/summary.json or a task file). Private and hidden files are not served.",
      "inputSchema": {"type": "object", "properties": {"run": _run(""), "path": {"type": "string", "description": "Path relative to the run directory."}},
                      "required": ["run", "path"], "additionalProperties": False}},
-    {"name": "events", "description": "New events from runs (analysis finished, task accepted or rejected, author question, run ended), oldest first. Each event is returned once.",
+    {"name": "events", "description": "New events from the runs this conversation started or continued (analysis finished, task accepted or rejected, author question, run ended), oldest first. Each event is returned once.",
      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
     {"name": "request_analysis", "description": "Create a run and analyse the request in the background. It never starts production. Calling it again with the same name and prompt returns the existing run.",
      "inputSchema": {"type": "object", "properties": {"name": _run(" for the new run"), "prompt": {"type": "string", "description": "The clarified business request: goals, paths, links and constraints, in the user's words where possible."}},
@@ -164,26 +165,33 @@ class Desk:
         return {"path": path, "content": text[:TEXT_LIMIT], "truncated": len(text) > TEXT_LIMIT}
 
     def events(self) -> dict:
-        root = self.project / DESK
-        path, ack = root / "events.jsonl", root / "events-ack.json"
-        seen = read_json(ack).get("seq", 0) if ack.exists() else 0
-        items = [event for event in read_jsonl(path) if isinstance(event.get("seq"), int) and event["seq"] > seen]
-        if items:
-            write_json(ack, {"seq": items[-1]["seq"]})
-        return {"events": items}
+        from trajevo.interfaces.notify import acknowledge, acknowledged, journal
+        agent, items = os.environ.get("PASEO_AGENT_ID"), []
+        for store in runs.runs(self.project) if agent else []:
+            # Each event names the conversation it was recorded for, so a run that changes hands
+            # never shows one conversation the other's events.
+            seen = acknowledged(store.root, agent)
+            new = [event for event in journal(store.root, agent) if event["seq"] > seen]
+            if new:
+                acknowledge(store.root, agent, new[-1]["seq"])
+                items.extend({key: value for key, value in event.items() if key != "agent"} for event in new)
+        return {"events": sorted(items, key=lambda event: event["ts"])}
 
     # Tools that create or change runs
 
     def config(self):
         return load_config(self.config_path)
 
+    def owner(self) -> dict | None:
+        """The desk conversation calling this tool: Paseo names it to the agent's whole process tree.
+        Its run reports there, and an analysis is listed under the desk's Paseo project."""
+        from trajevo.interfaces.desk import desk_project
+        agent = os.environ.get("PASEO_AGENT_ID")
+        return {"agent": agent, "project": desk_project(self.config())} if agent else None
+
     def launch(self, store: Store, *extra: str) -> None:
-        # This server runs under the desk's private home; runs need the operator's (their Paseo daemon,
-        # Docker and tools), which `trajevo` records when it opens the desk.
-        recorded = self.project / DESK / "operator-env.json"
-        environment = read_json(recorded) if recorded.exists() else None
         try:
-            runs.launch(store, self.config_path, *extra, environment=environment)
+            runs.launch(store, self.config_path, *extra, owner=self.owner())
         except runs.RunBusy as exc:
             raise ToolError(f"{store.root.name}: {exc}") from None
         except ConfigError as exc:
@@ -255,7 +263,7 @@ class Desk:
         path = (self.project / task).resolve()
         if not path.is_relative_to(self.project):
             raise ToolError("the task must be inside the project")
-        if any(path.is_relative_to(self.project / private) for private in (runs.RUNS, DESK.parts[0])):
+        if any(path.is_relative_to(self.project / private) for private in (runs.RUNS, ".trajevo")):
             raise ToolError("tasks inside runs/ or .trajevo/ are not evaluated; copy the task elsewhere in the project first")
         try:
             store = runs.create_evaluation(root, self.config(), path, target, user=bool(simulated_user), persona=persona)
@@ -285,7 +293,7 @@ class Desk:
 
     def secrets(self) -> set[str]:
         """Credentials of every run and of the desk itself: nothing the desk is shown may contain one."""
-        found = run_secrets(self.project / DESK / "agent")
+        found = run_secrets(self.config().desk.path() / ".trajevo/state")
         for store in runs.runs(self.project):
             found |= run_secrets(store.root)
         return found
@@ -336,9 +344,22 @@ def handle(desk: Desk, message: object) -> dict | None:
     return {"jsonrpc": "2.0", "id": ident, "error": {"code": -32601, "message": f"unknown method {method}"}}
 
 
+def refresh_gateway(config_path: Path) -> None:
+    """A new desk conversation starts this server: bring the desk's gateway up, with the current
+    configuration (a changed desk model restarts it). Only for a desk `trajevo setup` prepared."""
+    from trajevo.interfaces.desk import ensure_gateway
+    try:
+        config = load_config(config_path)
+        if (config.desk.path() / ".trajevo/state/run.json").exists():
+            asyncio.run(ensure_gateway(config))
+    except Exception as exc:  # the tools still work; the conversation's model calls show the problem
+        print(f"trajevo mcp: desk gateway: {type(exc).__name__}: {exc}", file=sys.stderr)
+
+
 def serve(project: Path, config_path: Path) -> int:
     """Newline-delimited JSON-RPC over stdio, as MCP clients spawn it."""
     desk = Desk(project, config_path)
+    threading.Thread(target=refresh_gateway, args=(desk.config_path,), daemon=True).start()
     stdin = open(sys.stdin.fileno(), encoding="utf-8", errors="replace", closefd=False)
     stdout = open(sys.stdout.fileno(), "w", encoding="utf-8", closefd=False, newline="\n")
     for line in stdin:

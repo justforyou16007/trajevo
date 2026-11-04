@@ -5,6 +5,7 @@ reuse and interruption recovery stay where they are implemented: in the pipeline
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -68,7 +69,8 @@ def active(store: Store) -> bool:
     launched = store.root / "private/launch.json"
     if launched.exists():
         state = read_json(launched)
-        if state.get("pid") and process_alive(state["pid"], state.get("created")):
+        # A finished process may still be passing its last events to the desk; the run is free then.
+        if state.get("running", True) and state.get("pid") and process_alive(state["pid"], state.get("created")):
             return True
     try:
         with store.lock():
@@ -77,9 +79,9 @@ def active(store: Store) -> bool:
         return True
 
 
-def launch(store: Store, config_path: Path, *extra: str, environment: dict[str, str] | None = None) -> None:
-    """Run `trajevo start` for this run in a detached process that outlives its caller.
-    `environment` replaces host paths such as HOME when the caller runs under another home."""
+def launch(store: Store, config_path: Path, *extra: str, owner: dict | None = None) -> None:
+    """Run `trajevo start` for this run in a detached process that outlives its caller. `owner`
+    (`{"agent", "project"}`) is the desk conversation that asked: the run reports its events there."""
     config_path = Path(config_path).resolve()
     from trajevo.core.config import load_config
     store.check_config(load_config(config_path))
@@ -91,19 +93,43 @@ def launch(store: Store, config_path: Path, *extra: str, environment: dict[str, 
     try:
         if active(store):
             raise RunBusy("this run is already active")
+        if owner:
+            store = Store(store.root)  # nothing works on the run now: this copy is current
+            store.data["desk"] = owner  # events from now on go to this conversation
+            store.save()
         argv = [sys.executable, "-u", "-m", "trajevo.cli", "start", "--config", str(config_path), "--out", str(store.root), *extra]
-        launched_at = time.time()
+        launched_at = str(time.time())
         log = store.root / "private/console.log"
         log.parent.mkdir(exist_ok=True)
+        record = store.root / "private/launch.json"
+        # Published before the process exists, so even a process that finishes at once finds its own record.
+        write_json(record, {"pid": None, "running": True, "launched_at": launched_at,
+                            "started_at": time.time(), "elapsed_at_start": store.data.get("elapsed_s", 0)})
         with log.open("ab", buffering=0) as stream:
             stream.write(f"\n--- start {' '.join(extra)} {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n".encode())
             child = subprocess.Popen(argv, cwd=store.data["cwd"],
-                                     env=host_env({**(environment or {}), "PYTHONUNBUFFERED": "1", "TRAJEVO_LAUNCHED_AT": str(launched_at)}),
+                                     env=host_env({"PYTHONUNBUFFERED": "1", "TRAJEVO_LAUNCHED_AT": launched_at}),
                                      stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT, **detached_process())
-        write_json(store.root / "private/launch.json", {"pid": child.pid, "created": process_created(child.pid),
-                                                       "started_at": time.time(), "elapsed_at_start": store.data.get("elapsed_s", 0)})
+        with launch_lock(store):
+            write_json(record, {**read_json(record), "pid": child.pid, "created": process_created(child.pid)})
     finally:
         guard.release()
+
+
+def launch_lock(store: Store) -> FileLock:
+    """Serializes the launcher adding the process id and the process marking itself finished."""
+    return FileLock(str(store.root / "private/launch.json.lock"), timeout=10)
+
+
+def finish_launch(store: Store) -> None:
+    """Called by a launched process when its work on the run is done, before it lingers to pass the
+    last events to the desk: the run can be continued right away."""
+    launched = store.root / "private/launch.json"
+    if os.environ.get("TRAJEVO_LAUNCHED_AT") and launched.exists():
+        with launch_lock(store):
+            state = read_json(launched)
+            if state.get("running") and state.get("launched_at") == os.environ["TRAJEVO_LAUNCHED_AT"]:
+                write_json(launched, {**state, "running": False})
 
 
 def fork(source: Store, out: Path, config: Config, target: int | None) -> Store:

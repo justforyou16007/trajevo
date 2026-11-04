@@ -86,6 +86,16 @@ class HarborSettings(Settings):
         return self
 
 
+class DeskSettings(Settings):
+    """Where the desk lives: a Paseo project of its own, outside any git repository, whose every
+    conversation is a TrajEvo desk agent."""
+    home: str = "~/.trajevo/desk"
+    title: str = "trajevo-desk"
+
+    def path(self) -> Path:
+        return Path(self.home).expanduser().resolve()
+
+
 class Budget(Settings):
     seconds: float | None = Field(default=None, gt=0)
     submissions: int = Field(default=32, ge=1)
@@ -119,6 +129,7 @@ class Config(Settings):
     endpoints: dict[str, Endpoint] = Field(min_length=1)
     roles: dict[str, Role] = Field(default_factory=dict)
     paseo: PaseoSettings = Field(default_factory=PaseoSettings)
+    desk: DeskSettings = Field(default_factory=DeskSettings)
     harbor: HarborSettings = Field(default_factory=HarborSettings)
     budget: Budget = Field(default_factory=Budget)
     leakage: LeakageConfig = Field(default_factory=LeakageConfig)
@@ -158,6 +169,7 @@ class Config(Settings):
         """Identity of the configuration a run executes with; the desk agent's own role is not part of it."""
         data = self.public()
         data["roles"] = {name: role for name, role in data["roles"].items() if name != "desk"}
+        data.pop("desk", None)
         return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 

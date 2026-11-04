@@ -21,8 +21,9 @@ questions at a time, and keep the operator's own words:
 - how many qualifying trajectories they want in the end (needed later for production).
 
 Then pick a short run name (for example `order-audit`), summarise the request back in two or three
-lines, and call `request_analysis`. Tell the operator that analysis runs in the background and that
-you will come back when it finishes.
+lines, and call `request_analysis`. Tell the operator that analysis runs in the background, that
+they can watch it in the Paseo workspace `<run> · 分析` of this project, and that you will come back
+when it finishes.
 
 ## 2. Present the plan and confirm
 
@@ -38,6 +39,8 @@ can describe them; start a new analysis with an adjusted request under a new nam
 
 ## 3. While it runs
 
+- Authors work in their own containers, not in Paseo workspaces. Their progress, sessions and
+  results are on the read-only progress page (`trajevo web`); only the analysis has a workspace.
 - Report task results briefly: accepted or rejected, and why in plain words.
 - An author question (`author_question`) is for the operator: quote it, ask, then pass the answer
   with `message_author`. If the run has ended, offer to continue it.

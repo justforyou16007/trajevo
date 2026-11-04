@@ -33,7 +33,7 @@ async def test_analysis_waits_without_a_deadline_but_honors_limits_and_stop(tmp_
     config = configuration()
     config.paseo.timeout_s = limit
     store = Store.create(tmp_path / "run", config, "Create original scenarios", 1)
-    work = store.root / "work/analysis"
+    work = store.analysis_workspace
     work.mkdir(parents=True)
     clock, polls, stops = [0], [], []
 

@@ -46,10 +46,12 @@ class Paseo:
             return False
         role = self.config.role(self.actor["role"])
         provider = "claude" if role.harness == "claude-code" else "codex"
-        # An actor may pin its mode: the desk runs in "default" so paid tools ask the operator.
-        mode = self.actor.get("mode") or self.config.paseo.mode or ("bypassPermissions" if provider == "claude" else "full-access")
-        args = ["-d", "--provider", provider, "--model", role.model, "--mode", mode,
-            "--cwd", self.actor["workspace"] if self.actor.get("location") == "host" else "/workspace",
+        mode = self.config.paseo.mode or ("bypassPermissions" if provider == "claude" else "full-access")
+        # A host agent may have its own Paseo workspace (under the desk project); Paseo then runs it in
+        # that workspace's directory, which is the agent's workspace.
+        place = (["--workspace", self.actor["paseo_workspace"]] if self.actor.get("paseo_workspace") else
+                 ["--cwd", self.actor["workspace"] if self.actor.get("location") == "host" else "/workspace"])
+        args = ["-d", "--provider", provider, "--model", role.model, "--mode", mode, *place,
             "--title", self.actor.get("title") or f"TrajEvo {self.actor_id}", "--label", f"run={self.store.data['id']}",
             "--label", f"role={self.actor['role']}"]
         self.actor["pending_start"] = secrets.token_hex(12)

@@ -9,6 +9,7 @@
 | endpoints | 服务地址、直接 api_key、认证头方式；可配置多个独立服务 |
 | roles | desk/analysis/author/solver/user/judge 各自的 model、endpoint、harness、原生 options；desk（总控）和 analysis 使用宿主 CLI，desk 只支持 claude-code，不计入运行的配置身份 |
 | paseo.command/home | 宿主已安装的 Paseo CLI argv（默认 [paseo]），以及可选的 Paseo home；复用其服务，不拥有或重启已有 daemon |
+| desk.home/title | 总控目录（默认 `~/.trajevo/desk`，`trajevo setup` 写入，必须在 git 仓库之外）及其在 Paseo 里的项目名（默认 trajevo-desk）；不计入运行的配置身份 |
 | paseo | 作者镜像（含 `trajevo-task`、`trajevo-notes`，默认 trajevo-author:0.15.0）、作者网页监听地址/端口、分析/作者的可选单轮超时和轮询间隔 |
 | harbor.command/version | 宿主 Harbor 命令与严格固定版本 |
 | harbor.environment | 原生 Harbor 环境设置，默认 Docker |

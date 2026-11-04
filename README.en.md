@@ -4,7 +4,7 @@
 
 Turn free-form requests, local paths or URLs into new agent tasks, verify them in real containers, and export training trajectories. Inputs are not tied to a particular benchmark.
 
-You talk to a desk agent in your host Paseo; Paseo also manages host analysis and persistent author containers. Harbor owns reference solutions, nop baselines, solver trials, MCP, simulated users and separate verifier environments. TrajEvo coordinates production targets, contamination checks, evidence and exports.
+You talk to a desk agent in the `trajevo-desk` project of your host Paseo; Paseo also manages host analysis and persistent author containers. Harbor owns reference solutions, nop baselines, solver trials, MCP, simulated users and separate verifier environments. TrajEvo coordinates production targets, contamination checks, evidence and exports.
 
 ## Setup
 
@@ -16,32 +16,39 @@ uv tool install .
 cp configs/local.example.yaml configs/local.yaml
 ```
 
-Set the endpoint and direct API key in `configs/local.yaml`, then build the reusable images:
+Set the endpoint and direct API key in `configs/local.yaml`, then run once in the project directory:
 
 ```bash
 trajevo setup
 ```
 
+It builds the reusable images and prepares the desk in your host Paseo:
+- the desk directory `desk.home` (default `~/.trajevo/desk`, which must be outside any git repository);
+- the desk's own model gateway, which keeps running across reboots;
+- a provider named "TrajEvo" in Paseo's `config.json` (the previous file is kept as `config.json.bak`, everything else stays as it is, and `paseo reload` loads it without restarting the daemon);
+- the `trajevo-desk` project and a first workspace.
+
+Running it again is safe; do so after changing the configuration or upgrading TrajEvo. One desk serves one project, and one Paseo has one desk.
+
 The default model is `deepseek-v4.1-flash-1017`. Each role can select its own model, endpoint and key. Analysis, author and solver roles support Claude Code or Codex. The simulated user defaults to Harbor's host-side Terminus 2 loop with ACP. RewardKit judges normally call the model directly; `roles.judge.options.judge` overrides the judge type.
 
-Install the Paseo CLI first, for example with `npm install -g @getpaseo/cli`. `setup` checks the installed CLI, builds images and pulls `python:3.13-slim`, which `harbor check` reviews run in. Set `paseo.command` to an executable argv and `paseo.home` to select a host daemon when needed. Host analysis reuses that daemon, starts it only if stopped, and passes gateway settings per agent. Existing daemons are never restarted or stopped. Images preinstall pinned CLI versions, acpx, RewardKit and basic tools; the author image also includes Paseo, Harbor and skills. Tasks must build from `harbor.approved_images`; extend that list for your own bases. Initial setup needs network access. See [configuration](configs/README.md).
+Install the Paseo CLI first, for example with `npm install -g @getpaseo/cli`. `setup` also checks the installed CLI and pulls `python:3.13-slim`, which `harbor check` reviews run in. Set `paseo.command` to an executable argv and `paseo.home` to select a host daemon when needed. Host analysis reuses that daemon, starts it only if stopped, and passes gateway settings per agent. Existing daemons are never restarted or stopped. Images preinstall pinned CLI versions, acpx, RewardKit and basic tools; the author image also includes Paseo, Harbor and skills. Tasks must build from `harbor.approved_images`; extend that list for your own bases. Initial setup needs network access. See [configuration](configs/README.md).
 
 ## Start: talk to the desk
 
-```bash
-trajevo
-```
-
-Your browser opens the "TrajEvo 总控" (desk) session in your host Paseo. From then on you only talk:
+Open Paseo, go to the `trajevo-desk` project and start a conversation with the "TrajEvo" provider in a workspace (`trajevo` prints and opens the first workspace). No process needs to stay open in a terminal. From then on you only talk:
 
 1. Describe what you need (business goals, local paths, links, constraints). The desk asks what is missing, then **only analyses** in the background.
-2. When the analysis finishes the desk is notified, shows you the scene plan and asks how many trajectories you want.
+2. The analysis session appears in the same project as `<run> · 分析`; open it to watch. When the analysis finishes the desk is notified, shows you the scene plan and asks how many trajectories you want.
 3. Once you agree it calls the paid tool to start production; Paseo shows a permission prompt and you click Accept. Revisions and retries then proceed automatically within the budget.
-4. Accepted or rejected tasks, author questions and the end of a run come back into the conversation. The desk relays author questions and passes your answers back.
+4. Accepted or rejected tasks, author questions and the end of a run are sent by the run's own background process to the conversation that started it. The desk relays author questions and passes your answers back.
 5. Stop, continue, rewind a scene, reuse an analysis with another configuration, or evaluate an existing task: just say so. Paid actions also ask you first.
 
-The desk can only use the tools of `trajevo mcp`: it has no shell, cannot edit files and cannot read the keys in your configuration. Deterministic work (state checks, launching, stopping, budgets, no repeated purchases, redaction) is enforced by those tools; clarifying requests, explaining plans and interpreting results live in its skill. Paid confirmation relies on Claude Code permission rules, so the desk always uses Claude Code (`roles.desk` may choose its model).
-Press Ctrl+C to close the desk: started runs keep going, and running `trajevo` again returns to the same conversation and delivers the events from while it was closed. The desk's model gateway stops with it, so run `trajevo` before chatting in the Paseo app again.
+The desk can only use the tools of `trajevo mcp`: it has no shell, cannot edit files and cannot read the keys in your configuration. Deterministic work (state checks, launching, stopping, budgets, no repeated purchases, redaction) is enforced by those tools; clarifying requests, explaining plans and interpreting results live in its skill. Paid confirmation relies on Claude Code permission rules, so the desk always uses Claude Code.
+The desk calls its model through its own gateway: after changing `roles.desk.model`, the next new conversation uses it (starting its tools restarts the gateway with the new configuration); `trajevo setup` applies it at once.
+
+For a new need, open a new workspace in `trajevo-desk`: each workspace is a separate conversation and only hears about the runs it started or continued, while `runs` and `run_status` still show every run of the project.
+Notices missed while a conversation was closed are not lost: events are kept in each run's `events.jsonl`, and the desk fetches them when you come back.
 
 `trajevo web` opens a read-only progress page: runs, verifier results, file previews, message threads and live author container sessions (logged in automatically). Every action happens in the desk conversation.
 
@@ -79,10 +86,11 @@ One Ctrl+C stops new evaluations and waits for running ones; a second exits Traj
 runs/demo/
   run.json                 state, public configuration, submissions, image identities
   threads/                 each agent's message thread (briefs, reports, check-ins, your messages) with delivery state
+  events.jsonl             events sent to the desk conversation (analysis finished, task results, author questions, run ended)
   outbox/<agent>/          host-written inbox, reports, solver transcripts and facts.json (read-only .trajevo/host/ for authors)
   feedback.md              exploratory findings organized by business scenario
   references/              source scope and original-task texts when applicable
-  work/analysis/           host analysis workspace, prepared.json and staged materials/
+  work/<run>-analysis/     host analysis workspace, prepared.json and staged materials/
   work/<scene>/            CLAUDE.md/AGENTS.md role, request.json, author files, notes/, tasks and submission requests
   tasks/<revision>/        immutable task source, environment and initial materials
   evaluations/<revision>/  native Harbor review, jobs/trials, verifier output, artifacts, ATIF

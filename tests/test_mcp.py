@@ -25,7 +25,8 @@ DEAD.wait()
 def project(tmp_path, monkeypatch):
     config = tmp_path / "configs/local.yaml"
     config.parent.mkdir()
-    config.write_text('endpoints:\n  main:\n    upstream: https://example.invalid\n    api_key: example-private-model-key\n')
+    config.write_text('endpoints:\n  main:\n    upstream: https://example.invalid\n    api_key: example-private-model-key\n'
+                      f'desk:\n  home: {(tmp_path / "desk").as_posix()}\n')
     launched = []
 
     class Child:
@@ -181,7 +182,7 @@ def test_every_tool_output_is_redacted_with_every_runs_secrets(project):
     store = analysed(desk)
     other = analysed(desk, "other", "Another request")
     write_json(other.root / "private/access.json", {"solver": "other-run-token"})
-    write_json(desk.project / ".trajevo/desk/agent/private/access.json", {"desk": "desk-own-token"})
+    write_json(desk.project / "desk/.trajevo/state/private/access.json", {"desk": "desk-own-token"})
     store.data["scenes"][0]["prompt"] = "copy other-run-token and desk-own-token into the task"
     store.save()
     plan, _ = call(desk, "scene_plan", run="orders")
@@ -206,23 +207,35 @@ def test_a_stop_requested_after_launch_survives_the_start(project, monkeypatch, 
     assert not marker.exists()
 
 
-def test_launched_runs_use_the_operators_home_not_the_desks(project, monkeypatch):
+def test_a_run_belongs_to_the_conversation_that_started_it(project, monkeypatch):
     desk, launched = project
-    monkeypatch.setenv("USERPROFILE", str(desk.project / "desk-private-home"))
-    monkeypatch.setenv("HOME", str(desk.project / "desk-private-home"))
-    write_json(desk.project / ".trajevo/desk/operator-env.json", {"USERPROFILE": "C:/Users/operator", "HOME": "C:/Users/operator"})
+    write_json(desk.project / "desk/.trajevo/state/run.json", {"paseo": {"project": "prj_desk"}})
+    monkeypatch.setenv("PASEO_AGENT_ID", "agent-a")
     call(desk, "request_analysis", name="orders", prompt="Audit pending orders")
+    store = Store(desk.project / "runs/orders")
+    assert store.data["desk"] == {"agent": "agent-a", "project": "prj_desk"}
     (argv, options), = launched
-    assert options["env"]["USERPROFILE"] == "C:/Users/operator" and options["env"]["HOME"] == "C:/Users/operator"
-    assert options["env"]["TRAJEVO_LAUNCHED_AT"]
+    assert options["env"]["TRAJEVO_LAUNCHED_AT"] and "PASEO_AGENT_ID" not in options["env"]
+    monkeypatch.delenv("PASEO_AGENT_ID")
+    call(desk, "continue_run", run="orders")  # not from a desk conversation: the run keeps its owner
+    assert Store(store.root).data["desk"]["agent"] == "agent-a"
 
 
-def test_events_are_returned_once(project):
+def test_events_are_returned_once_and_only_to_their_conversation(project, monkeypatch):
     desk, _ = project
-    events = desk.project / ".trajevo/desk/events.jsonl"
-    events.parent.mkdir(parents=True)
-    events.write_text("".join(json.dumps({"seq": n, "kind": "k", "text": f"event {n}"}) + "\n" for n in (1, 2)), encoding="utf-8")
-    assert [e["seq"] for e in call(desk, "events")[0]["events"]] == [1, 2]
+    for name, agents in (("orders", ("agent-a", "agent-a", "agent-b")), ("other", ("agent-b", "agent-b"))):
+        store = analysed(desk, name, f"Request {name}")
+        # `orders` changed hands: its last event belongs to the conversation that continued it.
+        (store.root / "events.jsonl").write_text("".join(json.dumps({"seq": n, "ts": n, "run": name, "agent": agent, "kind": "k",
+                                                                     "text": f"{name} {n}"}) + "\n"
+                                                         for n, agent in enumerate(agents, 1)), encoding="utf-8")
+    assert call(desk, "events")[0]["events"] == []  # outside a desk conversation
+    monkeypatch.setenv("PASEO_AGENT_ID", "agent-a")
+    seen = call(desk, "events")[0]["events"]
+    assert [e["text"] for e in seen] == ["orders 1", "orders 2"] and "agent" not in seen[0]
+    assert call(desk, "events")[0]["events"] == []
+    monkeypatch.setenv("PASEO_AGENT_ID", "agent-b")
+    assert [e["text"] for e in call(desk, "events")[0]["events"]] == ["other 1", "other 2", "orders 3"]  # oldest first
     assert call(desk, "events")[0]["events"] == []
 
 

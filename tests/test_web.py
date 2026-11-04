@@ -151,7 +151,7 @@ async def test_external_host_timeline_is_authenticated_cached_and_redacted(dashb
     client, root = dashboard
     store = saved_run(root)
     store.data['actors']['analysis'] = {'location':'host', 'external':True, 'role':'analysis',
-        'workspace':str(store.root/'work/analysis'), 'session':'own-session'}
+        'workspace':str(store.analysis_workspace), 'session':'own-session'}
     write_json(store.root / 'private/issued.json', {'analysis/job':'scope-private-token'})
     store.save()
     calls = []

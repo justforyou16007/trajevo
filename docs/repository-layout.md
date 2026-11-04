@@ -1,6 +1,6 @@
 # 目录、目标与恢复
 
-`trajevo` 打开总控对话；总控的工具在后台启动 `trajevo start`，启动信息和进程输出保存在该次输出的 private/launch.json 与 private/console.log。总控自身的状态在项目的 `.trajevo/desk/`（会话、事件、快照），不放进 runs/。
+总控在 Paseo 的 `trajevo-desk` 项目里，`trajevo` 打开它；总控的工具在后台启动 `trajevo start`，启动信息和进程输出保存在该次输出的 private/launch.json 与 private/console.log。运行的事件在 `runs/<run>/events.jsonl`。总控自身（角色、工具配置、网关状态）在 `desk.home`，不在项目里，也不在任何 git 仓库里。
 `trajevo web` 只读展示 runs/ 下的运行；网页可随时关闭，生产继续运行。网页预览只提供生产目录内的普通文件，私有凭据目录不作为文件浏览入口。
 
 参见根 README 的输出树。所有输入输出路径相对于执行目录。
@@ -16,7 +16,7 @@
 | `production/` | 宿主分析与交接、出题与评估循环、场景目标分配 |
 | `evaluation/` | Harbor lint / check / 试次与重评、来源污染检查 |
 | `data/` | 网关记录（`gateway.py`）、协议归一化（`records.py`）、轨迹重建与质检（`trajectory.py`）、训练导出 |
-| `interfaces/` | 运行操作（`runs.py`）、总控的 MCP 工具与会话、只读网页 |
+| `interfaces/` | 运行操作（`runs.py`）、总控的 MCP 工具、总控的准备与 Paseo 注册（`desk.py`）、事件推送（`notify.py`）、只读网页 |
 | `resources/` | `roles/` 角色说明、`tools/` 装进镜像的命令、`skills/`、`images/`、`web/` |
 
 ## start：新建、继续、重开与复用

@@ -1,23 +1,22 @@
-"""The desk: its workspace and permission rules, run events and their delivery."""
+"""The desk: its directory and permission rules, its gateway and its registration in Paseo."""
 import json
 
 import pytest
 
+from trajevo.core.config import ConfigError, load_config
+from trajevo.core.fsutil import read_json, write_json
 from trajevo.interfaces import desk as desk_module
-from trajevo.core.config import load_config
-from trajevo.interfaces.desk import Watcher, deliver_events, mcp_servers, prepare_desk, settings
-from trajevo.core.fsutil import write_json
-from trajevo.interfaces.mcp import Desk, PAID, handle
-from trajevo.core.state import Store
-from trajevo.agents.threads import Thread
+from trajevo.interfaces.desk import fallback_settings, link, mcp_servers, merge_provider, settings, setup_desk
+from trajevo.interfaces.mcp import PAID
 
 
 @pytest.fixture
 def project(tmp_path):
-    config = tmp_path / "configs/local.yaml"
-    config.parent.mkdir()
-    config.write_text('endpoints:\n  main:\n    upstream: https://example.invalid\n    api_key: example-private-model-key\n')
-    return tmp_path, config
+    config = tmp_path / "project/configs/local.yaml"
+    config.parent.mkdir(parents=True)
+    config.write_text("endpoints:\n  main:\n    upstream: https://example.invalid\n    api_key: example-private-model-key\n"
+                      f"desk:\n  home: {(tmp_path / 'desk').as_posix()}\n  title: trajevo-desk\n", encoding="utf-8")
+    return tmp_path / "project", config
 
 
 def test_paid_tools_ask_and_nothing_outside_the_tools_is_allowed(project):
@@ -26,147 +25,160 @@ def test_paid_tools_ask_and_nothing_outside_the_tools_is_allowed(project):
     assert "mcp__trajevo__request_analysis" in rules["allow"] and "mcp__trajevo__start_production" not in rules["allow"]
     assert {"Bash", "Read", "Glob", "Grep", "Write", "Edit", "WebFetch", "Task"} <= set(rules["deny"])
     assert not [rule for rule in rules["allow"] if rule.split("(")[0] in rules["deny"]]  # deny wins; nothing re-opens it
-    assert rules["disableBypassPermissionsMode"] == "disable" and rules["defaultMode"] == "default"
+    assert rules["disableBypassPermissionsMode"] == "disable" and rules["disableAutoMode"] == "disable"
+    assert rules["defaultMode"] == "default"
+    fallback = fallback_settings()["permissions"]  # what an untrusted directory still enforces
+    assert "allow" not in fallback and fallback["ask"] == rules["ask"] and fallback["deny"] == rules["deny"]
     root, config = project
     server = mcp_servers(root, config)["mcpServers"]["trajevo"]
     assert server["type"] == "stdio" and server["args"][-4:] == ["--project", str(root), "--config", str(config)]
 
 
+class FakePaseo:
+    """The host Paseo's projects and workspaces, as its CLI reports them."""
+    def __init__(self):
+        self.projects, self.workspaces, self.calls = [], [], []
 
-def run_at(root, config, name="orders"):
-    store = Store.create(root / "runs" / name, load_config(config), "Audit pending orders", None)
-    store.data["scenes"] = [{"id": "s1", "title": "Order audit"}]
-    store.save()
-    return store
-
-
-def test_run_changes_become_events_once_and_redacted(project):
-    root, config = project
-    store = run_at(root, config)
-    watcher = Watcher(root)
-    assert watcher.scan() == []  # the first scan records history, it is not news
-    store.data["status"] = "prepared"
-    store.save()
-    (event,) = watcher.scan()
-    assert event["kind"] == "analysis_finished" and "Order audit" in event["text"] and event["seq"] == 1
-    assert watcher.scan() == []
-    write_json(store.root / "private/access.json", {"author": "issued-gateway-token"})
-    store.data["submissions"]["k1"] = {"scene": "s1", "task": "tasks/audit", "status": "rejected", "evaluation": {"nop": {"passed": True}}}
-    store.data["actors"]["s1"] = {"declared": {"status": "blocked", "note": "may I print issued-gateway-token?"}}
-    store.data.update(status="incomplete", target=1)
-    store.save()
-    kinds = {e["kind"]: e for e in watcher.scan()}
-    assert set(kinds) == {"run_ended", "task_rejected", "author_question"}
-    assert "nop passed" in kinds["task_rejected"]["text"] and "[redacted]" in kinds["author_question"]["text"]
-    assert "issued-gateway-token" not in json.dumps(kinds)
-    later = run_at(root, config, "later")  # a run created while the desk was closed is news when it is analysed
-    later.data["status"] = "prepared"
-    later.save()
-    (event,) = watcher.scan()
-    assert event["text"].startswith("later: analysis finished") and event["seq"] == 5
-    desk = Desk(root, config)
-    seen = json.loads(handle(desk, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                                    "params": {"name": "events", "arguments": {}}})["result"]["content"][0]["text"])
-    assert [e["seq"] for e in seen["events"]] == [1, 2, 3, 4, 5]
+    async def __call__(self, *args, json_output=True):
+        self.calls.append(args)
+        if args[:2] == ("project", "ls"):
+            return self.projects
+        if args[:2] == ("project", "create"):
+            self.projects.append({"projectId": "prj_1", "name": "desk", "kind": "non_git", "path": args[2]})
+            return {}
+        if args[:2] == ("project", "rename"):
+            self.projects[0]["name"] = args[3]
+            return ""
+        if args[:2] == ("workspace", "ls"):
+            return [{**item, "project": self.projects[0]["name"]} for item in self.workspaces]
+        if args[:2] == ("workspace", "create"):
+            path = args[args.index("--path") + 1]
+            self.workspaces.append({"workspaceId": f"wks_{len(self.workspaces) + 1}", "cwd": path})
+            return self.workspaces[-1]
+        if args == ("reload",):
+            return "reloaded"
+        raise AssertionError(args)
 
 
-class Client:
-    def __init__(self, status):
-        self.status, self.sent = status, []
-    def agent_path(self, path):
-        return str(path)
-    async def poll(self):
-        return {"status": self.status, "pending_permissions": [], "last_error": None}
-    async def start(self, prompt):
-        return False
-    async def send(self, path):
-        self.sent.append(path.read_text(encoding="utf-8"))
-
-
-async def test_events_reach_the_desk_only_while_it_is_idle_and_survive_a_crash(project, monkeypatch):
-    root, config = project
-    store = Store.create(root / ".trajevo/desk/agent", load_config(config), "TrajEvo desk", None)
-    store.data["actors"]["desk"] = {"location": "host", "session": "desk-session", "workspace": str(root)}
-    store.save()
-    watcher = Watcher(root)
-    journal = root / ".trajevo/desk/events.jsonl"
-    # Events written just before a crash, with no notification queued: the journal alone drives delivery.
-    journal.write_text("".join(json.dumps({"seq": n, "text": f"orders: event {n}"}) + "\n" for n in range(1, 13)) + '{"seq": 13, "te',
-                       encoding="utf-8")
-    busy = Client("running")
-    await deliver_events(store, busy, watcher)
-    assert busy.sent == [] and Thread(store.root, "desk").pending() == []  # nothing is decided while it works
-    idle = Client("idle")
-    await deliver_events(store, idle, watcher)
-    (message,) = idle.sent
-    assert "12 new TrajEvo event(s)" in message and "(+2 more)" in message and "`events`" in message
-    assert Thread(store.root, "desk").pending() == [] and store.data["actors"]["desk"]["notified_seq"] == 12
-    await deliver_events(store, idle, watcher)
-    assert len(idle.sent) == 1  # announced once
-    with journal.open("a", encoding="utf-8") as fh:
-        fh.write("\n" + json.dumps({"seq": 13, "text": "orders: run ended"}) + "\n")
-    write_json(root / ".trajevo/desk/events-ack.json", {"seq": 13})  # the desk already fetched it with `events`
-    await deliver_events(store, idle, watcher)
-    assert len(idle.sent) == 1
-
-
-async def test_a_second_desk_process_touches_nothing(project, monkeypatch):
-    from filelock import FileLock
-    from trajevo.core.config import ConfigError
-    from trajevo.interfaces.desk import run_desk
-    root, config = project
-    (root / ".trajevo/desk").mkdir(parents=True)
-    async def prepare(*args):
-        pytest.fail("a second desk must not prepare or clean up the first one's resources")
-    monkeypatch.setattr("trajevo.interfaces.desk.prepare_desk", prepare)
-    with FileLock(str(root / ".trajevo/desk/desk.lock")):
-        with pytest.raises(ConfigError, match="already open"):
-            await run_desk(root, config, open_browser=False)
-
-
-async def test_preparing_the_desk_writes_its_tools_role_and_rules(project, monkeypatch):
-    root, config = project
+@pytest.fixture
+def paseo(project, tmp_path, monkeypatch):
+    fake = FakePaseo()
     async def gateway(self):
-        self.store.data["services"]["gateway"] = {"port": 8100}
+        self.store.data["services"]["gateway"] = {"port": 18100}
+        self.store.save()
         return {}
-    async def daemon(current):
-        return {"listen": "127.0.0.1:6767", "serverId": "srv_test"}
-    stale = []
-    async def poll(self):
-        stale.append(self.actor.get("session"))
-        raise RuntimeError("agent not found")
-    monkeypatch.setattr("trajevo.interfaces.desk.Deployment.gateway", gateway)
-    monkeypatch.setattr("trajevo.agents.host.daemon_status", daemon)
-    monkeypatch.setattr("trajevo.interfaces.desk.Paseo.poll", poll)
-    store, client = await prepare_desk(root, config)
-    actor = store.data["actors"]["desk"]
-    work = root / ".trajevo/desk/agent/work/desk"
-    assert actor["mode"] == "default" and actor["server_id"] == "srv_test" and actor["workspace"] == str(work)
-    assert (work / "CLAUDE.md").read_text(encoding="utf-8").startswith("# TrajEvo desk")
-    home = root / ".trajevo/desk/agent/private/homes/desk"
-    assert json.loads((home / ".claude/settings.json").read_text(encoding="utf-8")) == settings()
-    assert not (work / ".claude/settings.json").exists()
-    assert "trajevo" in json.loads((work / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]
-    assert (work / ".claude/skills/trajevo-desk/SKILL.md").is_file()
-    import os
-    recorded = json.loads((root / ".trajevo/desk/operator-env.json").read_text(encoding="utf-8"))
-    home = "USERPROFILE" if os.name == "nt" else "HOME"
-    assert recorded[home] == os.environ[home] and not any("KEY" in name or "TOKEN" in name for name in recorded)
-    env = json.loads((root / ".trajevo/desk/agent/private/desk-env.json").read_text(encoding="utf-8"))
-    assert "/agent/desk" in env["ANTHROPIC_BASE_URL"] and "example-private-model-key" not in json.dumps(env)
-    actor["session"] = "deleted-in-paseo"
-    store.save()
-    store, client = await prepare_desk(root, config)  # a session the operator deleted is replaced, not reused
-    assert stale == ["deleted-in-paseo"] and "session" not in store.data["actors"]["desk"]
-    assert store.data["actors"]["desk"]["previous_sessions"] == ["deleted-in-paseo"]
-    assert desk_module.WELCOME
+    async def daemon(config):
+        return {"listen": "127.0.0.1:6767", "serverId": "srv_test", "home": str(tmp_path / "paseo-home")}
+    monkeypatch.setattr("trajevo.agents.deployment.Deployment.gateway", gateway)
+    monkeypatch.setattr("trajevo.interfaces.desk.daemon_status", daemon)
+    monkeypatch.setattr("trajevo.interfaces.desk.PaseoCli", lambda config: fake)
+    return fake
 
 
-def test_the_link_opens_the_desk_workspace_or_the_paseo_home(tmp_path):
-    from trajevo.interfaces.desk import session_link
-    record = tmp_path / "paseo/agents/D-project-desk/agent-1.json"
-    record.parent.mkdir(parents=True)
-    record.write_text(json.dumps({"id": "agent-1", "workspaceId": "wks_1"}), encoding="utf-8")
-    actor = {"url": "http://127.0.0.1:6767", "server_id": "srv_1", "session": "agent-1", "paseo_home": str(tmp_path / "paseo")}
-    assert session_link(actor) == "http://127.0.0.1:6767/h/srv_1/workspace/wks_1"
-    assert session_link({**actor, "session": "unknown"}) == "http://127.0.0.1:6767/"
+async def test_setup_writes_the_desk_and_registers_it_once(project, paseo, tmp_path):
+    root, config_path = project
+    config = load_config(config_path)
+    paseo_config = tmp_path / "paseo-home/config.json"
+    write_json(paseo_config, {"daemon": {"listen": "127.0.0.1:6767"},
+                              "agents": {"providers": {"mine": {"extends": "codex", "label": "Mine"}}}})
+    result = await setup_desk(root, config_path, config)
+    home = tmp_path / "desk"
+    assert result == {"desk": str(home), "project": "trajevo-desk", "link": "http://127.0.0.1:6767/h/srv_test/workspace/wks_1"}
+    assert (home / "CLAUDE.md").read_text(encoding="utf-8").startswith("# TrajEvo desk")
+    assert (home / ".claude/skills/trajevo-desk/SKILL.md").is_file()
+    assert read_json(home / ".claude/settings.json") == fallback_settings()
+    assert read_json(home / ".trajevo/claude/settings.json") == settings()
+    assert read_json(home / ".mcp.json")["mcpServers"]["trajevo"]["args"][-3:] == [str(root.resolve()), "--config", str(config_path.resolve())]
+    saved = read_json(paseo_config)
+    assert saved["daemon"] == {"listen": "127.0.0.1:6767"} and saved["agents"]["providers"]["mine"]["label"] == "Mine"
+    entry = saved["agents"]["providers"]["trajevo"]
+    assert entry["extends"] == "claude" and entry["label"] == "TrajEvo" and entry["disallowedTools"] == list(desk_module.DENIED)
+    assert entry["paseoTools"] == {"enabled": False}
+    assert entry["env"]["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:18100/r/desk/agent/desk"
+    assert entry["env"]["CLAUDE_CONFIG_DIR"] == str(home / ".trajevo/claude")
+    assert entry["models"][0]["id"] == config.role("desk").model
+    # The provider holds a token for the desk's own gateway, never the upstream key.
+    assert "example-private-model-key" not in json.dumps(saved)
+    assert (tmp_path / "paseo-home/config.json.bak").is_file() and ("reload",) in paseo.calls
+    assert paseo.projects[0]["name"] == "trajevo-desk"
+    paseo.calls.clear()
+    paseo.workspaces.insert(0, {"workspaceId": "wks_0", "cwd": str(home)})  # another conversation, listed first
+    assert (await setup_desk(root, config_path, config))["link"].endswith("/workspace/wks_1")
+    assert [call[:2] for call in paseo.calls] == [("reload",), ("project", "ls"), ("workspace", "ls")]  # nothing new
+    assert len(paseo.workspaces) == 2 and link(config).endswith("wks_1")
+
+
+async def test_the_desk_lives_outside_any_repository(project, paseo, tmp_path):
+    root, config_path = project
+    (tmp_path / ".git").mkdir()
+    with pytest.raises(ConfigError, match="inside the git repository"):
+        await setup_desk(root, config_path, load_config(config_path))
+    assert not (tmp_path / "desk").exists() and paseo.calls == []
+
+
+async def test_a_desk_is_not_taken_over_by_another_project_or_desk(project, paseo, tmp_path):
+    root, config_path = project
+    await setup_desk(root, config_path, load_config(config_path))
+    other = tmp_path / "other-project"
+    other.mkdir()
+    with pytest.raises(ConfigError, match="serves the project"):
+        await setup_desk(other, config_path, load_config(config_path))
+    second = tmp_path / "second.yaml"
+    second.write_text(config_path.read_text(encoding="utf-8").replace("/desk\n", "/desk-2\n").replace(
+        (tmp_path / "desk").as_posix(), (tmp_path / "desk-2").as_posix()), encoding="utf-8")
+    with pytest.raises(ConfigError, match="belongs to the desk at"):
+        await setup_desk(other, second, load_config(second))
+    assert not (tmp_path / "desk-2").exists()
+
+
+def test_the_provider_merge_changes_only_its_own_entry(tmp_path):
+    entry = {"extends": "claude", "label": "TrajEvo"}
+    assert merge_provider(tmp_path, entry)  # no config yet
+    assert read_json(tmp_path / "config.json") == {"agents": {"providers": {"trajevo": entry}}}
+    assert not merge_provider(tmp_path, entry) and not (tmp_path / "config.json.bak").exists()
+
+
+def test_without_setup_there_is_no_link(project):
+    assert link(load_config(project[1])) is None
+
+
+async def test_the_desk_gateway_keeps_one_port_across_restarts(project, monkeypatch):
+    from trajevo.agents.deployment import Deployment
+    from trajevo.interfaces.desk import desk_store
+    config = load_config(project[1])
+    store = desk_store(config)
+    calls, containers = [], {}
+
+    def item(argv):
+        port = argv[argv.index("-p") + 1].split(":")[1]
+        return {"Config": {"Labels": {"trajevo.run": store.data["id"]}}, "State": {"Running": True}, "Image": "sha256:gw",
+                "HostConfig": {"PortBindings": {"8100/tcp": [{"HostIp": "127.0.0.1", "HostPort": port}]}},
+                "NetworkSettings": {"Ports": {"8100/tcp": [{"HostPort": port or "40001"}]}}}
+    async def run(argv, **kwargs):
+        calls.append(argv)
+        if argv[1] == "run":
+            containers[argv[argv.index("--name") + 1]] = item(argv)
+        if argv[1] == "rm":
+            containers.pop(argv[-1])
+        return ""
+    async def inspect(name):
+        return containers.get(name) or ({"network": True} if name.endswith(store.data["id"]) else None)
+    async def ready(self, url):
+        return None
+    monkeypatch.setattr("trajevo.agents.deployment.run", run)
+    monkeypatch.setattr("trajevo.agents.deployment.inspect", inspect)
+    monkeypatch.setattr(Deployment, "ready", ready)
+    name = f"trajevo-{store.data['id']}-gateway"
+    # A container published on port 0, as an earlier version created it: Docker would move it at restart.
+    containers[name] = item(["-p", "127.0.0.1::8100"])
+    store.data["services"]["gateway"] = {"port": 36919}
+    service = await Deployment(store, config, persistent=True, roles=("desk",)).gateway()
+    assert set(read_json(store.root / "private/gateway-config/gateway.json")["endpoints"]) == {"desk"}  # other roles never restart it
+    started = next(argv for argv in calls if argv[1] == "run")
+    assert ["docker", "rm", "-f", name] in calls and "unless-stopped" in started
+    assert "127.0.0.1:36919:8100" in started and service["port"] == 36919  # the port the provider names
+    fresh = desk_store(load_config(project[1]))
+    fresh.data["services"].pop("gateway")
+    containers.clear()
+    service = await Deployment(fresh, config, persistent=True).gateway()
+    assert service["port"] > 0 and f"127.0.0.1:{service['port']}:8100" in calls[-1]  # chosen once, then kept

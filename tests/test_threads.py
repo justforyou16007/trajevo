@@ -213,7 +213,7 @@ async def test_analysis_fixes_its_own_output_in_the_same_session_within_the_retr
         store, config = production(tmp_path / str(retries), analysis_retries=retries)
         store.data.pop("references")
         store.save()
-        work = store.root / "work/analysis"
+        work = store.analysis_workspace
         client = Client()
         def write(valid):
             work.mkdir(parents=True, exist_ok=True)

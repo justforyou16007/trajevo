@@ -10,7 +10,7 @@ Paseo 只管理创作会话，Harbor 管理做题与验证生命周期。作者�
 Paseo 接入只调用公开的 run/send/inspect/logs/stop 命令，不依赖内部 SDK 或复制网页资源。paseo.command 可指定完整 argv，paseo.home 选择已有宿主服务。
 宿主分析复用该服务，为本次 Agent 单独传入模型网关和 private/homes/analysis/ 中的 CLI home；不会复用个人模型登录配置。网页直接显示该会话记录，stop 只取消本次 Agent，不关闭共享 daemon。
 
-分析直接读取宿主路径；相对用户路径按启动目录解析。业务素材按场景明确选取，保存到 work/analysis/materials/，再交接到 work/<scene>/materials/。
+分析直接读取宿主路径；相对用户路径按启动目录解析。业务素材按场景明确选取，保存到 work/<运行名>-analysis/materials/，再交接到 work/<scene>/materials/。
 作者还收到 feedback.md；参考原题、答案、查重库和分析 home 不共享给作者。恢复时保留作者已有修改，不覆盖工作区。
 作者统一读取 request.json 中的场景、材料清单、软目标及运行约定，自行决定规划、工具与任务粒度。
 任务必须把实际依赖的业务文件纳入 environment/ 等提交内容，才能由 Harbor 在独立环境中重建；不能依赖作者容器的临时文件。

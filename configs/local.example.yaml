@@ -7,7 +7,7 @@ endpoints:
     auth_header: both
 # Each role can use a different endpoint/key, model and harness.
 roles:
-  desk: {harness: claude-code, endpoint: main}      # the agent you talk to; Claude Code only, may use its own model
+  desk: {harness: claude-code, endpoint: main}      # the agent you talk to; Claude Code only; a new conversation picks up a changed model
   analysis: {harness: claude-code, endpoint: main}
   author: {harness: claude-code, endpoint: main}
   solver: {harness: claude-code, endpoint: main}
@@ -19,6 +19,9 @@ paseo:
   image: trajevo-author:0.15.0
   port: 0                       # choose a free local port per author
   timeout_s: null                # no analysis/author turn deadline; optional seconds
+desk:
+  home: ~/.trajevo/desk          # desk directory written by `trajevo setup`; must be outside any git repository
+  title: trajevo-desk            # its project name in Paseo
 harbor:
   version: 0.25.0
   concurrency: 2

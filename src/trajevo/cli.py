@@ -1,13 +1,14 @@
 """Paseo authoring, Harbor evaluation and training export.
 
-Run `trajevo` and talk to the desk agent in Paseo; it drives runs through the `trajevo mcp` tools.
-`start` is the engine those tools launch: it creates a run, continues one, or reuses another
-run's analysis. `stop` ends a run.
+After `trajevo setup`, talk to the desk in Paseo (project `trajevo-desk`); it drives runs through
+the `trajevo mcp` tools, and `trajevo` opens it. `start` is the engine those tools launch: it
+creates a run, continues one, or reuses another run's analysis. `stop` ends a run.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,7 @@ from trajevo.data.export import export_run
 from trajevo.production.pipeline import Pipeline
 from trajevo.production.prepare import prepare
 from trajevo.core.state import Store
+from trajevo.interfaces.notify import Notifier
 
 STARTED = time.time()
 
@@ -31,17 +33,16 @@ STARTED = time.time()
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     root.add_argument("--version", action="version", version=__version__)
+    root.add_argument("--config", default="configs/local.yaml")
+    root.add_argument("--no-open", action="store_true", help="print the desk's Paseo page without opening it")
     commands = root.add_subparsers(dest="command")
-    desk = commands.add_parser("desk", help="talk to the desk agent in Paseo (the default command)")
-    desk.add_argument("--config", default="configs/local.yaml")
-    desk.add_argument("--no-open", action="store_true", help="do not open the browser automatically")
     tools = commands.add_parser("mcp", help="serve the desk's MCP tools over stdio")
     tools.add_argument("--project", required=True, type=Path)
     tools.add_argument("--config", required=True, type=Path)
     browser = commands.add_parser("web", help="open the read-only progress dashboard")
     browser.add_argument("--port", type=int, default=8787)
     browser.add_argument("--no-open", action="store_true", help="do not open the browser automatically")
-    commands.add_parser("setup", help="check host tools and build images").add_argument("--config", default="configs/local.yaml")
+    commands.add_parser("setup", help="build images and set up the desk in Paseo").add_argument("--config", default="configs/local.yaml")
     start = commands.add_parser("start", help="create, continue or fork a production run")
     start.add_argument("--config", default="configs/local.yaml")
     start.add_argument("--out", required=True, type=Path)
@@ -151,21 +152,7 @@ async def run_evaluation(store: Store, config: Config, pipeline: Pipeline) -> di
     return {"status": store.data["status"], "out": str(store.root), "report": report, **summary}
 
 
-async def dispatch(args: argparse.Namespace) -> dict:
-    if args.command == "web":
-        from trajevo.interfaces.web import serve
-        await serve(Path.cwd(), args.port, not args.no_open)
-        return {}
-    if args.command == "stop":
-        return await runs.stop(args.out)
-    if args.command in (None, "desk"):
-        from trajevo.interfaces.desk import run_desk
-        await run_desk(Path.cwd(), Path(getattr(args, "config", "configs/local.yaml")), not getattr(args, "no_open", False))
-        return {}
-    config = load_config(args.config)
-    if args.command == "setup":
-        return await setup(config)
-    store, continuing = open_run(args, config)
+async def work(args: argparse.Namespace, config: Config, store: Store, continuing: bool, notifier: Notifier | None) -> dict:
     with store.lock():
         if continuing:  # another worker may have saved since it was opened; never write a stale copy
             store = Store(store.root)
@@ -176,6 +163,10 @@ async def dispatch(args: argparse.Namespace) -> dict:
         pipeline = Pipeline(store, config)
         # Continuing a run is the operator's explicit authorization to retry definite infrastructure errors.
         pipeline.harbor.retry_failed = continuing
+        watching = None
+        if notifier:
+            notifier.store = store  # the live state the pipeline changes
+            watching = asyncio.create_task(notifier.watch())
         try:
             if store.data.get("mode") == "evaluate":
                 return await run_evaluation(store, config, pipeline)
@@ -186,7 +177,61 @@ async def dispatch(args: argparse.Namespace) -> dict:
             summary = await pipeline.produce()
             return {"status": store.data["status"], "out": str(store.root), **summary}
         finally:
+            if watching:
+                watching.cancel()
+                with suppress(asyncio.CancelledError, Exception):  # a failed watcher must not stop the cleanup
+                    await watching
             await release(store)
+            if notifier:
+                notifier.scan()  # the last change is recorded while this process still holds the run
+
+
+async def settle(store: Store, notifier: Notifier | None) -> None:
+    """The run is free for its next step; this process then announces the last events to the desk."""
+    runs.finish_launch(store)
+    if notifier:
+        await notifier.finish()
+
+
+async def open_desk(args: argparse.Namespace) -> dict:
+    import webbrowser
+    from trajevo.interfaces.desk import link
+    page = link(load_config(args.config))
+    if not page:
+        raise ConfigError("the desk is not set up yet: run `trajevo setup` first")
+    print(f"TrajEvo desk: {page}\nIn Paseo, open the project trajevo-desk and talk to the TrajEvo provider there; "
+          "each new workspace of that project is a new, separate conversation.", flush=True)
+    if not args.no_open:
+        await asyncio.to_thread(webbrowser.open, page)
+    return {}
+
+
+async def dispatch(args: argparse.Namespace) -> dict:
+    if args.command == "web":
+        from trajevo.interfaces.web import serve
+        await serve(Path.cwd(), args.port, not args.no_open)
+        return {}
+    if args.command == "stop":
+        return await runs.stop(args.out)
+    if args.command is None:
+        return await open_desk(args)
+    config = load_config(args.config)
+    if args.command == "setup":
+        from trajevo.interfaces.desk import setup_desk
+        images = await setup(config)
+        return {**images, "desk": await setup_desk(Path.cwd(), Path(args.config), config)}
+    store, continuing = open_run(args, config)
+    # A run started from a desk conversation reports what happens to it there.
+    notifier = Notifier(store, config) if (store.data.get("desk") or {}).get("agent") else None
+    try:
+        result = await work(args, config, store, continuing, notifier)
+    except (KeyboardInterrupt, asyncio.CancelledError, LockTimeout):
+        raise  # interrupted, or another process holds the run: nothing to report from here
+    except BaseException:
+        await settle(store, notifier)
+        raise
+    await settle(store, notifier)
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -197,9 +242,6 @@ def main(argv: list[str] | None = None) -> int:
     try:
         result = asyncio.run(dispatch(args))
     except KeyboardInterrupt:
-        if args.command in (None, "desk"):
-            print("Desk closed; runs keep going. Run `trajevo` again to return to the same conversation.", file=sys.stderr)
-            return 0
         print("Interrupted; state and Harbor evidence are preserved. Evaluations already running finish in the "
               "background: `trajevo start` collects them, `trajevo stop` ends them.", file=sys.stderr)
         return 130
