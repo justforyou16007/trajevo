@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 import re
 import shutil
+import sys
 import time
 
 from trajevo.core.config import Config, ConfigError, LeakageConfig
@@ -16,6 +18,7 @@ from trajevo.agents.paseo import Paseo
 from trajevo.core.secrets import redact as redact_run, run_secrets
 from trajevo.core.state import Store, tree_digest
 from trajevo.agents.threads import MODEL_ERROR_RESUMES, Thread, deliver, failed_call, failure_text, observe, resume_after_failure
+from trajevo.production.wiki import Wiki, project_of
 
 
 def source_paths(prompt: str, cwd: Path) -> list[Path]:
@@ -126,6 +129,8 @@ def validate_prepared(work: Path, config: Config | None = None) -> tuple[list[di
         ids.add(name)
         if not scene.get("prompt", "").strip() or not scene.get("title", "").strip():
             raise ConfigError("each scene needs a title and self-contained guidance")
+        if scene.get("idea") is not None and not (isinstance(scene["idea"], str) and re.fullmatch(r"idea:[a-z0-9][a-z0-9_-]{0,47}", scene["idea"])):
+            raise ConfigError("a scene's idea is the wiki entry it tries, written idea:<slug>")
         expected = scene.get("expected_trajectories")
         if expected is not None and (isinstance(expected, bool) or not isinstance(expected, int) or expected < 0):
             raise ConfigError("scene expectations must be nonnegative integer counts")
@@ -159,16 +164,23 @@ async def prepare(store: Store, config: Config, deployment: Deployment) -> bool:
         if index.names:
             _check_author_guidance(index, (store.root / "feedback.md").read_text(encoding="utf-8"),
                                    store.data["scenes"], config.leakage)
+        Wiki(project_of(store), config).regenerate()
         return True
     sources = source_paths(store.data["prompt"], Path(store.data["cwd"]))
     store.data["status"] = "analyzing"
     store.save()
     await deployment.analysis()
     work = store.analysis_workspace
+    wiki = Wiki(project_of(store), config)
+    wiki.regenerate()  # what earlier analyses of this project learned, with their runs' current results
+    config_path = Path(os.environ.get("TRAJEVO_CONFIG") or "configs/local.yaml")  # set by `trajevo start`
     write_json(work / "request.json", {"prompt": store.data["prompt"], "target_trajectories": store.data["target"],
         "cwd": store.data["cwd"], "workspace": str(work), "execution": "host",
         "paths": [{"source": str(p), "read_at": str(p), "kind": "directory" if p.is_dir() else "file"}
-                  for i, p in enumerate(sources)]})
+                  for i, p in enumerate(sources)],
+        "wiki": {"query_pack": str(wiki.root / "query_pack.md"), "index": str(wiki.root / "index.md"),
+                 "command": [sys.executable, "-m", "trajevo.cli", "wiki", "--project", str(wiki.project),
+                             "--config", str(config_path.resolve()), "--run", store.root.name]}})
     role = (ASSETS / "roles/analysis.md").read_text(encoding="utf-8")
     for name in ("CLAUDE.md", "AGENTS.md"):
         write_inside(work, name, role)
@@ -237,6 +249,7 @@ async def prepare(store: Store, config: Config, deployment: Deployment) -> bool:
     shutil.copyfile(work / "feedback.md", store.root / "feedback.md")
     store.data.update(scenes=scenes, references=references, materials=material_digests(work, scenes), status="prepared")
     store.save()
+    wiki.regenerate()  # publish only after reference preparation, rechecking every entry
     return True
 
 

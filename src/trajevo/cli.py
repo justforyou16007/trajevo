@@ -52,7 +52,52 @@ def parser() -> argparse.ArgumentParser:
     start.add_argument("--rewind-scene", help="replace this scene's author session before continuing")
     start.add_argument("--reset-workspace", action="store_true", help="with --rewind-scene: archive the scene workspace too")
     commands.add_parser("stop", help="stop a run").add_argument("--out", required=True, type=Path)
+    wiki = commands.add_parser("wiki", help="record analysis findings in the project's knowledge base (host analysis)")
+    wiki.add_argument("--project", required=True, type=Path)
+    wiki.add_argument("--config", required=True, type=Path)
+    wiki.add_argument("--run", required=True, help="the run whose analysis records this")
+    actions = wiki.add_subparsers(dest="action", required=True)
+    from trajevo.production.wiki import EDGES, FIELDS
+    for kind, fields in FIELDS.items():
+        record = actions.add_parser(kind, help=f"record or update a {kind}")
+        record.add_argument("slug")
+        record.add_argument("--update", action="store_true", help="change an existing entry; evidence is appended")
+        for name in fields:
+            record.add_argument(f"--{name}")
+    link = actions.add_parser("link", help="link two entries")
+    link.add_argument("source", help="kind:slug, for example idea:inbox-triage")
+    link.add_argument("type", choices=sorted(EDGES))
+    link.add_argument("target")
+    link.add_argument("--evidence", default="")
+    show = actions.add_parser("show", help="print the query pack, or one entry's page")
+    show.add_argument("node", nargs="?")
     return root
+
+
+def wiki_command(args: argparse.Namespace) -> int:
+    from trajevo.production.wiki import FIELDS, RUN, Wiki, WikiError
+    try:
+        wiki = Wiki(args.project, load_config(args.config))
+        if not RUN.fullmatch(args.run):
+            raise WikiError("--run must be a run name")
+        if args.action == "show":
+            nodes, edges = wiki.model(pending_run=args.run)
+            if args.node and args.node not in nodes:
+                raise WikiError(f"unknown node {args.node}")
+            if not args.node:
+                wiki.regenerate()  # the shared pages stay published knowledge only
+            print(wiki.page(args.node, nodes, edges) if args.node else wiki.pack(pending_run=args.run))
+            return 0
+        if args.action == "link":
+            wiki.link(args.source, args.target, args.type, run=args.run, evidence=args.evidence)
+        else:
+            fields = {name: getattr(args, name) for name in FIELDS[args.action] if getattr(args, name) is not None}
+            wiki.record(args.action, args.slug, fields, run=args.run, update=args.update)
+        print(wiki.pack(pending_run=args.run))  # what this analysis now sees, its own drafts included
+        return 0
+    except (WikiError, ConfigError) as exc:
+        print(f"trajevo wiki: {exc}", file=sys.stderr)
+        return 2
 
 
 def open_run(args: argparse.Namespace, config: Config) -> tuple[Store, bool]:
@@ -216,6 +261,7 @@ async def dispatch(args: argparse.Namespace) -> dict:
     if args.command is None:
         return await open_desk(args)
     config = load_config(args.config)
+    os.environ["TRAJEVO_CONFIG"] = str(Path(args.config).resolve())  # the analysis records findings with it
     if args.command == "setup":
         from trajevo.interfaces.desk import setup_desk
         images = await setup(config)
@@ -239,6 +285,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "mcp":
         from trajevo.interfaces.mcp import serve
         return serve(args.project, args.config)
+    if args.command == "wiki":
+        return wiki_command(args)
     try:
         result = asyncio.run(dispatch(args))
     except KeyboardInterrupt:

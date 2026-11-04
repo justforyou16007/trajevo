@@ -51,6 +51,8 @@ DEFAULT_ALLOWED_PATHS = ("v1/messages", "v1/messages/count_tokens", "v1/chat/com
 # route that drops the thinking a client passes back, while DeepSeek's thinking mode requires it.
 REROUTED_REFUSALS = (re.compile(r"(reasoning_content|content\[\]\.thinking).{0,40}must be passed back"),)
 REFUSAL_RETRIES = 3
+# A streaming model call shows its first bytes at once; a relay silent this long has hung.
+FIRST_BYTE_TIMEOUT_S = 120
 
 
 class _Cfg(BaseModel):
@@ -329,21 +331,22 @@ class Gateway:
                 self._inflight.pop(run_id, None)
 
     async def _send(self, request: web.Request, url: str, body: bytes, endpoint: EndpointConfig,
-                    refused) -> tuple[Any, bytes | None]:
+                    refused, first_byte_s: float | None) -> tuple[Any, bytes | None, float | None]:
         """The upstream response, after sending again on a refusal another route would serve.
-        Returns the response and, for a 400, its already read body."""
+        Returns the response, for a 400 its already read body, and when its first byte is due."""
         assert self._session is not None
         for attempt in range(REFUSAL_RETRIES + 1):
             attempted = time.time()
-            upstream = await self._session.request(request.method, url, data=body,
-                                                   headers=self._upstream_headers(request, endpoint))
+            due = time.monotonic() + first_byte_s if first_byte_s else None
+            upstream = await asyncio.wait_for(self._session.request(
+                request.method, url, data=body, headers=self._upstream_headers(request, endpoint)), first_byte_s)
             if upstream.status != 400:
-                return upstream, None
+                return upstream, None, due
             text = await upstream.read()
             upstream.release()
             decoded = text.decode("utf-8", errors="replace")
             if attempt == REFUSAL_RETRIES or not any(pattern.search(decoded) for pattern in REROUTED_REFUSALS):
-                return upstream, text
+                return upstream, text, due
             log.info("upstream refused a request another route serves; sending it again (%d/%d)", attempt + 1, REFUSAL_RETRIES)
             await refused(attempted, decoded)
             await asyncio.sleep(0.5 * (attempt + 1))
@@ -400,7 +403,9 @@ class Gateway:
                 })
         assert self._session is not None
         try:
-            upstream, prefetched = await self._send(request, url, body, endpoint, refused)
+            # Only a streaming call: a non-streaming one sends nothing until the whole answer is ready.
+            first_byte_s = FIRST_BYTE_TIMEOUT_S if isinstance(request_json, dict) and request_json.get("stream") else None
+            upstream, prefetched, due = await self._send(request, url, body, endpoint, refused, first_byte_s)
             async with upstream:
                 status = upstream.status
                 content_type = upstream.headers.get("Content-Type", "application/json")
@@ -409,10 +414,13 @@ class Gateway:
                     buffer.extend(prefetched)
                     response = web.Response(body=bytes(buffer), status=status, headers={"Content-Type": content_type})
                 elif streamed:
+                    # Headers go out with the first bytes, so a silent upstream still gets a clean 502.
+                    first = await asyncio.wait_for(upstream.content.readany(), max(0, due - time.monotonic()) if due else None)
                     response = web.StreamResponse(status=status, headers={"Content-Type": content_type,
                                                                           "Cache-Control": "no-cache"})
                     await response.prepare(request)
-                    async for data in upstream.content.iter_any():
+                    while data := first or await upstream.content.readany():
+                        first = b""
                         buffer.extend(data)
                         try:
                             await response.write(data)
@@ -431,7 +439,7 @@ class Gateway:
                     buffer.extend(await upstream.read())
                     response = web.Response(body=bytes(buffer), status=status, headers={"Content-Type": content_type})
         except (ClientError, asyncio.TimeoutError) as exc:
-            error = f"{type(exc).__name__}: {exc}"
+            error = f"{type(exc).__name__}: {str(exc) or 'no answer in time'}"
             log.warning("upstream %s failed: %s", url, error)
         finally:
             await record()

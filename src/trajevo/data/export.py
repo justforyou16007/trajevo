@@ -74,14 +74,12 @@ def trajectory(attempt: dict, config: Config, secrets: list[str]) -> tuple[list[
             problems.append("credential in model context")
         if contains_benchmark_label(text, config.leakage.source_labels):
             problems.append("source label in model context")
-        # Includes the entire system prompt/tool schema, not just assistant output.
+        # The solver's compaction keeps each segment within the limit; only a real tokenizer can check
+        # it. The count includes the entire system prompt/tool schema, not just assistant output.
         if config.export.tokenizer:
             from tokenizers import Tokenizer
-            count = len(Tokenizer.from_file(config.export.tokenizer).encode(text).ids)
-        else:
-            count = len(text.encode("utf-8"))  # conservative byte upper bound, never called an exact token count
-        if count > config.export.max_tokens:
-            problems.append("training context exceeds configured length")
+            if len(Tokenizer.from_file(config.export.tokenizer).encode(text).ids) > config.export.max_tokens:
+                problems.append("training context exceeds configured length")
     return retained, sorted(set(problems))
 
 

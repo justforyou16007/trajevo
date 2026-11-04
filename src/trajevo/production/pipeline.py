@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from pathlib import Path
 import shutil
 import sys
@@ -87,6 +88,7 @@ class Pipeline:
         self.revisions: dict[str, asyncio.Lock] = {}
         self.attempted: set[str] = set()
         self.infrastructure_failed = False
+        self.summary: dict = {}  # the latest export, which says how far each scene is
 
     async def start(self) -> None:
         await self.harbor.preflight()
@@ -160,8 +162,13 @@ class Pipeline:
             if not cached_result or retry:
                 if progress["target_reached"]:
                     return {"target_reached": True, "remaining_trajectories": 0}
-                if self.store.used_submissions() >= self.config.budget.submissions and not (submission and submission.get("status") == "evaluating"):
+                resuming = submission and submission.get("status") == "evaluating"
+                if not resuming and self._out_of_submissions():
                     return {"budget_exhausted": True}
+                if not resuming and self.store.checked_revisions(scene, task_ref(task)) > self.config.budget.revisions_per_task:
+                    return {"status": "revision_limit", "task": key, "budget_counted": False, "retryable": False, "accepted": False,
+                            "error": f"`{task_ref(task)}` has used all its {self.config.budget.revisions_per_task} revisions; "
+                                     "design a new, independent task instead"}
             if not submission:
                 submission = {"scene": scene, "snapshot": str(snapshot), "mode": mode, "task": task_ref(task)}
                 self.store.data["submissions"][key] = submission
@@ -196,6 +203,7 @@ class Pipeline:
             return {"task": key, "check": submission.get("check"), "evaluation": self.public_evaluation(submission, key),
                     "status": submission["status"], "budget_counted": submission["status"] != "infrastructure_error",
                     "retryable": submission["status"] == "infrastructure_error",
+                    "revisions_left": max(0, self.config.budget.revisions_per_task + 1 - self.store.checked_revisions(scene, task_ref(task))),
                     **{k: submission[k] for k in ("error", "diagnostics") if k in submission},
                     "target_reached": summary["target_reached"], "remaining_trajectories": summary["remaining_trajectories"]}
 
@@ -256,7 +264,23 @@ class Pipeline:
         return self.config.budget.seconds is not None and elapsed >= self.config.budget.seconds
 
     def _exhausted(self, elapsed: float, stopped: bool) -> bool:
-        return stopped or self._time_up(elapsed) or self.store.used_submissions() >= self.config.budget.submissions
+        return stopped or self._time_up(elapsed) or self._out_of_submissions()
+
+    def _out_of_submissions(self) -> bool:
+        limit = self.config.budget.submissions
+        return limit is not None and self.store.used_submissions() >= limit
+
+    def _scene_progress(self, scene_id: str) -> tuple[int, int | None]:
+        """Qualifying trajectories of one scene and how many the plan gives it."""
+        scene = (self.summary.get("scenarios") or {}).get(scene_id) or {}
+        return scene.get("actual", 0), scene.get("expected")
+
+    def _scene_closed(self, scene_id: str) -> bool:
+        """Whether a scene reached its share of the target, so its author is done; an operator
+        message still waiting for it keeps it open."""
+        actual, expected = self._scene_progress(scene_id)
+        return expected is not None and actual >= expected and not any(
+            message["kind"] == "user" for message in Thread(self.store.root, scene_id).pending())
 
     def _facts(self, scene_id: str, summary: dict) -> dict:
         """Host-owned results for one scene; authors never supply these."""
@@ -264,9 +288,11 @@ class Pipeline:
         for key, submission in self.store.data["submissions"].items():
             if submission.get("scene") == scene_id and submission.get("task"):
                 latest[submission["task"]] = (key, submission)
-        left = max(0, self.config.budget.submissions - self.store.used_submissions())
+        actual, expected = self._scene_progress(scene_id)
+        limit = self.config.budget.submissions
         return {"progress": f"target {self.store.data['target']} · qualifying {summary.get('n_trajectories', 0)}"
-                            f" · submissions left {left}",
+                            + (f" · this scene {actual}/{expected}" if expected is not None else "")
+                            + (f" · submissions left {max(0, limit - self.store.used_submissions())}" if limit is not None else ""),
                 "tasks": [{"task": task, "revision": key, "status": submission.get("status", "evaluating"),
                            "detail": describe(submission)} for task, (key, submission) in latest.items()]}
 
@@ -308,10 +334,12 @@ class Pipeline:
         """Whether a scene's author has nothing left to do now: its session worked, no message or
         evaluation waits, and it declared itself done or blocked or was checked in on enough."""
         actor = self.store.data["actors"].get(scene_id)
-        if (not actor or not actor.get("session") or actor.get("turn") or actor.get("waiting_permission")
-                or actor.get("slow_rounds") or Thread(self.store.root, scene_id).pending()):
-            return False
         if any(request_id.startswith(scene_id + "/") for request_id in jobs):
+            return False
+        busy = actor and (actor.get("turn") or actor.get("waiting_permission") or actor.get("slow_rounds"))
+        if self._scene_closed(scene_id) and not busy:
+            return True  # also a scene never started: it has nothing left to do
+        if not actor or not actor.get("session") or busy or Thread(self.store.root, scene_id).pending():
             return False
         failed = failed_call(self.store.root, scene_id)
         if failed and failed.get("seq") != actor.get("model_error_seq"):
@@ -371,6 +399,10 @@ class Pipeline:
             work = Path(actor["workspace"])
             write_json(work / "request.json", {"scene": scene, "feedback": "feedback.md",
                 "target_trajectories": expectations[scene["id"]],
+                # Each task yields at most this many trajectories, and may be revised this often.
+                "trajectories_per_task": self.config.harbor.attempts,
+                "tasks_needed": math.ceil(expectations[scene["id"]] / self.config.harbor.attempts),
+                "revisions_per_task": self.config.budget.revisions_per_task,
                 "global_target": self.store.data["target"], "approved_images": self.config.harbor.approved_images,
                 "judge_model": self.config.role("judge").model, "harbor_version": self.config.harbor.version})
             for name in ("CLAUDE.md", "AGENTS.md"):  # standing role, reloaded by the harness every turn
@@ -387,6 +419,7 @@ class Pipeline:
 
     def _queue(self, scene_id: str, jobs: dict, handled: set, summary: dict, *, closed: str | None, exhausted: bool) -> None:
         """Start queued submissions of one author and record the finished ones."""
+        closed = closed or ("this scene already reached its target" if self._scene_closed(scene_id) else None)
         work = self.store.root / "work" / scene_id
         for directory in (work / ".trajevo", work / ".trajevo/requests"):
             if directory.is_symlink() or not directory.resolve().is_relative_to(work.resolve()):
@@ -447,6 +480,13 @@ class Pipeline:
                 continue
             thread = Thread(self.store.root, scene_id)
             evaluating = any(request_id.startswith(scene_id + "/") for request_id in jobs)
+            if not finishing and not evaluating and self._scene_closed(scene_id):
+                # This scene has what it needs: its author is released without another paid turn.
+                if not thread.has("done", actor.get("epoch", 1)):
+                    self._tell(scene_id, "done", "This scene reached its target. No further submissions will be evaluated.")
+                await self._retire(scene_id, client)
+                self.store.save()
+                continue
             if (not finishing and not evaluating
                     and sum(s not in self.retired for s in clients) > self.config.paseo.max_authors):
                 # Lowering the limit never cancels a paid turn. An idle excess author gives up its
@@ -469,10 +509,9 @@ class Pipeline:
                     continue
             if (not finishing and not evaluating and not thread.pending() and self._declared(scene_id) is None
                     and actor.get("nudges", 0) < self.config.budget.author_nudges):
-                remaining = summary["remaining_trajectories"]
-                left = max(0, self.config.budget.submissions - self.store.used_submissions())
-                self._tell(scene_id, "nudge", f"You are idle with no evaluation pending. {remaining} qualifying trajectories "
-                           f"remain globally and {left} submissions are left. Revise rejected tasks or create new ones; "
+                actual, expected = self._scene_progress(scene_id)
+                self._tell(scene_id, "nudge", f"You are idle with no evaluation pending. This scene has {actual} of its "
+                           f"{expected} qualifying trajectories. Revise rejected tasks or create new ones; "
                            "if this scene needs nothing more, declare it done.")
                 actor["nudges"] = actor.get("nudges", 0) + 1
             try:
@@ -528,7 +567,7 @@ class Pipeline:
             if not await prepare(self.store, self.config, self.deployment):
                 return export_run(self.store, self.config)
             await self.harbor.preflight()
-            summary = export_run(self.store, self.config)
+            summary = self.summary = export_run(self.store, self.config)
             if summary["target_reached"]:
                 self.store.data["status"] = "completed"
                 return summary
@@ -542,7 +581,7 @@ class Pipeline:
                 while True:
                     elapsed = previous_elapsed + time.monotonic() - started
                     self.store.data["elapsed_s"] = elapsed
-                    summary = read_json(self.store.root / "export/summary.json")
+                    summary = self.summary = read_json(self.store.root / "export/summary.json")
                     stopped = (self.store.root / "private/stop").exists()
                     exhausted = self._exhausted(elapsed, stopped)
                     closed = ("the production target was reached" if summary["target_reached"] else
@@ -551,7 +590,7 @@ class Pipeline:
                     for scene_id in clients:
                         self._queue(scene_id, jobs, handled, summary, closed=closed, exhausted=exhausted)
                         self.store.save()
-                    summary = read_json(self.store.root / "export/summary.json")
+                    summary = self.summary = read_json(self.store.root / "export/summary.json")
                     exhausted = self._exhausted(elapsed, stopped)
                     if (summary["target_reached"] or exhausted) and not jobs:
                         self.store.data["status"] = "stopped" if stopped else ("completed" if summary["target_reached"] else (

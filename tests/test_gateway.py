@@ -355,3 +355,28 @@ async def test_other_refusals_are_not_sent_again(tmp_path: Path, monkeypatch) ->
     upstream = Refusing(1, "max_tokens: field required")
     status, text, records = await _through(tmp_path, upstream, monkeypatch)
     assert status == 400 and upstream.calls == 1 and len(records) == 1 and "max_tokens" in records[0]["response"]["raw"]
+
+
+async def test_a_silent_upstream_is_cut_off_after_the_first_byte_timeout(tmp_path: Path, monkeypatch) -> None:
+    import trajevo.data.gateway as gateway_module
+    monkeypatch.setattr(gateway_module, "FIRST_BYTE_TIMEOUT_S", 0.3)
+    async def silent(request: web.Request) -> web.StreamResponse:
+        await asyncio.sleep(5)
+        return web.Response(text="late")
+    app = web.Application()
+    app.router.add_post("/v1/messages", silent)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = free_port()
+    await web.TCPSite(runner, "127.0.0.1", port).start()
+    gateway, gw = await _start(tmp_path, f"http://127.0.0.1:{port}")
+    try:
+        async with aiohttp.ClientSession() as session:
+            started = asyncio.get_running_loop().time()
+            async with session.post(f"{gw}/r/job/agent/strong/v1/messages", json=_anthropic_body(True)) as response:
+                assert response.status == 502 and asyncio.get_running_loop().time() - started < 3
+        (record,) = read_jsonl(tmp_path / "job.jsonl")
+        assert record["status"] == 502 and "no answer in time" in record["error"]
+    finally:
+        await gateway.stop()
+        await runner.cleanup()

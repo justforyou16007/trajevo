@@ -60,6 +60,11 @@ class Store:
     def save(self) -> None:
         write_json(self.path, self.data)
 
+    def checked_revisions(self, scene: str, task: str) -> int:
+        """How many revisions of one task were checked; unscored infrastructure errors do not count."""
+        return sum(item.get("scene") == scene and item.get("task") == task and item.get("status") in ("evaluating", "accepted", "rejected")
+                   for item in self.data["submissions"].values())
+
     def used_submissions(self) -> int:
         return sum(item.get("status") in ("evaluating", "accepted", "rejected")
                    for item in self.data["submissions"].values())
@@ -73,9 +78,10 @@ class Store:
         def without_adjustable(data):
             result = {key: value for key, value in data.items() if key != "desk"}  # the desk is not part of a run
             result["roles"] = {name: role for name, role in data["roles"].items() if name != "desk"}
-            # Time limits and how much runs at once may change when continuing; nothing they produce depends on them.
-            for section, fields in (("paseo", ("timeout_s", "max_authors")), ("harbor", ("timeout_s", "concurrency")),
-                                    ("budget", ("seconds",))):
+            # Limits on time, on spending and on how much runs at once may change when continuing;
+            # nothing they produce depends on them.
+            for section, fields in (("paseo", ("timeout_s", "max_authors", "max_runs")), ("harbor", ("timeout_s", "concurrency")),
+                                    ("budget", ("seconds", "submissions", "revisions_per_task"))):
                 result[section] = {key: value for key, value in data[section].items() if key not in fields}
             return result
         if without_adjustable(self.data["config"]) != without_adjustable(config.public()):

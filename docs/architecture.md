@@ -13,7 +13,7 @@
 
 Paseo 公开 CLI、Harbor CLI/JobConfig 与 Gateway 是适配边界。宿主复用外部 Paseo daemon，容器使用原生 Paseo。Harbor 已提供的静态检查与评审直接使用原生命令，TrajEvo 只保留自身策略规则。
 作者输入统一为 request.json、feedback.md、选定材料和宿主消息。代码负责可核验的提交契约与结果事实，Agent 决定内部工作方式并只记录自己的判断。
-运行结束即移除本次的容器和网络（作者等待回答时除外）；状态都在宿主挂载目录，继续时重建容器。
+运行结束时作者容器只停止、不删除，继续时直接启动；运行网关和 Harbor 试次留下的容器、网络、镜像删除（作者等待回答时一律保留）。状态都在宿主挂载目录。
 提交报告区分 invalid、rejected、accepted 和 infrastructure_error。格式和 lint 错误不占额度；评审或试次的基础设施错误暂停生产，继续时重试同一不可变修订并复用已完成的 Harbor 证据，不当作模型失败或另买一次评审或求解。结果不确定的消息投递按已送达处理，不会重发。agent 的一轮若因模型调用失败而结束（网关记录里最后一次调用是错误），宿主请它继续，不把未完成的产出当结果判定；连续 3 次后不再续接。中转服务因所选通道不同而拒绝的请求（`must be passed back` 这类 400）由网关在返回前自动重发，最多 3 次；被拒的请求没有生成内容，不会重复计费。
 生产策略只包含显式预算、来源隔离、严格通过和训练上下文质量，不预设数据集或强制采样难度窗。
 
@@ -28,5 +28,6 @@ Paseo 公开 CLI、Harbor CLI/JobConfig 与 Gateway 是适配边界。宿主复�
 | 作者工作区 `work/<scene>/` 的任务、笔记、提交请求 | 该场景作者；角色文件由宿主写入 |
 | 总控目录 `desk.home` 的 `CLAUDE.md`、`.mcp.json`、`.claude/`、`.trajevo/claude/`，Paseo `config.json` 里的 `trajevo` provider | `trajevo setup` |
 | 总控网关状态 `desk.home/.trajevo/state/` | `trajevo setup` 和 `trajevo mcp`（启动时按当前配置检查网关） |
+| `.trajevo/wiki/events.jsonl`（分析的判断：source/idea/problem/lesson 和边） | 宿主分析（`trajevo wiki`，写入前对照原题检查）；来源准备完成前只保留草稿，完成后按当前原题库复查再公开；页面、`index.md`、`query_pack.md` 由事件和各运行的 `run.json` 在项目锁内重新生成，已有页面原子替换；主控只读，作者读不到 |
 
 复杂任务能力由 Harbor 原生格式提供；各模型服务对 Responses、ACP、MCP、judge 的兼容性仍需实际验证，不能由架构图保证。

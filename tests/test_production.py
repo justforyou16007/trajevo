@@ -510,3 +510,41 @@ async def test_ungraded_native_result_is_infrastructure_error(tmp_path, monkeypa
     monkeypatch.setattr(pipeline.harbor, "evaluate", evaluate)
     report = await pipeline.submit("s1", {"task": "tasks/audit"})
     assert report["status"] == "infrastructure_error" and store.used_submissions() == 0
+
+
+async def test_a_task_may_be_revised_a_limited_number_of_times(tmp_path, monkeypatch):
+    store, config = store_at(tmp_path, target=5)
+    config.budget.revisions_per_task = 2
+    task = task_at(store.root / "work/s1/tasks/audit")
+    pipeline = Pipeline(store, config)
+    calls = []
+    async def evaluate(key, *args, **kwargs):
+        calls.append(key)
+        if len(calls) == 2:
+            raise RuntimeError("gateway unavailable")  # unscored: it uses no revision
+        return {"accepted": False, "attempts": [], "oracle": {"graded": True, "passed": False}, "nop": {"graded": True, "passed": False}}
+    monkeypatch.setattr(pipeline.harbor, "evaluate", evaluate)
+    reports = []
+    for version in range(5):
+        (task / "instruction.md").write_text(f"Audit the invoice records, version {version}.", encoding="utf-8")
+        reports.append(await pipeline.submit("s1", {"task": "tasks/audit"}))
+    assert [r["status"] for r in reports] == ["rejected", "infrastructure_error", "rejected", "rejected", "revision_limit"]
+    assert [r.get("revisions_left") for r in reports[:4]] == [2, 2, 1, 0]
+    assert len(calls) == 4 and "design a new, independent task" in reports[-1]["error"] and not reports[-1]["budget_counted"]
+    other = task_at(store.root / "work/s1/tasks/other")  # another task starts with all its revisions
+    assert (await pipeline.submit("s1", {"task": "tasks/other"}))["status"] == "rejected" and other.is_dir()
+    assert config.budget.submissions is None and not pipeline._out_of_submissions()  # no overall cap by default
+
+
+def test_the_solver_compacts_at_the_export_limit_and_long_runs_are_kept(tmp_path):
+    from trajevo.data.export import trajectory
+    store, config = store_at(tmp_path)
+    harbor = Pipeline(store, config).harbor
+    agent, _ = harbor.agent("solver", "job")
+    assert agent["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == str(config.export.max_tokens)
+    config.roles["solver"] = config.role("solver").model_copy(update={"options": {"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "150000"}}})
+    assert harbor.agent("solver", "job")[0]["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "150000"  # an explicit setting wins
+    recording(tmp_path / "solver.jsonl")
+    config.export.max_tokens = 10  # far below the recording's bytes: without a tokenizer nothing is guessed
+    segments, problems = trajectory({"log": str(tmp_path / "solver.jsonl")}, config, [])
+    assert segments and problems == []

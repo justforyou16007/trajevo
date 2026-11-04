@@ -32,13 +32,20 @@ INSTRUCTIONS = (
     "there are new events or the user comes back, and report what matters in plain language.")
 
 
+# Runs belong to the desk conversation that started them; another one acts on them only when asked.
+TAKE_OVER = {"type": "boolean", "default": False,
+             "description": "Act on a run another desk conversation started. Only when the user explicitly asked for that run."}
+
+
 def _run(name: str) -> dict:
     return {"type": "string", "description": f"Run name{name}: lowercase letters, digits, '.', '_' or '-'."}
 
 
 TOOLS = [
-    {"name": "runs", "description": "List the runs in this project with status, progress and whether a process works on them.",
+    {"name": "runs", "description": "List the runs in this project with status, progress, whether a process works on them and whether this conversation started them.",
      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
+    {"name": "wiki", "description": "The project's analysis knowledge base: what analyses found about sources, which task directions worked and which did not, recurring problems and lessons, with every run's results. Without node: the query pack to read before planning a request. With node (for example idea:inbox-triage or run:order-audit): that entry's page.",
+     "inputSchema": {"type": "object", "properties": {"node": {"type": "string"}}, "additionalProperties": False}},
     {"name": "run_status", "description": "One run in detail: status, progress, budget left, scenes, every task revision with why it was accepted or rejected, author questions and background evaluations.",
      "inputSchema": {"type": "object", "properties": {"run": _run("")}, "required": ["run"], "additionalProperties": False}},
     {"name": "scene_plan", "description": "The analysis result of a run: its scenes and feedback, with plan_sha256. Show this to the user before start_production, which needs the same plan_sha256.",
@@ -53,11 +60,11 @@ TOOLS = [
                      "required": ["name", "prompt"], "additionalProperties": False}},
     {"name": "start_production", "description": "Paid. Start producing tasks and trajectories for an analysed run. Needs the plan_sha256 from scene_plan and the user's agreement.",
      "inputSchema": {"type": "object", "properties": {"run": _run(""), "target": {"type": "integer", "minimum": 1, "description": "Qualifying complete solver trajectories to produce."},
-                                                      "plan_sha256": {"type": "string"}}, "required": ["run", "target", "plan_sha256"], "additionalProperties": False}},
+                                                      "plan_sha256": {"type": "string"}, "take_over": TAKE_OVER}, "required": ["run", "target", "plan_sha256"], "additionalProperties": False}},
     {"name": "continue_run", "description": "Paid. Continue a run that ended or was interrupted: delivers queued messages, collects background evaluations and retries infrastructure errors.",
-     "inputSchema": {"type": "object", "properties": {"run": _run("")}, "required": ["run"], "additionalProperties": False}},
+     "inputSchema": {"type": "object", "properties": {"run": _run(""), "take_over": TAKE_OVER}, "required": ["run"], "additionalProperties": False}},
     {"name": "rewind_scene", "description": "Paid. Replace one scene's author session and continue the run; notes, submissions and evidence are kept. reset_workspace also archives that scene's workspace.",
-     "inputSchema": {"type": "object", "properties": {"run": _run(""), "scene": {"type": "string"}, "reset_workspace": {"type": "boolean", "default": False}},
+     "inputSchema": {"type": "object", "properties": {"run": _run(""), "scene": {"type": "string"}, "reset_workspace": {"type": "boolean", "default": False}, "take_over": TAKE_OVER},
                      "required": ["run", "scene"], "additionalProperties": False}},
     {"name": "fork_run", "description": "Paid. Start a new run that reuses another run's finished analysis, for example to produce with a changed configuration.",
      "inputSchema": {"type": "object", "properties": {"run": _run(" to reuse"), "name": _run(" for the new run"), "target": {"type": "integer", "minimum": 1}},
@@ -68,9 +75,9 @@ TOOLS = [
                                                       "persona": {"type": "string", "description": "With simulated_user: persona file inside the task."}},
                      "required": ["name", "task", "target"], "additionalProperties": False}},
     {"name": "stop_run", "description": "Stop a run. Evaluations it left running end, unscored, and continuing the run retries them.",
-     "inputSchema": {"type": "object", "properties": {"run": _run("")}, "required": ["run"], "additionalProperties": False}},
+     "inputSchema": {"type": "object", "properties": {"run": _run(""), "take_over": TAKE_OVER}, "required": ["run"], "additionalProperties": False}},
     {"name": "message_author", "description": "Send the user's words to one agent of a run (a scene id such as s1, or analysis). It receives them when idle; continue the run if it has ended.",
-     "inputSchema": {"type": "object", "properties": {"run": _run(""), "agent": {"type": "string"}, "text": {"type": "string"}},
+     "inputSchema": {"type": "object", "properties": {"run": _run(""), "agent": {"type": "string"}, "text": {"type": "string"}, "take_over": TAKE_OVER},
                      "required": ["run", "agent", "text"], "additionalProperties": False}},
 ]
 
@@ -98,13 +105,36 @@ class Desk:
         path = store.root / "export/summary.json"
         return read_json(path) if path.exists() else {}
 
+    def mine(self, store: Store) -> bool:
+        """Whether this desk conversation started or continued the run. Outside a conversation
+        (no Paseo agent) every run is reachable."""
+        agent = os.environ.get("PASEO_AGENT_ID")
+        return not agent or (store.data.get("desk") or {}).get("agent") == agent
+
+    def claim(self, store: Store, take_over: bool) -> None:
+        """A run another conversation owns is left alone unless the operator asked for it."""
+        if take_over is not True and (store.data.get("desk") or {}).get("agent") and not self.mine(store):
+            raise ToolError(f"{store.root.name} was started by another desk conversation; ask the user before "
+                            "acting on it, and pass take_over only if they say so")
+
     # Read-only tools
 
     def runs(self) -> dict:
         return {"runs": [{"run": store.root.name, "status": store.data["status"], "active": runs.active(store),
                           "target": store.data["target"], "qualifying": self.summary(store).get("n_trajectories", 0),
-                          "created_at": time.strftime("%Y-%m-%d %H:%M", time.localtime(store.data["created_at"]))}
+                          "created_at": time.strftime("%Y-%m-%d %H:%M", time.localtime(store.data["created_at"])),
+                          "this_conversation": self.mine(store)}
                          for store in runs.runs(self.project)]}
+
+    def wiki(self, node: str | None = None) -> dict:
+        from trajevo.production.wiki import Wiki
+        wiki = Wiki(self.project, self.config())
+        if node is None:
+            return {"query_pack": wiki.regenerate(), "note": "call wiki with a node for its page"}
+        nodes, edges = wiki.model()
+        if not isinstance(node, str) or node not in nodes:
+            raise ToolError(f"no wiki entry {node}")
+        return {"node": node, "page": wiki.page(node, nodes, edges)}
 
     def run_status(self, run: str) -> dict:
         from trajevo.production.pipeline import describe
@@ -115,7 +145,8 @@ class Desk:
             "run": run, "status": data["status"], "active": runs.active(store), "mode": data.get("mode", "produce"),
             "prompt": runs.redact(store, data["prompt"])[:2000], "target": data["target"],
             "qualifying": summary.get("n_trajectories", 0), "sft_records": summary.get("sft_records", 0),
-            "submissions_left": max(0, data["config"]["budget"]["submissions"] - used),
+            "this_conversation": self.mine(store), "scene_progress": summary.get("scenarios", {}),
+            "submissions_left": None if data["config"]["budget"].get("submissions") is None else max(0, data["config"]["budget"]["submissions"] - used),
             "elapsed_minutes": round(runs.elapsed(store) / 60, 1),
             "scenes": [{"id": s["id"], "title": s.get("title")} for s in data["scenes"]],
             "tasks": [{"revision": key, "scene": item.get("scene"), "task": item.get("task"), "status": item.get("status"),
@@ -202,6 +233,8 @@ class Desk:
         root = runs.run_root(self.project, name)
         if (root / "run.json").exists():
             store = Store(root)
+            if not self.mine(store):
+                raise ToolError(f"run {name} belongs to another desk conversation; choose a new name")
             if store.data["prompt"] != prompt:
                 raise ToolError(f"run {name} already exists with another request; choose a new name")
             return {"run": name, "status": store.data["status"], "note": "this run already exists; nothing new was started"}
@@ -213,8 +246,9 @@ class Desk:
         self.launch(store)
         return {"run": name, "status": "analysing", "note": "analysis runs in the background; an event arrives when it finishes"}
 
-    def start_production(self, run: str, target: int, plan_sha256: str) -> dict:
+    def start_production(self, run: str, target: int, plan_sha256: str, take_over: bool = False) -> dict:
         store = self.store(run)
+        self.claim(store, take_over)
         if store.data.get("mode") == "evaluate" or store.data["target"] is not None:
             raise ToolError(f"{run} already has a target; use continue_run")
         if store.data["status"] != "prepared":
@@ -225,8 +259,9 @@ class Desk:
         self.launch(store, "--target", str(target))
         return {"run": run, "status": "producing", "target": target}
 
-    def continue_run(self, run: str) -> dict:
+    def continue_run(self, run: str, take_over: bool = False) -> dict:
         store = self.store(run)
+        self.claim(store, take_over)
         if store.data["status"] == "prepared" and store.data["target"] is None:
             raise ToolError(f"{run} is analysed but has no target; use start_production after the user agrees")
         if store.data["status"] == "completed":
@@ -234,8 +269,9 @@ class Desk:
         self.launch(store)
         return {"run": run, "status": "continuing"}
 
-    def rewind_scene(self, run: str, scene: str, reset_workspace: bool = False) -> dict:
+    def rewind_scene(self, run: str, scene: str, reset_workspace: bool = False, take_over: bool = False) -> dict:
         store = self.store(run)
+        self.claim(store, take_over)
         if scene not in store.data["actors"] or scene == "analysis":
             raise ToolError(f"{run} has no started scene {scene}")
         self.launch(store, "--rewind-scene", scene, *(("--reset-workspace",) if reset_workspace is True else ()))
@@ -273,14 +309,17 @@ class Desk:
         self.launch(store)
         return {"run": name, "status": "evaluating", "target": target}
 
-    def stop_run(self, run: str) -> dict:
-        root = self.store(run).root
+    def stop_run(self, run: str, take_over: bool = False) -> dict:
+        store = self.store(run)
+        self.claim(store, take_over)
+        root = store.root
         result = asyncio.run(runs.stop(root))
         return {"run": run, "status": result["status"],
                 "note": "its process finishes the evaluations in progress, then stops" if result["status"] == "stop_requested" else ""}
 
-    def message_author(self, run: str, agent: str, text: str) -> dict:
+    def message_author(self, run: str, agent: str, text: str, take_over: bool = False) -> dict:
         store = self.store(run)
+        self.claim(store, take_over)
         if not isinstance(text, str) or not text.strip():
             raise ToolError("text must not be empty")
         try:

@@ -415,6 +415,7 @@ async def test_at_most_max_authors_run_and_a_finished_one_gives_its_place(tmp_pa
     store, config = production(tmp_path, author_nudges=0)
     config.paseo.max_authors = 2
     store.data["scenes"] = [{"id": f"s{n}", "title": f"Scene {n}", "prompt": "Reconcile orders", "materials": []} for n in (1, 2, 3)]
+    store.data["target"] = 3  # all three scenes need work; zero-target scenes are skipped
     store.save()
     monkeypatch.setattr("trajevo.agents.threads.TURN_START_GRACE_S", 0)
     pipeline = Pipeline(store, config)
@@ -721,3 +722,78 @@ async def test_failure_to_stop_an_excess_container_pauses_before_sending_message
     await asyncio.wait_for(pipeline.produce(), 5)
     assert pipeline.infrastructure_failed and not any(c.sent for c in clients.values())
     assert store.data["status"] == "infrastructure_error"
+
+
+async def test_a_scene_that_reached_its_share_is_released_and_evaluates_nothing_more(tmp_path, monkeypatch):
+    store, config = production(tmp_path)
+    store.data["scenes"] += [{"id": "s2", "title": "Refunds", "prompt": "Refund orders", "materials": []},
+                             {"id": "s3", "title": "Returns", "prompt": "Return orders", "materials": []}]
+    store.save()
+    monkeypatch.setattr("trajevo.agents.threads.TURN_START_GRACE_S", 0)
+    pipeline = Pipeline(store, config)
+    started, stopped, rounds, containers = [], [], [], []
+
+    class Author(Client):
+        def __init__(self, store_, config_, scene):
+            super().__init__(status="running")
+            self.scene, self.actor = scene, store.data["actors"][scene]
+        async def start(self, prompt):
+            started.append(self.scene)
+            self.actor["session"] = f"session-{self.scene}"
+            return True
+        async def poll(self):
+            return {"status": "running" if len(rounds) < 3 else "idle", "pending_permissions": [], "last_error": None}
+        async def stop(self):
+            stopped.append(self.scene)
+    async def ready(*args):
+        return True
+    async def author(scene, role):
+        containers.append(scene)
+        return store.data["actors"].setdefault(scene, {"location": "container", "role": role, "workspace": str(store.root / "work" / scene),
+                                                       "url": "http://127.0.0.1:1", "handoff_complete": True})
+    async def stop_author(scene):
+        stopped.append(scene + " container")
+    def export(store_, config_):
+        rounds.append(1)
+        s2 = 1 if len(rounds) > 2 else 0  # s2 reaches its share while its author works
+        summary = {"target_reached": False, "remaining_trajectories": 2, "n_trajectories": 1 + s2,
+                   "scenarios": {"s1": {"expected": 1, "actual": 1}, "s2": {"expected": 1, "actual": s2}, "s3": {"expected": 2, "actual": 0}}}
+        write_json(store.root / "export/summary.json", summary)
+        return summary
+    async def submit(scene, request):
+        pytest.fail("a scene at its target evaluates nothing more")
+    for name, value in (("prepare", ready), ("Paseo", Author), ("export_run", export)):
+        monkeypatch.setattr(f"trajevo.production.pipeline.{name}", value)
+    for name, value in (("gateway", ready), ("author", author), ("stop_author", stop_author)):
+        monkeypatch.setattr(pipeline.deployment, name, value)
+    monkeypatch.setattr(pipeline.harbor, "preflight", ready)
+    monkeypatch.setattr(pipeline, "submit", submit)
+    write_json(store.root / "work/s2/.trajevo/requests/late.json", {"task": "tasks/late"})
+    await asyncio.wait_for(pipeline.produce(), 5)
+    assert containers == ["s2", "s3"]  # s1 had its share already: no author was started for it
+    assert stopped[:2] == ["s2", "s2 container"]  # s2 is released once it has its share; s3 keeps working
+    assert "s2" not in started  # released before it was sent another (paid) turn
+    history = Thread(store.root, "s2").history()
+    assert any("not evaluated: this scene already reached its target" in m["body"] for m in history)
+    assert history[-1]["kind"] == "done" and "reached its target" in history[-1]["body"]
+    brief = read_json(store.root / "work/s3/request.json")
+    assert brief["tasks_needed"] == brief["target_trajectories"] // brief["trajectories_per_task"] and brief["revisions_per_task"] == 5
+
+
+async def test_scenes_with_zero_targets_never_start_authors(tmp_path, monkeypatch):
+    from trajevo.data.export import export_run
+    store, config = production(tmp_path)
+    store.data["target"] = 1
+    store.data["scenes"] += [{"id": "s2", "title": "Refunds", "prompt": "Refund orders", "materials": []},
+                             {"id": "s3", "title": "Returns", "prompt": "Return orders", "materials": []}]
+    store.save()
+    pipeline = Pipeline(store, config)
+    pipeline.summary = export_run(store, config)
+    started = []
+    async def start(scenes, clients):
+        for scene in scenes:
+            started.append(scene["id"])
+            clients[scene["id"]] = Client()
+    monkeypatch.setattr(pipeline, "_start_authors", start)
+    assert await pipeline._fill_slots({}, {})
+    assert started == ["s1"]

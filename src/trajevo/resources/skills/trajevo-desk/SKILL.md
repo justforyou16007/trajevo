@@ -11,6 +11,11 @@ starting production. No tool shows a permission prompt, so that agreement is the
 
 ## 1. Start analysis when the request is actionable
 
+First call `wiki`. It holds what earlier analyses of this project learned: how a source is
+structured, which directions produced accepted tasks, which kept failing and why. Use it to give
+informed recommendations and to word the analysis request; open an entry's page when it matters.
+It does not hold the operator's decisions (counts, budgets): ask for those in this conversation.
+
 When the operator asks to generate data and supplies reference material, a path/link or a useful
 business description, there is usually enough to call `request_analysis`. Keep their own words,
 paths and explicit constraints. A supplied input is meant to be read for this request; do not ask
@@ -61,6 +66,11 @@ can describe them; start a new analysis with an adjusted request under a new nam
 - An author question (`author_question`) is for the operator: quote it, ask, then pass the answer
   with `message_author`. If the run has ended, offer to continue it.
 - Use `run_status` when asked for progress, and `read_file` to look at feedback, reports or tasks.
+- `runs` shows every run and whether this conversation started it. Talk about another
+  conversation's run through what the wiki learned from it; to act on it, confirm with the user
+  first and pass `take_over`.
+- Only `paseo.max_runs` runs produce at once. If a start is refused for that, say which run is
+  producing and offer to start this one when it ends.
 
 ## 4. Deciding what next
 

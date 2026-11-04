@@ -8,6 +8,7 @@
 | model | 各角色默认模型 |
 | endpoints | 服务地址、直接 api_key、认证头方式；可配置多个独立服务 |
 | roles | desk/analysis/author/solver/user/judge 各自的 model、endpoint、harness、原生 options；desk（总控）和 analysis 使用宿主 CLI，desk 只支持 claude-code，不计入运行的配置身份 |
+| paseo.max_runs | 同时在生产的运行数，默认 1；分析不受限。超出时总控继续或开始生产会被拒绝并说明原因 |
 | paseo.command/home | 宿主已安装的 Paseo CLI argv（默认 [paseo]），以及可选的 Paseo home；复用其服务，不拥有或重启已有 daemon |
 | desk.home/title | 总控目录（默认 `~/.trajevo/desk`，`trajevo setup` 写入，必须在 git 仓库之外）及其在 Paseo 里的项目名（默认 trajevo-desk）；不计入运行的配置身份 |
 | paseo | 作者镜像（含 `trajevo-task`、`trajevo-notes`，默认 trajevo-author:0.15.0）、作者网页监听地址/端口、分析/作者的可选单轮超时和轮询间隔 |
@@ -22,17 +23,18 @@
 | harbor.approved_images | 任务允许使用的基础镜像与预构建镜像 |
 | harbor.lint_ignore | 提交时 `harbor lint` 默认规则中要忽略的规则名；有发现即 invalid，不占提交数。替代隔离检查的规则（共享验证器、privileged、宿主挂载等）不可忽略 |
 | harbor.review/review_rubric/review_ignore | 是否在付费试次前运行 `harbor check` 评审（默认开启）、可选 rubric 文件、忽略的评审项；未通过为 rejected |
-| budget | 可选总生产时限、有效修订提交数；`author_nudges` 是作者空闲且无待处理事项时的连续提醒次数（新提交清零），`analysis_retries` 是分析产出不合格时发回同一会话修正的次数（被模型服务错误打断的一轮不算产出，也不占这个次数）；格式错误与基础设施错误不占提交数 |
+| budget | 可选总生产时限；`revisions_per_task`（默认 5）是同一个任务首次检查后还能修订几次，用完后作者要另起新任务；`submissions` 是整轮检查过的修订数的可选总上限（默认不限）；`author_nudges` 是作者空闲且无待处理事项时的连续提醒次数（新提交清零），`analysis_retries` 是分析产出不合格时发回同一会话修正的次数（被模型服务错误打断的一轮不算产出，也不占这个次数）；格式错误与基础设施错误不占提交数 |
 | leakage | 来源别名、文本重合阈值、私有材料保护参数 |
-| export | 上下文长度上限、可选本地 tokenizer JSON、偏好对开关 |
+| export | `max_tokens` 是 solver 的上下文窗口：Claude Code 在此处自动压缩（最小 100000），一次运行因此拆成多段，每段一条 SFT 记录，计数仍按一次完整运行；可选本地 tokenizer JSON 用于导出时核对长度；偏好对开关 |
 
 `--target` 由 `trajevo start` 给出，统计完整合格轨迹。不会默认要求 teacher 多轮通过率处于某个难度区间。
 `paseo.timeout_s`、`harbor.timeout_s`、`budget.seconds` 均默认为 `null`，不因运行时长中断。
-需要限时可填写正数秒；继续已有生产时允许调整这三个时间设置以及 `paseo.max_authors`、`harbor.concurrency`，其余执行配置仍需一致（否则用 `--fork-from` 复用分析开新目录）。
-提交数和提醒次数预算仍有效，总控的停止或 CLI 的 `stop` 也始终可用。
+需要限时可填写正数秒；继续已有生产时允许调整这三个时间设置以及 `paseo.max_authors`、`paseo.max_runs`、`harbor.concurrency`、`budget.submissions`、`budget.revisions_per_task`，其余执行配置仍需一致（否则用 `--fork-from` 复用分析开新目录）。
+修订次数和提醒次数预算仍有效，总控的停止或 CLI 的 `stop` 也始终可用。
 Harbor 任务自身的 `task.toml` 仍决定原生阶段时限：生成任务默认不设置 solver 时限；
 verifier 默认 600 秒，耗时检查可在任务中增大；环境构建、服务健康检查等基础设施超时仍有效。
-不提供 tokenizer 时，长度检查使用保守 UTF-8 字节上界，不宣称是准确 token 数。
+不提供 tokenizer 时，导出不再按长度丢弃轨迹，长度由 solver 的压缩控制。
+每个场景按方案分到目标条数；作者从 `request.json` 得知本场景要几条、需要几个通过的任务（目标 ÷ `harbor.attempts`，向上取整）。场景到量后不再评估它的提交，作者被释放。
 
 作者与求解 CLI 由原生适配器按 harness 和任务内容拼接参数；MCP 与用户交互来自任务声明，没有通用 args 模板。
 `options` 留给原生实现的高级参数；不要通过 options 注入真实 key，使用 endpoints。

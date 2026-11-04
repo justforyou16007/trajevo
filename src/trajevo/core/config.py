@@ -63,6 +63,7 @@ class PaseoSettings(Settings):
     timeout_s: float | None = Field(default=None, gt=0)
     poll_s: float = Field(default=1, gt=0)
     max_authors: int = Field(default=4, ge=1)  # author containers running at once; other scenes wait
+    max_runs: int = Field(default=1, ge=1)  # runs producing at once: the limits above are per run, the machine is shared
 
 
 class HarborSettings(Settings):
@@ -99,7 +100,8 @@ class DeskSettings(Settings):
 
 class Budget(Settings):
     seconds: float | None = Field(default=None, gt=0)
-    submissions: int = Field(default=32, ge=1)
+    submissions: int | None = Field(default=None, ge=1)  # optional cap on checked revisions over the whole run
+    revisions_per_task: int = Field(default=5, ge=0)  # times one task may be revised after its first check
     author_nudges: int = Field(default=2, ge=0)
     analysis_retries: int = Field(default=2, ge=0)
 
@@ -117,7 +119,7 @@ class LeakageConfig(Settings):
 
 
 class ExportSettings(Settings):
-    max_tokens: int = Field(default=131072, ge=1)
+    max_tokens: int = Field(default=131072, ge=1)  # solver context in tokens; Claude Code compacts at it (100000 at least)
     tokenizer: str | None = None
     pairs: bool = False
     compaction_markers: list[str] = Field(default_factory=lambda: [

@@ -20,6 +20,7 @@ paseo:
   port: 0                       # choose a free local port per author
   timeout_s: null                # no analysis/author turn deadline; optional seconds
   max_authors: 4                # author containers running at once; other scenes wait for a finished one
+  max_runs: 1                   # runs producing at once; the limits above are per run
 desk:
   home: ~/.trajevo/desk          # desk directory written by `trajevo setup`; must be outside any git repository
   title: trajevo-desk            # its project name in Paseo
@@ -36,13 +37,14 @@ harbor:
   review_ignore: []             # rubric criteria that may fail without rejecting the task
 budget:
   seconds: null                 # no overall wall-clock deadline; optional seconds
-  submissions: 32              # checked revisions; invalid packages/infra errors do not count
+  revisions_per_task: 5         # revisions of one task after its first check; then a new task
+  submissions: null             # optional cap on checked revisions over the run; invalid packages/infra errors do not count
   author_nudges: 2              # check-ins on an idle author with nothing pending; reset by each new submission
   analysis_retries: 2           # times the analysis session may fix output the host rejected
 leakage:
   source_labels: []              # optional names/aliases to reject in final tasks
   max_containment: 0.3
 export:
-  max_tokens: 131072
-  tokenizer: null                # optional local tokenizer JSON; otherwise conservative byte bound
+  max_tokens: 131072            # solver context window; Claude Code compacts at it (100000 at least)
+  tokenizer: null                # optional local tokenizer JSON to check segment lengths
   pairs: false

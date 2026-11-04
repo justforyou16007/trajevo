@@ -44,3 +44,7 @@ business needs and capabilities, then guide independent task design. Keep per-qu
 answers and reconstruction recipes out of feedback.md, scene prompts and selected materials;
 authors receive those outputs. Store original question/answer/evaluation text only in the private
 references/texts/ corpus. This does not replace actual business files the operator asked to use.
+
+Before exploring, read the project wiki's query pack (request.json `wiki`). Record each source,
+scene direction, problem and lesson through `wiki.command` as you go, in your own abstract words;
+findings only, not the operator's counts or budgets. feedback.md and scenes never quote the wiki.

@@ -1,5 +1,29 @@
 # Changelog
 
+## [1.4.6] - 2026-11-04
+### Changes
+- Authors revise a task until it passes: `budget.revisions_per_task` (default 5) bounds the revisions of one task after its first check, then the author designs a new one. `budget.submissions` becomes an optional overall cap (default none). Rejected reports say how many revisions are left.
+- Each scene works to its share of the target. `request.json` tells the author its target, how many trajectories a task yields and how many accepted tasks it needs; once the scene has its share, its submissions are no longer evaluated and its author is told so and released without another turn. A scene that already has its share is not started.
+- `export.max_tokens` is the solver's context window: Claude Code solvers compact at it (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, which an explicit solver env overrides), and export splits a run at compactions into several SFT records. Without a tokenizer nothing is dropped for its length any more; a tokenizer still checks segments.
+- The gateway gives a streaming call 120 s for its first bytes; a silent relay gets a clean 502 instead of a 10-minute wait, and the harness retries.
+- A desk conversation works on its own runs: `runs` marks which conversation started each run, and continuing, rewinding, stopping, producing or messaging another conversation's run needs `take_over`, which the desk passes only when the operator asked. `paseo.max_runs` (default 1) bounds the runs producing at once; analyses are not limited.
+- `paseo.max_runs`, `budget.submissions` and `budget.revisions_per_task` may change when continuing a run.
+- A project knowledge base for the desk and host analysis (`.trajevo/wiki/`). Analysis records the sources it read, scene directions (`idea:`), problems and lessons with typed edges through `trajevo wiki`, and may name the idea a scene tries (`"idea": "idea:<slug>"` in prepared.json). Pages, an index and a query pack of at most 2000 characters are regenerated from the log and from the runs, whose results (scenes, accepted and rejected tasks and why) the host reads from `run.json`; an idea's result follows them. The desk reads it with the `wiki` tool before planning; `runs` lists every run again, marking this conversation's.
+- Wiki records that copy an original task of any run in the project are refused.
+### Fixes
+- Keep wiki drafts private until source preparation completes, and recheck published entries against current reference texts on every read/rebuild. Newly identified copies are omitted from shared pages; their private history remains available for correction.
+- Serialize wiki mutations and rebuilds under one project lock, atomically replace existing pages, and remove only entries no longer safe to publish.
+- Reserve a producing run's place before spawning its worker, so a second launch cannot slip through while the first worker has not saved its target. Failed or finished workers do not retain a place.
+- Skip author startup for scenes allocated zero trajectories.
+### Design Rationale
+- A run-wide submission count made authors share a small pool: 32 for 12 scenes left each author two or three revisions. Bounding revisions per task keeps an author improving a promising task and moving on from a hopeless one, which is what costs money.
+- Trajectories count complete solver runs; compaction splits training records, not the target. A byte limit dropped passed, paid trajectories long before Claude Code would have compacted them.
+- Two desk conversations could continue each other's runs and two producing runs doubled the containers on one Docker engine. Other conversations' runs are experience rather than noise, so they reach the desk as analysis knowledge; acting on one still needs the operator.
+- The wiki holds findings only: targets, budgets and other operator decisions change with each request and are asked for in the conversation. Authors keep their own notes, because analysis saw original tasks that must not reach them.
+### Notes & Caveats
+- Run `trajevo setup` to refresh the desk, and rebuild the gateway image (setup does) for the first-byte timeout.
+- A configuration with an explicit `budget.submissions` keeps that cap; remove it to rely on per-task revisions.
+
 ## [1.4.5] - 2026-11-04
 ### Changes
 - Start analysis from an actionable request and supplied materials. The desk uses the findings to recommend scope, tools, deliverables and difficulty; an unknown production target no longer blocks analysis.

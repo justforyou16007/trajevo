@@ -79,20 +79,39 @@ def active(store: Store) -> bool:
         return True
 
 
+def producing(store: Store) -> bool:
+    """A production launch reserves its place before its child persists the target."""
+    if store.data["target"] is not None:
+        return True
+    record = store.root / "private/launch.json"
+    return record.is_file() and read_json(record).get("producing", False) is True
+
+
 def launch(store: Store, config_path: Path, *extra: str, owner: dict | None = None) -> None:
     """Run `trajevo start` for this run in a detached process that outlives its caller. `owner`
     (`{"agent", "project"}`) is the desk conversation that asked: the run reports its events there."""
     config_path = Path(config_path).resolve()
     from trajevo.core.config import load_config
-    store.check_config(load_config(config_path))
+    config = load_config(config_path)
+    store.check_config(config)
     try:
         guard = FileLock(str(store.root / ".launch.lock"), timeout=0)
         guard.acquire()
     except LockTimeout:
         raise RunBusy("this run is already being started") from None
+    # One launch at a time per project, so two cannot both pass the limit on producing runs.
+    place = FileLock(str(store.root.parent / ".launch.lock"), timeout=30)
     try:
+        place.acquire()
         if active(store):
             raise RunBusy("this run is already active")
+        production = store.data["target"] is not None or "--target" in extra
+        if production:  # an analysis needs no authors or trials
+            others = [other.root.name for other in runs(store.root.parent.parent)
+                      if other.root != store.root and active(other) and producing(other)]
+            if len(others) >= config.paseo.max_runs:
+                raise RunBusy(f"{', '.join(others)} is producing and paseo.max_runs is {config.paseo.max_runs}; "
+                              "start this run once that one ended")
         if owner:
             store = Store(store.root)  # nothing works on the run now: this copy is current
             store.data["desk"] = owner  # events from now on go to this conversation
@@ -103,7 +122,7 @@ def launch(store: Store, config_path: Path, *extra: str, owner: dict | None = No
         log.parent.mkdir(exist_ok=True)
         record = store.root / "private/launch.json"
         # Published before the process exists, so even a process that finishes at once finds its own record.
-        write_json(record, {"pid": None, "running": True, "launched_at": launched_at,
+        write_json(record, {"pid": None, "running": True, "producing": production, "launched_at": launched_at,
                             "started_at": time.time(), "elapsed_at_start": store.data.get("elapsed_s", 0)})
         with log.open("ab", buffering=0) as stream:
             stream.write(f"\n--- start {' '.join(extra)} {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n".encode())
@@ -112,7 +131,11 @@ def launch(store: Store, config_path: Path, *extra: str, owner: dict | None = No
                                      stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT, **detached_process())
         with launch_lock(store):
             write_json(record, {**read_json(record), "pid": child.pid, "created": process_created(child.pid)})
+    except LockTimeout:
+        raise RunBusy("another run is being started; try again") from None
     finally:
+        if place.is_locked:
+            place.release()
         guard.release()
 
 

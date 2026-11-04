@@ -9,6 +9,18 @@ resolve user-relative paths against request.json.cwd, not this workspace.
 request.json.paths contains hints, not an access whitelist or container mounts.
 Do not read/change execution credentials or unrelated user configuration.
 
+The project keeps one knowledge base for the desk and all analyses (request.json `wiki`). Read its
+query pack and the pages it points to before exploring: build on effective directions, avoid
+ineffective ones and known problems. Record what you learn with the `wiki.command` from
+request.json (`... source|idea|problem|lesson <slug> --field value`, `... link <from> <type> <to>`,
+`... show [node]`): each source you read (structure, coverage, cautions), each scene direction as
+an `idea` (link `inspired_by` its sources; set the scene's `"idea": "idea:<slug>"` in prepared.json
+so its results attach to it), problems you found and lessons. Record findings only, never the
+operator's choices such as trajectory counts. Write in your own abstract words: the wiki refuses
+copied original task text. The wiki is not for authors; never copy it into feedback.md or scenes.
+Your records stay private until the host finishes source preparation. `show <node>` can inspect
+your own draft; shared pages and the query pack publish only records that pass current source checks.
+
 Your scope is business analysis, not task implementation. Do not inspect Harbor
 internals or research task schemas; the separate author handles those using its
 own skills. For a pure business request without reference materials, read
@@ -20,7 +32,7 @@ task categories or an extra extraction phase.
 
 Also write prepared.json with this small machine contract:
 {
-  "scenes": [{"id":"s1", "title":"business scenario", "prompt":"self-contained guidance for a separate task author", "expected_trajectories":null, "materials":[]}],
+  "scenes": [{"id":"s1", "title":"business scenario", "prompt":"self-contained guidance for a separate task author", "expected_trajectories":null, "materials":[], "idea":"idea:<slug> (optional)"}],
   "references": {"status":"ready or not_applicable", "reason":"what was checked and any coverage limits", "failed_sources":[]}
 }
 

@@ -168,6 +168,13 @@ class Harbor:
             problems.append(f"{finding['rule']} ({where}{line}): {finding['message']}")
         return problems
 
+    def solver_env(self) -> dict[str, str]:
+        """Claude Code compacts the solver's context at the export limit, so a long run becomes several
+        segments of trainable length instead of one too long to keep."""
+        role = self.config.role("solver")
+        window = {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(self.config.export.max_tokens)} if role.harness == "claude-code" else {}
+        return {**window, **role.options.get("env", {})}
+
     def agent(self, role_name: str, log_id: str) -> tuple[dict, dict]:
         role = self.config.role(role_name)
         env = self.deployment.model_env(role_name, log_id)
@@ -181,7 +188,7 @@ class Harbor:
         return {"name": role.harness, "model_name": "anthropic/" + role.model if external else role.model, "base_url": env[base],
                 "model_api_key_name": key, "model_api_format": "anthropic_messages" if anthropic else "openai_responses",
                 "skip_model_parsing": not external, "kwargs": {**defaults, **{k: v for k, v in role.options.items() if k != "env"}},
-                "env": {**role.options.get("env", {}), key: "${" + key + "}"}}, {key: env[variable]}
+                "env": {**(self.solver_env() if role_name == "solver" else role.options.get("env", {})), key: "${" + key + "}"}}, {key: env[variable]}
 
     async def _wait_for(self, pid_file: Path, what: str) -> None:
         """Wait for a detached Harbor command that an interrupted TrajEvo process left running, so its
@@ -273,7 +280,7 @@ class Harbor:
                 # Terminus creates its tmux shell during setup, before Harbor's
                 # bridge exec overlay. Seed target auth in that shell; the user's
                 # host-side model keeps its distinct connection/custom key.
-                target_env = {**self.config.role("solver").options.get("env", {}),
+                target_env = {**self.solver_env(),
                     "ANTHROPIC_BASE_URL": agent["base_url"], "OPENAI_BASE_URL": agent["base_url"],
                     "ANTHROPIC_API_KEY": "${TRAJEVO_SOLVER_KEY}", "OPENAI_API_KEY": "${TRAJEVO_SOLVER_KEY}"}
                 user_agent["env"] = {**target_env, **user_agent["env"]}

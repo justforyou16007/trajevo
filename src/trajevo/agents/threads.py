@@ -200,6 +200,8 @@ def report_body(request_id: str, task: str, report: dict) -> str:
             f"; {attempt['transcript_error']}" if attempt.get("transcript_error") else "")
         problems = f"; trajectory problems: {', '.join(attempt['trajectory_problems'])}" if attempt.get("trajectory_problems") else ""
         lines.append(f"- solver {index + 1:03}: {outcome if attempt.get('graded') else 'not graded: ' + _why(attempt)}{problems}{extra}")
+    if report.get("status") == "rejected" and report.get("revisions_left") is not None:
+        lines.append(f"- Revisions of this task left: {report['revisions_left']}")
     if report.get("remaining_trajectories") is not None:
         lines.append(f"- Global progress: {report['remaining_trajectories']} qualifying trajectories remain")
     lines.append(f"- Full report: `.trajevo/host/reports/{name}.json`")

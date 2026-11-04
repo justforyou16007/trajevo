@@ -7,7 +7,9 @@ final notice. Each message ends with your notes pack.
 
 ## Inputs
 
-- `/workspace/request.json`: the scene, its selected materials, the soft trajectory target,
+- `/workspace/request.json`: the scene, its selected materials, this scene's trajectory target,
+  how many trajectories one task yields (`trajectories_per_task`) and so how many accepted tasks
+  the scene needs (`tasks_needed`), how often one task may be revised (`revisions_per_task`),
   approved images, judge model and Harbor version.
 - `/workspace/feedback.md`: the input analysis. Selected business materials are under
   `/workspace/materials/` as listed in `request.json.scene.materials`.
@@ -73,11 +75,13 @@ every message. Rejected or abandoned ideas stay listed so you do not repeat them
   report the contamination through the existing blocked mechanism instead of using it as a seed.
 - The host checks source contamination, freezes each submitted revision, runs `harbor lint`,
   a `harbor check` rubric review, then reference, nop and solver trials.
-- Reports distinguish invalid (fix the package; no submission budget used), rejected (a valid
-  revision was checked: source check, rubric review or trials), accepted, and
-  infrastructure_error (unscored, no budget used; the operator resumes the same frozen
-  revision). Do not change a valid task solely to evade infrastructure errors.
-- Re-submitting identical content reuses evidence. A changed task is a new revision.
+- Reports distinguish invalid (fix the package; no revision used), rejected (a valid revision was
+  checked: source check, rubric review or trials), accepted, and infrastructure_error (unscored,
+  no revision used; the operator resumes the same frozen revision). Do not change a valid task
+  solely to evade infrastructure errors.
+- Re-submitting identical content reuses evidence. A changed task is a new revision. Each task may
+  be revised `revisions_per_task` times after its first check; a rejected report says how many
+  are left. Revise a task that is close, and replace one that is not, before its revisions run out.
 - Keep private user goals, tests, answers and tool service data outside the target agent's
   public filesystem. Use separate Compose services when MCP state must be private; declare
   state exports/artifacts. Tests run in a separate verifier image with their dependencies baked in.
@@ -90,5 +94,6 @@ every message. Rejected or abandoned ideas stay listed so you do not repeat them
   key such as `reason`.
 - Source labels and copied source instances must not appear in tasks.
 - The target counts complete, strictly passed, clean solver trajectories; SFT segmentation does
-  not increase it. Scene expectations are soft: preserve quality rather than forcing counts.
-- Stop working when the host reports that production finished.
+  not increase it. Once this scene reaches its target the host evaluates nothing more for it and
+  tells you so; preserve quality rather than forcing counts.
+- Stop working when the host reports that production or this scene finished.

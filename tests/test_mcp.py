@@ -153,7 +153,7 @@ def test_reads_are_redacted_and_never_private(project):
     status, _ = call(desk, "run_status", run="orders")
     assert status["tasks"][0]["why"] == "nop passed: the tests do not require the work"
     assert status["agents"][0]["model_error_exhausted"]
-    assert "issued-gateway-token" not in json.dumps(status) and status["submissions_left"] > 0
+    assert "issued-gateway-token" not in json.dumps(status) and status["submissions_left"] is None  # no overall cap by default
     listed, _ = call(desk, "runs")
     assert listed["runs"][0]["run"] == "orders" and "example-private-model-key" not in json.dumps(listed)
 
@@ -263,3 +263,73 @@ def test_desk_role_is_kept_out_of_run_configuration(tmp_path):
     with pytest.raises(ValueError, match="only Claude Code"):
         Config(endpoints={"main": Endpoint(upstream="https://example.invalid")}, roles={"desk": Role(harness="codex")})
     assert runs.run_root(tmp_path, "ok-1") == tmp_path / "runs/ok-1"
+
+
+def test_a_conversation_works_on_its_own_runs_unless_told_to_take_one_over(project, monkeypatch):
+    desk, launched = project
+    mine, theirs = analysed(desk, "mine", "Audit pending orders"), analysed(desk, "theirs", "Another request")
+    for store, agent in ((mine, "agent-a"), (theirs, "agent-b")):
+        store.data.update(desk={"agent": agent, "project": "prj"}, target=2, status="incomplete")
+        store.save()
+    monkeypatch.setenv("PASEO_AGENT_ID", "agent-a")
+    listed = call(desk, "runs")[0]["runs"]  # every run is visible, as the shared wiki is
+    assert {(r["run"], r["this_conversation"]) for r in listed} == {("mine", True), ("theirs", False)}
+    for tool, extra in (("continue_run", {}), ("stop_run", {}), ("message_author", {"agent": "analysis", "text": "hi"})):
+        text, error = call(desk, tool, run="theirs", **extra)
+        assert error and "another desk conversation" in text
+    assert call(desk, "request_analysis", name="theirs", prompt="Another request")[1]
+    assert not call(desk, "continue_run", run="mine")[1]
+    assert not call(desk, "continue_run", run="theirs", take_over=True)[1]  # the user asked for it
+    assert Store(theirs.root).data["desk"]["agent"] == "agent-a" and len(launched) == 2
+
+
+def test_only_max_runs_runs_produce_at_once(project, monkeypatch):
+    desk, launched = project
+    busy, waiting = analysed(desk, "busy", "Audit pending orders"), analysed(desk, "waiting", "Another request")
+    for store in (busy, waiting):
+        store.data.update(target=2, status="incomplete")
+        store.save()
+    write_json(busy.root / "private/launch.json", {"pid": os.getpid(), "created": None, "running": True, "started_at": time.time()})
+    text, error = call(desk, "continue_run", run="waiting")
+    assert error and "busy is producing and paseo.max_runs is 1" in text and launched == []
+    fresh = analysed(desk, "fresh", "A third request")  # an analysis needs no authors: it is not limited
+    fresh.data.update(status="new")
+    fresh.save()
+    assert not call(desk, "request_analysis", name="newer", prompt="A fourth request")[1]
+
+
+def test_production_reserves_a_place_before_its_child_saves_the_target(project, monkeypatch):
+    desk, launched = project
+    first = analysed(desk, "first")
+    analysed(desk, "second")
+    class PendingChild:
+        def __init__(self, argv, **kwargs):
+            launched.append((argv, kwargs))
+            self.pid = os.getpid()  # alive, but has not executed apply_target yet
+    monkeypatch.setattr(runs.subprocess, "Popen", PendingChild)
+    first_plan = call(desk, "scene_plan", run="first")[0]["plan_sha256"]
+    second_plan = call(desk, "scene_plan", run="second")[0]["plan_sha256"]
+    assert not call(desk, "start_production", run="first", target=2, plan_sha256=first_plan)[1]
+    assert Store(first.root).data["target"] is None and runs.active(first)
+    text, error = call(desk, "start_production", run="second", target=2, plan_sha256=second_plan)
+    assert error and "first is producing and paseo.max_runs is 1" in text and len(launched) == 1
+    # Analyses still start, and a finished launch no longer reserves production capacity.
+    assert not call(desk, "request_analysis", name="analysis", prompt="Inspect another business situation")[1]
+    record = first.root / "private/launch.json"
+    from trajevo.core.fsutil import read_json
+    write_json(record, {**read_json(record), "running": False})
+    assert not call(desk, "start_production", run="second", target=2, plan_sha256=second_plan)[1]
+
+
+def test_failed_child_start_does_not_leave_a_production_place_reserved(project, monkeypatch):
+    desk, launched = project
+    first, second = analysed(desk, "first"), analysed(desk, "second")
+    def failed(*args, **kwargs):
+        raise OSError("could not spawn child")
+    original = runs.subprocess.Popen
+    monkeypatch.setattr(runs.subprocess, "Popen", failed)
+    with pytest.raises(OSError, match="could not spawn child"):
+        runs.launch(first, desk.config_path, "--target", "2")
+    monkeypatch.setattr(runs.subprocess, "Popen", original)
+    runs.launch(second, desk.config_path, "--target", "2")
+    assert len(launched) == 1
