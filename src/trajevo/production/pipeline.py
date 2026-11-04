@@ -21,7 +21,7 @@ from trajevo.core.secrets import redact, run_secrets
 from trajevo.core.state import Store
 from trajevo.agents.notes import task_ref
 from trajevo.production.targets import scenario_targets
-from trajevo.agents.threads import Thread, deliver, observe, report_body
+from trajevo.agents.threads import Thread, deliver, observe, report_body, resume_after_failure
 from trajevo.data.trajectory import build_segments, render_transcript
 
 # Solver transcripts keep the task start and the end where rollouts usually fail.
@@ -310,6 +310,7 @@ class Pipeline:
             for name in ("CLAUDE.md", "AGENTS.md"):  # standing role, reloaded by the harness every turn
                 write_inside(work, name, role)
             epoch = actor.setdefault("epoch", 1)
+            actor.pop("model_errors", None)  # starting again is the operator's go-ahead to resume once more
             clients[scene["id"]] = Paseo(self.store, self.config, scene["id"])
             if not reached and not Thread(self.store.root, scene["id"]).has("brief", epoch):
                 self._tell(scene["id"], "brief", brief_body(epoch))
@@ -365,6 +366,10 @@ class Pipeline:
                     await client.stop()
                 continue
             thread = Thread(self.store.root, scene_id)
+            if not finishing and not thread.pending() and self._declared(scene_id) is None:
+                # A turn a failed model call ended is resumed; it is not idleness to check in on. An
+                # author that declared itself done or blocked on the operator is left as it is.
+                resume_after_failure(thread, self.store.root, scene_id, actor)
             evaluating = any(request_id.startswith(scene_id + "/") for request_id in jobs)
             if (not finishing and not evaluating and not thread.pending() and self._declared(scene_id) is None
                     and actor.get("nudges", 0) < self.config.budget.author_nudges):

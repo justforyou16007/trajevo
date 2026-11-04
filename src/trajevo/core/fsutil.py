@@ -10,7 +10,7 @@ import stat
 import sys
 import tempfile
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -83,6 +83,31 @@ def read_jsonl(path: Path) -> list[dict]:
         if isinstance(row, dict):
             rows.append(row)
     return rows
+
+
+def last_jsonl(path: Path, accept: Callable[[dict], bool] = lambda row: True) -> dict | None:
+    """The last object of an append-only log that ``accept``s, read from the end: model call
+    records hold whole conversations and grow to many megabytes."""
+    if not path.is_file():
+        return None
+    with path.open("rb") as fh:
+        end = fh.seek(0, 2)
+        partial = b""
+        while end > 0:
+            start = max(0, end - 65536)
+            fh.seek(start)
+            lines = (fh.read(end - start) + partial).split(b"\n")
+            end = start
+            # The first piece may continue further back; it is parsed once its start is read.
+            partial, complete = (b"", lines) if end == 0 else (lines[0], lines[1:])
+            for line in reversed(complete):
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and accept(row):
+                    return row
+    return None
 
 
 def append_jsonl(path: Path, rows: Iterable[Any]) -> None:

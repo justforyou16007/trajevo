@@ -21,7 +21,7 @@
 | harbor.approved_images | 任务允许使用的基础镜像与预构建镜像 |
 | harbor.lint_ignore | 提交时 `harbor lint` 默认规则中要忽略的规则名；有发现即 invalid，不占提交数。替代隔离检查的规则（共享验证器、privileged、宿主挂载等）不可忽略 |
 | harbor.review/review_rubric/review_ignore | 是否在付费试次前运行 `harbor check` 评审（默认开启）、可选 rubric 文件、忽略的评审项；未通过为 rejected |
-| budget | 可选总生产时限、有效修订提交数；`author_nudges` 是作者空闲且无待处理事项时的连续提醒次数（新提交清零），`analysis_retries` 是分析产出不合格时发回同一会话修正的次数；格式错误与基础设施错误不占提交数 |
+| budget | 可选总生产时限、有效修订提交数；`author_nudges` 是作者空闲且无待处理事项时的连续提醒次数（新提交清零），`analysis_retries` 是分析产出不合格时发回同一会话修正的次数（被模型服务错误打断的一轮不算产出，也不占这个次数）；格式错误与基础设施错误不占提交数 |
 | leakage | 来源别名、文本重合阈值、私有材料保护参数 |
 | export | 上下文长度上限、可选本地 tokenizer JSON、偏好对开关 |
 

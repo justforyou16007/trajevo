@@ -287,3 +287,71 @@ async def test_native_tool_declarations_reach_the_upstream_unchanged(tmp_path,up
         await gateway.stop()
     assert app[fake_upstream.REQUESTS][0]['body']['tools'] == body['tools']
     assert read_jsonl(tmp_path/'check.jsonl')[0]['protocol'] == 'anthropic'
+
+
+class Refusing:
+    """A relay that refuses the first ``refusals`` calls with ``message``, then serves them."""
+    def __init__(self, refusals: int, message: str) -> None:
+        self.refusals, self.message, self.calls = refusals, message, 0
+
+    def middleware(self):
+        @web.middleware
+        async def refuse(request: web.Request, handler) -> web.StreamResponse:
+            self.calls += 1
+            if self.calls <= self.refusals:  # some providers send the error under an event-stream type
+                return web.Response(status=400, content_type="text/event-stream",
+                                    text=json.dumps({"error": {"message": self.message}}))
+            return await handler(request)
+        return refuse
+
+
+async def _through(tmp_path: Path, upstream: Refusing, monkeypatch) -> tuple[int, str, list[dict]]:
+    pause = asyncio.sleep
+    monkeypatch.setattr("trajevo.data.gateway.asyncio.sleep", lambda seconds: pause(0))
+    app = fake_upstream.make_app()
+    app.middlewares.append(upstream.middleware())
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = free_port()
+    await web.TCPSite(runner, "127.0.0.1", port).start()
+    gateway, gw = await _start(tmp_path, f"http://127.0.0.1:{port}")
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(f"{gw}/r/job/agent/strong/v1/messages", json=_anthropic_body(True)) as response:
+                status, text = response.status, await response.text()
+        # Recorded before the client saw the end of the response, so no waiting is needed.
+        return status, text, read_jsonl(tmp_path / "job.jsonl")
+    finally:
+        await gateway.stop()
+        await runner.cleanup()
+
+
+REROUTED = "The `reasoning_content` in the thinking mode must be passed back to the API."
+
+
+async def test_a_refusal_another_route_serves_is_sent_again(tmp_path: Path, monkeypatch) -> None:
+    upstream = Refusing(2, REROUTED)
+    status, text, records = await _through(tmp_path, upstream, monkeypatch)
+    assert status == 200 and "event:" in text and upstream.calls == 3
+    assert [(r["status"], r.get("retried", False)) for r in records] == [(400, True), (400, True), (200, False)]
+    assert "reasoning_content" in records[0]["response"]["raw"]
+
+
+@pytest.mark.parametrize("message", [REROUTED, "The `content[].thinking` in the thinking mode must be passed back to the API."])
+async def test_both_wordings_of_the_refusal_are_recognised(message: str, tmp_path: Path, monkeypatch) -> None:
+    upstream = Refusing(1, message)
+    status, _, records = await _through(tmp_path, upstream, monkeypatch)
+    assert status == 200 and upstream.calls == 2 and records[0]["retried"]
+
+
+async def test_a_refusal_that_persists_reaches_the_client_with_its_text(tmp_path: Path, monkeypatch) -> None:
+    upstream = Refusing(10, REROUTED)
+    status, text, records = await _through(tmp_path, upstream, monkeypatch)
+    assert status == 400 and "reasoning_content" in text and upstream.calls == 4  # three more tries, no more
+    assert records[-1]["status"] == 400 and not records[-1].get("retried") and "reasoning_content" in records[-1]["response"]["raw"]
+
+
+async def test_other_refusals_are_not_sent_again(tmp_path: Path, monkeypatch) -> None:
+    upstream = Refusing(1, "max_tokens: field required")
+    status, text, records = await _through(tmp_path, upstream, monkeypatch)
+    assert status == 400 and upstream.calls == 1 and len(records) == 1 and "max_tokens" in records[0]["response"]["raw"]

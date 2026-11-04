@@ -104,7 +104,7 @@ async function loadTimeline() {
   finally{timelineLoading=false;}
 }
 setInterval(loadTimeline,10000);
-const kinds={brief:'开始',report:'评估报告',user:'你的消息',nudge:'宿主提醒',validation:'修正要求',done:'生产结束'};
+const kinds={brief:'开始',report:'评估报告',user:'你的消息',nudge:'宿主提醒',validation:'修正要求',done:'生产结束',resume:'服务中断后继续'};
 let threadLoading=false;
 async function loadThread() {
   if(!state.selected||!state.actor||state.tab!=='authors'||threadLoading)return;

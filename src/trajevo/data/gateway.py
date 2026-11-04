@@ -16,6 +16,11 @@ hold a placeholder. Client credentials never select the upstream key. Only POSTs
 answered locally (``probe``). An endpoint with ``model`` pins every request to that model
 (the requested name is logged as ``requested_model``). Bind it to localhost or a private
 network: anyone who reaches it can spend the injected credential.
+
+Some relays route each call to one of several upstreams, and some of those refuse requests the
+others serve. Such a refusal (``REROUTED_REFUSALS``) is sent again, at most
+``REFUSAL_RETRIES`` times, before the client sees anything; each refused attempt is logged with
+``retried: true``. A refused request produced nothing, so nothing is bought twice.
 """
 
 from __future__ import annotations
@@ -42,6 +47,10 @@ log = logging.getLogger(__name__)
 
 # Model-protocol paths the gateway forwards; everything else is refused and logged as blocked.
 DEFAULT_ALLOWED_PATHS = ("v1/messages", "v1/messages/count_tokens", "v1/chat/completions", "v1/responses", "responses")
+# HTTP 400 bodies that depend on which upstream a relay picked, not on the request. Seen: a relay
+# route that drops the thinking a client passes back, while DeepSeek's thinking mode requires it.
+REROUTED_REFUSALS = (re.compile(r"(reasoning_content|content\[\]\.thinking).{0,40}must be passed back"),)
+REFUSAL_RETRIES = 3
 
 
 class _Cfg(BaseModel):
@@ -319,6 +328,27 @@ class Gateway:
             else:
                 self._inflight.pop(run_id, None)
 
+    async def _send(self, request: web.Request, url: str, body: bytes, endpoint: EndpointConfig,
+                    refused) -> tuple[Any, bytes | None]:
+        """The upstream response, after sending again on a refusal another route would serve.
+        Returns the response and, for a 400, its already read body."""
+        assert self._session is not None
+        for attempt in range(REFUSAL_RETRIES + 1):
+            attempted = time.time()
+            upstream = await self._session.request(request.method, url, data=body,
+                                                   headers=self._upstream_headers(request, endpoint))
+            if upstream.status != 400:
+                return upstream, None
+            text = await upstream.read()
+            upstream.release()
+            decoded = text.decode("utf-8", errors="replace")
+            if attempt == REFUSAL_RETRIES or not any(pattern.search(decoded) for pattern in REROUTED_REFUSALS):
+                return upstream, text
+            log.info("upstream refused a request another route serves; sending it again (%d/%d)", attempt + 1, REFUSAL_RETRIES)
+            await refused(attempted, decoded)
+            await asyncio.sleep(0.5 * (attempt + 1))
+        raise AssertionError("unreachable")
+
     async def _proxy(self, request: web.Request, endpoint: EndpointConfig, run_id: str,
                      base: dict[str, Any]) -> web.StreamResponse:
         tail = request.match_info["tail"]
@@ -343,14 +373,42 @@ class Gateway:
         error: str | None = None
         client_gone = False
         response: web.StreamResponse | None = None
+        recorded = False
+
+        async def record() -> None:
+            nonlocal recorded
+            if recorded or request_json is None:
+                return
+            recorded = True
+            text = buffer.decode("utf-8", errors="replace")
+            await self._append(run_id, {
+                **base, "ts": started, "latency_s": round(time.time() - started, 3), "path": tail,
+                "protocol": protocol, "status": status if error is None else 502, "stream": streamed,
+                "error": error, "client_disconnected": client_gone, "request": request_json,
+                # An error body is kept as text: providers send some under an event-stream type.
+                "response": ({**response_record(protocol, streamed, text), **({"raw": text[:2000]} if status >= 400 else {})}
+                             if status is not None else {"message": None}),
+                **({"requested_model": requested_model} if requested_model else {}),
+            })
+        async def refused(attempted: float, text: str) -> None:
+            if request_json is not None:
+                await self._append(run_id, {
+                    **base, "ts": attempted, "latency_s": round(time.time() - attempted, 3), "path": tail,
+                    "protocol": protocol, "status": 400, "stream": False, "error": None, "client_disconnected": False,
+                    "request": request_json, "response": {"message": None, "raw": text[:2000]}, "retried": True,
+                    **({"requested_model": requested_model} if requested_model else {}),
+                })
         assert self._session is not None
         try:
-            async with self._session.request(request.method, url, data=body,
-                                             headers=self._upstream_headers(request, endpoint)) as upstream:
+            upstream, prefetched = await self._send(request, url, body, endpoint, refused)
+            async with upstream:
                 status = upstream.status
                 content_type = upstream.headers.get("Content-Type", "application/json")
                 streamed = "text/event-stream" in content_type
-                if streamed:
+                if prefetched is not None:  # an error body, already read to decide on sending again
+                    buffer.extend(prefetched)
+                    response = web.Response(body=bytes(buffer), status=status, headers={"Content-Type": content_type})
+                elif streamed:
                     response = web.StreamResponse(status=status, headers={"Content-Type": content_type,
                                                                           "Cache-Control": "no-cache"})
                     await response.prepare(request)
@@ -362,6 +420,9 @@ class Gateway:
                             client_gone = True  # closing the upstream aborts generation
                             break
                     if not client_gone:
+                        # Recorded before the client sees the end: an agent that stops on this
+                        # response is judged by it, never by the call before.
+                        await record()
                         try:
                             await response.write_eof()
                         except (ConnectionError, RuntimeError):
@@ -373,15 +434,7 @@ class Gateway:
             error = f"{type(exc).__name__}: {exc}"
             log.warning("upstream %s failed: %s", url, error)
         finally:
-            if request_json is not None:
-                text = buffer.decode("utf-8", errors="replace")
-                await self._append(run_id, {
-                    **base, "ts": started, "latency_s": round(time.time() - started, 3), "path": tail,
-                    "protocol": protocol, "status": status if error is None else 502, "stream": streamed,
-                    "error": error, "client_disconnected": client_gone, "request": request_json,
-                    "response": response_record(protocol, streamed, text) if status is not None else {"message": None},
-                    **({"requested_model": requested_model} if requested_model else {}),
-                })
+            await record()
         if error is not None:
             if response is not None and response.prepared:
                 return response  # headers already sent; the stream just ends

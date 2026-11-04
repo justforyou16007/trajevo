@@ -14,7 +14,7 @@ from trajevo.evaluation.leakage import LeakageIndex
 from trajevo.agents.paseo import Paseo
 from trajevo.core.secrets import redact as redact_run, run_secrets
 from trajevo.core.state import Store, tree_digest
-from trajevo.agents.threads import Thread, deliver, observe
+from trajevo.agents.threads import MODEL_ERROR_RESUMES, Thread, deliver, failed_call, failure_text, observe, resume_after_failure
 
 
 def source_paths(prompt: str, cwd: Path) -> list[Path]:
@@ -158,6 +158,7 @@ async def prepare(store: Store, config: Config, deployment: Deployment) -> bool:
         write_inside(work, name, role)
     actor = store.data["actors"].setdefault("analysis", {})
     epoch = actor.setdefault("epoch", 1)
+    actor.pop("model_errors", None)  # starting again is the operator's go-ahead to resume once more
     thread = Thread(store.root, "analysis")
     if not thread.has("brief", epoch):
         thread.queue("brief", ANALYSIS_BRIEF, epoch)
@@ -187,6 +188,10 @@ async def prepare(store: Store, config: Config, deployment: Deployment) -> bool:
             if state["status"] == "error":
                 raise RuntimeError(f"analysis Agent failed: {state['last_error']}")
             if observe(actor, state) != "running":
+                # A turn a failed model call ended is resumed, not judged as the analysis's output.
+                if not thread.pending() and resume_after_failure(thread, store.root, "analysis", actor) == "exhausted":
+                    raise RuntimeError(f"analysis Agent stopped: its model calls failed {MODEL_ERROR_RESUMES + 1} turns "
+                                       f"in a row ({failure_text(failed_call(store.root, 'analysis'))}); continue the run to retry")
                 if await deliver(thread, client, actor, outbox(store, "analysis"), redact=redact):
                     store.save()
                 else:

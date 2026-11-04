@@ -131,6 +131,12 @@ class Deployment:
             # Docker gives a container published on port 0 another port at every restart.
             await run(["docker", "rm", "-f", name])
             item = None
+        if item and self.persistent:
+            # Nothing else ever replaces a gateway that keeps running: a rebuilt image takes over here.
+            image = await inspect(GATEWAY_IMAGE)
+            if image and image["Id"] != item["Image"]:
+                await run(["docker", "rm", "-f", name])
+                item = None
         if item:
             if changed and item["State"]["Running"]:
                 await run(["docker", "restart", name])

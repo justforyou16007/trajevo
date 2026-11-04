@@ -311,3 +311,98 @@ async def test_unrenderable_notes_fall_back_to_host_facts_and_reports_still_go_o
     await asyncio.wait_for(pipeline.produce(), 5)
     assert store.data["status"] == "incomplete" and len(client.started) == 1
     assert "Host check-in" in client.sent[0] and "progress: target 2" in client.sent[0]
+
+
+def call(root, actor_id, status, seq, **extra):
+    """One model call as the gateway records it."""
+    from trajevo.core.fsutil import append_jsonl
+    append_jsonl(root / "private/records" / f"{actor_id}-author.jsonl",
+                 [{"seq": seq, "protocol": "anthropic", "status": status, "error": None, "client_disconnected": False,
+                   "request": {"messages": ["x" * 200_000]}, "response": {"message": None}, **extra}])
+
+
+async def test_an_analysis_cut_off_by_a_model_error_is_resumed_without_using_its_fix_budget(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    for failures, expected in ((2, "prepared"), (4, "failed")):
+        store, config = production(tmp_path / str(failures), analysis_retries=0)
+        store.data.pop("references")
+        store.save()
+        work, client, calls = store.analysis_workspace, Client(), []
+        def turn():
+            # The harness gives up on a call the upstream refuses; the turn ends with nothing written.
+            if len(calls) < failures:
+                calls.append(400)
+                call(store.root, "analysis", 400, len(calls), response={"message": None, "raw": '{"error":{"message":"reasoning_content must be passed back"}}'})
+                return
+            calls.append(200)
+            call(store.root, "analysis", 200, len(calls))
+            work.mkdir(parents=True, exist_ok=True)
+            write_json(work / "prepared.json", {"scenes": [{"id": "s1", "title": "Orders", "prompt": "Audit orders"}],
+                                                "references": {"status": "not_applicable", "reason": "business request"}})
+            (work / "feedback.md").write_text("Order auditing")
+        async def start(prompt):
+            store.data["actors"]["analysis"]["session"] = "analysis"
+            turn()
+            return True
+        async def send(path):
+            client.sent.append(path.read_text(encoding="utf-8"))
+            turn()
+        client.start, client.send = start, send
+        monkeypatch.setattr("trajevo.production.prepare.Paseo", lambda *args: client)
+        monkeypatch.setattr("trajevo.agents.threads.TURN_START_GRACE_S", 0)
+        async def analysis(*args):
+            pass
+        if expected == "prepared":
+            assert await prepare(store, config, SimpleNamespace(analysis=analysis))
+            assert store.data["status"] == "prepared" and len(client.sent) == 2
+            assert all("Interrupted by a model service error" in m and "reasoning_content must be passed back" in m for m in client.sent)
+            assert "validations" not in store.data["actors"]["analysis"]
+        else:
+            with pytest.raises(RuntimeError, match="model calls failed 4 turns in a row"):
+                await prepare(store, config, SimpleNamespace(analysis=analysis))
+            assert len(client.sent) == 3 and "validations" not in store.data["actors"]["analysis"]
+
+
+async def test_an_author_cut_off_by_a_model_error_is_resumed_not_checked_in_on(tmp_path, monkeypatch):
+    store, config = production(tmp_path, author_nudges=0)
+    client = Client()
+    pipeline, work = wire(store, config, monkeypatch, client)
+    store.data["actors"]["s1"] = {"location": "container", "role": "author", "workspace": str(work), "url": "u",
+                                  "handoff_complete": True, "session": "session", "epoch": 1}
+    thread = Thread(store.root, "s1")
+    thread.mark([thread.queue("brief", "start", 1)], ".trajevo/inbox/00001.md", "sent")
+    call(store.root, "s1", 200, 0)
+    call(store.root, "s1", 529, 1, response={"message": None, "error": {"type": "overloaded_error", "message": "Overloaded"}})
+    call(store.root, "s1", 200, 2, protocol="probe")  # a start-up probe is not a model call
+    await asyncio.wait_for(pipeline.produce(), 5)
+    (message,) = client.sent  # resumed once; the same failure is not answered twice
+    assert "Interrupted by a model service error" in message and "HTTP 529: Overloaded" in message
+    assert [m["kind"] for m in thread.history()] == ["brief", "resume"]
+
+
+def test_a_turn_stopped_on_purpose_or_ended_normally_is_not_a_failure(tmp_path):
+    from trajevo.agents.threads import failed_call, resume_after_failure
+    assert failed_call(tmp_path, "s1") is None
+    call(tmp_path, "s1", 200, 0, client_disconnected=True)
+    assert failed_call(tmp_path, "s1") is None
+    call(tmp_path, "s1", 502, 1, error="ClientConnectorError: refused")
+    actor = {"model_errors": 2}
+    assert resume_after_failure(Thread(tmp_path, "s1"), tmp_path, "s1", actor) == "resumed" and actor["model_errors"] == 3
+    call(tmp_path, "s1", 502, 2, error="again")
+    assert resume_after_failure(Thread(tmp_path, "s1"), tmp_path, "s1", actor) == "exhausted"
+    call(tmp_path, "s1", 200, 3)
+    assert resume_after_failure(Thread(tmp_path, "s1"), tmp_path, "s1", actor) is None and "model_errors" not in actor
+
+
+async def test_an_author_that_declared_itself_blocked_is_not_resumed(tmp_path, monkeypatch):
+    store, config = production(tmp_path, author_nudges=0)
+    client = Client()
+    pipeline, work = wire(store, config, monkeypatch, client)
+    store.data["actors"]["s1"] = {"location": "container", "role": "author", "workspace": str(work), "url": "u",
+                                  "handoff_complete": True, "session": "session", "epoch": 1}
+    thread = Thread(store.root, "s1")
+    thread.mark([thread.queue("brief", "start", 1)], ".trajevo/inbox/00001.md", "sent")
+    write_json(work / ".trajevo/status.json", {"status": "blocked", "note": "which currency?"})
+    call(store.root, "s1", 400, 0)
+    await asyncio.wait_for(pipeline.produce(), 5)
+    assert client.sent == [] and [m["kind"] for m in thread.history()] == ["brief"]

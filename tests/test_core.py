@@ -34,3 +34,15 @@ def test_the_analysis_workspace_is_named_after_the_run(tmp_path):
     assert store.analysis_workspace == store.root / "work/order-audit-analysis"
     store.data["actors"]["analysis"] = {"workspace": str(tmp_path / "elsewhere")}
     assert store.analysis_workspace == tmp_path / "elsewhere"  # a started session keeps its directory
+
+
+def test_the_last_log_row_is_found_from_the_end(tmp_path):
+    from trajevo.core.fsutil import last_jsonl
+    log = tmp_path / "records.jsonl"
+    assert last_jsonl(log) is None
+    append_jsonl(log, [{"seq": n, "kind": "probe" if n == 3 else "call", "body": "x" * 100_000} for n in range(4)])
+    with log.open("ab") as fh:
+        fh.write(b'{"seq": 4, "bo')  # interrupted append
+    assert last_jsonl(log)["seq"] == 3
+    assert last_jsonl(log, lambda row: row["kind"] == "call")["seq"] == 2
+    assert last_jsonl(log, lambda row: False) is None

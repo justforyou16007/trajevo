@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.4.1] - 2026-11-04
+### Features
+- An agent whose turn a failed model call ended is asked to continue (`resume` message) instead of being judged: the analysis's output is not validated and no fix attempt is used, and an author is not checked in on. The host tells the two cases apart from the gateway's record of the agent's last model call; it resumes at most 3 times in a row per agent and host process.
+- Gateway records of refused calls keep the upstream's error text (`response.raw`), and a streamed call is recorded before the client sees its end.
+- The gateway sends a request again, at most 3 times and before the client sees anything, when a relay refuses it in a way that depends on the route it picked: `reasoning_content` / `content[].thinking` "must be passed back". Each refused attempt is recorded with `retried: true`; any other 400 goes straight to the client.
+- The desk's long-running gateway is replaced when its image was rebuilt, on the same port.
+### Design Rationale
+- Claude Code and Codex retry transient failures themselves and end the turn only when a call fails for good, so an idle agent whose last recorded call failed was stopped, not done. Seen in practice: a provider in thinking mode intermittently refused requests with 400 "reasoning_content must be passed back", and each refusal used one of the analysis's two fix attempts.
+- A refused request produced nothing, so sending it again buys nothing twice, and a relay picks a route per call, so the same bytes are often served the next time. Converting requests to another API format was rejected as far more machinery for the same effect.
+- Recording before the stream ends removes the race in which the host could see the agent idle before the failing call was logged.
+### Notes & Caveats
+- The resume counter starts again with each `trajevo start`; a failure already answered is never answered twice.
+- Rebuild the gateway image with `trajevo setup` to get the new recording; until then failures are still detected, only without the error text.
+
 ## [1.4.0] - 2026-11-04
 ### Features
 - The desk is a Paseo project, `trajevo-desk`. `trajevo setup` prepares its directory (`desk.home`, default `~/.trajevo/desk`, outside any git repository), starts its model gateway and registers the "TrajEvo" provider and the project in the host Paseo. Every workspace of the project is a separate desk conversation; nothing has to run in a terminal.

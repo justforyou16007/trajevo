@@ -143,7 +143,7 @@ def test_without_setup_there_is_no_link(project):
 
 
 async def test_the_desk_gateway_keeps_one_port_across_restarts(project, monkeypatch):
-    from trajevo.agents.deployment import Deployment
+    from trajevo.agents.deployment import GATEWAY_IMAGE, Deployment
     from trajevo.interfaces.desk import desk_store
     config = load_config(project[1])
     store = desk_store(config)
@@ -182,3 +182,13 @@ async def test_the_desk_gateway_keeps_one_port_across_restarts(project, monkeypa
     containers.clear()
     service = await Deployment(fresh, config, persistent=True).gateway()
     assert service["port"] > 0 and f"127.0.0.1:{service['port']}:8100" in calls[-1]  # chosen once, then kept
+    kept = service["port"]
+    fresh_name = f"trajevo-{fresh.data['id']}-gateway"
+    calls.clear()
+    await Deployment(fresh, config, persistent=True).gateway()
+    assert not [argv for argv in calls if argv[1] in ("rm", "run")]  # nothing changed: it keeps running
+    async def rebuilt(name):
+        return {"Id": "sha256:rebuilt"} if name == GATEWAY_IMAGE else await inspect(name)
+    monkeypatch.setattr("trajevo.agents.deployment.inspect", rebuilt)
+    service = await Deployment(fresh, config, persistent=True).gateway()
+    assert ["docker", "rm", "-f", fresh_name] in calls and service["port"] == kept  # a rebuilt image takes over, same port

@@ -5,6 +5,10 @@ messages (briefs, evaluation reports, user remarks, nudges, validation errors, c
 delivers every pending message as one inbox file (in the host-owned outbox, read-only to the
 agent) into the agent's own session, but only while the agent is idle. A delivery whose outcome
 is uncertain counts as delivered: a message is never sent twice into a paid session.
+
+A harness ends an agent's turn when a model call fails for good (an API error), which looks like
+the agent finishing. The gateway records every call, so the host tells the two apart and asks the
+agent to resume instead of judging unfinished work.
 """
 from __future__ import annotations
 
@@ -14,14 +18,17 @@ import time
 
 from filelock import FileLock
 
-from trajevo.core.fsutil import append_jsonl, read_jsonl, write_text
+from trajevo.core.fsutil import append_jsonl, last_jsonl, read_jsonl, write_text
 
-KINDS = ("brief", "report", "user", "nudge", "validation", "done")
+KINDS = ("brief", "report", "user", "nudge", "validation", "done", "resume")
 HEADINGS = {"brief": "Start", "report": "Evaluation report", "user": "Message from the operator",
-            "nudge": "Host check-in", "validation": "Your output needs fixing", "done": "Production finished"}
+            "nudge": "Host check-in", "validation": "Your output needs fixing", "done": "Production finished",
+            "resume": "Interrupted by a model service error"}
 MAX_USER_TEXT = 8000
 # Paseo may still report a just-messaged agent as idle; it has this long to start its turn.
 TURN_START_GRACE_S = 30
+# Turns in a row an agent is asked to resume after a failed model call, per host process.
+MODEL_ERROR_RESUMES = 3
 
 
 def observe(actor: dict, state: dict) -> str:
@@ -114,6 +121,45 @@ async def deliver(thread: Thread, client, actor: dict, outbox: Path, footer: str
     actor["started_at"] = time.time()
     actor["turn"] = {"sent_at": time.time(), "seen_running": False}
     return True
+
+
+def failed_call(root: Path, actor_id: str) -> dict | None:
+    """The agent's last model call, when it failed. Harnesses retry transient failures themselves,
+    so an idle agent whose last call failed was stopped by the error, not done with its turn."""
+    record = last_jsonl(root / "private/records" / f"{actor_id}-author.jsonl",
+                        lambda row: row.get("protocol") not in ("probe", "blocked"))
+    if record is None or record.get("client_disconnected"):
+        return None  # no call yet, or the turn was stopped on purpose
+    response = record.get("response") or {}
+    if (record.get("status") or 0) < 400 and not record.get("error") and not response.get("error"):
+        return None
+    return record
+
+
+def failure_text(record: dict) -> str:
+    error = (record.get("response") or {}).get("error") or record.get("error") or (record.get("response") or {}).get("raw") or ""
+    if isinstance(error, dict):
+        error = error.get("message") or error
+    detail = " ".join(str(error).split())[:300]
+    return f"HTTP {record.get('status')}" + (f": {detail}" if detail else "")
+
+
+def resume_after_failure(thread: Thread, root: Path, actor_id: str, actor: dict) -> str | None:
+    """Queue a request to resume when the agent's last turn ended on a failed model call. Returns
+    "resumed", "exhausted" when it already failed MODEL_ERROR_RESUMES turns in a row, or None when
+    the turn ended normally or this failure was already answered. Call while the agent is idle."""
+    record = failed_call(root, actor_id)
+    if record is None:
+        actor.pop("model_errors", None)  # the last turn ended normally: the count is of failures in a row
+        return None
+    if record.get("seq") == actor.get("model_error_seq"):
+        return None
+    if actor.get("model_errors", 0) >= MODEL_ERROR_RESUMES:
+        return "exhausted"
+    actor.update(model_errors=actor.get("model_errors", 0) + 1, model_error_seq=record.get("seq"))
+    thread.queue("resume", f"Your last turn was cut off because a model call failed ({failure_text(record)}). "
+                 "Nothing you did caused it and your work so far is kept: continue where you left off.", actor.get("epoch", 1))
+    return "resumed"
 
 
 def _why(stage: dict) -> str:
