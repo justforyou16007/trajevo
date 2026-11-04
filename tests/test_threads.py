@@ -406,3 +406,111 @@ async def test_an_author_that_declared_itself_blocked_is_not_resumed(tmp_path, m
     call(store.root, "s1", 400, 0)
     await asyncio.wait_for(pipeline.produce(), 5)
     assert client.sent == [] and [m["kind"] for m in thread.history()] == ["brief"]
+
+
+async def test_at_most_max_authors_run_and_a_finished_one_gives_its_place(tmp_path, monkeypatch):
+    store, config = production(tmp_path, author_nudges=0)
+    config.paseo.max_authors = 2
+    store.data["scenes"] = [{"id": f"s{n}", "title": f"Scene {n}", "prompt": "Reconcile orders", "materials": []} for n in (1, 2, 3)]
+    store.save()
+    monkeypatch.setattr("trajevo.agents.threads.TURN_START_GRACE_S", 0)
+    pipeline = Pipeline(store, config)
+    started, stopped, containers = [], [], []
+
+    class Author(Client):
+        def __init__(self, store_, config_, scene):
+            super().__init__()
+            self.scene, self.actor = scene, store.data["actors"][scene]
+        async def start(self, prompt):
+            started.append(self.scene)
+            self.actor["session"] = f"session-{self.scene}"
+            # Each author declares its scene done in its first turn.
+            write_json(store.root / "work" / self.scene / ".trajevo/status.json", {"status": "done", "note": "covered"})
+            return True
+        async def stop(self):
+            stopped.append(self.scene)
+    async def ready(*args):
+        return True
+    async def author(scene, role):
+        work = store.root / "work" / scene
+        running = [name for name in containers if name not in stopped]
+        assert len(running) < 2, "a third author container would start"
+        containers.append(scene)
+        return store.data["actors"].setdefault(scene, {"location": "container", "role": role, "workspace": str(work),
+                                                       "url": "http://127.0.0.1:1", "handoff_complete": True})
+    async def stop_author(scene):
+        stopped.append(scene + " container")
+        containers.remove(scene)
+    monkeypatch.setattr("trajevo.production.pipeline.prepare", ready)
+    monkeypatch.setattr("trajevo.production.pipeline.Paseo", Author)
+    monkeypatch.setattr(pipeline.deployment, "gateway", ready)
+    monkeypatch.setattr(pipeline.deployment, "author", author)
+    monkeypatch.setattr(pipeline.deployment, "stop_author", stop_author)
+    monkeypatch.setattr(pipeline.harbor, "preflight", ready)
+    await asyncio.wait_for(pipeline.produce(), 5)
+    assert started == ["s1", "s2", "s3"] and store.data["status"] == "incomplete"
+    # s3 waited for a place: a finished author was stopped (session, then container) before it started.
+    assert stopped[:2] == ["s1", "s1 container"]
+
+
+async def test_each_author_has_its_own_evaluation_limit(tmp_path, monkeypatch):
+    store, config = production(tmp_path)
+    config.harbor.concurrency = 1
+    pipeline = Pipeline(store, config)
+    running, peak = {}, {}
+    async def evaluate(key, task, **kwargs):
+        scene = key.split("-")[0]
+        running[scene] = running.get(scene, 0) + 1
+        peak[scene] = max(peak.get(scene, 0), running[scene])
+        peak["all"] = max(peak.get("all", 0), sum(running.values()))
+        await asyncio.sleep(0.02)
+        running[scene] -= 1
+        return {"accepted": False, "attempts": [], "oracle": {"graded": True, "passed": False}, "nop": {"graded": True, "passed": False}}
+    monkeypatch.setattr(pipeline.harbor, "evaluate", evaluate)
+    from test_production import task_at
+    for scene in ("s1", "s2"):
+        for name in ("one", "two"):
+            task_at(store.root / "work" / scene / "tasks" / name)
+    await asyncio.gather(*(pipeline.submit(scene, {"task": f"tasks/{name}"}) for scene in ("s1", "s2") for name in ("one", "two")))
+    assert peak["s1"] == 1 and peak["s2"] == 1 and peak["all"] == 2  # one per author, both authors at once
+
+
+def test_how_much_runs_at_once_may_change_when_continuing(tmp_path):
+    store, config = production(tmp_path)
+    store.check_config(config.model_copy(update={"paseo": config.paseo.model_copy(update={"max_authors": 8}),
+                                                  "harbor": config.harbor.model_copy(update={"concurrency": 4})}))
+    with pytest.raises(ConfigError, match="configuration changed"):
+        store.check_config(config.model_copy(update={"harbor": config.harbor.model_copy(update={"attempts": 3})}))
+
+
+async def test_an_author_that_answers_slowly_does_not_end_the_run(tmp_path, monkeypatch):
+    store, config = production(tmp_path)
+    class Slow(Client):
+        polls = 0
+        async def poll(self):
+            Slow.polls += 1
+            if Slow.polls <= 3:  # a busy Docker engine: `docker exec` exceeds its timeout
+                raise asyncio.TimeoutError()
+            return await super().poll()
+    client = Slow()
+    pipeline, work = wire(store, config, monkeypatch, client)
+    store.data["actors"]["s1"] = {"location": "container", "role": "author", "workspace": str(work), "url": "u",
+                                  "handoff_complete": True, "session": "session", "epoch": 1}
+    thread = Thread(store.root, "s1")
+    thread.mark([thread.queue("brief", "start", 1)], ".trajevo/inbox/00001.md", "sent")
+    await asyncio.wait_for(pipeline.produce(), 5)
+    assert store.data["status"] == "incomplete" and Slow.polls > 3 and "slow_rounds" not in store.data["actors"]["s1"]
+    assert "Host check-in" in client.sent[0]  # it went on as usual once the author answered
+
+
+async def test_an_author_that_never_answers_still_ends_the_run(tmp_path, monkeypatch):
+    store, config = production(tmp_path)
+    class Silent(Client):
+        async def poll(self):
+            raise asyncio.TimeoutError()
+    pipeline, work = wire(store, config, monkeypatch, Silent())
+    store.data["actors"]["s1"] = {"location": "container", "role": "author", "workspace": str(work), "url": "u",
+                                  "handoff_complete": True, "session": "session", "epoch": 1}
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(pipeline.produce(), 5)
+    assert store.data["status"] == "interrupted"

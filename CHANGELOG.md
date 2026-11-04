@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.4.3] - 2026-11-04
+### Features
+- `paseo.max_authors` (default 4) bounds the author containers running at once. Other scenes wait in plan order; when one is waiting, a finished author (declared done or blocked, or out of check-ins, with no evaluation or message pending) is stopped to give its place, and a later message for it starts it again.
+- `harbor.concurrency` (default 2) now limits evaluations per author instead of per run, so each author has at most that many Harbor environments at once and a run at most `max_authors × concurrency`.
+- Both may change when continuing a run, like the time limits.
+- An author whose Paseo answers too slowly is asked again next round instead of ending the run; only 10 rounds in a row stop it. A message whose sending timed out counts as sent, as before, and is not repeated. Seen: a 12-author run on a busy Docker engine ended as `interrupted` on one `docker exec` timeout.
+- A finished run stops its author containers and keeps them: continuing starts the same containers and sessions. The run's gateway and what Harbor's trials left (containers, networks, built images) are still removed; the run's network stays while stopped authors are attached to it.
+### Design Rationale
+- Every scene started its author at once, so a 12-scene plan ran 12 containers of 0.4 to 0.7 GB next to the trial environments on an 8 GB Docker engine. A finished author is stopped only when another scene needs its place, so plans within the limit behave as before.
+### Notes & Caveats
+- Stopped author containers of runs that are no longer needed stay until removed (`docker rm` by the `trajevo.run` label, or `trajevo stop` followed by `docker rm`).
+- The desk role check's message no longer mentions permission prompts.
+
 ## [1.4.2] - 2026-11-04
 ### Features
 - The desk follows the configuration whichever provider a conversation uses. `trajevo setup` writes the desk's gateway into the desk directory's project settings, so a plain Claude conversation there also goes through the gateway, which pins `roles.desk.model`; and it marks the directory as trusted in the operator's Claude state (`projects.<dir>.hasTrustDialogAccepted`, nothing else), so the directory's allow rules apply.

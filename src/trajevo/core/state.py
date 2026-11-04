@@ -70,13 +70,15 @@ class Store:
     def check_config(self, config: Config) -> None:
         if self.data["config_sha256"] == config.fingerprint():
             return
-        def without_time_limits(data):
+        def without_adjustable(data):
             result = {key: value for key, value in data.items() if key != "desk"}  # the desk is not part of a run
             result["roles"] = {name: role for name, role in data["roles"].items() if name != "desk"}
-            for section, field in (("paseo", "timeout_s"), ("harbor", "timeout_s"), ("budget", "seconds")):
-                result[section] = {key: value for key, value in data[section].items() if key != field}
+            # Time limits and how much runs at once may change when continuing; nothing they produce depends on them.
+            for section, fields in (("paseo", ("timeout_s", "max_authors")), ("harbor", ("timeout_s", "concurrency")),
+                                    ("budget", ("seconds",))):
+                result[section] = {key: value for key, value in data[section].items() if key not in fields}
             return result
-        if without_time_limits(self.data["config"]) != without_time_limits(config.public()):
+        if without_adjustable(self.data["config"]) != without_adjustable(config.public()):
             raise ConfigError("execution configuration changed; use a new --out directory")
 
     def snapshot(self, source: Path, scene: str, name: str, mode: dict | None = None) -> tuple[str, Path]:

@@ -62,6 +62,7 @@ class PaseoSettings(Settings):
     mode: str | None = None
     timeout_s: float | None = Field(default=None, gt=0)
     poll_s: float = Field(default=1, gt=0)
+    max_authors: int = Field(default=4, ge=1)  # author containers running at once; other scenes wait
 
 
 class HarborSettings(Settings):
@@ -69,7 +70,7 @@ class HarborSettings(Settings):
     version: str = "0.25.0"
     gateway_host: str = "host.docker.internal"
     environment: dict[str, Any] = Field(default_factory=lambda: {"type": "docker"})
-    concurrency: int = Field(default=2, ge=1)
+    concurrency: int = Field(default=2, ge=1)  # evaluations, and so Harbor environments, per author at once
     attempts: int = Field(default=1, ge=1)
     retries: int = Field(default=1, ge=0)
     timeout_s: float | None = Field(default=None, gt=0)
@@ -146,7 +147,7 @@ class Config(Settings):
             if name in ("analysis", "author", "solver") and role.harness == "terminus-2":
                 raise ValueError("Terminus is used for the host-side simulated user; choose Claude Code or Codex for authors/solvers")
         if self.role("desk").harness != "claude-code":
-            raise ValueError("desk: only Claude Code is supported, because paid tools are confirmed through its permission prompts")
+            raise ValueError("desk: only Claude Code is supported, because its permission rules confine the desk to its tools")
         return self
 
     def role(self, name: str) -> Role:

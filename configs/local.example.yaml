@@ -19,12 +19,13 @@ paseo:
   image: trajevo-author:0.15.0
   port: 0                       # choose a free local port per author
   timeout_s: null                # no analysis/author turn deadline; optional seconds
+  max_authors: 4                # author containers running at once; other scenes wait for a finished one
 desk:
   home: ~/.trajevo/desk          # desk directory written by `trajevo setup`; must be outside any git repository
   title: trajevo-desk            # its project name in Paseo
 harbor:
   version: 0.25.0
-  concurrency: 2
+  concurrency: 2                # evaluations (Harbor environments) per author at once
   attempts: 1                   # solver samples per task; no default difficulty window
   retries: 1                    # Harbor retries eligible infrastructure errors
   timeout_s: null                # no host command deadline; task.toml controls native phases

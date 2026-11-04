@@ -250,6 +250,12 @@ class Deployment:
         item = await self.owned(f"{self.network}-{actor_id}")
         return bool(item and item["State"]["Running"])
 
+    async def stop_author(self, actor_id: str) -> None:
+        """Stop one owned author container and keep it: starting it again resumes the same session."""
+        item = await self.owned(f"{self.network}-{actor_id}")
+        if item and item["State"]["Running"]:
+            await run(["docker", "stop", f"{self.network}-{actor_id}"], timeout=60)
+
     async def remove_author(self, actor_id: str) -> None:
         """Remove one owned author container; its next start mounts a fresh workspace."""
         name = f"{self.network}-{actor_id}"
@@ -275,9 +281,11 @@ def harbor_projects(store: Store) -> list[str]:
 
 
 async def stop(store: Store, terminate_evaluations: bool = False) -> int:
-    """Remove what this run owns, found by label so a container created just before an interruption
-    goes too, plus the Harbor environments (containers, networks, built images) its killed trials left. One failure does not keep the rest
-    running; all failures are raised at the end.
+    """Release what this run holds, found by label so a container created just before an interruption
+    is included: author containers are stopped and kept (continuing starts them again with the same
+    sessions), the gateway is removed, and so are the Harbor environments (containers, networks, built
+    images) its killed trials left. One failure does not keep the rest running; all failures are
+    raised at the end.
 
     Harbor evaluations an interrupted process left running in the background keep the gateway they
     call models through, unless `terminate_evaluations` ends them. Returns how many still run."""
@@ -307,8 +315,12 @@ async def stop(store: Store, terminate_evaluations: bool = False) -> int:
                 survivors.append(item)
         evaluations = survivors
     gateway = f"trajevo-{store.data['id']}-gateway"
+    authors = []
     for name in (await docker("ps", "-a", "--filter", label, "--format", "{{.Names}}") or "").split():
-        if not (evaluations and name == gateway) and await docker("stop", name) is not None:
+        if name != gateway:
+            authors.append(name)
+            await docker("stop", name)
+        elif not evaluations and await docker("stop", name) is not None:
             await docker("rm", name)
     if not evaluations:
         projects = tuple(harbor_projects(store))
@@ -325,8 +337,9 @@ async def stop(store: Store, terminate_evaluations: bool = False) -> int:
         for image in (await docker("images", "--filter", compose, "--format", "{{.Repository}}:{{.Tag}}") or "").split():
             if projects and image.startswith(projects):
                 await docker("rmi", image)
-        for name in (await docker("network", "ls", "--filter", label, "--format", "{{.Name}}") or "").split():
-            await docker("network", "rm", name)
+        if not authors:  # the kept authors stay attached to the run's network
+            for name in (await docker("network", "ls", "--filter", label, "--format", "{{.Name}}") or "").split():
+                await docker("network", "rm", name)
     if failures:
         raise RuntimeError("; ".join(failures))
     return len(evaluations)

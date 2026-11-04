@@ -89,14 +89,14 @@ def apply_target(store: Store, target: int | None) -> None:
 
 
 async def release(store: Store) -> None:
-    """A finished run keeps no containers; continuing recreates them over the same files.
-    An author waiting for an answer in its session page keeps its container."""
+    """A finished run keeps its author containers stopped and removes the rest; continuing starts
+    them again over the same files. An author waiting for an answer in its session page keeps running."""
     if store.data["status"] == "waiting_permission":
         return
     try:
         running = await stop(store)
     except Exception as exc:  # the run's own result or error must survive a failed cleanup
-        print(f"Could not remove this run's containers ({exc}); `trajevo stop` tries again.", file=sys.stderr)
+        print(f"Could not release this run's containers ({exc}); `trajevo stop` tries again.", file=sys.stderr)
         return
     if running:
         print(f"{running} Harbor evaluation(s) keep running in the background and keep the model gateway; "

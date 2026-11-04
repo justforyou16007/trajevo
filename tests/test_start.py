@@ -180,7 +180,7 @@ async def test_start_releases_its_containers_after_the_export_and_on_failure(tmp
     assert events == ["produced", "released"]
 
 
-async def test_stopping_removes_containers_even_when_the_host_daemon_is_unreachable(tmp_path, monkeypatch):
+async def test_stopping_releases_containers_even_when_the_host_daemon_is_unreachable(tmp_path, monkeypatch):
     store = analysed(tmp_path)
     calls = []
     async def unreachable(current):
@@ -189,7 +189,7 @@ async def test_stopping_removes_containers_even_when_the_host_daemon_is_unreacha
         calls.append(argv)
         if argv[1] == "ps":
             assert f"label=trajevo.run={store.data['id']}" in argv  # finds containers the manifest never recorded
-            return "unrecorded-author gateway\n"
+            return f"unrecorded-author trajevo-{store.data['id']}-gateway\n"
         if argv[1] == "network" and argv[2] == "ls":
             return "run-network\n"
         if argv[:2] == ["docker", "stop"] and argv[2] == "unrecorded-author":
@@ -199,8 +199,10 @@ async def test_stopping_removes_containers_even_when_the_host_daemon_is_unreacha
     monkeypatch.setattr("trajevo.agents.deployment.run", docker)
     with pytest.raises(RuntimeError, match="daemon is down.*stuck"):
         await deployment_module.stop(store)
-    assert ["docker", "stop", "gateway"] in calls and ["docker", "rm", "gateway"] in calls  # the rest still go
-    assert ["docker", "network", "rm", "run-network"] in calls
+    gateway = f"trajevo-{store.data['id']}-gateway"
+    assert ["docker", "stop", gateway] in calls and ["docker", "rm", gateway] in calls  # the rest still go
+    # The author is stopped, never removed, and keeps the network it is attached to.
+    assert ["docker", "rm", "unrecorded-author"] not in calls and ["docker", "network", "rm", "run-network"] not in calls
 
 
 async def test_the_next_session_brief_continues_from_notes(tmp_path, monkeypatch):

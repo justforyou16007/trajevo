@@ -205,11 +205,12 @@ async def test_cleanup_keeps_the_gateway_for_background_evaluations_unless_told_
     run_id = store.data["id"]
     if terminate:
         assert running == 0 and not read_json(store.root / "private/jobs/key-oracle.pid.json")["running"]
-        assert docker.removed() == [f"trajevo-{run_id}-s1", f"trajevo-{run_id}-gateway", "audit__ab12cd3__env-main-1",
-                                    "audit__ab12cd3__env_default", "audit__ab12cd3__env-main:latest",
-                                    f"trajevo-{run_id}"]  # another task's environment stays
+        assert docker.removed() == [f"trajevo-{run_id}-gateway", "audit__ab12cd3__env-main-1",
+                                    "audit__ab12cd3__env_default", "audit__ab12cd3__env-main:latest"]  # another task's environment stays
     else:
-        assert running == 1 and docker.removed() == [f"trajevo-{run_id}-s1"]
+        assert running == 1 and docker.removed() == []
+    # The author is stopped and kept, with the network it is attached to: continuing starts it again.
+    assert ["docker", "stop", f"trajevo-{run_id}-s1"] in docker.calls
 
 
 async def test_an_evaluation_that_cannot_be_ended_stays_tracked_with_its_gateway(tmp_path, monkeypatch):
@@ -230,7 +231,7 @@ async def test_an_evaluation_that_cannot_be_ended_stays_tracked_with_its_gateway
             await deployment_module.stop(store, terminate_evaluations=True)
     finally:
         process.kill()
-    assert read_json(pid_file)["running"] and docker.removed() == [f"trajevo-{store.data['id']}-s1"]
+    assert read_json(pid_file)["running"] and docker.removed() == []
 
 
 async def test_finishing_with_background_evaluations_says_how_to_collect_them(tmp_path, monkeypatch, capsys):

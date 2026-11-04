@@ -11,10 +11,11 @@
 | paseo.command/home | 宿主已安装的 Paseo CLI argv（默认 [paseo]），以及可选的 Paseo home；复用其服务，不拥有或重启已有 daemon |
 | desk.home/title | 总控目录（默认 `~/.trajevo/desk`，`trajevo setup` 写入，必须在 git 仓库之外）及其在 Paseo 里的项目名（默认 trajevo-desk）；不计入运行的配置身份 |
 | paseo | 作者镜像（含 `trajevo-task`、`trajevo-notes`，默认 trajevo-author:0.15.0）、作者网页监听地址/端口、分析/作者的可选单轮超时和轮询间隔 |
+| paseo.max_authors | 同时运行的作者容器数，默认 4。场景多于这个数时，其余场景排队；某个作者声明完成（或提醒次数用完）、没有待评估的提交也没有待收的消息后，它的容器停止，按方案顺序轮到下一个场景；之后有消息给它时再启动 |
 | harbor.command/version | 宿主 Harbor 命令与严格固定版本 |
 | harbor.environment | 原生 Harbor 环境设置，默认 Docker |
 | harbor.gateway_host | 求解容器访问宿主网关的地址；Docker Desktop 默认 host.docker.internal |
-| harbor.concurrency | 同时处理的任务提交数，每项原生试次顺序执行 |
+| harbor.concurrency | 每个作者同时评估的提交数，默认 2，因而每个作者同时最多这么多套 Harbor 环境；每项提交内的试次顺序执行。总数最多为 `max_authors × concurrency` |
 | harbor.attempts | 每项任务真实 solver 的采样次数，默认 1 |
 | harbor.retries | 原生基础设施重试及独立 verifier 重评预算 |
 | harbor.timeout_s | 单次宿主 Harbor 命令时限；默认 null，不限时 |
@@ -27,7 +28,7 @@
 
 `--target` 由 `trajevo start` 给出，统计完整合格轨迹。不会默认要求 teacher 多轮通过率处于某个难度区间。
 `paseo.timeout_s`、`harbor.timeout_s`、`budget.seconds` 均默认为 `null`，不因运行时长中断。
-需要限时可填写正数秒；继续已有生产时允许调整这三个时间设置，其余执行配置仍需一致（否则用 `--fork-from` 复用分析开新目录）。
+需要限时可填写正数秒；继续已有生产时允许调整这三个时间设置以及 `paseo.max_authors`、`harbor.concurrency`，其余执行配置仍需一致（否则用 `--fork-from` 复用分析开新目录）。
 提交数和提醒次数预算仍有效，总控的停止或 CLI 的 `stop` 也始终可用。
 Harbor 任务自身的 `task.toml` 仍决定原生阶段时限：生成任务默认不设置 solver 时限；
 verifier 默认 600 秒，耗时检查可在任务中增大；环境构建、服务健康检查等基础设施超时仍有效。

@@ -21,12 +21,14 @@ from trajevo.core.secrets import redact, run_secrets
 from trajevo.core.state import Store
 from trajevo.agents.notes import task_ref
 from trajevo.production.targets import scenario_targets
-from trajevo.agents.threads import Thread, deliver, observe, report_body, resume_after_failure
+from trajevo.agents.threads import Thread, deliver, failed_call, observe, report_body, resume_after_failure
 from trajevo.data.trajectory import build_segments, render_transcript
 
 # Solver transcripts keep the task start and the end where rollouts usually fail.
 TRANSCRIPT_HEAD, TRANSCRIPT_TAIL = 20_000, 180_000
 IDLE = {"status": "idle", "pending_permissions": []}
+# Rounds in a row an author's Paseo may answer too slowly (a busy Docker engine) before the run stops.
+SLOW_ROUNDS = 10
 AUTHOR_FOOTER = """## Your notes pack
 
 {pack}
@@ -75,7 +77,10 @@ class Pipeline:
         self.store, self.config = store, config
         self.deployment = Deployment(store, config)
         self.harbor = Harbor(store, config, self.deployment)
-        self.limit = asyncio.Semaphore(config.harbor.concurrency)
+        # Each author has at most `harbor.concurrency` evaluations, and so Harbor environments, at a time.
+        self.limits: dict[str, asyncio.Semaphore] = {}
+        # Authors whose container was stopped to give their place to another scene (`paseo.max_authors`).
+        self.retired: set[str] = set()
         self.revisions: dict[str, asyncio.Lock] = {}
         self.attempted: set[str] = set()
         self.infrastructure_failed = False
@@ -143,7 +148,7 @@ class Pipeline:
             return await self.evaluate_submission(scene, key, snapshot, mode, request["task"])
 
     async def evaluate_submission(self, scene: str, key: str, snapshot: Path, mode: dict, task: str = "") -> dict:
-        async with self.limit:
+        async with self.limits.setdefault(scene, asyncio.Semaphore(self.config.harbor.concurrency)):
             progress = export_run(self.store, self.config)
             submission = self.store.data["submissions"].get(key)
             # Return durable evidence before checking limits. A duplicate never buys work.
@@ -270,7 +275,9 @@ class Pipeline:
 
     def _declared(self, scene_id: str) -> str | None:
         """An author's own `done` or `blocked` declaration, which stops check-ins."""
-        actor = self.store.data["actors"][scene_id]
+        actor = self.store.data["actors"].get(scene_id)
+        if actor is None:
+            return None
         path = self.store.root / "work" / scene_id / ".trajevo/status.json"
         try:
             data = {} if is_link(path) or not path.is_file() else read_json(path)
@@ -294,9 +301,51 @@ class Pipeline:
             pack = notes.render_pack({}, facts)
         return AUTHOR_FOOTER.format(pack=pack)
 
+    def _finished(self, scene_id: str, jobs: dict) -> bool:
+        """Whether a scene's author has nothing left to do now: its session worked, no message or
+        evaluation waits, and it declared itself done or blocked or was checked in on enough."""
+        actor = self.store.data["actors"].get(scene_id)
+        if not actor or not actor.get("session") or Thread(self.store.root, scene_id).pending():
+            return False
+        if any(request_id.startswith(scene_id + "/") for request_id in jobs):
+            return False
+        failed = failed_call(self.store.root, scene_id)
+        if failed and failed.get("seq") != actor.get("model_error_seq"):
+            return False  # a model error cut its last turn short; it is resumed
+        return self._declared(scene_id) is not None or actor.get("nudges", 0) >= self.config.budget.author_nudges
+
+    async def _fill_slots(self, clients: dict[str, Paseo], jobs: dict) -> bool:
+        """Run at most `paseo.max_authors` author containers: start, in plan order, the scenes whose
+        author has something to do, and restart a stopped author a message is waiting for. A finished
+        author gives its place only when another scene is waiting for one. Returns whether one started."""
+        running = [scene_id for scene_id in clients if scene_id not in self.retired]
+        waiting = [scene for scene in self.store.data["scenes"]
+                   if scene["id"] not in running and not self._finished(scene["id"], jobs)]
+        for scene_id in [s for s in running if self._finished(s, jobs)][:max(0, len(waiting) - self.config.paseo.max_authors + len(running))]:
+            if await self._retire(scene_id, clients[scene_id]):
+                running.remove(scene_id)
+        started = waiting[:max(0, self.config.paseo.max_authors - len(running))]
+        for scene in started:
+            self.retired.discard(scene["id"])
+            await self._start_authors([scene], clients)
+        return bool(started)
+
+    async def _retire(self, scene_id: str, client: Paseo) -> bool:
+        """Stop a finished author and its container to give its place to another scene; its session,
+        workspace and home stay, and a later message starts it again. Returns whether it stopped."""
+        try:
+            await client.stop()
+            await self.deployment.stop_author(scene_id)
+        except Exception as exc:  # it keeps its place; production goes on
+            print(f"Could not stop the author container of {scene_id}: {exc}", file=sys.stderr)
+            return False
+        self.retired.add(scene_id)
+        return True
+
     async def _start_authors(self, scenes: list[dict], clients: dict[str, Paseo]) -> None:
-        expectations = scenario_targets([s["id"] for s in scenes], self.store.data["target"],
-                                        {s["id"]: s.get("expected_trajectories") for s in scenes})
+        plan = self.store.data["scenes"]
+        expectations = scenario_targets([s["id"] for s in plan], self.store.data["target"],
+                                        {s["id"]: s.get("expected_trajectories") for s in plan})
         role = (ASSETS / "roles/author.md").read_text(encoding="utf-8")
         reached = export_run(self.store, self.config)["target_reached"]
         for scene in scenes:
@@ -331,7 +380,7 @@ class Pipeline:
             request_id = f"{scene_id}/{path.stem}"
             if request_id in handled or request_id in jobs:
                 continue
-            if len(jobs) >= self.config.harbor.concurrency:
+            if sum(other.startswith(scene_id + "/") for other in jobs) >= self.config.harbor.concurrency:
                 break
             if closed:
                 write_json(outbox(self.store, scene_id) / "reports" / path.name, {"target_reached": summary["target_reached"], "budget_exhausted": exhausted})
@@ -351,9 +400,21 @@ class Pipeline:
         Returns whether any author is working and whether any waits for an operator decision in Paseo."""
         alive = waiting = False
         finishing = exhausted or summary["target_reached"] or self.infrastructure_failed
-        for scene_id, client in clients.items():
+        for scene_id, client in list(clients.items()):
+            if scene_id in self.retired:
+                continue
             actor = self.store.data["actors"][scene_id]
-            state = await client.poll() if actor.get("session") else IDLE
+            try:
+                state = await client.poll() if actor.get("session") else IDLE
+            except asyncio.TimeoutError:
+                # The author's Paseo did not answer in time; it is asked again next round.
+                actor["slow_rounds"] = actor.get("slow_rounds", 0) + 1
+                if actor["slow_rounds"] >= SLOW_ROUNDS:
+                    raise
+                print(f"Author {scene_id} answered too slowly ({actor['slow_rounds']}/{SLOW_ROUNDS}); trying again.", file=sys.stderr)
+                alive = True
+                continue
+            actor.pop("slow_rounds", None)
             if state["pending_permissions"]:
                 # Only this author waits for the operator; the rest of production carries on.
                 actor["waiting_permission"] = True
@@ -379,7 +440,11 @@ class Pipeline:
                            f"remain globally and {left} submissions are left. Revise rejected tasks or create new ones; "
                            "if this scene needs nothing more, declare it done.")
                 actor["nudges"] = actor.get("nudges", 0) + 1
-            if await deliver(thread, client, actor, outbox(self.store, scene_id), self._footer(scene_id, summary), self.redact):
+            try:
+                if await deliver(thread, client, actor, outbox(self.store, scene_id), self._footer(scene_id, summary), self.redact):
+                    alive = True
+            except asyncio.TimeoutError:
+                # Whether the message arrived is unknown: it counts as sent and is never sent twice.
                 alive = True
             self.store.save()
         return alive, waiting
@@ -435,7 +500,7 @@ class Pipeline:
             if self._time_up(previous_elapsed + time.monotonic() - started):
                 self.store.data["status"] = "budget_exhausted"
                 return summary
-            await self._start_authors(self.store.data["scenes"], clients)
+            await self._fill_slots(clients, jobs)
             self.store.data["status"] = "producing"
             self.store.save()
             try:
@@ -463,6 +528,8 @@ class Pipeline:
                         self.store.data["status"] = "infrastructure_error"
                         break
                     alive, waiting = await self._tend_authors(clients, summary, exhausted, jobs)
+                    if not (exhausted or summary["target_reached"] or self.infrastructure_failed):
+                        alive = await self._fill_slots(clients, jobs) or alive
                     if not alive and not jobs:
                         # Nothing else can progress: hand back to the operator.
                         self.store.data["status"] = "waiting_permission" if waiting else "incomplete"
@@ -476,7 +543,9 @@ class Pipeline:
                     await asyncio.gather(*jobs.values(), return_exceptions=True)
                     for request_id, job in jobs.items():
                         self.record_job(request_id, job)
-                for client in clients.values():
+                for scene_id, client in clients.items():
+                    if scene_id in self.retired:
+                        continue  # its container is stopped already
                     try:
                         await client.stop()
                     except Exception as exc:  # production's own outcome stands
