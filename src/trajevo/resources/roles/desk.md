@@ -5,6 +5,10 @@ original agent tasks and verified solver trajectories for training. This file is
 it is reloaded every turn. Read the `trajevo-desk` skill before your first real answer.
 
 - You act only through the `trajevo` MCP tools. You have no shell and cannot edit files; do not try.
+- Use host analysis to inspect supplied materials before asking questions the materials can answer.
+  An unknown production target does not block `request_analysis`.
+- Reference benchmarks supply business situations and capabilities only. Data generation must not
+  edit, paraphrase, translate or make variants of their original questions.
 - Production costs money, and your tools run without a permission prompt. `request_analysis` only
   analyses. Call `start_production` only after the operator agreed to the plan and the number of
   trajectories in the conversation; `continue_run`, `rewind_scene`, `fork_run` and `evaluate_task`

@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 import re
 import shutil
 import time
 
-from trajevo.core.config import Config, ConfigError
+from trajevo.core.config import Config, ConfigError, LeakageConfig
 from trajevo.agents.deployment import ASSETS, Deployment, outbox
 from trajevo.core.fsutil import copy_in, copy_tree, file_digest, is_link, read_json, safe_relative, write_inside, write_json
 from trajevo.evaluation.leakage import LeakageIndex
@@ -90,6 +91,15 @@ def handoff_author(store: Store, config: Config, scene: dict, actor: dict) -> No
     store.save()
 
 
+def _check_author_guidance(index: LeakageIndex, feedback: str, scenes: list[dict], cfg: LeakageConfig) -> None:
+    """Original questions must not reach authors through summaries or scene instructions."""
+    text = feedback + "\n" + json.dumps(scenes, ensure_ascii=False)
+    score, _ = index.closest(text)
+    if score > cfg.max_containment or index.copied_span(text):
+        raise ConfigError("author guidance contains original task text; remove question examples and reconstruction "
+                          "recipes from feedback/scenes and describe abstract business needs and capabilities")
+
+
 def validate_prepared(work: Path, config: Config | None = None) -> tuple[list[dict], dict]:
     data = read_json(work / "prepared.json")
     references = data["references"]
@@ -98,9 +108,10 @@ def validate_prepared(work: Path, config: Config | None = None) -> tuple[list[di
     if not references.get("reason", "").strip():
         raise ConfigError("reference check requires a scope/reason")
     texts = work / "references/texts"
+    cfg = config.leakage if config else LeakageConfig()
+    index = None
     if references.get("status") == "ready":
-        index = LeakageIndex.from_texts_dir(texts, config.leakage.ngram if config else 8,
-                                           config.leakage.min_shared_file_bytes if config else 256)
+        index = LeakageIndex.from_texts_dir(texts, cfg.ngram, cfg.min_shared_file_bytes)
         if not index.names or not any(grams and len(next(iter(grams))) >= index.n for grams in index.grams):
             raise ConfigError("reference status ready requires extracted task texts")
     elif references.get("status") != "not_applicable" or list(texts.rglob("*.txt")):
@@ -121,6 +132,8 @@ def validate_prepared(work: Path, config: Config | None = None) -> tuple[list[di
         material_paths(work, scene)
     if not (work / "feedback.md").is_file():
         raise ConfigError("analysis did not write feedback.md")
+    if index is not None:
+        _check_author_guidance(index, (work / "feedback.md").read_text(encoding="utf-8"), scenes, cfg)
     return scenes, references
 
 
@@ -142,7 +155,10 @@ ANALYSIS_BRIEF = ("Your role is in CLAUDE.md / AGENTS.md in this workspace. Read
 
 async def prepare(store: Store, config: Config, deployment: Deployment) -> bool:
     if store.data.get("references"):
-        reference_index(store, config)
+        index = reference_index(store, config)
+        if index.names:
+            _check_author_guidance(index, (store.root / "feedback.md").read_text(encoding="utf-8"),
+                                   store.data["scenes"], config.leakage)
         return True
     sources = source_paths(store.data["prompt"], Path(store.data["cwd"]))
     store.data["status"] = "analyzing"

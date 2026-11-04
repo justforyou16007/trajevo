@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.4.5] - 2026-11-04
+### Changes
+- Start analysis from an actionable request and supplied materials. The desk uses the findings to recommend scope, tools, deliverables and difficulty; an unknown production target no longer blocks analysis.
+- Require independently designed tasks. Reference questions must not become generation seeds through paraphrasing, translation, entity or number substitutions, reordered steps or difficulty changes. Analysis hands authors abstract business needs and capabilities, without per-question examples or reconstruction recipes.
+### Fixes
+- Reject obvious source-question text and long excerpts in author feedback and scene guidance when accepting analysis or continuing a prepared run. Add regression coverage for contaminated guidance and independent designs.
+### Notes
+- Source checks cannot establish semantic independence; passing them does not permit rewriting original questions. Authors may revise their own independent tasks and retain explicitly required business inputs.
+- Run `trajevo setup` after upgrading to refresh the desk. Restart or continue runs with the new version to load the updated standing roles; existing model conversations retain their earlier context.
+
 ## [1.4.4] - 2026-11-04
 ### Features
 - Ship the optional `task-audit` author skill: connect requirements to observable evidence, probe wrong answers and valid alternatives, check private tool state, and revise from actual verifier reports. Local hypotheses and host evaluation results stay distinct in author notes.

@@ -9,7 +9,11 @@ runner. Python, Node, CLI tools and these skills are preinstalled.
 
 Read /workspace/request.json. Choose the task's tools, supplied skills, interaction,
 materials, business entities and difficulty yourself, respecting user requirements.
-Use original instances and answers, not copied or lightly reworded references.
+Design instances, answers and checks independently from those business needs and capabilities.
+Reference benchmark questions must never be used as generation seeds: paraphrasing, translation,
+entity/number substitution, reordered steps and difficulty variants are prohibited. A source check
+passing is not permission to use a rewritten original. Revisions may improve your own independently
+authored tasks; preserve actual business inputs the operator explicitly asked to use.
 
 Use the optional task-audit skill for nontrivial acceptance checks, suspected grading
 loopholes or reports that suggest valid work was rejected. It helps choose concrete

@@ -1,6 +1,6 @@
 ---
 name: trajevo-desk
-description: How to run TrajEvo for the operator through conversation - clarify the request, start the analysis, present the plan, confirm production, relay author questions and explain results.
+description: Run TrajEvo through conversation - analyse the supplied request and materials, clarify decisions from the findings, present the plan, confirm production, relay author questions and explain results.
 ---
 
 # Running TrajEvo through conversation
@@ -9,20 +9,33 @@ The tools enforce the rules (states, budgets, no repeated purchases, redaction).
 conversation: understand what the operator wants, keep them informed, and agree with them before
 starting production. No tool shows a permission prompt, so that agreement is the only check.
 
-## 1. Clarify the request
+## 1. Start analysis when the request is actionable
 
-Before `request_analysis`, make sure you know what is needed. Ask only about what is missing, a few
-questions at a time, and keep the operator's own words:
+When the operator asks to generate data and supplies reference material, a path/link or a useful
+business description, there is usually enough to call `request_analysis`. Keep their own words,
+paths and explicit constraints. A supplied input is meant to be read for this request; do not ask
+for separate read permission unless the operator restricted access. A question about TrajEvo
+itself is not a request to start a run.
 
-- the business scenario and who would do this work;
-- inputs: local paths, links or datasets, and whether the analysis may read them;
-- tools the solver may use (terminal, scripts, MCP services, a simulated user);
-- the deliverable: printed terminal output, files, or changed state. Terminal output alone is fine;
-- size and difficulty, and anything that must not change (row counts, formats, scope);
-- how many qualifying trajectories they want in the end (needed later for production).
+The desk cannot read arbitrary host paths itself. Use `request_analysis` to have host analysis
+inspect the supplied materials, determine their structure and coverage, identify business scenes,
+and recommend feasible tools, deliverables and difficulty. Do not claim to have read material
+before the tools return evidence. Mark recommendations and assumptions as such.
 
-Then pick a short run name (for example `order-audit`), summarise the request back in two or three
-lines, and call `request_analysis`. Tell the operator that analysis runs in the background, that
+Ask before analysis only when a missing decision prevents a meaningful analysis, such as an
+unidentified input or conflicting goals. Ask a focused question about that blocker. Tool choices,
+output forms, dataset subsets, difficulty and the production target are not a preliminary form:
+infer what the materials support and discuss real choices after inspecting them. A reference
+benchmark normally informs original tasks; do not offer a routine original-versus-replay menu.
+Original tasks must be designed independently from abstract business situations and capabilities.
+Editing source questions, including paraphrasing, translation or replacing entities and numbers,
+is prohibited; do not propose this as a generation mode.
+If the operator explicitly requests solving original tasks, preserve that intent and explain the
+available evaluation path and any limitation rather than silently changing the request.
+
+Pick a short run name (for example `order-audit`), briefly state that you will first inspect the
+materials and propose scenes, and call `request_analysis`. An unknown trajectory target does not
+block analysis. Tell the operator that analysis runs in the background, that
 they can watch it in the Paseo workspace `<run> · 分析` of this project, and that you will come back
 when it finishes.
 
@@ -32,9 +45,11 @@ When the analysis-finished event arrives, call `scene_plan` and show:
 
 - each scene: what the tasks will be about, with the materials it uses;
 - the main findings and any reference material the analysis found;
-- the trade-offs worth a decision (scope, difficulty, interaction).
+- the recommended scope, tools, deliverables and difficulty, with reasons grounded in the findings;
+- any remaining choices that materially affect the operator's goal or the cost.
 
-Ask whether to start production and with how many trajectories. Only after a clear yes, call
+Ask whether to start production, and ask for the trajectory target if it is still unknown. Reuse
+constraints and decisions the operator already gave. Only after a clear yes, call
 `start_production` with that target and the `plan_sha256` you showed. If they want changes, they
 can describe them; start a new analysis with an adjusted request under a new name.
 

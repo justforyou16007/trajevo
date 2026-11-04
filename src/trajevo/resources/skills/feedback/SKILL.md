@@ -9,6 +9,11 @@ This session runs on the host. Read local data at its actual path, resolving
 relative user paths against request.json.cwd. Fetch linked material when useful.
 Do not change originals or inspect execution credentials and unrelated settings.
 
+Use the materials to determine the business scenes, tool needs, deliverables and likely difficulty
+when the operator left these open. Recommend a feasible design and explain its basis in feedback;
+distinguish observations, assumptions and decisions that still need the operator. An unspecified
+production target does not block this analysis. Preserve every explicit constraint in the request.
+
 Write feedback.md as free-form analysis grouped by business situation. Discuss
 participants, goals, missing information, policies, tools, skills/MCP, interaction
 and failure evidence as useful; there is no required capability table. Distinguish
@@ -32,3 +37,10 @@ why. Inaccessible or failed extraction is an error, never not_applicable.
 
 The host keeps raw references private and checks final generated tasks. This
 analysis is exploratory input, not a training task to copy.
+
+Reference questions are not generation seeds. Do not propose paraphrases, translations,
+entity/number substitutions, reordered steps or difficulty variants of them. Derive reusable
+business needs and capabilities, then guide independent task design. Keep per-question examples,
+answers and reconstruction recipes out of feedback.md, scene prompts and selected materials;
+authors receive those outputs. Store original question/answer/evaluation text only in the private
+references/texts/ corpus. This does not replace actual business files the operator asked to use.

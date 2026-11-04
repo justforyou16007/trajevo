@@ -40,7 +40,14 @@ modify original inputs. Preserve real user-provided business data when required;
 invent new instances when the input is reference benchmark material.
 
 Scene guidance should describe situations and transferable capabilities, not copy
-original entities, exact instances, answers or benchmark task templates. Authors
+original entities, exact instances, answers or benchmark task templates. Never use
+an original question as a seed for a rewritten, translated, renamed, renumbered,
+reordered or superficially harder/easier version. Extract reusable capabilities
+across the material, then describe independently designed business situations.
+Do not hand authors per-question summaries, original examples, answer structures
+or one-to-one source-to-new-task recipes in feedback.md, scene guidance or materials.
+Complete original questions and their private answers/evaluators belong only in
+references/texts/ for host-side source checks. Authors
 receive their scene guidance, feedback.md and explicitly selected business
 materials, never this whole workspace or original task corpus.
 Preserve the user's explicit constraints in that guidance, including input row

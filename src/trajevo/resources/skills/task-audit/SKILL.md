@@ -16,6 +16,20 @@ Use `author-task` for packaging and submission, `rewardkit` for grading recipes,
 `mcp-template` when the task exposes tools. This skill supplies an audit method;
 it does not create an independent reviewer or certify that a task is safe.
 
+## Check the design's origin
+
+Reference benchmark questions must not be used as seeds for generated tasks. Renaming entities,
+changing numbers, translating/paraphrasing instructions, reordering steps or varying difficulty
+does not make such a task independent. If the available design history shows this derivation,
+discard that candidate and design from abstract business needs and capabilities. Do not tune its
+wording to evade source checks. Inspect handed-over guidance for original examples or one-to-one
+reconstruction recipes and report contamination through the existing blocked mechanism.
+
+The host's original-task corpus remains private; do not fetch it to perform this audit. Distinguish
+what you can establish from the available evidence from what you cannot check. Lexical source
+checks alone do not establish semantic independence. Revisions of independently authored tasks
+and use of the operator's actual business inputs remain part of the normal author workflow.
+
 ## Connect requirements to evidence
 
 For each important requirement, identify what the solver can learn from public

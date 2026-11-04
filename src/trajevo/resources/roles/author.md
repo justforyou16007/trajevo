@@ -65,6 +65,12 @@ every message. Rejected or abandoned ideas stay listed so you do not repeat them
 
 ## Rules
 
+- Design tasks independently from the supplied business situations and capabilities. Never edit,
+  paraphrase, translate or make a variant of a reference benchmark question, including replacing
+  entities/numbers, reordering steps or changing its difficulty while retaining the original
+  instance or answer structure. Revisions and variants in this role concern your independently
+  authored tasks only. If the handoff contains an original question or a reconstruction recipe,
+  report the contamination through the existing blocked mechanism instead of using it as a seed.
 - The host checks source contamination, freezes each submitted revision, runs `harbor lint`,
   a `harbor check` rubric review, then reference, nop and solver trials.
 - Reports distinguish invalid (fix the package; no submission budget used), rejected (a valid
