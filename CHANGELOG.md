@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.4.4] - 2026-11-04
+### Features
+- Ship the optional `task-audit` author skill: connect requirements to observable evidence, probe wrong answers and valid alternatives, check private tool state, and revise from actual verifier reports. Local hypotheses and host evaluation results stay distinct in author notes.
+- Install the skill for Claude Code and Codex when creating or reattaching an author, including persistent homes from earlier versions. The standing author role points to it each turn; authors choose when it is useful.
+### Fixes
+- Wait for an author's final check-in turn to finish before releasing its place. Running turns, startup grace, permission waits and uncertain polls keep their place.
+- Adopt all live author containers on resume. When `max_authors` is lowered, excess authors yield once idle and free of running evaluations, retaining queued messages; a failed container stop pauses production before another turn is sent.
+- Pause an author after its model-service resume budget is exhausted, retaining pending reports and allowing other scenes to progress. `run_status.agents[].model_error_exhausted` identifies it; explicit continue resets the budget, slot rotation does not.
+### Notes
+- Existing run formats and task acceptance rules are unchanged. New skills reach an author on its next start/continue; a live production process keeps the code it already loaded.
+
 ## [1.4.3] - 2026-11-04
 ### Features
 - `paseo.max_authors` (default 4) bounds the author containers running at once. Other scenes wait in plan order; when one is waiting, a finished author (declared done or blocked, or out of check-ins, with no evaluation or message pending) is stopped to give its place, and a later message for it starts it again.

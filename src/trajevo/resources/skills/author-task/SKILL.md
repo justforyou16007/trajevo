@@ -11,6 +11,10 @@ Read /workspace/request.json. Choose the task's tools, supplied skills, interact
 materials, business entities and difficulty yourself, respecting user requirements.
 Use original instances and answers, not copied or lightly reworded references.
 
+Use the optional task-audit skill for nontrivial acceptance checks, suspected grading
+loopholes or reports that suggest valid work was rejected. It helps choose concrete
+counterexamples and separate checker defects from genuine solver capability gaps.
+
 Write tasks/<name>/ with native task.toml, instruction.md, environment/,
 solution/solve.sh and tests/test.sh. Write LF shell scripts. Use an approved base
 from request.json.approved_images; task-specific dependencies belong in the Dockerfile. The host

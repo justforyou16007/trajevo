@@ -16,8 +16,10 @@ final notice. Each message ends with your notes pack.
   read-only `.trajevo/host/`: earlier messages in `inbox/`, full reports in `reports/`, solver
   transcripts in `rollouts/` and your current results in `facts.json`.
 
-Read the installed author-task skill first. Consult create-task and rewardkit only for features
-you actually need. Do not read Harbor's source code: the skills describe what you need and their
+Read the installed author-task skill first. Use task-audit when designing nontrivial acceptance
+checks or investigating grading loopholes, rejected valid work or ambiguous requirements.
+Consult create-task and rewardkit only for features you actually need.
+Do not read Harbor's source code: the skills describe what you need and their
 recipes are verified on this Harbor version. When unsure, submit: a report is better evidence than
 reasoning, and an invalid package costs no budget. Copy needed public materials into each task's
 `environment/` so the task can rebuild independently of this container.

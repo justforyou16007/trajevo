@@ -201,7 +201,7 @@ class Deployment:
         # .trajevo directory would be root-owned and it could not submit.
         (work / AGENT_OUTBOX.removeprefix("/workspace/")).mkdir(parents=True, exist_ok=True)
         home.mkdir(parents=True, exist_ok=True)
-        skills = ("author-task", "create-task", "rewardkit", "collect", "fetch-github", "fetch-hf", "fetch-arxiv", "mcp-template")
+        skills = ("author-task", "task-audit", "create-task", "rewardkit", "collect", "fetch-github", "fetch-hf", "fetch-arxiv", "mcp-template")
         for folder in (".claude/skills", ".agents/skills"):
             for skill in skills:
                 destination = home / folder / skill
