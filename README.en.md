@@ -26,9 +26,16 @@ It builds the reusable images and prepares the desk in your host Paseo:
 - the desk directory `desk.home` (default `~/.trajevo/desk`, which must be outside any git repository);
 - the desk's own model gateway, which keeps running across reboots;
 - a provider named "TrajEvo" in Paseo's `config.json` (the previous file is kept as `config.json.bak`, everything else stays as it is, and `paseo reload` loads it without restarting the daemon);
-- the `trajevo-desk` project and a first workspace.
+- the `trajevo-desk` project and a first workspace;
+- a trust entry for the desk directory in `~/.claude.json` (this one entry only); without it Claude Code ignores the directory's allow rules.
 
-Running it again is safe; do so after changing the configuration or upgrading TrajEvo. One desk serves one project, and one Paseo has one desk.
+Running it again is safe. One desk serves one project, and one Paseo has one desk.
+
+| Changed | Takes effect |
+| --- | --- |
+| `roles.desk`, `endpoints` (the desk's model, address, key) | No setup: the next new desk conversation restarts the gateway |
+| Run settings (`budget`, `harbor`, other roles' models) | No setup: new runs use them; existing runs refuse a changed configuration, so `fork_run` |
+| `desk.home`, `desk.title`, `paseo.command/home`, or a TrajEvo upgrade | Run setup again |
 
 The default model is `deepseek-v4.1-flash-1017`. Each role can select its own model, endpoint and key. Analysis, author and solver roles support Claude Code or Codex. The simulated user defaults to Harbor's host-side Terminus 2 loop with ACP. RewardKit judges normally call the model directly; `roles.judge.options.judge` overrides the judge type.
 
@@ -36,15 +43,15 @@ Install the Paseo CLI first, for example with `npm install -g @getpaseo/cli`. `s
 
 ## Start: talk to the desk
 
-Open Paseo, go to the `trajevo-desk` project and start a conversation with the "TrajEvo" provider in a workspace (`trajevo` prints and opens the first workspace). No process needs to stay open in a terminal. From then on you only talk:
+Open Paseo, go to the `trajevo-desk` project and start a conversation in a workspace (`trajevo` prints and opens the first workspace). The "TrajEvo" and Claude providers behave the same: model and permissions follow the configuration, and with Claude the composer may show a Claude model name while the gateway serves `roles.desk.model`. No process needs to stay open in a terminal. From then on you only talk:
 
 1. Describe what you need (business goals, local paths, links, constraints). The desk asks what is missing, then **only analyses** in the background.
 2. The analysis session appears in the same project as `<run> · 分析`; open it to watch. When the analysis finishes the desk is notified, shows you the scene plan and asks how many trajectories you want.
-3. Once you agree it calls the paid tool to start production; Paseo shows a permission prompt and you click Accept. Revisions and retries then proceed automatically within the budget.
+3. Once you agree in the conversation it starts production, with no permission prompt. Revisions and retries then proceed automatically within the budget.
 4. Accepted or rejected tasks, author questions and the end of a run are sent by the run's own background process to the conversation that started it. The desk relays author questions and passes your answers back.
-5. Stop, continue, rewind a scene, reuse an analysis with another configuration, or evaluate an existing task: just say so. Paid actions also ask you first.
+5. Stop, continue, rewind a scene, reuse an analysis with another configuration, or evaluate an existing task: just say so.
 
-The desk can only use the tools of `trajevo mcp`: it has no shell, cannot edit files and cannot read the keys in your configuration. Deterministic work (state checks, launching, stopping, budgets, no repeated purchases, redaction) is enforced by those tools; clarifying requests, explaining plans and interpreting results live in its skill. Paid confirmation relies on Claude Code permission rules, so the desk always uses Claude Code.
+The desk can only use the tools of `trajevo mcp`: it has no shell, cannot edit files and cannot read the keys in your configuration. Deterministic work (state checks, launching, stopping, budgets, no repeated purchases, redaction) is enforced by those tools; clarifying requests, explaining plans and interpreting results live in its skill. None of its tools shows a permission prompt, and they are all it can use (built-in commands, file and web tools are denied), so the desk always uses Claude Code. Production starts only with the plan you were shown (`plan_sha256`), and `budget` bounds what it spends. Host analysis and authors also run without prompts; only what Claude Code itself still asks about waits for you (the run becomes `waiting_permission`).
 The desk calls its model through its own gateway: after changing `roles.desk.model`, the next new conversation uses it (starting its tools restarts the gateway with the new configuration); `trajevo setup` applies it at once.
 
 For a new need, open a new workspace in `trajevo-desk`: each workspace is a separate conversation and only hears about the runs it started or continued, while `runs` and `run_status` still show every run of the project.

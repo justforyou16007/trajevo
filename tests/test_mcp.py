@@ -8,8 +8,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from trajevo.interfaces import mcp
-
 from trajevo.interfaces import runs
 from trajevo.core.config import load_config
 from trajevo.core.fsutil import write_json
@@ -61,7 +59,7 @@ def test_protocol_lists_tools_and_reports_errors_as_tool_output(project):
     init = handle(desk, {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
     assert init["result"]["protocolVersion"] == "2025-06-18" and "request_analysis" in init["result"]["instructions"]
     names = {tool["name"] for tool in handle(desk, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]}
-    assert set(mcp.PAID) <= names and {"request_analysis", "events", "message_author"} <= names
+    assert {"request_analysis", "start_production", "events", "message_author"} <= names
     assert handle(desk, {"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
     assert call(desk, "shell", command="dir") == ("no tool shell", True)
     text, error = call(desk, "run_status", run="orders", extra=True)

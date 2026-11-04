@@ -28,9 +28,16 @@ trajevo setup
 - 总控目录 `desk.home`（默认 `~/.trajevo/desk`，必须在 git 仓库之外）；
 - 总控专用、开机自启的模型网关；
 - 名为 "TrajEvo" 的 provider（写入 Paseo 的 `config.json`，原文件备份为 `config.json.bak`，其他配置不变，然后执行 `paseo reload`，不重启 daemon）；
-- `trajevo-desk` 项目和第一个 workspace。
+- `trajevo-desk` 项目和第一个 workspace；
+- 在 `~/.claude.json` 里把总控目录标为已信任（只加这一条），否则 Claude Code 不认目录里的免确认规则。
 
-可重复执行；改了配置或升级 TrajEvo 后重跑即可。一个总控只服务一个项目，一个 Paseo 只有一个总控。
+可重复执行。一个总控只服务一个项目，一个 Paseo 只有一个总控。
+
+| 改了什么 | 怎么生效 |
+| --- | --- |
+| `roles.desk`、`endpoints`（总控的模型、地址、key） | 不用 setup，下一个新开的总控对话启动时自动重启网关 |
+| 运行相关配置（`budget`、`harbor`、其他角色的模型等） | 不用 setup，新运行直接用新配置；已有运行拒绝改配置，用 `fork_run` 开新运行 |
+| `desk.home`、`desk.title`、`paseo.command/home`，或升级了 TrajEvo | 需要重跑 setup |
 
 默认模型为 `deepseek-v4.1-flash-1017`。desk（总控）、analysis、author、solver、user、judge 可以分别选模型、endpoint 和 key。
 分析、作者与求解支持 `claude-code` 或 `codex`；模拟用户默认使用 Harbor 的宿主侧 `terminus-2`，通过 ACP 与目标交互。
@@ -46,16 +53,17 @@ judge 默认是 RewardKit 的直接模型调用，`roles.judge.options.judge` �
 
 ## 开始使用：和总控对话
 
-打开 Paseo，进入 `trajevo-desk` 项目，在 workspace 里选 "TrajEvo" provider 新建对话（`trajevo` 会打印并打开第一个 workspace 的页面）。终端里不需要开着任何进程。之后只需要在这里说话：
+打开 Paseo，进入 `trajevo-desk` 项目新建对话（`trajevo` 会打印并打开第一个 workspace 的页面）。provider 选 "TrajEvo" 或 Claude 都一样，模型和权限都跟随配置；选 Claude 时界面可能显示 Claude 的模型名，实际由网关按 `roles.desk.model` 转发。终端里不需要开着任何进程。之后只需要在这里说话：
 
 1. 描述需求（业务目标、本地路径、链接、约束都可以），总控按需追问，然后在后台**只做分析**。
 2. 分析会话出现在同一个项目里，名为 `<运行名> · 分析`，想看过程可以点开。分析完成后总控收到通知，把场景方案给你看，问要几条轨迹。
-3. 你同意后它调用付费工具开始生产，Paseo 会弹出权限请求，由你点"接受"。之后修订和重试在预算内自动进行。
+3. 你在对话里同意后它直接开始生产，不弹权限确认。之后修订和重试在预算内自动进行。
 4. 任务通过或被拒、作者的问题、运行结束，由该运行的后台进程推回发起它的那个对话。作者的问题由总控转述，你的回答由它转回去。
-5. 停止、继续、重开某个场景、换配置复用分析、评估一个现成任务，都直接说；付费操作同样要你点"接受"。
+5. 停止、继续、重开某个场景、换配置复用分析、评估一个现成任务，都直接说。
 
 总控只能使用 `trajevo mcp` 提供的工具，没有 shell，也不能改文件，读不到配置里的 key。确定性操作（状态校验、启动、停止、预算、不重复购买、脱敏）都在工具里由代码保证；需求澄清、方案讲解、结果解读写在它的 skill 里。
-付费确认依赖 Claude Code 的权限规则，因此总控固定使用 Claude Code。
+总控的工具都不弹确认，它能做的也只有这些工具（内置的命令、读写文件、联网工具都被禁用），所以总控固定使用 Claude Code。开始生产只认你看过的那份方案（`plan_sha256`），花费由 `budget` 限制。
+宿主分析和作者也都以免确认模式运行；只有 Claude Code 自己仍要求确认的操作才会停下来等你（运行状态变为 `waiting_permission`，在进度页或 Paseo 里处理）。
 总控经自己的网关调用模型：改 `roles.desk.model` 后，下一个新开的对话自动生效（它启动工具时会按新配置重启网关），重跑 `trajevo setup` 则立即生效。
 
 有新需求就在 `trajevo-desk` 下新开一个 workspace：每个 workspace 是独立的对话，只收到自己发起或继续的运行的事件；`runs`、`run_status` 仍能看到项目里的所有运行。

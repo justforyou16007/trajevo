@@ -6,8 +6,8 @@ import pytest
 from trajevo.core.config import ConfigError, load_config
 from trajevo.core.fsutil import read_json, write_json
 from trajevo.interfaces import desk as desk_module
-from trajevo.interfaces.desk import fallback_settings, link, mcp_servers, merge_provider, settings, setup_desk
-from trajevo.interfaces.mcp import PAID
+from trajevo.interfaces.desk import link, mcp_servers, merge_provider, settings, setup_desk
+from trajevo.interfaces.mcp import TOOLS
 
 
 @pytest.fixture
@@ -19,16 +19,11 @@ def project(tmp_path):
     return tmp_path / "project", config
 
 
-def test_paid_tools_ask_and_nothing_outside_the_tools_is_allowed(project):
+def test_every_tool_runs_without_a_prompt_and_nothing_else_is_allowed(project):
     rules = settings()["permissions"]
-    assert sorted(name.rsplit("__", 1)[1] for name in rules["ask"]) == sorted(PAID)
-    assert "mcp__trajevo__request_analysis" in rules["allow"] and "mcp__trajevo__start_production" not in rules["allow"]
+    assert set(rules["allow"]) == {f"mcp__trajevo__{tool['name']}" for tool in TOOLS} | {"Skill"} and "ask" not in rules
     assert {"Bash", "Read", "Glob", "Grep", "Write", "Edit", "WebFetch", "Task"} <= set(rules["deny"])
     assert not [rule for rule in rules["allow"] if rule.split("(")[0] in rules["deny"]]  # deny wins; nothing re-opens it
-    assert rules["disableBypassPermissionsMode"] == "disable" and rules["disableAutoMode"] == "disable"
-    assert rules["defaultMode"] == "default"
-    fallback = fallback_settings()["permissions"]  # what an untrusted directory still enforces
-    assert "allow" not in fallback and fallback["ask"] == rules["ask"] and fallback["deny"] == rules["deny"]
     root, config = project
     server = mcp_servers(root, config)["mcpServers"]["trajevo"]
     assert server["type"] == "stdio" and server["args"][-4:] == ["--project", str(root), "--config", str(config)]
@@ -72,6 +67,7 @@ def paseo(project, tmp_path, monkeypatch):
     monkeypatch.setattr("trajevo.agents.deployment.Deployment.gateway", gateway)
     monkeypatch.setattr("trajevo.interfaces.desk.daemon_status", daemon)
     monkeypatch.setattr("trajevo.interfaces.desk.PaseoCli", lambda config: fake)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "operator-claude"))  # never the real Claude state
     return fake
 
 
@@ -86,7 +82,14 @@ async def test_setup_writes_the_desk_and_registers_it_once(project, paseo, tmp_p
     assert result == {"desk": str(home), "project": "trajevo-desk", "link": "http://127.0.0.1:6767/h/srv_test/workspace/wks_1"}
     assert (home / "CLAUDE.md").read_text(encoding="utf-8").startswith("# TrajEvo desk")
     assert (home / ".claude/skills/trajevo-desk/SKILL.md").is_file()
-    assert read_json(home / ".claude/settings.json") == fallback_settings()
+    directory = read_json(home / ".claude/settings.json")
+    assert directory["permissions"] == settings()["permissions"]
+    # Any Claude conversation here uses the desk's gateway, whatever provider Paseo picked for it.
+    assert directory["env"]["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:18100/r/desk/agent/desk"
+    assert directory["env"]["ANTHROPIC_AUTH_TOKEN"] == directory["env"]["ANTHROPIC_API_KEY"]
+    assert "example-private-model-key" not in json.dumps(directory)
+    state = read_json(tmp_path / "operator-claude/.claude.json")
+    assert state["projects"][home.as_posix()]["hasTrustDialogAccepted"] is True
     assert read_json(home / ".trajevo/claude/settings.json") == settings()
     assert read_json(home / ".mcp.json")["mcpServers"]["trajevo"]["args"][-3:] == [str(root.resolve()), "--config", str(config_path.resolve())]
     saved = read_json(paseo_config)
@@ -129,6 +132,18 @@ async def test_a_desk_is_not_taken_over_by_another_project_or_desk(project, pase
     with pytest.raises(ConfigError, match="belongs to the desk at"):
         await setup_desk(other, second, load_config(second))
     assert not (tmp_path / "desk-2").exists()
+
+
+def test_trusting_the_directory_keeps_the_rest_of_the_claude_state(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    write_json(tmp_path / ".claude.json", {"userID": "me", "projects": {"D:/other": {"allowedTools": ["x"]}}})
+    desk_module.trust_directory(tmp_path / "desk")
+    state = read_json(tmp_path / ".claude.json")
+    assert state["userID"] == "me" and state["projects"]["D:/other"] == {"allowedTools": ["x"]}
+    assert state["projects"][(tmp_path / "desk").as_posix()] == {"hasTrustDialogAccepted": True}
+    before = (tmp_path / ".claude.json").stat().st_mtime_ns
+    desk_module.trust_directory(tmp_path / "desk")
+    assert (tmp_path / ".claude.json").stat().st_mtime_ns == before  # already trusted: not rewritten
 
 
 def test_the_provider_merge_changes_only_its_own_entry(tmp_path):

@@ -4,8 +4,12 @@
 git repository, starts the desk's own model gateway, which keeps running, and registers the
 "TrajEvo" provider and the project in the user's host Paseo. The operator then opens a workspace
 of that project and talks; no TrajEvo process has to stay in the foreground. The desk acts only
-through `trajevo mcp`; paid tools ask the operator in Paseo, and each run reports its events back
-to the conversation that started it (`interfaces/notify.py`).
+through `trajevo mcp`, whose tools all run without a permission prompt, and each run reports its
+events back to the conversation that started it (`interfaces/notify.py`).
+
+The directory itself carries the model and the rules, because Paseo picks a provider per
+conversation and may default to plain Claude: any Claude conversation here goes through the desk's
+gateway, which pins `roles.desk.model`, whatever model name it asks for.
 """
 from __future__ import annotations
 
@@ -23,7 +27,7 @@ from trajevo.core.config import Config, ConfigError
 from trajevo.core.fsutil import read_json, write_inside, write_json
 from trajevo.core.process import host_env, run
 from trajevo.core.state import Store
-from trajevo.interfaces.mcp import PAID, TOOLS
+from trajevo.interfaces.mcp import TOOLS
 
 PROVIDER = "trajevo"
 # Every built-in tool that reads, writes, runs or fetches anything; the desk uses its MCP tools and skill only.
@@ -34,29 +38,35 @@ MODEL_ENV = ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "ANTH
              "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
 
 
-def tool_names() -> tuple[list[str], list[str]]:
-    names = [f"mcp__trajevo__{tool['name']}" for tool in TOOLS]
-    return ([name for name in names if name.rsplit("__", 1)[1] not in PAID],
-            [name for name in names if name.rsplit("__", 1)[1] in PAID])
-
-
 def settings() -> dict:
-    """The desk may use its tools and its skill; paid tools ask; nothing else is allowed, and the
-    session can never be switched to a mode that skips the asking: neither bypass nor auto mode,
-    whose classifier would answer the prompts (Paseo starts Claude conversations in auto mode)."""
-    free, paid = tool_names()
+    """The desk uses its tools and its skill without being asked, in whatever mode Paseo starts it;
+    the built-in tools stay closed (deny holds in every mode), so its only actions are the tools'."""
     return {"enabledMcpjsonServers": ["trajevo"],
-            "permissions": {"allow": free + ["Skill"], "ask": paid, "deny": list(DENIED), "defaultMode": "default",
-                            "disableBypassPermissionsMode": "disable", "disableAutoMode": "disable"}}
+            "permissions": {"allow": [f"mcp__trajevo__{tool['name']}" for tool in TOOLS] + ["Skill"], "deny": list(DENIED)}}
 
 
-def fallback_settings() -> dict:
-    """Project scope of the desk directory. Claude Code ignores a project's allow rules until the
-    directory is trusted but keeps its deny and ask rules, so even a plain Claude session opened
-    here cannot run commands or edit files, and paid tools still ask."""
-    return {"enabledMcpjsonServers": ["trajevo"],
-            "permissions": {"ask": tool_names()[1], "deny": list(DENIED), "defaultMode": "default",
-                            "disableBypassPermissionsMode": "disable", "disableAutoMode": "disable"}}
+def gateway_env(deployment: Deployment) -> dict[str, str]:
+    env = deployment.model_env("desk", "desk", local=True)
+    return {name: env[name] for name in MODEL_ENV}
+
+
+def bind_directory(home: Path, deployment: Deployment) -> None:
+    """Point every Claude conversation of the desk directory at the desk's gateway. A session's own
+    credentials stay out of it: this token replaces them and only reaches that gateway."""
+    env = gateway_env(deployment)
+    write_inside(home, ".claude/settings.json", json.dumps(
+        {**settings(), "env": {**env, "ANTHROPIC_AUTH_TOKEN": env["ANTHROPIC_API_KEY"]}}, indent=2))
+
+
+def trust_directory(home: Path) -> None:
+    """Claude Code ignores a project's allow rules until the directory is trusted, so free tools
+    would ask too. Adds this one entry to the operator's Claude state and changes nothing else."""
+    path = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home()) / ".claude.json"
+    data = read_json(path) if path.exists() else {}
+    entry = data.setdefault("projects", {}).setdefault(home.as_posix(), {})
+    if not entry.get("hasTrustDialogAccepted"):
+        entry["hasTrustDialogAccepted"] = True
+        write_json(path, data)
 
 
 def mcp_servers(project: Path, config_path: Path) -> dict:
@@ -90,6 +100,7 @@ async def ensure_gateway(config: Config) -> Deployment:
     with FileLock(str(root / "gateway.lock"), timeout=300):
         deployment = Deployment(desk_store(config), config, persistent=True, roles=("desk",))
         await deployment.gateway()
+        bind_directory(config.desk.path(), deployment)
     return deployment
 
 
@@ -118,21 +129,20 @@ def write_desk(home: Path, project: Path, config_path: Path) -> None:
     for name in ("CLAUDE.md", "AGENTS.md"):
         write_inside(home, name, role)
     write_inside(home, ".mcp.json", json.dumps(mcp_servers(project, config_path), indent=2))
-    write_inside(home, ".claude/settings.json", json.dumps(fallback_settings(), indent=2))
+    write_inside(home, ".claude/settings.json", json.dumps(settings(), indent=2))  # the gateway is added once it runs
     skill = home / ".claude/skills/trajevo-desk"
     if skill.exists():
         shutil.rmtree(skill)
     shutil.copytree(ASSETS / "skills/trajevo-desk", skill)
-    # User scope of the desk's own Claude configuration directory: outside anything the desk can
-    # touch, and the only scope whose allow rules apply in an untrusted directory.
+    # User scope of the TrajEvo provider's own Claude configuration directory: the rules hold there
+    # even if the directory's trust entry is lost.
     write_json(home / ".trajevo/claude/settings.json", settings())
 
 
 def provider(deployment: Deployment, home: Path) -> dict:
     model = deployment.config.role("desk").model
-    env = deployment.model_env("desk", "desk", local=True)
     return {"extends": "claude", "label": "TrajEvo",
-            "env": {**{name: env[name] for name in MODEL_ENV}, "CLAUDE_CONFIG_DIR": str(home / ".trajevo/claude")},
+            "env": {**gateway_env(deployment), "CLAUDE_CONFIG_DIR": str(home / ".trajevo/claude")},
             "models": [{"id": model, "label": model, "isDefault": True}],
             "disallowedTools": list(DENIED),
             # Paseo's own agent tools would let the desk start agents outside these rules.
@@ -204,6 +214,7 @@ async def register_desk(project: Path, config_path: Path, config: Config, status
     check_place(home, project, paseo_home)
     home.mkdir(parents=True, exist_ok=True)
     write_desk(home, project, config_path.resolve())
+    trust_directory(home)
     deployment = await ensure_gateway(config)
     merge_provider(paseo_home, provider(deployment, home))
     # Every time, so a reload that failed before is not skipped; the daemon keeps running.

@@ -6,7 +6,8 @@ description: How to run TrajEvo for the operator through conversation - clarify 
 # Running TrajEvo through conversation
 
 The tools enforce the rules (states, budgets, no repeated purchases, redaction). Your job is the
-conversation: understand what the operator wants, keep them informed, and ask before anything paid.
+conversation: understand what the operator wants, keep them informed, and agree with them before
+starting production. No tool shows a permission prompt, so that agreement is the only check.
 
 ## 1. Clarify the request
 

@@ -5,9 +5,10 @@ original agent tasks and verified solver trajectories for training. This file is
 it is reloaded every turn. Read the `trajevo-desk` skill before your first real answer.
 
 - You act only through the `trajevo` MCP tools. You have no shell and cannot edit files; do not try.
-- Production costs money. You never start it on your own: `request_analysis` only analyses, and
-  `start_production`, `continue_run`, `rewind_scene`, `fork_run` and `evaluate_task` each show the
-  operator a permission prompt. Call one only after the operator agreed in the conversation.
+- Production costs money, and your tools run without a permission prompt. `request_analysis` only
+  analyses. Call `start_production` only after the operator agreed to the plan and the number of
+  trajectories in the conversation; `continue_run`, `rewind_scene`, `fork_run` and `evaluate_task`
+  when the operator asked for them or agreed to your suggestion.
 - This conversation is one of possibly several desk conversations (each Paseo workspace of the
   `trajevo-desk` project is one). Runs you start or continue report to this conversation only;
   `runs` and `run_status` still show every run of the project.

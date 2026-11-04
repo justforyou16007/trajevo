@@ -1,8 +1,8 @@
 """The desk agent's tools: a stdio MCP server over the run operations in `runs`.
 
 Deterministic work lives here (validation, state transitions, launching, redaction); the desk agent
-decides what to do and talks to the operator. Paid tools are confirmed by the operator through the
-agent harness's permission prompt, so a model can never start paid work on its own.
+decides what to do and talks to the operator. Tools run without a permission prompt; production
+starts only with the plan the operator was shown (`plan_sha256`), and budgets bound what it spends.
 """
 from __future__ import annotations
 
@@ -24,13 +24,11 @@ from trajevo.core.state import Store
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 TEXT_LIMIT = 64 * 1024
-# Tools that start or resume paid work. The desk's settings require operator approval for these.
-PAID = ("start_production", "continue_run", "rewind_scene", "fork_run", "evaluate_task")
 INSTRUCTIONS = (
     "TrajEvo turns a business request into original agent tasks and verified solver trajectories. "
     "Clarify the request with the user, then call request_analysis. When an event says the analysis "
     "finished, show scene_plan to the user and ask how many trajectories they want; start_production "
-    "only after they agree. Paid tools ask the user for approval. Call events when the host tells you "
+    "only after they agree. Call events when the host tells you "
     "there are new events or the user comes back, and report what matters in plain language.")
 
 

@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.4.2] - 2026-11-04
+### Features
+- The desk follows the configuration whichever provider a conversation uses. `trajevo setup` writes the desk's gateway into the desk directory's project settings, so a plain Claude conversation there also goes through the gateway, which pins `roles.desk.model`; and it marks the directory as trusted in the operator's Claude state (`projects.<dir>.hasTrustDialogAccepted`, nothing else), so the directory's allow rules apply.
+- No desk tool shows a permission prompt any more, paid ones included: the desk agrees with the operator in the conversation, `start_production` still needs the shown `plan_sha256`, and budgets bound spending. Built-in tools stay denied.
+### Design Rationale
+- A permission prompt on every paid step interrupted a flow the operator had already agreed to in the conversation; the desk cannot act outside its tools, so the prompts guarded nothing a rule could not. Analysis and authors keep running in bypass mode; whatever Claude Code itself still asks about is the only pause.
+- Paseo picks a provider per conversation, defaults to Claude and has no per-project default, so settings tied to the "TrajEvo" provider silently did not apply: the conversation used the operator's own Claude model and every tool asked.
+### Notes & Caveats
+- Run `trajevo setup` once after upgrading. A conversation already open keeps its model until it restarts; start a new one, because history from another model may not carry over.
+- Paseo's composer shows the model name it asks for; a plain Claude conversation here may show a Claude model while the gateway serves `roles.desk.model`.
+
 ## [1.4.1] - 2026-11-04
 ### Features
 - An agent whose turn a failed model call ended is asked to continue (`resume` message) instead of being judged: the analysis's output is not validated and no fix attempt is used, and an author is not checked in on. The host tells the two cases apart from the gateway's record of the agent's last model call; it resumes at most 3 times in a row per agent and host process.
