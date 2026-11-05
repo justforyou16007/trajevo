@@ -30,19 +30,21 @@ from trajevo.core.state import Store
 from trajevo.interfaces.mcp import TOOLS
 
 PROVIDER = "trajevo"
-# Every built-in tool that reads, writes, runs or fetches anything; the desk uses its MCP tools and skill only.
-DENIED = ("Bash", "TaskOutput", "TaskStop", "Read", "Glob", "Grep", "Write", "Edit", "NotebookEdit",
-          "WebFetch", "WebSearch", "Task", "Agent")
 # What the desk's Claude needs from its gateway environment; never the OpenAI pair or role options.
 MODEL_ENV = ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
              "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
 
 
+# The desk's own tools, which it uses to review analyses; allowed so nothing waits on a prompt.
+BUILT_IN = ("Bash", "PowerShell", "Read", "Glob", "Grep", "Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch",
+            "Task", "Agent", "TodoWrite")
+
+
 def settings() -> dict:
-    """The desk uses its tools and its skill without being asked, in whatever mode Paseo starts it;
-    the built-in tools stay closed (deny holds in every mode), so its only actions are the tools'."""
+    """The desk uses everything without being asked, in whatever mode Paseo starts it; its role,
+    not a permission rule, sets the limits."""
     return {"enabledMcpjsonServers": ["trajevo"],
-            "permissions": {"allow": [f"mcp__trajevo__{tool['name']}" for tool in TOOLS] + ["Skill"], "deny": list(DENIED)}}
+            "permissions": {"allow": [f"mcp__trajevo__{tool['name']}" for tool in TOOLS] + ["Skill", *BUILT_IN]}}
 
 
 def gateway_env(deployment: Deployment) -> dict[str, str]:
@@ -143,10 +145,7 @@ def provider(deployment: Deployment, home: Path) -> dict:
     model = deployment.config.role("desk").model
     return {"extends": "claude", "label": "TrajEvo",
             "env": {**gateway_env(deployment), "CLAUDE_CONFIG_DIR": str(home / ".trajevo/claude")},
-            "models": [{"id": model, "label": model, "isDefault": True}],
-            "disallowedTools": list(DENIED),
-            # Paseo's own agent tools would let the desk start agents outside these rules.
-            "paseoTools": {"enabled": False}}
+            "models": [{"id": model, "label": model, "isDefault": True}]}
 
 
 def merge_provider(paseo_home: Path, entry: dict) -> bool:

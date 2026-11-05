@@ -93,7 +93,19 @@ target-visible files. Keep private tool data in separate Compose services/build
 contexts; main must not COPY or mount those private directories. Collect service
 state with native verifier.collect hooks and service-specific artifacts.
 
-When the deliverable is terminal output, do not require a file and do not build terminal
+## Judging what the agent says, or what it delivers
+
+A scene's `form` (request.json) says how its tasks are judged:
+
+- `final_answer`: by the agent's final answer (a question, an inquiry, a recommendation).
+- `terminal_output`: by lines the agent prints.
+- `files`: by files it delivers (declared `artifacts`).
+- `service_state`: by the state it leaves in a service it worked through (Compose services, MCP
+  tools; collect the state with `[[verifier.collect]]`).
+- `simulated_user`: in a conversation with a simulated user (`--user --persona`), judged by a
+  delivered file or service state.
+
+For `final_answer` and `terminal_output`, do not require a file and do not build terminal
 capture. Grade the solver's logs: copy terminal_output.py from this skill's directory into
 tests/ and add this hook to task.toml, with no other artifact needed for that output:
 
@@ -111,6 +123,27 @@ solvers often wrap a correct answer in prose or code fences:
 Task instructions and the commands themselves are not part of the logs it reads, so format
 examples and printed scripts cannot match. This does not cover simulated-user (`--user`) runs,
 whose logs differ: require a file there.
+
+For `final_answer`, grade `final_answer()`: the agent's last non-empty reply (the reference
+solution's answer is what solve.sh writes to stdout; a nop has none and scores 0). Ask for the
+answer in the instruction without dictating prose, then check exactly what must be right:
+
+    from terminal_output import final_answer
+    answer = final_answer()
+    ok = re.search(r"ACC-2291", answer) and "48,300.00" in answer.replace("$", "")
+
+When correctness is semantic (an explanation, a recommendation, a policy-grounded decision), write
+the answer to a file in the verifier first (`python3 /tests/save_answer.py`, which writes
+`final_answer()` to /app/answer.md) and let a RewardKit judge read only that file, with the private
+criteria in the judge's TOML. Pin the decisive facts with programmatic checks as well, so a fluent
+but wrong answer cannot pass.
+
+The reference solution must reach its answer the way an agent would: solve.sh reads the task's
+materials or calls its tools, applies the rule and prints the answer it derived. A solve.sh that
+only prints a fixed answer is rejected as a hardcoded solution. Every fact a check requires (an
+identifier, a number, a field to cover) must be asked for in the instruction, every conclusion
+the instruction allows must be gradable, and the decisive holding itself must be checked, not
+only words around it. Accept only exact equivalents of a number (0.05% and 千分之零点五, not 0.5%).
 
 Use tests for exact state/output requirements. Rubrics are appropriate for
 semantic criteria; use RewardKit and save detailed reasons separately. Write

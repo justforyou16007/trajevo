@@ -6,7 +6,7 @@ from trajevo.interfaces.runs import fork
 from trajevo.core.config import Config, ConfigError, Endpoint
 from trajevo.core.fsutil import read_json, write_json
 from trajevo.production.pipeline import Pipeline
-from trajevo.production.prepare import material_digests
+from trajevo.production.prepare import digest
 from trajevo.core.state import Store
 from trajevo.agents.threads import Thread
 
@@ -19,13 +19,14 @@ def args(*argv):
 
 def analysed(tmp_path, name="source"):
     store = Store.create(tmp_path / name, CONFIG, "Audit orders from datasets/", 2)
-    work = store.analysis_workspace
-    (work / "materials").mkdir(parents=True)
-    (work / "materials/orders.csv").write_text("id,total\n1,15\n")
-    scenes = [{"id": "s1", "title": "Orders", "prompt": "Audit orders", "materials": ["materials/orders.csv"]}]
+    supplied = tmp_path / f"{name}-orders.csv"
+    supplied.write_text("id,total\n1,15\n")
+    scenes = [{"id": "s1", "title": "Orders", "prompt": "Audit orders", "form": "final_answer",
+               "expected_trajectories": None, "sources": [{"kind": "file", "path": str(supplied)}]}]
     (store.root / "feedback.md").write_text("Order auditing findings")
     store.data.update(scenes=scenes, references={"status": "not_applicable", "reason": "business request"},
-                      materials=material_digests(work, scenes), status="producing")
+                      inputs=[{"path": str(supplied), "role": "material"}], status="producing",
+                      source_digests={"s1": {str(supplied): digest(supplied)}})
     store.save()
     return store
 
@@ -57,20 +58,17 @@ def test_fork_reuses_the_finished_analysis_without_repeating_it(tmp_path):
     assert forked.data["status"] == "prepared" and forked.data["target"] == 4
     assert forked.data["scenes"] == source.data["scenes"] and forked.data["prompt"] == source.data["prompt"]
     assert forked.data["forked_from"] == {"id": source.data["id"], "out": str(source.root)}
-    assert (forked.analysis_workspace / "materials/orders.csv").read_text() == "id,total\n1,15\n"
+    assert forked.data["inputs"] == source.data["inputs"] and forked.data["source_digests"] == source.data["source_digests"]
     assert (forked.root / "feedback.md").read_text() == "Order auditing findings"
     assert read_json(forked.root / "references/scope.json")["status"] == "not_applicable"
     assert forked.data["actors"] == {} and forked.data["submissions"] == {}
 
 
-def test_fork_refuses_runs_without_analysis_or_with_changed_materials(tmp_path):
+def test_fork_refuses_runs_without_analysis(tmp_path):
     empty = Store.create(tmp_path / "empty", CONFIG, "Audit orders", 1)
     with pytest.raises(ConfigError, match="no finished analysis"):
         fork(empty, tmp_path / "fork-a", CONFIG, 1)
     source = analysed(tmp_path)
-    (source.analysis_workspace / "materials/orders.csv").write_text("tampered")
-    with pytest.raises(ConfigError, match="materials changed"):
-        fork(source, tmp_path / "fork-b", CONFIG, 1)
     with pytest.raises(ConfigError, match="reuses the source prompt"):
         open_run(args("--out", str(tmp_path / "fork-c"), "--fork-from", str(source.root), "--prompt", "x"), CONFIG)
 

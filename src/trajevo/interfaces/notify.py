@@ -71,10 +71,10 @@ def changes(store: Store, before: dict, after: dict) -> list[tuple[str, str]]:
     from trajevo.production.pipeline import describe
     run_name, found = store.root.name, []
     if after["status"] != before.get("status"):
-        if after["status"] == "prepared":
-            titles = "; ".join(s.get("title", s["id"]) for s in store.data["scenes"])
-            found.append(("analysis_finished", f"{run_name}: analysis finished with {len(store.data['scenes'])} scene(s): {titles}. "
-                                               "Show scene_plan to the user and ask whether to start production and with how many trajectories."))
+        if after["status"] == "analyzed":
+            found.append(("analysis_finished", f"{run_name}: analysis finished. Read its feedback.md and check it against the "
+                                               "request (scope, sections, evidence; revise_analysis if needed), then decide the "
+                                               "scenes with the user and plan_scenes."))
         elif after["status"] in ENDED:
             summary = store.root / "export/summary.json"
             qualifying = read_json(summary).get("n_trajectories", 0) if summary.exists() else 0

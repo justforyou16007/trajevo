@@ -19,11 +19,10 @@ def project(tmp_path):
     return tmp_path / "project", config
 
 
-def test_every_tool_runs_without_a_prompt_and_nothing_else_is_allowed(project):
+def test_every_tool_runs_without_a_prompt_and_nothing_is_denied(project):
     rules = settings()["permissions"]
-    assert set(rules["allow"]) == {f"mcp__trajevo__{tool['name']}" for tool in TOOLS} | {"Skill"} and "ask" not in rules
-    assert {"Bash", "Read", "Glob", "Grep", "Write", "Edit", "WebFetch", "Task"} <= set(rules["deny"])
-    assert not [rule for rule in rules["allow"] if rule.split("(")[0] in rules["deny"]]  # deny wins; nothing re-opens it
+    assert set(rules["allow"]) == {f"mcp__trajevo__{tool['name']}" for tool in TOOLS} | {"Skill", *desk_module.BUILT_IN}
+    assert "ask" not in rules and "deny" not in rules  # the desk reviews analyses with its own tools
     root, config = project
     server = mcp_servers(root, config)["mcpServers"]["trajevo"]
     assert server["type"] == "stdio" and server["args"][-4:] == ["--project", str(root), "--config", str(config)]
@@ -95,8 +94,7 @@ async def test_setup_writes_the_desk_and_registers_it_once(project, paseo, tmp_p
     saved = read_json(paseo_config)
     assert saved["daemon"] == {"listen": "127.0.0.1:6767"} and saved["agents"]["providers"]["mine"]["label"] == "Mine"
     entry = saved["agents"]["providers"]["trajevo"]
-    assert entry["extends"] == "claude" and entry["label"] == "TrajEvo" and entry["disallowedTools"] == list(desk_module.DENIED)
-    assert entry["paseoTools"] == {"enabled": False}
+    assert entry["extends"] == "claude" and entry["label"] == "TrajEvo" and "disallowedTools" not in entry
     assert entry["env"]["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:18100/r/desk/agent/desk"
     assert entry["env"]["CLAUDE_CONFIG_DIR"] == str(home / ".trajevo/claude")
     assert entry["models"][0]["id"] == config.role("desk").model

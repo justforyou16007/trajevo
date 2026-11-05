@@ -339,12 +339,17 @@ class Wiki:
         return pack
 
 
+# Indexes of the project's original texts, by the files they were built from: a rebuild or a record
+# reuses the index until a corpus changes, so the desk's tools answer within their time limit.
+_INDEXES: dict[tuple, object] = {}
+
+
 def original_text_guard(project: Path, config: Config | LeakageConfig) -> Callable[[str], None]:
     """Refuses wiki text that copies an original task of any run in the project, so the wiki can be
     read by later analyses and the desk without carrying source questions further."""
     from trajevo.evaluation.leakage import LeakageIndex
     cfg = config.leakage if isinstance(config, Config) else config
-    docs = []
+    files = []
     for path in sorted((project / "runs").glob("*/run.json")):
         root = path.parent
         data = read_json(path)
@@ -354,9 +359,13 @@ def original_text_guard(project: Path, config: Config | LeakageConfig) -> Callab
             corpora.append((Path(recorded) if recorded else root / "work" / f"{root.name}-analysis") / "references/texts")
         for texts in corpora:
             if texts.is_dir():
-                docs += [(f"{root.name}/{p.relative_to(texts).as_posix()}", p.read_text(encoding="utf-8", errors="replace"))
-                         for p in sorted(texts.rglob("*.txt"))]
-    index = LeakageIndex.build(docs, cfg.ngram)
+                files += [(f"{root.name}/{p.relative_to(texts).as_posix()}", p) for p in sorted(texts.rglob("*.txt"))]
+    key = (str(project.resolve()), cfg.ngram, tuple((name, p.stat().st_size, p.stat().st_mtime_ns) for name, p in files))
+    index = _INDEXES.get(key)
+    if index is None:
+        index = LeakageIndex.build([(name, p.read_text(encoding="utf-8", errors="replace")) for name, p in files], cfg.ngram)
+        _INDEXES.clear()  # only the current corpus is worth keeping
+        _INDEXES[key] = index
 
     def guard(text: str) -> None:
         score, name = index.closest(text)

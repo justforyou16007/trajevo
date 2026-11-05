@@ -42,9 +42,9 @@ def test_run_changes_become_events_once_and_redacted(tmp_path, config):
     store = owned_run(tmp_path, config)
     notifier = Notifier(store, load_config(config), Client())
     assert notifier.scan() == []  # the first scan is the baseline, not news
-    store.data["status"] = "prepared"
+    store.data["status"] = "analyzed"
     (event,) = notifier.scan()
-    assert event[0] == "analysis_finished" and "Order audit" in event[1]
+    assert event[0] == "analysis_finished" and "plan_scenes" in event[1]
     assert notifier.scan() == []
     write_json(store.root / "private/access.json", {"author": "issued-gateway-token"})
     store.data["submissions"]["k1"] = {"scene": "s1", "task": "tasks/audit", "status": "rejected", "evaluation": {"nop": {"passed": True}}}
@@ -70,7 +70,7 @@ async def test_notices_reach_the_conversation_only_when_it_can_take_them(tmp_pat
     busy = Client("running")
     notifier = Notifier(store, load_config(config), busy)
     notifier.scan()
-    store.data["status"] = "prepared"
+    store.data["status"] = "analyzed"
     store.data["scenes"][0]["title"] = "copy other-run-token"  # the notice is redacted like every tool output
     notifier.scan()
     assert await notifier.deliver() == "running" and busy.sent == []
@@ -103,7 +103,7 @@ async def test_a_finished_run_is_freed_before_it_waits_to_tell_the_desk(tmp_path
     assert runs.active(store)
     notifier = Notifier(store, load_config(config), Client("running"))
     notifier.scan()
-    store.data["status"] = "prepared"
+    store.data["status"] = "analyzed"
     store.save()
     runs.finish_launch(store)
     assert not runs.active(store)  # the desk may continue the run while this process still waits
@@ -149,9 +149,9 @@ async def test_the_last_change_is_recorded_while_the_run_is_held(tmp_path, confi
     store.save()
     held = []
     async def analyse(current, config, pipeline):
-        current.data["status"] = "prepared"
+        current.data["status"] = "analyzed"
         current.save()
-        return {"status": "prepared"}
+        return {"status": "analyzed"}
     async def release(current):
         return None
     original = Notifier.scan
@@ -181,13 +181,13 @@ async def test_the_run_process_settles_before_it_waits_for_the_desk(tmp_path, co
     write_json(store.root / "private/launch.json", {"pid": os.getpid(), "running": True, "launched_at": "5.0"})
     seen = []
     async def work(*args):
-        return {"status": "prepared"}
+        return {"status": "analyzed"}
     async def finish(self, interval=5):
         seen.append(runs.active(Store(store.root)))
     monkeypatch.setattr(cli, "work", work)
     monkeypatch.setattr(Notifier, "finish", finish)
     args = cli.parser().parse_args(["start", "--config", str(config), "--out", str(store.root)])
-    assert (await cli.dispatch(args))["status"] == "prepared"
+    assert (await cli.dispatch(args))["status"] == "analyzed"
     assert seen == [False]
 
 

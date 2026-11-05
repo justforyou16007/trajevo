@@ -4,6 +4,7 @@ import json
 import pytest
 
 from trajevo.core.config import Config, ConfigError, Endpoint
+from analysis_output import write_analysis
 from trajevo.core.fsutil import read_json, write_json
 from trajevo.production.pipeline import Pipeline
 from trajevo.production.prepare import prepare
@@ -212,17 +213,14 @@ async def test_a_session_that_cannot_be_stopped_does_not_change_the_outcome(tmp_
 
 async def test_analysis_fixes_its_own_output_in_the_same_session_within_the_retry_budget(tmp_path, monkeypatch):
     from types import SimpleNamespace
-    for retries, expected in ((1, "prepared"), (0, None)):
+    for retries, expected in ((1, "analyzed"), (0, None)):
         store, config = production(tmp_path / str(retries), analysis_retries=retries)
         store.data.pop("references")
         store.save()
         work = store.analysis_workspace
         client = Client()
         def write(valid):
-            work.mkdir(parents=True, exist_ok=True)
-            write_json(work / "prepared.json", {"scenes": [{"id": "s1", "title": "Orders", "prompt": "Audit orders"}] if valid else [],
-                                                "references": {"status": "not_applicable", "reason": "business request"}})
-            (work / "feedback.md").write_text("Order auditing")
+            write_analysis(work, **({} if valid else {"scenes": [{"id": "s1"}]}))
         async def start(prompt):
             client.started.append(prompt)
             store.data["actors"]["analysis"]["session"] = "analysis"
@@ -238,7 +236,7 @@ async def test_analysis_fixes_its_own_output_in_the_same_session_within_the_retr
             pass
         if expected:
             assert await prepare(store, config, SimpleNamespace(analysis=analysis))
-            assert store.data["status"] == expected and "no business scenes" in client.sent[0]
+            assert store.data["status"] == expected and "findings only" in client.sent[0]
             assert (work / "CLAUDE.md").is_file()
         else:
             with pytest.raises(ConfigError, match="still invalid"):
@@ -339,10 +337,7 @@ async def test_an_analysis_cut_off_by_a_model_error_is_resumed_without_using_its
                 return
             calls.append(200)
             call(store.root, "analysis", 200, len(calls))
-            work.mkdir(parents=True, exist_ok=True)
-            write_json(work / "prepared.json", {"scenes": [{"id": "s1", "title": "Orders", "prompt": "Audit orders"}],
-                                                "references": {"status": "not_applicable", "reason": "business request"}})
-            (work / "feedback.md").write_text("Order auditing")
+            write_analysis(work)
         async def start(prompt):
             store.data["actors"]["analysis"]["session"] = "analysis"
             turn()
@@ -357,7 +352,7 @@ async def test_an_analysis_cut_off_by_a_model_error_is_resumed_without_using_its
             pass
         if expected == "prepared":
             assert await prepare(store, config, SimpleNamespace(analysis=analysis))
-            assert store.data["status"] == "prepared" and len(client.sent) == 2
+            assert store.data["status"] == "analyzed" and len(client.sent) == 2
             assert all("Interrupted by a model service error" in m and "reasoning_content must be passed back" in m for m in client.sent)
             assert "validations" not in store.data["actors"]["analysis"]
         else:

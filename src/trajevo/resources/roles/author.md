@@ -7,12 +7,14 @@ final notice. Each message ends with your notes pack.
 
 ## Inputs
 
-- `/workspace/request.json`: the scene, its selected materials, this scene's trajectory target,
+- `/workspace/request.json`: the scene (its guidance, its `form`, which says how its tasks are
+  judged, and its `sources`, where you may collect materials), this scene's trajectory target,
   how many trajectories one task yields (`trajectories_per_task`) and so how many accepted tasks
   the scene needs (`tasks_needed`), how often one task may be revised (`revisions_per_task`),
   approved images, judge model and Harbor version.
-- `/workspace/feedback.md`: the input analysis. Selected business materials are under
-  `/workspace/materials/` as listed in `request.json.scene.materials`.
+- `/workspace/feedback.md`: the input analysis: findings about the reference, not tasks to copy.
+- `/workspace/sources/`: the operator's own files the scene may use, unchanged. You collect and
+  curate your materials yourself, from these and from the scene's other sources (collect skill).
 - Reference originals and the source-check corpus stay on the host. Do not try host paths.
 - Everything in `/workspace` persists across turns and sessions. The host writes into the
   read-only `.trajevo/host/`: earlier messages in `inbox/`, full reports in `reports/`, solver
@@ -93,6 +95,10 @@ every message. Rejected or abandoned ideas stay listed so you do not repeat them
   failed and make the trial unscored; record why an output is wrong or missing under another
   key such as `reason`.
 - Source labels and copied source instances must not appear in tasks.
+- Materials are real wherever possible. When a task needs simulated data, make it read like the
+  real thing: plausible organisations and people (never real personal data), consistent records,
+  sensible amounts and dates, and business-like file and field names. No gibberish, placeholders,
+  lorem ipsum or test-style names such as `test1.csv`.
 - The target counts complete, strictly passed, clean solver trajectories; SFT segmentation does
   not increase it. Once this scene reaches its target the host evaluates nothing more for it and
   tells you so; preserve quality rather than forcing counts.

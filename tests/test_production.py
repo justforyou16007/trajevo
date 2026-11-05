@@ -14,6 +14,7 @@ from trajevo.core.fsutil import read_json, write_json, write_jsonl
 from trajevo.data.gateway import response_record
 from trajevo.evaluation.harbor import Harbor, read_trial, validate_task
 from trajevo.production.pipeline import Pipeline
+from analysis_output import write_analysis
 from trajevo.production.prepare import source_paths, validate_prepared
 from trajevo.core.state import Store
 from trajevo.data.trajectory import build_segments
@@ -159,7 +160,7 @@ def test_target_counts_complete_trials_not_training_segments(tmp_path):
 
 
 def test_original_material_failure_cannot_be_declared_not_applicable(tmp_path):
-    write_json(tmp_path / "prepared.json", {"references": {"status": "not_applicable", "reason": "download failed", "failed_sources": ["source"]}})
+    write_analysis(tmp_path, references={"status": "not_applicable", "reason": "download failed", "failed_sources": ["source"]})
     with pytest.raises(ConfigError, match="could not be prepared"):
         validate_prepared(tmp_path)
 
@@ -388,7 +389,7 @@ def test_responses_namespace_tool_schemas_are_not_lost():
 
 
 def test_short_original_text_is_not_checkable(tmp_path):
-    write_json(tmp_path / "prepared.json", {"references": {"status": "ready", "reason": "source extracted"}})
+    write_analysis(tmp_path, references={"status": "ready", "reason": "source extracted"})
     root = tmp_path / "references/texts"
     root.mkdir(parents=True)
     (root / "short.txt").write_text("tiny source")

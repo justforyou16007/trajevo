@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.4.7] - 2026-11-05
+### Changes
+- Analysis reports findings only. prepared.json holds `inputs` (each file or link read, as reference or business material) and `references`; feedback.md has fixed sections (Scope, Structure, Distribution, Interaction and grading, Capabilities, Failure evidence, Cautions). The host refuses scenes in it, missing sections and inputs the request does not name. A finished analysis is `analyzed`.
+- The desk reviews the analysis (`revise_analysis` sends notes back to the same session and discards the result) and plans the scenes with the operator (`plan_scenes`): guidance, form (`final_answer`, `terminal_output`, `files`, `service_state`, `simulated_user`), count and the sources the author may collect from. The host validates them, checks them against the original tasks, registers each scene as an idea in the wiki, and the run becomes `prepared`.
+- Authors collect their own materials: the operator's files a scene names are placed unchanged in the author's `sources/`. Simulated data must read like real business data.
+- Authors can judge a task by the agent's final answer: `final_answer()` in the author-task skill returns its last reply (the reference's output for the oracle), for exact checks or a RewardKit judge.
+- The desk's tools are no longer restricted; it may read and run what it needs to review an analysis.
+- The analysis profiles each input with one script, and the task-texts helper is called by its full path.
+- An author's shipped skills are refreshed whenever its container starts, so a continued author reads the current ones. The author-task skill says the reference solution must derive its answer and every checked fact must be asked for.
+- The index of original texts that guards the wiki is reused until a run's reference texts change, so the desk's wiki and plan_scenes calls answer within the MCP time limit.
+### Design Rationale
+- An analysis that planned scenes decided forms and counts it could not know, built materials and answers, and turned a tool-calling benchmark into file tasks. Findings in fixed sections are what the desk and operator need to decide those.
 ## [1.4.6] - 2026-11-04
 ### Changes
 - Authors revise a task until it passes: `budget.revisions_per_task` (default 5) bounds the revisions of one task after its first check, then the author designs a new one. `budget.submissions` becomes an optional overall cap (default none). Rejected reports say how many revisions are left.

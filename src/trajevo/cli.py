@@ -59,6 +59,8 @@ def parser() -> argparse.ArgumentParser:
     actions = wiki.add_subparsers(dest="action", required=True)
     from trajevo.production.wiki import EDGES, FIELDS
     for kind, fields in FIELDS.items():
+        if kind == "idea":
+            continue  # task directions are the scenes the desk plans, recorded by the host
         record = actions.add_parser(kind, help=f"record or update a {kind}")
         record.add_argument("slug")
         record.add_argument("--update", action="store_true", help="change an existing entry; evidence is appended")

@@ -204,9 +204,10 @@ class Deployment:
         skills = ("author-task", "task-audit", "create-task", "rewardkit", "collect", "fetch-github", "fetch-hf", "fetch-arxiv", "mcp-template")
         for folder in (".claude/skills", ".agents/skills"):
             for skill in skills:
+                # Refreshed on every start, so a continued author reads the current skills.
                 destination = home / folder / skill
-                if not destination.exists():
-                    shutil.copytree(ASSETS / "skills" / skill, destination)
+                shutil.rmtree(destination, ignore_errors=True)
+                shutil.copytree(ASSETS / "skills" / skill, destination)
         connection = self.private / f"{actor_id}-connection.json"
         password = read_json(connection)["password"] if connection.exists() else secrets.token_urlsafe(24)
         env = {**self.model_env(role_name, f"{actor_id}-author", inside=True), "PASEO_PASSWORD": password}

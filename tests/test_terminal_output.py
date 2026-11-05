@@ -101,3 +101,18 @@ def test_the_skill_documents_the_hook_this_helper_reads_from():
     skill = (SOURCE.parent / "SKILL.md").read_text(encoding="utf-8")
     assert terminal_output.LOGS.as_posix() in skill and "p=/logs/agent/$f" in skill and "trajectory.json oracle.txt" in skill
     assert "printed_lines" in skill
+
+
+def test_a_final_answer_is_the_last_reply_not_what_commands_printed(tmp_path):
+    root = logs(tmp_path, user("Which order breaches the policy?"), command("SO-7\nSO-9"),
+                reply("Checking the register first."), command("SO-9"), reply("SO-9 breaches it: it exceeds the 5% cap."))
+    assert terminal_output.final_answer(root) == "SO-9 breaches it: it exceeds the 5% cap."
+    (tmp_path / "silent").mkdir()
+    silent = logs(tmp_path / "silent", user("Which order?"), command("SO-7"), reply("   "))
+    assert terminal_output.final_answer(silent) == ""  # printing is not answering
+
+
+def test_the_reference_answers_through_its_output_and_a_nop_has_no_answer(tmp_path):
+    (tmp_path / "oracle.txt").write_text("SO-9 breaches the cap\n", encoding="utf-8")
+    assert terminal_output.final_answer(tmp_path) == "SO-9 breaches the cap"
+    assert terminal_output.final_answer(tmp_path / "missing") == ""

@@ -3,10 +3,11 @@ from __future__ import annotations
 import sys
 from types import SimpleNamespace
 
+from analysis_output import write_analysis
 import pytest
 
 from trajevo.core.config import Config, ConfigError, Endpoint
-from trajevo.core.fsutil import write_json
+
 from trajevo.production.prepare import prepare
 from trajevo.core.process import run
 from trajevo.core.state import Store
@@ -45,9 +46,7 @@ async def test_analysis_waits_without_a_deadline_but_honors_limits_and_stop(tmp_
         def agent_path(self, path): return str(path)
         async def start(self, prompt):
             store.data["actors"]["analysis"]["session"] = "analysis-session"
-            write_json(work / "prepared.json", {"scenes": [{"id": "s1", "title": "Orders", "prompt": "Audit orders"}],
-                "references": {"status": "not_applicable", "reason": "Original business request"}})
-            (work / "feedback.md").write_text("Original order auditing scenarios")
+            write_analysis(work)
             if stop_requested:
                 (store.root / "private").mkdir(exist_ok=True)
                 (store.root / "private/stop").touch()
@@ -66,7 +65,7 @@ async def test_analysis_waits_without_a_deadline_but_honors_limits_and_stop(tmp_
         assert store.data["status"] == "stopped" and polls == []
     elif limit is None:
         assert await prepare(store, config, SimpleNamespace(analysis=analysis))
-        assert polls == [3600, 7200] and store.data["status"] == "prepared"
+        assert polls == [3600, 7200] and store.data["status"] == "analyzed"
     else:
         with pytest.raises(TimeoutError, match="time budget"):
             await prepare(store, config, SimpleNamespace(analysis=analysis))

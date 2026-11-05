@@ -1,6 +1,6 @@
 const $ = id => document.getElementById(id);
 const state = {runs: [], selected: null, detail: null, tab: 'overview', actor: null, file: '', directory: '', polling: false};
-const labels = {new:'准备启动',analyzing:'宿主分析中',prepared:'分析完成',producing:'正在生产',evaluating:'正在验证',completed:'已完成',incomplete:'未达目标',interrupted:'已中断',infrastructure_error:'运行服务异常，可恢复',stopped:'已停止',budget_exhausted:'预算耗尽',waiting_permission:'等待权限'};
+const labels = {new:'准备启动',analyzing:'宿主分析中',analyzed:'分析完成，待定场景',prepared:'场景已定',producing:'正在生产',evaluating:'正在验证',completed:'已完成',incomplete:'未达目标',interrupted:'已中断',infrastructure_error:'运行服务异常，可恢复',stopped:'已停止',budget_exhausted:'预算耗尽',waiting_permission:'等待权限'};
 let timelineUrl = null, timelineLoading = false;
 const actorLog = el('pre', '', 'console'); actorLog.hidden=true; $('paseo').after(actorLog);
 let toastTimer;
@@ -14,7 +14,7 @@ async function api(path) {
   return data;
 }
 function el(tag, text, className) {const node=document.createElement(tag); if(text!==undefined)node.textContent=text; if(className)node.className=className; return node;}
-function badge(run) {return run.active && ['new','prepared','interrupted','stopped'].includes(run.status)?'运行中':labels[run.status]||run.status;}
+function badge(run) {return run.active && ['new','analyzed','prepared','interrupted','stopped'].includes(run.status)?'运行中':labels[run.status]||run.status;}
 function tone(run) {return run.active?'running':run.status==='completed'?'completed':['incomplete','interrupted','budget_exhausted','waiting_permission'].includes(run.status)?'failed':'';}
 function duration(seconds) {if(!seconds)return '—'; const s=Math.floor(seconds); return s>=3600?`${Math.floor(s/3600)}h ${Math.floor(s%3600/60)}m`:`${Math.floor(s/60)}m ${s%60}s`;}
 async function copy(text) {try {await navigator.clipboard.writeText(text); toast('已复制');}catch {toast('复制失败，请手动选择文本。');}}

@@ -13,7 +13,7 @@ Write references/texts/ in the analysis workspace. For JSONL input with one
 {"id":"...","text":"..."} per line, the helper can write safe filenames:
 
 ```bash
-python3 scripts/write_texts.py tasks.jsonl references/texts/
+python3 .claude/skills/task-texts/scripts/write_texts.py tasks.jsonl references/texts/
 ```
 
 The host publishes this corpus under <out>/references/texts/, together with its

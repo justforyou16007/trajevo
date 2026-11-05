@@ -48,7 +48,8 @@ async def test_audit_skill_is_installed_when_creating_or_resuming_an_author(tmp_
     assert personal.read_text(encoding="utf-8") == "A method kept by the author"
     if existing:
         assert actor["session"] == "kept-session" and actor["epoch"] == 2
-        assert legacy.read_text(encoding="utf-8") == "Existing author instructions"
+    # The shipped skills are refreshed on every start, so a continued author reads the current ones.
+    assert legacy.read_bytes() == (ASSETS / "skills/author-task/SKILL.md").read_bytes()
     assert calls == [["docker", "start" if existing else "run"]]
 
     # A second host process starts the retained container with the same session and home.

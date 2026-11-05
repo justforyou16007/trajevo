@@ -47,8 +47,9 @@ def call(desk, tool, **arguments):
 def analysed(desk, name="orders", prompt="Audit pending orders"):
     store = Store.create(desk.project / "runs" / name, load_config(desk.config_path), prompt, None)
     store.data.update(status="prepared", cwd=str(desk.project),
-                      scenes=[{"id": "s1", "title": "Order audit", "prompt": "Audit orders", "materials": []}],
-                      references={"status": "not_applicable", "reason": "business request"}, materials={"s1": {}})
+                      scenes=[{"id": "s1", "title": "Order audit", "prompt": "Audit orders", "form": "final_answer",
+                               "expected_trajectories": None, "sources": []}],
+                      references={"status": "not_applicable", "reason": "business request"}, inputs=[])
     store.save()
     (store.root / "feedback.md").write_text("Order findings", encoding="utf-8")
     return store
@@ -97,7 +98,7 @@ def test_production_needs_a_finished_analysis_and_the_plan_that_was_shown(projec
     assert not error and launched[-1][0][-2:] == ["--target", "2"]
     store.data.update(status="new", target=None)
     store.save()
-    assert "not prepared" in call(desk, "start_production", run="orders", target=2, plan_sha256=plan["plan_sha256"])[0]
+    assert "plan_scenes with the user first" in call(desk, "start_production", run="orders", target=2, plan_sha256=plan["plan_sha256"])[0]
 
 
 def test_a_busy_run_is_refused_instead_of_started_twice(project):
@@ -333,3 +334,33 @@ def test_failed_child_start_does_not_leave_a_production_place_reserved(project, 
     monkeypatch.setattr(runs.subprocess, "Popen", original)
     runs.launch(second, desk.config_path, "--target", "2")
     assert len(launched) == 1
+
+
+def test_the_desk_reviews_the_analysis_then_plans_the_scenes(project, monkeypatch):
+    desk, launched = project
+    supplied = desk.project / "orders.csv"
+    supplied.write_text("id,total" + chr(10) + "1,15" + chr(10), encoding="utf-8")
+    store = analysed(desk)
+    store.data.update(status="analyzed", scenes=[], inputs=[{"path": str(supplied), "role": "material"}])
+    store.data["actors"]["analysis"] = {"epoch": 1, "session": "analysis-session", "validations": 2}
+    store.save()
+    assert "no planned scenes" in call(desk, "scene_plan", run="orders")[0]
+    assert "review it, plan_scenes" in call(desk, "continue_run", run="orders")[0]
+    scenes = [{"id": "s1", "title": "Order audit", "prompt": "Answer which orders breach the policy", "form": "final_answer",
+               "expected_trajectories": 4, "sources": [{"kind": "file", "path": str(supplied)}]}]
+    text, error = call(desk, "plan_scenes", run="orders", scenes=[{**scenes[0], "form": "essay"}])
+    assert error and "form must be one of" in text
+    result, error = call(desk, "plan_scenes", run="orders", scenes=scenes)
+    assert not error and result["status"] == "prepared"
+    planned = Store(store.root)
+    assert planned.data["scenes"][0]["idea"] == "idea:orders-s1" and planned.data["source_digests"]["s1"]
+    plan = call(desk, "scene_plan", run="orders")[0]
+    assert plan["scenes"][0]["form"] == "final_answer"
+    # A review that finds the analysis lacking sends it back to the same session and discards its result.
+    result, error = call(desk, "revise_analysis", run="orders", note="Scope lists a file the request did not name")
+    assert not error and result["status"] == "analysing" and launched[-1][0][-2:] != ["--target", "2"]
+    revised = Store(store.root)
+    assert revised.data["status"] == "new" and "references" not in revised.data and revised.data["scenes"] == []
+    assert "validations" not in revised.data["actors"]["analysis"]
+    (message,) = [m for m in Thread(store.root, "analysis").pending() if m["kind"] == "user"]
+    assert "did not name" in message["body"]

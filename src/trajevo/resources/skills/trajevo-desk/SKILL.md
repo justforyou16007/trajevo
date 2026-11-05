@@ -1,6 +1,6 @@
 ---
 name: trajevo-desk
-description: Run TrajEvo through conversation - analyse the supplied request and materials, clarify decisions from the findings, present the plan, confirm production, relay author questions and explain results.
+description: Run TrajEvo through conversation - request the analysis, review its findings, decide scenes and forms with the operator, confirm production, relay author questions and explain results.
 ---
 
 # Running TrajEvo through conversation
@@ -22,43 +22,61 @@ paths and explicit constraints. A supplied input is meant to be read for this re
 for separate read permission unless the operator restricted access. A question about TrajEvo
 itself is not a request to start a run.
 
-The desk cannot read arbitrary host paths itself. Use `request_analysis` to have host analysis
-inspect the supplied materials, determine their structure and coverage, identify business scenes,
-and recommend feasible tools, deliverables and difficulty. Do not claim to have read material
-before the tools return evidence. Mark recommendations and assumptions as such.
+Host analysis inspects the named inputs and reports findings only: structure, distribution, how
+an agent interacts with the material and how success is judged, capabilities, failure evidence and
+cautions. It does not plan scenes. Name every input the analysis may read in the request, and
+nothing else: it reads only what the request names. Do not claim to have read material before
+the tools return evidence.
 
 Ask before analysis only when a missing decision prevents a meaningful analysis, such as an
-unidentified input or conflicting goals. Ask a focused question about that blocker. Tool choices,
-output forms, dataset subsets, difficulty and the production target are not a preliminary form:
-infer what the materials support and discuss real choices after inspecting them. A reference
-benchmark normally informs original tasks; do not offer a routine original-versus-replay menu.
-Original tasks must be designed independently from abstract business situations and capabilities.
-Editing source questions, including paraphrasing, translation or replacing entities and numbers,
-is prohibited; do not propose this as a generation mode.
-If the operator explicitly requests solving original tasks, preserve that intent and explain the
-available evaluation path and any limitation rather than silently changing the request.
+unidentified input or conflicting goals. Form, subsets, difficulty and the production target are
+decided after the analysis, with the operator. A reference benchmark informs original tasks;
+editing its questions (paraphrasing, translating, replacing entities or numbers) is prohibited.
+If the operator explicitly asks to solve original tasks, keep that intent and explain the
+evaluation path rather than silently changing the request.
 
-Pick a short run name (for example `order-audit`), briefly state that you will first inspect the
-materials and propose scenes, and call `request_analysis`. An unknown trajectory target does not
-block analysis. Tell the operator that analysis runs in the background, that
-they can watch it in the Paseo workspace `<run> · 分析` of this project, and that you will come back
-when it finishes.
+Pick a short run name (for example `order-audit`), call `request_analysis`, and tell the operator
+that analysis runs in the background (Paseo workspace `<run> · 分析`) and that you will come back.
 
-## 2. Present the plan and confirm
+## 2. Review the analysis
 
-When the analysis-finished event arrives, call `scene_plan` and show:
+When the analysis-finished event arrives, read the run's `feedback.md` (`read_file`) and
+`references/scope.json`, and check:
 
-- each scene: what the tasks will be about, with the materials it uses;
-- the main findings and any reference material the analysis found;
-- the recommended scope, tools, deliverables and difficulty, with reasons grounded in the findings;
-- any remaining choices that materially affect the operator's goal or the cost.
+- scope: it read only the inputs the request names (its Scope section lists them);
+- completeness: Structure, Distribution, Interaction and grading, Capabilities, Failure evidence
+  and Cautions are filled with numbers and evidence, hypotheses marked as such;
+- it stayed within findings: no scenes, task designs, materials, answers or counts;
+- nothing in it quotes an original task.
 
-Ask whether to start production, and ask for the trajectory target if it is still unknown. Reuse
-constraints and decisions the operator already gave. Only after a clear yes, call
-`start_production` with that target and the `plan_sha256` you showed. If they want changes, they
-can describe them; start a new analysis with an adjusted request under a new name.
+If it falls short, call `revise_analysis` with what to fix; it redoes the analysis in the same
+session. You may also inspect the inputs yourself to check a claim.
 
-## 3. While it runs
+## 3. Decide the scenes with the operator
+
+From the findings, propose scenes and agree them with the operator: what each scene's tasks are
+about, the form, the trajectory count per scene and in total. Forms:
+
+- `final_answer`: the agent answers a question or makes a decision; judged by its final answer.
+- `terminal_output`: the agent prints a result; judged by what it printed.
+- `files`: the agent delivers files; judged by their content.
+- `service_state`: the agent works through tools or services (for example MCP-backed mock apps);
+  judged by the state it leaves.
+- `simulated_user`: the agent talks with a simulated user over several turns.
+
+When the operator asks for data "in the style of" a reference, default to the reference's own
+interaction and grading form (for example tool calls against mock services judged by end state)
+unless the operator chooses otherwise; say so when a form deviates from the reference.
+
+Each scene's `prompt` is self-contained guidance for its author: the business situation, the
+capabilities to exercise, constraints and the form, in abstract terms. Authors collect their own
+materials: give each scene its `sources` (operator files the analysis classified as material,
+links, or kinds of public sources) and never invent data for them. Then call `plan_scenes`, show
+`scene_plan` to the operator, and only after a clear yes call `start_production` with the agreed
+target and the `plan_sha256` you showed. To change the plan, call `plan_scenes` again before
+production starts.
+
+## 4. While it runs
 
 - Authors work in their own containers, not in Paseo workspaces. Their progress, sessions and
   results are on the read-only progress page (`trajevo web`); only the analysis has a workspace.
@@ -72,7 +90,7 @@ can describe them; start a new analysis with an adjusted request under a new nam
 - Only `paseo.max_runs` runs produce at once. If a start is refused for that, say which run is
   producing and offer to start this one when it ends.
 
-## 4. Deciding what next
+## 5. Deciding what next
 
 - Run ended `completed`: report the trajectories and where they are (`export/` in the run).
 - `incomplete`: authors stopped without reaching the target. Read `run_status`: offer to continue,

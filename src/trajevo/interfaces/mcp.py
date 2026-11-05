@@ -26,9 +26,9 @@ PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 TEXT_LIMIT = 64 * 1024
 INSTRUCTIONS = (
     "TrajEvo turns a business request into original agent tasks and verified solver trajectories. "
-    "Clarify the request with the user, then call request_analysis. When an event says the analysis "
-    "finished, show scene_plan to the user and ask how many trajectories they want; start_production "
-    "only after they agree. Call events when the host tells you "
+    "Call request_analysis for the user's request. When an event says the analysis finished, review "
+    "feedback.md against the request (revise_analysis if needed), decide the scenes with the user, "
+    "plan_scenes, show scene_plan and start_production only after they agree. Call events when the host tells you "
     "there are new events or the user comes back, and report what matters in plain language.")
 
 
@@ -48,7 +48,7 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {"node": {"type": "string"}}, "additionalProperties": False}},
     {"name": "run_status", "description": "One run in detail: status, progress, budget left, scenes, every task revision with why it was accepted or rejected, author questions and background evaluations.",
      "inputSchema": {"type": "object", "properties": {"run": _run("")}, "required": ["run"], "additionalProperties": False}},
-    {"name": "scene_plan", "description": "The analysis result of a run: its scenes and feedback, with plan_sha256. Show this to the user before start_production, which needs the same plan_sha256.",
+    {"name": "scene_plan", "description": "A run's planned scenes with the analysis feedback, and plan_sha256. Show this to the user before start_production, which needs the same plan_sha256.",
      "inputSchema": {"type": "object", "properties": {"run": _run("")}, "required": ["run"], "additionalProperties": False}},
     {"name": "read_file", "description": "Read a text file inside a run (for example feedback.md, export/summary.json or a task file). Private and hidden files are not served.",
      "inputSchema": {"type": "object", "properties": {"run": _run(""), "path": {"type": "string", "description": "Path relative to the run directory."}},
@@ -58,7 +58,13 @@ TOOLS = [
     {"name": "request_analysis", "description": "Create a run and analyse the request in the background. It never starts production. Calling it again with the same name and prompt returns the existing run.",
      "inputSchema": {"type": "object", "properties": {"name": _run(" for the new run"), "prompt": {"type": "string", "description": "The clarified business request: goals, paths, links and constraints, in the user's words where possible."}},
                      "required": ["name", "prompt"], "additionalProperties": False}},
-    {"name": "start_production", "description": "Paid. Start producing tasks and trajectories for an analysed run. Needs the plan_sha256 from scene_plan and the user's agreement.",
+    {"name": "revise_analysis", "description": "Send your review of a finished analysis back to its session and have it redo the analysis: what is out of scope, missing or unsupported. Its previous result is discarded.",
+     "inputSchema": {"type": "object", "properties": {"run": _run(""), "note": {"type": "string"}, "take_over": TAKE_OVER},
+                     "required": ["run", "note"], "additionalProperties": False}},
+    {"name": "plan_scenes", "description": "Set the scenes of an analysed run, as agreed with the user. Each scene: id, title, prompt (self-contained guidance for its author), form (final_answer, terminal_output, files, service_state or simulated_user), expected_trajectories, and sources: what the author may collect from ({kind: file, path} for an input the analysis classified as material, {kind: link, url}, {kind: public, description}). Replaces an earlier plan until production starts.",
+     "inputSchema": {"type": "object", "properties": {"run": _run(""), "scenes": {"type": "array", "items": {"type": "object"}}, "take_over": TAKE_OVER},
+                     "required": ["run", "scenes"], "additionalProperties": False}},
+    {"name": "start_production", "description": "Paid. Start producing tasks and trajectories for a run with planned scenes. Needs the plan_sha256 from scene_plan and the user's agreement.",
      "inputSchema": {"type": "object", "properties": {"run": _run(""), "target": {"type": "integer", "minimum": 1, "description": "Qualifying complete solver trajectories to produce."},
                                                       "plan_sha256": {"type": "string"}, "take_over": TAKE_OVER}, "required": ["run", "target", "plan_sha256"], "additionalProperties": False}},
     {"name": "continue_run", "description": "Paid. Continue a run that ended or was interrupted: delivers queued messages, collects background evaluations and retries infrastructure errors.",
@@ -171,7 +177,8 @@ class Desk:
     def scene_plan(self, run: str) -> dict:
         store = self.store(run)
         if not store.data["scenes"]:
-            raise ToolError(f"{run} has no finished analysis yet (status {store.data['status']})")
+            raise ToolError(f"{run} has no planned scenes (status {store.data['status']}); read its feedback.md, "
+                            "then plan_scenes with the user")
         plan, digest = self.plan(store)
         # The whole plan is returned: plan_sha256 covers exactly what the operator can be shown.
         return {"run": run, "status": store.data["status"], "target": store.data["target"], **plan, "plan_sha256": digest}
@@ -251,8 +258,8 @@ class Desk:
         self.claim(store, take_over)
         if store.data.get("mode") == "evaluate" or store.data["target"] is not None:
             raise ToolError(f"{run} already has a target; use continue_run")
-        if store.data["status"] != "prepared":
-            raise ToolError(f"{run} is {store.data['status']}, not prepared: wait for the analysis to finish")
+        if store.data["status"] != "prepared" or not store.data["scenes"]:
+            raise ToolError(f"{run} is {store.data['status']}: review the analysis and plan_scenes with the user first")
         positive(target)
         if self.plan(store)[1] != plan_sha256:
             raise ToolError("the plan changed since you showed it; call scene_plan, show it again and ask the user")
@@ -262,12 +269,51 @@ class Desk:
     def continue_run(self, run: str, take_over: bool = False) -> dict:
         store = self.store(run)
         self.claim(store, take_over)
-        if store.data["status"] == "prepared" and store.data["target"] is None:
-            raise ToolError(f"{run} is analysed but has no target; use start_production after the user agrees")
+        if store.data["status"] in ("analyzed", "prepared") and store.data["target"] is None:
+            raise ToolError(f"{run} is analysed: review it, plan_scenes with the user, then start_production "
+                            "(revise_analysis if the analysis needs work)")
         if store.data["status"] == "completed":
             raise ToolError(f"{run} already reached its target")
         self.launch(store)
         return {"run": run, "status": "continuing"}
+
+    def revise_analysis(self, run: str, note: str, take_over: bool = False) -> dict:
+        store = self.store(run)
+        self.claim(store, take_over)
+        if store.data["target"] is not None or store.data["status"] not in ("analyzed", "prepared"):
+            raise ToolError(f"{run} is {store.data['status']}: only a finished analysis without production can be revised")
+        if not isinstance(note, str) or not note.strip():
+            raise ToolError("note must say what to change")
+        if runs.active(store):
+            raise ToolError(f"{run} is active; wait until it is idle")
+        try:
+            runs.tell(store, "analysis", "The desk reviewed your analysis against the request and asks you to redo it:\n\n"
+                      + note.strip() + "\n\nRewrite feedback.md and prepared.json accordingly, then end your turn.")
+        except (ConfigError, ValueError) as exc:
+            raise ToolError(str(exc)) from None
+        store = Store(store.root)
+        for key in ("references", "inputs"):
+            store.data.pop(key, None)  # the analysis runs again in its own session
+        store.data["actors"].get("analysis", {}).pop("validations", None)
+        store.data.update(scenes=[], status="new")
+        store.save()
+        self.launch(store)
+        return {"run": run, "status": "analysing", "note": "the analysis session revises its result; an event arrives when it finishes"}
+
+    def plan_scenes(self, run: str, scenes: list, take_over: bool = False) -> dict:
+        from trajevo.production.prepare import plan_scenes
+        store = self.store(run)
+        self.claim(store, take_over)
+        if store.data["target"] is not None or store.data["status"] not in ("analyzed", "prepared"):
+            raise ToolError(f"{run} is {store.data['status']}: scenes are planned after the analysis and before production")
+        if runs.active(store):
+            raise ToolError(f"{run} is active; wait until it is idle")
+        try:
+            plan = plan_scenes(store, self.config(), scenes)
+        except ConfigError as exc:
+            raise ToolError(str(exc)) from None
+        return {"run": run, "status": "prepared", "scenes": [{"id": s["id"], "form": s["form"], "expected_trajectories": s["expected_trajectories"]}
+                                                              for s in plan], "note": "show scene_plan to the user before start_production"}
 
     def rewind_scene(self, run: str, scene: str, reset_workspace: bool = False, take_over: bool = False) -> dict:
         store = self.store(run)

@@ -66,3 +66,16 @@ def printed_lines(pattern: str, root: Path | str = LOGS) -> list[str]:
         if lines:
             return lines
     return []
+
+
+def final_answer(root: Path | str = LOGS) -> str:
+    """The agent's last non-empty reply: the answer of a task judged by what the agent says, not by
+    what it delivers. A reference solution's answer is its oracle.txt; a nop has none ("")."""
+    commands, replies = outputs(root)
+    for reply in reversed(replies):
+        if reply.strip():
+            return reply.strip()
+    root = Path(root)
+    if not (root / "trajectory.json").is_file() and commands:
+        return commands[-1].strip()  # oracle.txt
+    return ""

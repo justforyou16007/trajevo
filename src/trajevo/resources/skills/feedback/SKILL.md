@@ -1,50 +1,27 @@
 ---
 name: feedback
-description: Explore free-form business requests, paths, links and evaluation evidence into useful scenarios.
+description: Analyse the inputs a request names into fixed findings - structure, distribution, interaction and grading, capabilities, failure evidence and cautions.
 ---
 
-Read request.json in the workspace. It contains the original user request,
-requested trajectory total, original invocation cwd and suggested local paths.
-This session runs on the host. Read local data at its actual path, resolving
-relative user paths against request.json.cwd. Fetch linked material when useful.
-Do not change originals or inspect execution credentials and unrelated settings.
+Read request.json in the workspace: the original request, the invocation cwd, the paths it names
+and the project wiki. Read local inputs at their actual paths, resolving relative paths against
+request.json.cwd, and only those the request names. Fetch only links the request gives.
 
-Use the materials to determine the business scenes, tool needs, deliverables and likely difficulty
-when the operator left these open. Recommend a feasible design and explain its basis in feedback;
-distinguish observations, assumptions and decisions that still need the operator. An unspecified
-production target does not block this analysis. Preserve every explicit constraint in the request.
+Profile each input with one script that prints the facts at once: record count, fields and their
+types, value distributions, the shape of a record, how tasks are graded. Keep the script in this
+workspace and extend it instead of issuing many one-off commands.
 
-Write feedback.md as free-form analysis grouped by business situation. Discuss
-participants, goals, missing information, policies, tools, skills/MCP, interaction
-and failure evidence as useful; there is no required capability table. Distinguish
-observed failures from hypotheses. Source names and links may appear in feedback.
+Write feedback.md with the fixed sections from your role (Scope, Structure, Distribution,
+Interaction and grading, Capabilities, Failure evidence, Cautions). Give numbers for claims, mark
+hypotheses as such, and say plainly what the material does not show. Describe how an agent
+interacts with the material and how success is judged, because the desk chooses the task form from
+it. Do not design scenes, tasks or materials, and do not suggest counts.
 
-In the same session write prepared.json as specified in the analysis prompt.
-Scene guidance must be self-contained for a new author without original tasks.
-If creation requires actual business files, copy them into materials/ and list
-the relative files/directories in scene.materials. Authors receive these files
-and feedback.md. Original reference tasks, answers and evaluator files remain
-private to host analysis and the source checker.
-Use business scenes, not benchmark names or broad capability categories. Optional
-expected_trajectories are soft counts, not required task counts. Do not add an
-extra LLM extraction stage or mechanically copy existing problem templates.
+Write prepared.json with `inputs` (exactly what you read, each a reference or business material)
+and `references`. When original tasks exist, use task-texts to save one complete UTF-8 .txt per
+original task under references/texts/, including available evaluation and answer text. Inaccessible
+or failed extraction is an error, never not_applicable.
 
-When original tasks exist, use task-texts to save one complete UTF-8 .txt per
-original task under references/texts/. Include available evaluation/answer text.
-Declare references.status=ready with actual scope/coverage limits. Pure business
-requests or reports without original tasks can declare not_applicable and explain
-why. Inaccessible or failed extraction is an error, never not_applicable.
-
-The host keeps raw references private and checks final generated tasks. This
-analysis is exploratory input, not a training task to copy.
-
-Reference questions are not generation seeds. Do not propose paraphrases, translations,
-entity/number substitutions, reordered steps or difficulty variants of them. Derive reusable
-business needs and capabilities, then guide independent task design. Keep per-question examples,
-answers and reconstruction recipes out of feedback.md, scene prompts and selected materials;
-authors receive those outputs. Store original question/answer/evaluation text only in the private
-references/texts/ corpus. This does not replace actual business files the operator asked to use.
-
-Before exploring, read the project wiki's query pack (request.json `wiki`). Record each source,
-scene direction, problem and lesson through `wiki.command` as you go, in your own abstract words;
-findings only, not the operator's counts or budgets. feedback.md and scenes never quote the wiki.
+Original questions are never generation seeds and never appear in feedback.md: no per-question
+examples, answers or reconstruction recipes. Record sources, problems and lessons in the project
+wiki through `wiki.command`, in your own abstract words.

@@ -104,8 +104,11 @@ def test_the_analysis_records_through_the_command_and_the_desk_reads_it(project)
     assert "source:crm-bench" not in (root / ".trajevo/wiki/query_pack.md").read_text(encoding="utf-8")  # not yet shared
     own_draft = subprocess.run([*command, "show", "source:crm-bench"], capture_output=True, text=True, encoding="utf-8")
     assert own_draft.returncode == 0 and "# source:crm-bench" in own_draft.stdout
-    refused = subprocess.run([*command, "idea", "x"], capture_output=True, text=True, encoding="utf-8")
-    assert refused.returncode == 2 and "needs --title" in refused.stderr
+    refused = subprocess.run([*command, "lesson", "x"], capture_output=True, text=True, encoding="utf-8")
+    assert refused.returncode == 2 and "needs --statement" in refused.stderr
+    # Task directions are the scenes the desk plans: the analysis cannot record one.
+    idea = subprocess.run([*command, "idea", "x", "--title", "A direction"], capture_output=True, text=True, encoding="utf-8")
+    assert idea.returncode == 2 and "invalid choice: 'idea'" in idea.stderr
     from trajevo.interfaces.mcp import Desk, handle
     desk = Desk(root, config)
 
@@ -122,26 +125,26 @@ def test_the_analysis_records_through_the_command_and_the_desk_reads_it(project)
 
 
 def test_authors_never_receive_the_wiki(project):
-    from trajevo.production.prepare import handoff_author, material_digests
+    from trajevo.production.prepare import handoff_author, plan_scenes
     root, config = project
-    store = run_at(root, config, "r1", [{"id": "s1", "title": "Inbox", "prompt": "Route requests", "materials": []}])
-    store.data["references"] = {"status": "not_applicable", "reason": "business request"}
-    store.analysis_workspace.mkdir(parents=True)
+    store = run_at(root, config, "r1", [])
+    store.data.update(references={"status": "not_applicable", "reason": "business request"}, inputs=[], status="analyzed")
     (store.root / "feedback.md").write_text("Route inbound requests", encoding="utf-8")
-    store.data["materials"] = material_digests(store.analysis_workspace, store.data["scenes"])
+    store.save()
+    (scene,) = plan_scenes(store, load_config(config), [{"id": "s1", "title": "Inbox", "prompt": "Route requests", "form": "final_answer"}])
     Wiki(root).record("lesson", "secret", {"statement": "Analysis-only finding"}, run="r1")
     author = store.root / "work/s1"
-    author.mkdir()
-    handoff_author(store, load_config(config), store.data["scenes"][0], {"workspace": str(author)})
+    author.mkdir(parents=True)
+    handoff_author(store, load_config(config), scene, {"workspace": str(author)})
     handed = " ".join(p.read_text(encoding="utf-8", errors="replace") for p in author.rglob("*") if p.is_file())
     assert "Analysis-only finding" not in handed and not list(author.rglob("query_pack.md"))
 
 
-async def test_analysis_is_given_the_wiki_and_scenes_name_the_idea_they_try(project, monkeypatch):
+async def test_analysis_is_given_the_wiki_and_planned_scenes_become_ideas(project, monkeypatch):
     from types import SimpleNamespace
-    from trajevo.core.config import ConfigError
-    from trajevo.core.fsutil import read_json, write_json
-    from trajevo.production.prepare import prepare, validate_prepared
+    from analysis_output import write_analysis
+    from trajevo.core.fsutil import read_json
+    from trajevo.production.prepare import plan_scenes, prepare
     root, config = project
     store = run_at(root, config, "r1", [], status="new")
     store.data["target"] = None
@@ -150,19 +153,14 @@ async def test_analysis_is_given_the_wiki_and_scenes_name_the_idea_they_try(proj
     monkeypatch.setenv("TRAJEVO_CONFIG", str(config))
     monkeypatch.setattr("trajevo.agents.threads.TURN_START_GRACE_S", 0)
 
-    def plan(idea):
-        write_json(work / "prepared.json", {"scenes": [{"id": "s1", "title": "Inbox", "prompt": "Route requests", "idea": idea}],
-                                            "references": {"status": "not_applicable", "reason": "business request"}})
-        (work / "feedback.md").write_text("Route inbound requests", encoding="utf-8")
-
     class Client:
         async def poll(self):
             return {"status": "idle", "pending_permissions": [], "last_error": None}
         async def start(self, prompt):
             store.data["actors"]["analysis"]["session"] = "analysis"
-            Wiki(root).record("idea", "inbox-triage", {"title": "Independently route incoming business requests"}, run="r1")
-            assert "idea:inbox-triage" not in Wiki(root).model()[0]
-            plan("idea:inbox-triage")
+            Wiki(root).record("source", "crm", {"title": "Customer request corpus"}, run="r1")
+            assert "source:crm" not in Wiki(root).model()[0]  # a draft until the host accepts the analysis
+            write_analysis(work)
             return True
         async def stop(self):
             pass
@@ -175,11 +173,11 @@ async def test_analysis_is_given_the_wiki_and_scenes_name_the_idea_they_try(proj
     request = read_json(work / "request.json")["wiki"]
     assert request["query_pack"].endswith("query_pack.md") and request["command"][-2:] == ["--run", "r1"]
     assert request["command"][request["command"].index("--config") + 1] == str(config.resolve())
-    assert store.data["scenes"][0]["idea"] == "idea:inbox-triage"
-    assert (Wiki(root).root / "pages/idea/inbox-triage.md").is_file()
-    plan("inbox-triage")
-    with pytest.raises(ConfigError, match="written idea:<slug>"):
-        validate_prepared(work, load_config(config))
+    assert store.data["status"] == "analyzed" and (Wiki(root).root / "pages/source/crm.md").is_file()
+    (scene,) = plan_scenes(store, load_config(config), [{"id": "s1", "title": "Inbox routing", "prompt": "Route requests", "form": "service_state"}])
+    assert scene["idea"] == "idea:r1-s1" and (Wiki(root).root / "pages/idea/r1-s1.md").is_file()
+    plan_scenes(store, load_config(config), [{"id": "s1", "title": "Inbox routing v2", "prompt": "Route requests", "form": "service_state"}])
+    assert Wiki(root).model()[0]["idea:r1-s1"]["title"] == "Inbox routing v2"  # planning again updates the idea
 
 
 def test_drafts_stay_private_and_originals_are_quarantined_after_extraction(project):
