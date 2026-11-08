@@ -30,10 +30,21 @@ def _creation_time(kernel, handle) -> float | None:
     return ((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime) / 1e7 - 11644473600
 
 
-def process_created(pid: int) -> float | None:
-    """A Windows process's creation time, which with its pid identifies it; None elsewhere."""
-    if os.name != "nt":
+def _proc_stat(pid: int) -> list[str] | None:
+    """The fields of /proc/<pid>/stat after the command name, on Linux; None elsewhere or when gone."""
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
         return None
+    return text.rsplit(")", 1)[-1].split()
+
+
+def process_created(pid: int) -> float | None:
+    """When a process started (Windows: its creation time; Linux: its start in clock ticks), which
+    with its pid identifies it; None where it cannot be told."""
+    if os.name != "nt":
+        fields = _proc_stat(pid)
+        return float(fields[19]) if fields and len(fields) > 19 else None
     import ctypes
     from ctypes import wintypes
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -69,6 +80,9 @@ def process_alive(pid: int, created: float | None = None) -> bool:
         finally:
             kernel.CloseHandle.argtypes = [wintypes.HANDLE]
             kernel.CloseHandle(handle)
+    fields = _proc_stat(pid)
+    if fields is not None:  # Linux: a zombie has ended, and a reused pid is another process
+        return fields[0] != "Z" and (created is None or len(fields) <= 19 or float(fields[19]) == created)
     try:
         os.kill(pid, 0)
         return True
@@ -182,6 +196,9 @@ async def run(argv: list[str], *, timeout: float | None = 600, env: dict | None 
     if log:
         log.parent.mkdir(parents=True, exist_ok=True)
         log.write_text(diagnostics, encoding="utf-8")
+        if process.returncode:  # the next command overwrites the log; failures are kept
+            with log.with_suffix(".failures.log").open("a", encoding="utf-8") as kept:
+                kept.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} exit {process.returncode}: {' '.join(map(str, argv))[:300]}\n{diagnostics[-4000:]}\n")
     if process.returncode and check:
         error = RuntimeError(f"{argv[0]} {argv[1]} failed ({process.returncode}); " +
                              (f"see {log}" if log else diagnostics[-2000:]))

@@ -1,4 +1,4 @@
-"""Read-only local dashboard: progress, results, files, threads and live author sessions.
+"""Read-only local dashboard: progress, results, files, threads and producer sessions.
 
 Runs are started and steered through the desk (`trajevo`); this page only shows them."""
 from __future__ import annotations
@@ -13,7 +13,7 @@ from aiohttp import web
 
 from trajevo.interfaces import runs
 from trajevo.core.config import ConfigError
-from trajevo.agents.deployment import ASSETS, author_connection
+from trajevo.agents.deployment import ASSETS
 from trajevo.core.fsutil import is_link, read_json
 from trajevo.core.state import Store
 from trajevo.agents.threads import Thread
@@ -41,19 +41,23 @@ class Dashboard:
         summary = store.root / "export/summary.json"
         result = {"id": data["id"], "name": store.root.name, "out": str(store.root),
             "prompt": runs.redact(store, data["prompt"]), "created_at": data["created_at"],
-            "status": data["status"], "active": runs.active(store), "target": data["target"],
+            "status": data["status"], "active": runs.active(store),
+            "target": sum(item.get("count") or 0 for item in store.directions()) or None,
             "elapsed_s": runs.elapsed(store), "summary": read_json(summary) if summary.exists() else None}
         if detail:
+            work = store.assignments()
             result["actors"] = [{"id": name, "url": actor.get("url"), "workspace": actor.get("workspace"),
-                "session": actor.get("session"), "location": actor.get("location", "container"),
-                "epoch": actor.get("epoch", 1), "declared": (actor.get("declared") or {}).get("status"),
-                "waiting_permission": bool(actor.get("waiting_permission"))} for name, actor in data["actors"].items()]
-            result["scenes"] = data["scenes"]
-            result["submissions"] = [{"id": name, "scene": item["scene"], "check": item.get("check"),
-                "status": item.get("status"),
-                "accepted": item.get("evaluation", {}).get("accepted", False),
+                "session": actor.get("session"), "location": actor.get("location", "host"),
+                "declared": (actor.get("declared") or {}).get("status"),
+                "waiting_permission": bool(actor.get("waiting_permission")),
+                **{key: work.get(name, {}).get(key) for key in ("direction", "kind", "parent_task", "status")},
+                "minutes_left": round((work[name]["deadline"] - time.time()) / 60) if work.get(name, {}).get("deadline") else None}
+                for name, actor in data["actors"].items()]
+            result["scenes"] = store.directions()
+            result["submissions"] = [{"id": name, "scene": item["direction"], "check": item.get("check"),
+                "status": item.get("status"), "accepted": item.get("status") == "accepted",
                 "attempts": [{k: a.get(k) for k in ("graded", "passed", "score", "elapsed_s", "trajectory_problems")}
-                    for a in item.get("evaluation", {}).get("attempts", [])]} for name, item in data["submissions"].items()]
+                    for a in item.get("attempts", [])]} for name, item in store.submissions().items()]
         return result
 
 
@@ -161,16 +165,12 @@ def create_app(cwd: Path) -> web.Application:
         actor = request.match_info["actor"]
         if actor not in store.data["actors"]:
             raise web.HTTPNotFound()
-        if store.data["actors"][actor].get("external"):
-            return web.json_response({"timeline": f"/api/runs/{store.data['id']}/actors/{actor}/timeline"})
-        url = await author_connection(store, actor)
-        return web.json_response({"url": url} if url else {"released": True})
+        return web.json_response({"timeline": f"/api/runs/{store.data['id']}/actors/{actor}/timeline"})
 
     timeline_cache, timeline_locks = {}, {}
 
     async def timeline(request):
-        from trajevo.core.config import Config
-        from trajevo.agents.paseo import Paseo
+        from trajevo.agents.local import transcript
         store = dashboard.store(request.match_info["id"])
         actor_id = request.match_info["actor"]
         actor = store.data["actors"].get(actor_id)
@@ -181,13 +181,9 @@ def create_app(cwd: Path) -> web.Application:
         key = (store.data["id"], actor_id, actor["session"])
         async with timeline_locks.setdefault(key, asyncio.Lock()):
             cached = timeline_cache.get(key)
-            if cached and time.monotonic() - cached[0] < 10:
+            if cached and time.monotonic() - cached[0] < 3:
                 return web.json_response({"text": cached[1]})
-            try:
-                items = await Paseo(store, Config.model_validate(store.data["config"]), actor_id).logs()
-            except (RuntimeError, asyncio.TimeoutError):
-                return web.json_response({"error": "会话服务暂时不可用，请检查 Paseo 后重试。"}, status=503)
-            text = runs.redact(store, items)
+            text = runs.redact(store, transcript(store.root / "private/sessions" / actor_id))
             timeline_cache[key] = (time.monotonic(), text[-512 * 1024:])
             return web.json_response({"text": timeline_cache[key][1]})
 

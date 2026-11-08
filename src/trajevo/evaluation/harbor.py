@@ -15,15 +15,12 @@ import tomllib
 import yaml
 
 from trajevo.core.config import Config, ConfigError
-from trajevo.agents.deployment import RUNTIME_IMAGE, Deployment
+from trajevo.agents.deployment import Deployment
 from trajevo.core.fsutil import read_json, write_json
 from trajevo.data.gateway import wait_drained
 from trajevo.core.process import host_env, process_alive, run
 from trajevo.core.state import Store
 
-# `harbor check` caps its reviewer at the 30 minutes in its own task template. TrajEvo deadlines are
-# optional (harbor.timeout_s bounds the whole command), so a slow judge is not cut off either.
-REVIEW_TIMEOUT_MULTIPLIER = 1000
 # The Claude Code and Codex versions baked into the runtime image; Harbor must not install others.
 HARNESS_VERSIONS = {"claude-code": "2.1.201", "codex": "0.164.0"}
 AGENT_FAILURES = {"AgentTimeoutError", "AgentSafetyRefusalError", "NonZeroAgentExitCodeError"}
@@ -31,29 +28,34 @@ JUDGE_ERROR = ("reward-details.json reports an error: `error`/`errors` keys mean
                "record why an output is wrong or missing under another key, e.g. `reason`")
 
 
-def validate_task(task: Path, config: Config) -> dict:
-    """TrajEvo policy beyond `harbor lint`: references, approved images and host isolation."""
+def check_dockerfile(file: Path, approved: set[str]) -> None:
+    """Every image a Dockerfile builds on must be approved."""
+    stages = set()
+    for line in file.read_text(encoding="utf-8").splitlines():
+        words = line.strip().split()
+        if words and words[0].upper() == "FROM":
+            base = words[1]
+            if base not in approved | stages:
+                raise ConfigError(f"{file.name}: base image is not approved: {base}")
+            if len(words) >= 4 and words[-2].upper() == "AS":
+                stages.add(words[-1])
+        for base in re.findall(r"--from=([^\s]+)", line):
+            if base not in approved | stages and not base.isdigit():
+                raise ConfigError("external COPY images must also be approved")
+
+
+def validate_task(task: Path, config: Config, run_images: set[str] | frozenset[str] = frozenset()) -> dict:
+    """TrajEvo policy beyond `harbor lint`: references, approved images (the configured ones and the
+    run's own base images) and host isolation."""
     for relative in ("solution/solve.sh", "tests/test.sh"):
         if not (task / relative).is_file():
             raise ConfigError(f"task is missing {relative}")
     data = tomllib.loads((task / "task.toml").read_text(encoding="utf-8-sig"))
     verifier = data.get("verifier", {})
-    approved = set(config.harbor.approved_images)
+    approved = set(config.harbor.approved_images) | set(run_images)
     for file in sorted(task.rglob("*Dockerfile*")):
-        if not file.is_file():
-            continue
-        stages = set()
-        for line in file.read_text(encoding="utf-8").splitlines():
-            words = line.strip().split()
-            if words and words[0].upper() == "FROM":
-                base = words[1]
-                if base not in approved | stages:
-                    raise ConfigError(f"{file.name}: base image is not approved: {base}")
-                if len(words) >= 4 and words[-2].upper() == "AS":
-                    stages.add(words[-1])
-            for base in re.findall(r"--from=([^\s]+)", line):
-                if base not in approved | stages and not base.isdigit():
-                    raise ConfigError("external COPY images must also be approved")
+        if file.is_file():
+            check_dockerfile(file, approved)
     for environment in (data.get("environment", {}), verifier.get("environment", {})):
         image = environment.get("docker_image")
         if image and image not in approved:
@@ -124,32 +126,18 @@ def read_trial(path: Path) -> dict:
     return {**base, "graded": True, "passed": passed, "score": score, "rewards": rewards}
 
 
-def _review_result(report: Path, ignore: list[str]) -> dict:
-    try:
-        results = read_json(report).get("results") or []
-    except (ValueError, AttributeError):
-        return {"graded": False, "passed": False, "problem": "review report is unreadable"}
-    if len(results) != 1 or results[0].get("error") or not results[0].get("checks"):
-        problem = results[0].get("error") if len(results) == 1 else None
-        return {"graded": False, "passed": False, "problem": (problem or "review produced no checks")[-2000:]}
-    checks = results[0]["checks"]
-    failed = [{"criterion": name, "explanation": check.get("explanation", "")}
-              for name, check in checks.items() if check.get("outcome") == "fail" and name not in ignore]
-    return {"graded": True, "passed": not failed, "failed": failed,
-            "outcomes": {name: check.get("outcome") for name, check in checks.items()}}
-
-
 class Harbor:
     def __init__(self, store: Store, config: Config, deployment: Deployment):
         self.store, self.config, self.deployment = store, config, deployment
         self.retry_failed = False
 
     async def preflight(self) -> None:
+        if getattr(self, "checked_version", False):
+            return
         version = (await run(self.config.harbor.command + ["--version"])).strip()
         if version != self.config.harbor.version:
             raise ConfigError(f"Harbor {self.config.harbor.version} required; found {version}")
-        self.store.data["harbor_version"] = version
-        self.store.save()
+        self.checked_version = True
 
     async def lint(self, task: Path) -> list[str]:
         """Harbor's default static task rules; any finding makes the package invalid."""
@@ -178,16 +166,13 @@ class Harbor:
     def agent(self, role_name: str, log_id: str) -> tuple[dict, dict]:
         role = self.config.role(role_name)
         env = self.deployment.model_env(role_name, log_id)
-        external = role.harness == "terminus-2"
         key = f"TRAJEVO_{role_name.upper()}_KEY"
-        anthropic = role.harness == "claude-code" or external
+        anthropic = role.harness == "claude-code"
         variable = "ANTHROPIC_API_KEY" if anthropic else "OPENAI_API_KEY"
         base = "ANTHROPIC_BASE_URL" if anthropic else "OPENAI_BASE_URL"
-        defaults = {"record_terminal_session": False, "model_info": {"max_input_tokens": 131072, "max_output_tokens": 8192}} if external else {
-            "version": HARNESS_VERSIONS[role.harness]}
-        return {"name": role.harness, "model_name": "anthropic/" + role.model if external else role.model, "base_url": env[base],
+        return {"name": role.harness, "model_name": role.model, "base_url": env[base],
                 "model_api_key_name": key, "model_api_format": "anthropic_messages" if anthropic else "openai_responses",
-                "skip_model_parsing": not external, "kwargs": {**defaults, **{k: v for k, v in role.options.items() if k != "env"}},
+                "skip_model_parsing": True, "kwargs": {"version": HARNESS_VERSIONS[role.harness], **{k: v for k, v in role.options.items() if k != "env"}},
                 "env": {**(self.solver_env() if role_name == "solver" else role.options.get("env", {})), key: "${" + key + "}"}}, {key: env[variable]}
 
     async def _wait_for(self, pid_file: Path, what: str) -> None:
@@ -212,50 +197,11 @@ class Harbor:
         history.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(directory, history)
 
-    async def review(self, key: str, task: Path) -> dict:
-        """Native `harbor check` rubric review of a frozen revision, before any paid trial."""
-        job_id = f"{key}-review"
-        root = self.store.root / "evaluations" / key
-        directory, report = root / "review", root / "review/check_report.json"
-        control = self.store.root / "private/jobs" / job_id
-        pid_file = control.with_suffix(".pid.json")
-        # Wait even before Harbor creates its directory: an interrupted launch may still be starting up.
-        await self._wait_for(pid_file, "Harbor review")
-        if self.retry_failed and directory.exists() and not (report.exists() and _review_result(report, [])["graded"]):
-            # Explicit operator resume authorizes a new review after a finished unscored one; keep the evidence.
-            self._archive(directory, job_id)
-        if not directory.exists():
-            self._may_buy("review")
-            role = self.config.role("judge")
-            env = self.deployment.model_env("judge", job_id)
-            secret = "TRAJEVO_REVIEW_KEY"
-            agent_env = {**env, "ANTHROPIC_API_KEY": "${" + secret + "}", "OPENAI_API_KEY": "${" + secret + "}"}
-            rubric = self.config.harbor.review_rubric
-            # Run the check agent in the prebuilt runtime image: its pinned Claude Code/Codex
-            # satisfy Harbor's installer, so no review downloads its harness again.
-            overlay = control.with_suffix(".compose.yaml")
-            overlay.parent.mkdir(parents=True, exist_ok=True)
-            overlay.write_text(f"services:\n  main:\n    image: {RUNTIME_IMAGE}\n", encoding="utf-8")
-            base = control.with_suffix(".job.json")
-            write_json(base, {"agent_timeout_multiplier": REVIEW_TIMEOUT_MULTIPLIER})
-            argv = [*self.config.harbor.command, "check", str(task), "-o", str(root), "--job-name", "review", "-q", "-c", str(base),
-                    "-a", role.harness, "-m", ("anthropic/" if role.harness == "terminus-2" else "") + role.model,
-                    "--ek", "extra_docker_compose=" + json.dumps([str(overlay)]),
-                    *(["--ak", "version=" + HARNESS_VERSIONS[role.harness]]
-                      if role.harness != "terminus-2" else []),
-                    *(["-r", str(Path(self.store.data["cwd"]) / rubric)] if rubric else []),
-                    *[arg for name, value in agent_env.items() for arg in ("--ae", f"{name}={value}")]]
-            await run(argv, env=host_env({secret: env["ANTHROPIC_API_KEY"]}), timeout=self.config.harbor.timeout_s,
-                      log=control.with_suffix(".log"), pid_file=pid_file, check=False, detach=True)
-        if not report.exists():
-            raise RuntimeError(f"incomplete Harbor review: {directory}; no implicit second paid review")
-        result = {**_review_result(report, self.config.harbor.review_ignore), "job": str(directory)}
-        write_json(root / "review.json", result)
-        return result
-
-    async def job(self, key: str, task: Path, name: str, *, user: bool = False, persona: str | None = None) -> dict:
+    async def job(self, key: str, task: Path, name: str, root: Path | None = None) -> dict:
+        """One native Harbor job of `task` (oracle, nop or the solver), its evidence under `root`
+        (the revision's evaluations by default)."""
         job_id = f"{key}-{name}"
-        root = self.store.root / "evaluations" / key
+        root = root or self.store.root / "evaluations" / key
         directory = root / name
         model_env = {}
         agent = {"name": name} if name in ("oracle", "nop") else None
@@ -274,23 +220,6 @@ class Harbor:
                 "REWARDKIT_MODEL": self.config.role("judge").model}},
         }
         model_env["TRAJEVO_JUDGE_KEY"] = judge_env["ANTHROPIC_API_KEY"]
-        if user and name not in ("oracle", "nop"):
-            user_agent, user_env = self.agent("user", job_id + "-user")
-            if self.config.role("user").harness == "terminus-2":
-                # Terminus creates its tmux shell during setup, before Harbor's
-                # bridge exec overlay. Seed target auth in that shell; the user's
-                # host-side model keeps its distinct connection/custom key.
-                target_env = {**self.solver_env(),
-                    "ANTHROPIC_BASE_URL": agent["base_url"], "OPENAI_BASE_URL": agent["base_url"],
-                    "ANTHROPIC_API_KEY": "${TRAJEVO_SOLVER_KEY}", "OPENAI_API_KEY": "${TRAJEVO_SOLVER_KEY}"}
-                user_agent["env"] = {**target_env, **user_agent["env"]}
-            payload["user_agent"] = {**user_agent, "bridge": {"kind": "acp"}}
-            if persona:
-                path = (task / persona).resolve()
-                if not path.is_relative_to(task.resolve()) or not path.is_file():
-                    raise ConfigError("persona must be a file inside the submitted task")
-                payload["user_agent"]["user_persona_path"] = str(path)
-            model_env.update(user_env)
         control = self.store.root / "private/jobs" / f"{job_id}.json"
         write_json(control, payload)
         started = time.monotonic()
@@ -372,20 +301,3 @@ class Harbor:
             result["record_sha256"] = hashlib.sha256(log.read_bytes()).hexdigest()
         write_json(root / f"{name}.json", result)
         return result
-
-    async def evaluate(self, key: str, task: Path, *, user: bool = False, persona: str | None = None) -> dict:
-        review = await self.review(key, task) if self.config.harbor.review else None
-        if review and not (review["graded"] and review["passed"]):
-            # A task that fails its rubric review buys no reference or solver trials.
-            return {"review": review, "attempts": [], "accepted": False, "pass_rate": None}
-        oracle = await self.job(key, task, "oracle")
-        nop = await self.job(key, task, "nop")
-        attempts = []
-        references_pass = oracle["graded"] and oracle["passed"] and nop["graded"] and not nop["passed"]
-        if references_pass:
-            for index in range(self.config.harbor.attempts):
-                attempts.append(await self.job(key, task, f"solver-{index + 1:03}", user=user, persona=persona))
-        graded = [x for x in attempts if x["graded"]]
-        return {"review": review, "oracle": oracle, "nop": nop, "attempts": attempts,
-                "accepted": bool(references_pass and any(x["graded"] and x["passed"] for x in attempts)),
-                "pass_rate": sum(x["passed"] for x in graded) / len(graded) if graded else None}

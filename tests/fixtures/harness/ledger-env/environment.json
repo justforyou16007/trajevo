@@ -1,0 +1,11 @@
+{
+  "name": "ops-ledger",
+  "title": "Operations exception ledger with notices",
+  "servers": [
+    {"name": "ops", "command": ["python3", "servers/ops.py"], "side": "agent"},
+    {"name": "customer", "command": ["python3", "servers/customer.py"], "side": "user"}
+  ],
+  "seed": ["python3", "seed.py"],
+  "export": ["python3", "export.py"],
+  "modes": ["tool_calling", "conversation"]
+}

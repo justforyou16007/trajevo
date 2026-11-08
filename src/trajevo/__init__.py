@@ -1,3 +1,3 @@
-"""TrajEvo: concurrent pipeline that turns evaluation feedback into verified agent trajectories."""
+"""TrajEvo: turns requests into verified agent trajectories."""
 
-__version__ = "1.4.7"
+__version__ = "2.2.0"

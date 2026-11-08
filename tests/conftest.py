@@ -29,14 +29,27 @@ def unrelated_host_key(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def native_checks_pass(request, monkeypatch):
-    """Unit fixtures are minimal tasks; tests marked native_harbor run the real lint/review code."""
+    """Unit fixtures are minimal tasks; tests marked native_harbor run the real lint code."""
     if "native_harbor" not in request.keywords:
         async def clean(self, task):
             return []
-        async def approved(self, key, task):
-            return {"graded": True, "passed": True, "failed": [], "outcomes": {}}
         monkeypatch.setattr("trajevo.evaluation.harbor.Harbor.lint", clean)
-        monkeypatch.setattr("trajevo.evaluation.harbor.Harbor.review", approved)
+
+
+def config(**overrides):
+    """A configuration for tests: one fake endpoint, the defaults otherwise."""
+    from trajevo.core.config import Config
+    return Config.model_validate({"endpoints": {"main": {"upstream": "https://example.invalid"}}, **overrides})
+
+
+def run_at(tmp_path, cfg=None, name="run", directions=None, references=None):
+    """A run with directions and declared references, as the desk leaves it before `start`."""
+    from trajevo.core.fsutil import write_json
+    from trajevo.core.state import Store
+    store = Store.create(tmp_path / "runs" / name, cfg or config(), "Generate operations tasks", [])
+    write_json(store.root / "directions.json", directions or [{"id": "ops", "title": "Ops", "brief": "Ledger work", "count": 2}])
+    write_json(store.root / "references/scope.json", references or {"status": "not_applicable", "reason": "test"})
+    return store
 
 
 @pytest.fixture

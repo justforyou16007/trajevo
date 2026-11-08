@@ -9,7 +9,7 @@ from trajevo.core.state import Store
 
 def test_runs_from_an_earlier_format_are_rejected_without_migration(tmp_path):
     config = Config(endpoints={"main": Endpoint(upstream="https://example.invalid")})
-    store = Store.create(tmp_path / "run", config, "Create tasks", 1)
+    store = Store.create(tmp_path / "run", config, "Create tasks")
     store.data["schema_version"] = 1
     store.save()
     with pytest.raises(ConfigError, match="unsupported run format"):

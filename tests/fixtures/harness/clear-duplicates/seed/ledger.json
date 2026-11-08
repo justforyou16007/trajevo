@@ -1,0 +1,3 @@
+{"entries": {"EX-7": {"entry_id": "EX-7", "status": "OPEN", "kind": "DUPLICATE_DEBIT", "amount": "84.10", "customer": "C-31"},
+             "EX-8": {"entry_id": "EX-8", "status": "OPEN", "kind": "LATE_FEE", "amount": "12.00", "customer": "C-40"}},
+ "customers": {"C-31": {"name": "Mara Velden", "email": "mara.velden@example.org"}}}

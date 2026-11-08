@@ -20,8 +20,8 @@
       <div class="welcome-art" aria-hidden="true"><span>输入</span><i>→</i><span>任务</span><i>→</i><span class="accent">轨迹 ↗</span></div>
       <span class="eyebrow">CREATE · VERIFY · LEARN</span>
       <h1>让下一个场景，<br>成为可训练的轨迹。</h1>
-      <p>在终端运行 <code>trajevo</code>，在 Paseo 里和总控对话：描述需求、确认方案，生产就会开始。<br>这里只读展示进度、验证结果、文件和作者会话。</p>
-      <div class="welcome-steps"><span>01 输入与分析</span><span>02 任务创作</span><span>03 求解与验证</span><span>04 训练导出</span></div>
+      <p>在终端运行 <code>trajevo</code>，在 Paseo 里和总控对话：说明要什么数据、基于什么材料，总控会规划并开始生产。<br>这里只读展示进度、测评结果、文件和出题会话。</p>
+      <div class="welcome-steps"><span>01 规划方向</span><span>02 出题</span><span>03 提交测评</span><span>04 训练导出</span></div>
     </section>
     <section id="detail" hidden>
       <div class="run-header"><div><div class="run-meta"><span class="eyebrow">PRODUCTION RUN</span><span id="run-badge" class="badge"></span></div><h1 id="run-name"></h1><button class="path-copy" id="copy-out" title="复制输出目录"></button></div></div>
@@ -31,21 +31,21 @@
         <article><span>任务修订</span><strong id="stat-submissions">0</strong><small>每次提交保留独立证据</small></article>
         <article><span>运行耗时</span><strong id="stat-time">—</strong><small id="stat-cost">费用见实际服务计价</small></article>
       </div>
-      <div class="tabs" role="tablist" aria-label="运行详情"><button class="tab active" data-tab="overview" role="tab">总览</button><button class="tab" data-tab="authors" role="tab">作者会话 <span id="actor-count">0</span></button><button class="tab" data-tab="files" role="tab">产物与文件</button><button class="tab" data-tab="logs" role="tab">运行日志</button></div>
+      <div class="tabs" role="tablist" aria-label="运行详情"><button class="tab active" data-tab="overview" role="tab">总览</button><button class="tab" data-tab="authors" role="tab">出题会话 <span id="actor-count">0</span></button><button class="tab" data-tab="files" role="tab">产物与文件</button><button class="tab" data-tab="logs" role="tab">运行日志</button></div>
       <section id="overview" class="tab-panel">
         <div class="overview-grid"><article class="panel"><div class="panel-heading"><h2>本次输入</h2><span>Prompt</span></div><p id="run-prompt" class="prompt-text"></p></article><article class="panel"><div class="panel-heading"><h2>生产流程</h2><span id="stage-text"></span></div><ol id="stages" class="stages"></ol></article></div>
         <article class="panel"><div class="panel-heading"><h2>任务与验证</h2><span>Harbor</span></div><div id="submissions" class="submissions"></div></article>
-        <div class="quick-links"><button data-file="feedback.md">查看反馈 ↗</button><button data-file="export/summary.json">查看导出统计 ↗</button><button data-file="reports/usage.json">查看模型用量 ↗</button></div>
+        <div class="quick-links"><button data-file="directions.json">查看方向 ↗</button><button data-file="export/summary.json">查看导出统计 ↗</button><button data-file="reports/usage.json">查看模型用量 ↗</button></div>
       </section>
       <section id="authors" class="tab-panel" hidden>
         <div class="panel author-bar"><div id="actors" class="actor-list"></div><div class="author-controls" id="author-controls" hidden><a id="paseo-link" target="_blank" rel="noopener noreferrer">新窗口打开 ↗</a><button id="reconnect-author" class="secondary">重新连接</button></div></div>
-        <p class="muted" id="author-hint">作者启动后，会话会显示在这里。</p>
+        <p class="muted" id="author-hint">出题会话启动后，会显示在这里。</p>
         <article class="panel thread-panel" id="thread-panel" hidden>
           <div class="panel-heading"><h2>消息往来</h2><span id="thread-status"></span></div>
           <ol id="thread" class="thread"></ol>
-          <p class="muted">给作者带话、重开场景等操作请在总控对话里说。</p>
+          <p class="muted">给出题会话带话、调整方向等操作请在总控对话里说。</p>
         </article>
-        <iframe id="paseo" title="Paseo 作者会话" hidden sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads"></iframe>
+        <iframe id="paseo" title="Paseo 出题会话" hidden sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads"></iframe>
       </section>
       <section id="files" class="tab-panel" hidden>
         <div class="file-layout panel"><div class="file-browser"><div class="panel-heading"><h2>输出文件</h2><button id="files-root" class="text-button">根目录</button></div><div id="breadcrumbs" class="breadcrumbs"></div><div id="file-list"></div></div><div class="file-view"><div class="panel-heading"><span id="file-name">选择文件预览</span><button id="copy-file" class="text-button" hidden>复制路径</button></div><p class="muted" id="file-note">反馈、任务环境、验证结果和训练数据均保存在同一个输出目录。</p><pre id="file-content"></pre></div></div>

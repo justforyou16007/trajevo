@@ -1,4 +1,4 @@
-"""fetch-github / fetch-hf / fetch-arxiv scripts against a local fake HTTP server (no network)."""
+"""The collect skill's GitHub, Hugging Face and arXiv scripts against a local fake HTTP server (no network)."""
 
 from __future__ import annotations
 
@@ -94,7 +94,7 @@ async def server():
 
 async def test_github(server, tmp_path: Path, monkeypatch) -> None:
     url, seen = server
-    gh = load("gh", "fetch-github/scripts/github.py")
+    gh = load("gh", "collect/scripts/github.py")
     monkeypatch.setattr(gh, "API", url)
     monkeypatch.setattr(gh, "RAW", url)
     monkeypatch.setenv("GITHUB_TOKEN", "tok")
@@ -112,7 +112,7 @@ async def test_github(server, tmp_path: Path, monkeypatch) -> None:
 
 
 def test_github_clone_strips_harness_files(tmp_path: Path, monkeypatch) -> None:
-    gh = load("gh2", "fetch-github/scripts/github.py")
+    gh = load("gh2", "collect/scripts/github.py")
     origin = tmp_path / "origin" / "o" / "r"
     (origin / ".claude").mkdir(parents=True)
     (origin / ".claude" / "settings.json").write_text("{}", encoding="utf-8")
@@ -139,7 +139,7 @@ def test_github_clone_strips_harness_files(tmp_path: Path, monkeypatch) -> None:
 
 async def test_hf(server, tmp_path: Path, monkeypatch) -> None:
     url, _ = server
-    hf = load("hf", "fetch-hf/scripts/hf.py")
+    hf = load("hf", "collect/scripts/hf.py")
     monkeypatch.setattr(hf, "HUB", url)
     monkeypatch.setattr(hf, "SERVER", url)
     found = await asyncio.to_thread(hf.search, "invoices", 3)
@@ -157,7 +157,7 @@ async def test_hf(server, tmp_path: Path, monkeypatch) -> None:
 
 async def test_arxiv(server, tmp_path: Path, monkeypatch) -> None:
     url, _ = server
-    ax = load("ax", "fetch-arxiv/scripts/arxiv.py")
+    ax = load("ax", "collect/scripts/arxiv.py")
     monkeypatch.setattr(ax, "API", f"{url}/api/query")
     monkeypatch.setattr(ax, "WEB", url)
     (paper,) = await asyncio.to_thread(ax.search, "trajectories", 3, "relevance")

@@ -1,103 +1,104 @@
 ---
 name: trajevo-desk
-description: Run TrajEvo through conversation - request the analysis, review its findings, decide scenes and forms with the operator, confirm production, relay author questions and explain results.
+description: Run TrajEvo for the operator - understand the request and its reference, plan directions, run the producers, judge what they produce and adjust until the operator's target is met.
 ---
 
-# Running TrajEvo through conversation
+# Running TrajEvo
 
-The tools enforce the rules (states, budgets, no repeated purchases, redaction). Your job is the
-conversation: understand what the operator wants, keep them informed, and agree with them before
-starting production. No tool shows a permission prompt, so that agreement is the only check.
+The operator gives a goal; everything between the request and the result is yours to decide, and
+you report what you did. Ask the operator only what is theirs to decide (the target, deleting
+things). Commands are `trajevo …` as CLAUDE.md shows; each prints JSON.
 
-## 1. Start analysis when the request is actionable
+## 1. Understand the request
 
-First call `wiki`. It holds what earlier analyses of this project learned: how a source is
-structured, which directions produced accepted tasks, which kept failing and why. Use it to give
-informed recommendations and to word the analysis request; open an entry's page when it matters.
-It does not hold the operator's decisions (counts, budgets): ask for those in this conversation.
+Read `trajevo wiki show` first: what earlier runs of this project learned. Then read the material
+the operator named yourself (use a subagent for a large corpus): what the work is, how the agent
+interacts, which tools it has, how success is judged, how the tasks are distributed, what is hard.
 
-When the operator asks to generate data and supplies reference material, a path/link or a useful
-business description, there is usually enough to call `request_analysis`. Keep their own words,
-paths and explicit constraints. A supplied input is meant to be read for this request; do not ask
-for separate read permission unless the operator restricted access. A question about TrajEvo
-itself is not a request to start a run.
+## 2. Create the run
 
-Host analysis inspects the named inputs and reports findings only: structure, distribution, how
-an agent interacts with the material and how success is judged, capabilities, failure evidence and
-cautions. It does not plan scenes. Name every input the analysis may read in the request, and
-nothing else: it reads only what the request names. Do not claim to have read material before
-the tools return evidence.
+1. `trajevo new <run> --prompt "<the operator's words>" --input <path> …` names every input.
+2. Write the original tasks into `runs/<run>/references/texts/` (task-texts skill) and
+   `trajevo references <run> --texts runs/<run>/references/texts --reason "…"`, or `--none` when the
+   inputs hold no original tasks. This corpus is what every submission is checked against.
+3. Write directions to a JSON file and `trajevo plan <run> <file>`:
+   `[{"id": "card-disputes", "title": "…", "brief": "…", "count": 20, "parents": 4}, …]`.
+   `parents` is how many of the count build assignments make from the reference (default a fifth);
+   the rest are derived from accepted tasks. More parents give more variety, fewer give speed.
+   A brief says, in your words: which inputs to read and what to learn from them, what work the
+   tasks are about, what they should train, what to watch out for. Guide, do not script: the
+   builders decide the track, mode, tools and difficulty and adjust them from their reports. Point
+   out what matters: the language (by default the reference's), the track (an agent with a shell or
+   files: Harbor; one with only business tools: harness), "in the style of X" meaning X's way of
+   working. One direction per business world or kind of work; the counts add up to the operator's
+   target. Several directions give variety; one direction already runs many assignments at once.
+4. `trajevo start <run>`. Do not wait for approval.
 
-Ask before analysis only when a missing decision prevents a meaningful analysis, such as an
-unidentified input or conflicting goals. Form, subsets, difficulty and the production target are
-decided after the analysis, with the operator. A reference benchmark informs original tasks;
-editing its questions (paraphrasing, translating, replacing entities or numbers) is prohibited.
-If the operator explicitly asks to solve original tasks, keep that intent and explain the
-evaluation path rather than silently changing the request.
+How production runs: the supervisor hands out **assignments**, each a fresh producer session (a
+Claude Code or Codex process on the host, shown on `trajevo web`) that makes one task with a few
+evaluated revisions (`assignments.max_revisions`), as many at once as the load allows
+(`load.producers`), shared among the directions that still want tasks. Your `trajevo tell` reaches
+a Claude Code session while it works.
 
-Pick a short run name (for example `order-audit`), call `request_analysis`, and tell the operator
-that analysis runs in the background (Paseo workspace `<run> · 分析`) and that you will come back.
+- A **build** assignment reads the reference like you do, collects material, builds or extends the
+  direction's world (the harness environment, or the Harbor base image with its material) and makes
+  one parent task, checked against the originals in full. One runs per direction at a time.
+- Each accepted task starts **derive** assignments: offline sessions that copy it and the world it
+  ran on and make harder or different tasks. They never see the reference; they know it through the
+  direction's `summary.md`, which the builders write and the host checks against the originals.
+- Assignments claim what they work on and share notes in `runs/<run>/work/<direction>/`.
 
-## 2. Review the analysis
+You plan and judge; you do not write environments yourself. Direct the world through the brief and
+`trajevo tell <run> <direction>`, which the next build assignment reads.
 
-When the analysis-finished event arrives, read the run's `feedback.md` (`read_file`) and
-`references/scope.json`, and check:
+## 3. While it runs
 
-- scope: it read only the inputs the request names (its Scope section lists them);
-- completeness: Structure, Distribution, Interaction and grading, Capabilities, Failure evidence
-  and Cautions are filled with numbers and evidence, hypotheses marked as such;
-- it stayed within findings: no scenes, task designs, materials, answers or counts;
-- nothing in it quotes an original task.
+Events wake you; end your turn while you wait, never sleep or poll. `trajevo events` lists them,
+`trajevo status <run>` shows the directions, their accepted tasks, the assignments at work and
+their time left, the recent verdicts and the machine.
 
-If it falls short, call `revise_analysis` with what to fix; it redoes the analysis in the same
-session. You may also inspect the inputs yourself to check a claim.
+- **New parent task** (event): read it and the direction's `summary.md` (`trajevo status` says when
+  the summary is withheld for repeating the originals). Every derived task inherits both, so fix a
+  wrong style or world here, through `trajevo tell <run> <direction>`.
+- **Progress**: read a few of the newest trajectories (`runs/<run>/export/trajectories.jsonl`, or a
+  report's transcript) and judge whether they serve the request: real work, the right style and
+  language, reasoning that leads to the tool calls, real variety between tasks. If not, guide the
+  direction (`trajevo tell <run> <direction> "…"`: its running assignments get it now and every
+  later one reads it) or change its brief (`trajevo plan`). Too alike: say what to vary, or add a
+  direction; too easy: say what makes them harder.
+- **Blocked assignment**: answer it with `trajevo tell <run> <assignment> "…"`; that also wakes a
+  stopped run.
+- **A world that lacks something** (derive assignments say so in the direction's notes): say what
+  to add with `trajevo tell <run> <direction>` and raise the direction's `parents` with `trajevo plan`;
+  the next build assignment extends the world and makes a parent on it.
+- **Paused direction** (several assignments in a row ended without an accepted task): read their
+  reports and the direction's notes, then guide it with `trajevo tell` or change its brief with
+  `trajevo plan`; either resumes it.
+- **Unscored submissions**: read the cause in `trajevo status`. A model service or Docker failure
+  passes: submissions continue when they are handed in again.
+- **Load**: `trajevo load <run> --producers N --trials N --harbor N` changes how much runs at once,
+  immediately. Raise it while the machine has room and model calls are fast; lower it when Docker
+  memory is nearly used up or calls start timing out; more parallelism does not help a rate-limited
+  model service.
+- **Directions**: add, change, pause (count 0) or drop them with `trajevo plan`; the supervisor
+  follows at once.
 
-## 3. Decide the scenes with the operator
+## 4. Finishing
 
-From the findings, propose scenes and agree them with the operator: what each scene's tasks are
-about, the form, the trajectory count per scene and in total. Forms:
+- `completed`: report the trajectories and where they are (`export/` in the run: sft.jsonl,
+  trajectories.jsonl, the tasks and their environments).
+- `incomplete`: no assignment could go on (directions paused or waiting for your answer); read why
+  in the event, then tell or plan, and start again.
+- To produce with another model or configuration, the operator changes the configuration and you
+  `trajevo fork <run> <new>`, then start the new run.
+- Record what you learned for later runs: `trajevo wiki lesson <slug> --statement "…"` (findings,
+  never the operator's decisions such as counts).
 
-- `final_answer`: the agent answers a question or makes a decision; judged by its final answer.
-- `terminal_output`: the agent prints a result; judged by what it printed.
-- `files`: the agent delivers files; judged by their content.
-- `service_state`: the agent works through tools or services (for example MCP-backed mock apps);
-  judged by the state it leaves.
-- `simulated_user`: the agent talks with a simulated user over several turns.
+## Rules
 
-When the operator asks for data "in the style of" a reference, default to the reference's own
-interaction and grading form (for example tool calls against mock services judged by end state)
-unless the operator chooses otherwise; say so when a form deviates from the reference.
-
-Each scene's `prompt` is self-contained guidance for its author: the business situation, the
-capabilities to exercise, constraints and the form, in abstract terms. Authors collect their own
-materials: give each scene its `sources` (operator files the analysis classified as material,
-links, or kinds of public sources) and never invent data for them. Then call `plan_scenes`, show
-`scene_plan` to the operator, and only after a clear yes call `start_production` with the agreed
-target and the `plan_sha256` you showed. To change the plan, call `plan_scenes` again before
-production starts.
-
-## 4. While it runs
-
-- Authors work in their own containers, not in Paseo workspaces. Their progress, sessions and
-  results are on the read-only progress page (`trajevo web`); only the analysis has a workspace.
-- Report task results briefly: accepted or rejected, and why in plain words.
-- An author question (`author_question`) is for the operator: quote it, ask, then pass the answer
-  with `message_author`. If the run has ended, offer to continue it.
-- Use `run_status` when asked for progress, and `read_file` to look at feedback, reports or tasks.
-- `runs` shows every run and whether this conversation started it. Talk about another
-  conversation's run through what the wiki learned from it; to act on it, confirm with the user
-  first and pass `take_over`.
-- Only `paseo.max_runs` runs produce at once. If a start is refused for that, say which run is
-  producing and offer to start this one when it ends.
-
-## 5. Deciding what next
-
-- Run ended `completed`: report the trajectories and where they are (`export/` in the run).
-- `incomplete`: authors stopped without reaching the target. Read `run_status`: offer to continue,
-  to rewind a scene whose tasks keep failing, or to pass the operator's guidance to an author.
-- `infrastructure_error`: services failed, not the tasks. Offer `continue_run`; it retries.
-- `waiting_permission`: an author waits on a prompt in its own session; the operator answers it in
-  the progress dashboard (`trajevo web`).
-- To produce with another model or configuration, the operator edits the configuration and you
-  `fork_run` the analysed run under a new name.
-- `stop_run` when asked to stop; evaluations in progress end unscored and can be retried.
+- Do not read or print credentials or configuration files, and never edit a run's `evaluations/`,
+  `submissions/` or `ledger.jsonl`: verdicts are the host's, and an edited one is not counted.
+- Use Docker and Paseo only through `trajevo`. Never prune or remove containers, images or sessions
+  that are not this run's, never restart the Paseo daemon, and ask the operator before deleting
+  anything.
+- Results come from the commands: never invent statuses, scores or reasons.

@@ -1,9 +1,11 @@
-"""Use an installed Paseo CLI and its external host daemon."""
+"""Agent sessions in the user's host Paseo daemon, which TrajEvo uses but never restarts."""
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 import shutil
+import time
 
 from trajevo.core.config import ConfigError
 from trajevo.core.fsutil import write_json
@@ -31,76 +33,70 @@ async def setup_host(config) -> dict:
     return {"version": version.strip(), "command": argv}
 
 
-async def daemon_status(config) -> dict:
-    """The user's host Paseo daemon, started if it is stopped; it is never restarted."""
+_STATUS: dict[str, tuple[float, dict]] = {}
+STATUS_FRESH_S = 60
+
+
+async def daemon_status(config, attempts: int = 3) -> dict:
+    """The user's host Paseo daemon, started if it is stopped; it is never restarted. A busy daemon
+    that does not answer at once is asked again; an answer is reused for a minute, since each
+    command takes seconds and every new session asks."""
+    cached = _STATUS.get(str(config.paseo.home))
+    if cached and time.monotonic() - cached[0] < STATUS_FRESH_S:
+        return cached[1]
+    for attempt in range(attempts):
+        try:
+            status = await _daemon_status(config)
+            _STATUS[str(config.paseo.home)] = (time.monotonic(), status)
+            return status
+        except (ConfigError, RuntimeError, asyncio.TimeoutError, ValueError):
+            if attempt == attempts - 1:
+                raise
+            await asyncio.sleep(5)
+    raise AssertionError("unreachable")
+
+
+async def _daemon_status(config) -> dict:
     argv = command(config.paseo.command)
     selector = ["--home", config.paseo.home] if config.paseo.home else []
     status = json.loads(await run([*argv, "daemon", "status", *selector, "--json"],
-        env=host_env(), separate_stderr=True, timeout=30))
+        env=host_env(), separate_stderr=True, timeout=90))
     if status.get("localDaemon") == "stopped":
-        await run([*argv, "daemon", "start", *selector, "--json"], env=host_env(), separate_stderr=True, timeout=60)
+        await run([*argv, "daemon", "start", *selector, "--json"], env=host_env(), separate_stderr=True, timeout=120)
         status = json.loads(await run([*argv, "daemon", "status", *selector, "--json"],
-            env=host_env(), separate_stderr=True, timeout=30))
+            env=host_env(), separate_stderr=True, timeout=90))
     if status.get("connectedDaemon") != "reachable":
         raise ConfigError("host Paseo is not reachable; inspect `paseo daemon status --json`")
     return status
 
 
-async def host_session(deployment, actor_id: str, role: str, skills: tuple[str, ...], log_id: str,
-                       work: Path | None = None) -> dict:
-    """Prepare an agent that runs in the user's host Paseo daemon: its own workspace, home,
-    skills and gateway credentials. The session itself is created by `Paseo.start`."""
+async def host_session(deployment, actor_id: str, role: str, skills: tuple[str, ...], log_id: str, work: Path,
+                       title: str, extra_env: dict[str, str] | None = None) -> dict:
+    """Prepare a producer session on the host: its workspace, its own home (so the user's own
+    Claude Code and Codex settings never apply), its skills and its gateway credentials. The
+    session itself runs as CLI processes (`agents/local.py`); its environment holds gateway tokens
+    only."""
     store, config = deployment.store, deployment.config
     actor = store.data["actors"].get(actor_id, {})
-    status = await daemon_status(config)
-    work, home = work or store.root / "work" / actor_id, store.root / "private/homes" / actor_id
+    home = store.root / "private/homes" / actor_id
     work.mkdir(parents=True, exist_ok=True)
     for folder in (".claude", ".codex"):
         (home / folder).mkdir(parents=True, exist_ok=True)
     for folder in (".claude/skills", ".agents/skills"):
         for skill in skills:
+            # Refreshed on every start, so a continued session reads the current skills.
             target = work / folder / skill
-            if not target.exists():
-                shutil.copytree(Path(__file__).resolve().parents[1] / "resources/skills" / skill, target)
-    env = {**deployment.model_env(role, log_id, local=True),
-        "HOME": str(home), "USERPROFILE": str(home), "CLAUDE_CONFIG_DIR": str(home / ".claude"),
-        "CODEX_HOME": str(home / ".codex")}
+            shutil.rmtree(target, ignore_errors=True)
+            shutil.copytree(Path(__file__).resolve().parents[1] / "resources/skills" / skill, target)
+    env = {**deployment.model_env(role, log_id, local=True), **(extra_env or {}),
+           "HOME": str(home), "USERPROFILE": str(home), "CLAUDE_CONFIG_DIR": str(home / ".claude"), "CODEX_HOME": str(home / ".codex")}
     if config.role(role).harness == "codex":
         (home / ".codex/config.toml").write_text(
             f'model = {json.dumps(config.role(role).model)}\nmodel_provider = "trajevo"\n'
             '[model_providers.trajevo]\nname = "TrajEvo gateway"\n'
             f'base_url = {json.dumps(env["OPENAI_BASE_URL"])}\nenv_key = "OPENAI_API_KEY"\nwire_api = "responses"\n', encoding="utf-8")
     write_json(store.root / "private" / f"{actor_id}-env.json", env)
-    actor.update(location="host", role=role, workspace=str(work), home=str(home),
-                 url="http://" + status["listen"], server_id=status.get("serverId"), paseo_home=status.get("home"), external=True)
+    actor.update(location="local", role=role, workspace=str(work), home=str(home), title=title, external=True)
     store.data["actors"][actor_id] = actor
     store.save()
     return actor
-
-
-async def analysis(deployment) -> dict:
-    store, config = deployment.store, deployment.config
-    actor = await host_session(deployment, "analysis", "analysis",
-                               ("feedback", "task-texts", "fetch-github", "fetch-hf", "fetch-arxiv"), "analysis-author",
-                               store.analysis_workspace)
-    project = (store.data.get("desk") or {}).get("project")
-    if project and not actor.get("paseo_workspace"):
-        # Started from a desk conversation: list the analysis under the desk's Paseo project, named
-        # after the run, instead of as a project of its own.
-        argv = command(config.paseo.command)
-        selector = ["--home", config.paseo.home] if config.paseo.home else []
-        created = json.loads(await run([*argv, "workspace", "create", *selector, "--path", actor["workspace"], "--project", project,
-                                        "--isolation", "local", "--title", f"{store.root.name} · 分析", "--json"],
-                                       env=host_env(), separate_stderr=True, timeout=60))
-        actor.update(paseo_workspace=created["workspaceId"], title=f"{store.root.name} 分析")
-        store.save()
-    return actor
-
-
-async def stop_analysis(store) -> None:
-    """Stop only this run's agent; the external daemon belongs to the user."""
-    from trajevo.core.config import Config
-    from trajevo.agents.paseo import Paseo
-    actor = store.data["actors"].get("analysis", {})
-    if actor.get("external") and (actor.get("session") or actor.get("pending_start")):
-        await Paseo(store, Config.model_validate(store.data["config"]), "analysis").stop()

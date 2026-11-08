@@ -1,31 +1,29 @@
-# 容器与环境保存
+# 容器与环境
 
-宿主运行 TrajEvo、分析用的原生 Paseo/Claude Code 或 Codex，以及固定版本 Harbor。
-一次生产有一个记录网关容器，以及每业务场景一个持久作者 Paseo 容器；没有分析容器。
-每个 Harbor 试次按需创建 solver 环境、原生 Compose 声明的服务，以及独立 verifier 环境；数量取决于任务和并发。
-Paseo 只管理创作会话，Harbor 管理做题与验证生命周期。作者容器不挂载 Docker socket，也不共享 solver 环境。
+宿主运行 TrajEvo、总控（Paseo 上的 Claude Code）、出题会话（Claude Code 或 Codex 的 CLI 进程），以及固定版本的 Harbor。一个运行的容器：
 
-基础镜像预装 Claude Code、Codex、acpx、RewardKit 与基本工具；CLI 版本与原生 Harbor 安装参数一致时复用已有安装。
-新增依赖写入任务 Dockerfile，利用 Docker 缓存复用。作者技能与工具随包安装；setup 检查宿主已有的 Paseo CLI，并构建固定服务镜像。
-Paseo 接入只调用公开的 run/send/inspect/logs/stop 命令，不依赖内部 SDK 或复制网页资源。paseo.command 可指定完整 argv，paseo.home 选择已有宿主服务。
-宿主分析复用该服务，为本次 Agent 单独传入模型网关和 private/homes/analysis/ 中的 CLI home；不会复用个人模型登录配置。网页直接显示该会话记录，stop 只取消本次 Agent，不关闭共享 daemon。
+- **网关**：记录每次模型调用，按角色发放令牌；会话环境里只有网关令牌，上游 key 只在网关里。
+- **测评容器**（自建线，每个运行一个）：运行时镜像 `trajevo-runtime:24.04` 起一个常驻容器，挂载只读的 `resources/harness/`。所有试次和验证都在里面，各用独立的 uid 和目录；同时运行的数量由 `trajevo load --trials` 控制。
+- **Harbor 试次**（Harbor 线）：每个任务按需创建 solver 环境、原生 Compose 声明的服务和独立 verifier 环境，数量取决于任务和 `--harbor`。
 
-分析直接读取宿主路径；相对用户路径按启动目录解析。业务素材按场景明确选取，保存到 work/<运行名>-analysis/materials/，再交接到 work/<scene>/materials/。
-作者还收到 feedback.md；参考原题、答案、查重库和分析 home 不共享给作者。恢复时保留作者已有修改，不覆盖工作区。
-作者统一读取 request.json 中的场景、材料清单、软目标及运行约定，自行决定规划、工具与任务粒度。
-任务必须把实际依赖的业务文件纳入 environment/ 等提交内容，才能由 Harbor 在独立环境中重建；不能依赖作者容器的临时文件。
+## 自建线的环境
 
-任务使用原生 Harbor task.toml、instruction.md、environment/、solution/、tests/。
-Harbor 0.25 的 ACP 安装阶段仍会调用 npm；基础镜像预装对应版本及依赖缓存，并为非 root 用户准备可写前缀。
-升级基础镜像后，如需重建同一任务的 Harbor 镜像，可设置 `harbor.environment.force_build: true`；普通生产建议复用默认缓存。
-公开材料放入 solver 镜像；tests 和答案只在 oracle/独立验证阶段使用。
-MCP 用原生 environment.mcp_servers 声明。公开工具可 stdio；私有状态用 Compose 旁路服务，通过容器网络访问。
-模拟用户通过原生 user_agent/ACP；默认用户循环在宿主侧，私有 persona 不传到目标 CLI 启动参数。
+环境是方向的 `work/<方向>/environment/`，只有 build 派单写，同一时刻只有一个，扩展时保持已有工具可用。每次提交冻结当时的版本（`environments/<digest>/`），每道题锁定在它跑过的版本上。派生题始终跑在父题的冻结环境上；派单工作区里的 `environment/` 只是供阅读和试验的副本，改它不影响测评。导出按 digest 去重。
 
-提交时保存完整环境源码、构建文件、初始数据和引用文件。声明 verifier.collect 从服务导出状态，再通过 artifacts 交给独立验证器并保存在原生 trial 中。
-没有显式导出的文件不会自动成为存档。镜像 tag 和实际 image id 保存在 run.json；长期复现应使用自有 registry 的不可变 digest。
-后续扩展可从 export/tasks/ 或 tasks/ 复制任务源码，保留初始材料并修改业务情境。
+- 在运行时镜像里运行：Python 3 和标准库，没有 Dockerfile。状态放在工作目录下的 `state/`；多个试次各用一份副本。
+- `environment.json` 声明工具服务（`side: agent` 或 `side: user`）、`seed`、`export` 和支持的 `modes`。
+- `seed` 收到 `TRAJEVO_TASK`（含任务的 `seed/`），`export` 收到 `TRAJEVO_OUT`，导出验证器要读的 JSON。
+- `system.md` 是共享的系统提示，题目可以有自己的；`provided/` 在验证器的导入路径上；`selftest/` 供 `trajevo check --environment` 使用。
+- 环境的进程拿不到模型 key：runner 只把去掉 `*_KEY`、`*_TOKEN`、`*_BASE_URL` 的环境变量交给它们。
 
-程序检查和 RewardKit rubric 均在 tests/test.sh 中运行。Judge 的模型与代理凭据由验证阶段注入。
-建议单列二进制 task_completed_correctly 和诊断性 partial_credit；不能让可获得少量部分分的 nop 被视为成功。
-服务故障、judge API 故障、artifact 采集失败属于未评分，不代表 solver 能力为零。
+出题会话用 `trajevo check` 在同一个测评容器里试跑，所以在 Windows 上写、在 Linux 上测的差异提前暴露。
+
+## Harbor 线的基础镜像
+
+方向的 `work/<方向>/base/` 是一个 `FROM trajevo-runtime:24.04` 的 Dockerfile 加上它要复制的真实材料，由 build 派单编写，`trajevo base build` 把它冻结到 `bases/<digest>/` 并构建成 `trajevo-base-<运行id>-<方向>:<digest>`。本运行的基础镜像自动算作已批准的镜像；题目的 Dockerfile 以它开头，再加本题自己的文件。派生题保留 `FROM` 行。镜像缺失时，提交前会从冻结的上下文重新构建；导出带上 `bases/`。
+
+## Harbor 线的任务
+
+任务使用原生 `task.toml`、`instruction.md`、`environment/`、`solution/`、`tests/`，只能基于 `harbor.approved_images` 里的镜像构建。公开材料放进 solver 镜像；测试和答案只在验证阶段使用。MCP 用原生 `environment.mcp_servers` 声明，私有状态用 Compose 旁路服务。运行后的状态必须用 `[[verifier.collect]]` 和 `artifacts` 交给独立验证器；容器本身不是存档。
+
+程序检查和 RewardKit rubric 都可用。验证器写二进制的 `task_completed_correctly` 和诊断性的 `partial_credit`；服务、judge、产物采集的故障属于未评分，不算 solver 能力为零。

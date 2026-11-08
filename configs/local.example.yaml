@@ -8,43 +8,64 @@ endpoints:
 # Each role can use a different endpoint/key, model and harness.
 roles:
   desk: {harness: claude-code, endpoint: main}      # the agent you talk to; Claude Code only; a new conversation picks up a changed model
-  analysis: {harness: claude-code, endpoint: main}
-  author: {harness: claude-code, endpoint: main}
-  solver: {harness: claude-code, endpoint: main}
-  user: {harness: terminus-2, endpoint: main}  # native host-side user loop keeps private goals off target CLI argv
-  judge: {harness: claude-code, endpoint: main}
-paseo:
+  producer: {harness: claude-code, endpoint: main}  # one CLI session per assignment (build or derive), making one task
+  solver: {harness: claude-code, endpoint: main}    # Harbor tasks use the harness; harness tasks only the model
+  user: {harness: claude-code, endpoint: main}      # the simulated user of harness conversations; only model and endpoint
+  judge: {harness: claude-code, endpoint: main}     # reviews every submission
+paseo:                          # the desk's host Paseo; producer sessions do not use it
   command: [paseo]               # installed public CLI; Windows npm shims resolve automatically
   home: null                    # optional host Paseo home; default uses your existing daemon
-  image: trajevo-author:0.15.0
-  port: 0                       # choose a free local port per author
-  timeout_s: null                # no analysis/author turn deadline; optional seconds
-  max_authors: 4                # author containers running at once; other scenes wait for a finished one
-  max_runs: 1                   # runs producing at once; the limits above are per run
+  max_runs: 1                   # runs producing at once
+sessions:                       # producer sessions: Claude Code / Codex run as CLI processes on the host
+  claude: [claude]              # argv of Claude Code; npm .cmd shims resolve to the program they run
+  codex: [codex]
+  max_running: 8                # sessions at once at first; the desk changes it with `trajevo load`
+  poll_s: 3                     # seconds between checks on the sessions
 desk:
   home: ~/.trajevo/desk          # desk directory written by `trajevo setup`; must be outside any git repository
   title: trajevo-desk            # its project name in Paseo
 harbor:
   version: 0.25.0
-  concurrency: 2                # evaluations (Harbor environments) per author at once
-  attempts: 1                   # solver samples per task; no default difficulty window
+  concurrency: 2                # Harbor jobs at once in a run, at first
+  attempts: 1                   # solver samples per Harbor task
   retries: 1                    # Harbor retries eligible infrastructure errors
   timeout_s: null                # no host command deadline; task.toml controls native phases
   approved_images: [trajevo-runtime:24.04]
-  lint_ignore: []               # harbor lint default rules to skip; findings make a package invalid
-  review: true                  # harbor check rubric review before paid trials (judge role model)
-  review_rubric: null           # optional rubric file; null uses Harbor's built-in rubric
-  review_ignore: []             # rubric criteria that may fail without rejecting the task
+  lint_ignore: []               # harbor lint rules to skip; any other finding refuses a task
+harness:                        # the self-built tool-calling harness; a task may lower these limits
+  protocol: openai              # openai returns the solver's reasoning; or anthropic
+  max_tool_calls: 50
+  max_user_turns: 30
+  max_tool_result_chars: 20000
+  max_output_tokens: 8192
+  concurrency: 8                # trials at once in the run's evaluation container, at first
+  attempts: 1                   # solver samples per harness task
+  timeout_s: 3600               # one trial
+  reasoning_on: {}              # request fields when a task turns reasoning on, provider specific
+  reasoning_off: {}             # and when it is off; the simulated user always uses these
+assignments:                    # one fresh session per assignment, one task each
+  max_revisions: 3              # evaluated revisions an assignment may hand in; unscored ones do not count
+  remind_minutes: 60            # nothing handed in by then: it is told to submit what it has
+  backstop_minutes: 180         # a hard stop for a session that never ends, not a pace
+  grace_minutes: 10             # after the backstop warning, to hand in what it has
+  max_depth: 3                  # derivations between a task and its parent task
+review:
+  enabled: true
+  required: [behavior_in_task_description, behavior_in_tests, not_a_variant]  # the rest is feedback
+  required_derived: [behavior_in_task_description, behavior_in_tests]         # derived tasks never saw the originals
+  max_tokens: 32000
+  nearest_originals: 3          # closest original tasks shown to the judge
 budget:
   seconds: null                 # no overall wall-clock deadline; optional seconds
-  revisions_per_task: 5         # revisions of one task after its first check; then a new task
-  submissions: null             # optional cap on checked revisions over the run; invalid packages/infra errors do not count
-  author_nudges: 2              # check-ins on an idle author with nothing pending; reset by each new submission
-  analysis_retries: 2           # times the analysis session may fix output the host rejected
+  evaluations: null             # optional cap on evaluated submissions over a run
+  author_nudges: 2              # check-ins on an idle assignment with nothing pending; reset by each new submission
+  unfinished_assignments: 4     # in a row in one direction before it pauses for the desk
+  infrastructure_retries: 3     # retries of a failing service within one submission, then it is unscored
 leakage:
   source_labels: []              # optional names/aliases to reject in final tasks
   max_containment: 0.3
+  max_sibling_containment: 0.6  # of another accepted task's request in the same run
 export:
-  max_tokens: 131072            # solver context window; Claude Code compacts at it (100000 at least)
+  max_tokens: 131072            # Harbor Claude Code solver context window; it compacts at it (100000 at least)
   tokenizer: null                # optional local tokenizer JSON to check segment lengths
   pairs: false

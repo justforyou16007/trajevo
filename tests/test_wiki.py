@@ -1,4 +1,4 @@
-"""The analysis knowledge base the desk and host analysis share: judgement from the log, facts from the runs."""
+"""The project's knowledge base the desk conversations and producers share: judgement from the log, facts from the runs."""
 import json
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 import subprocess
@@ -8,7 +8,8 @@ import threading
 import pytest
 
 from trajevo.core.config import load_config
-from trajevo.core.state import Store
+from trajevo.core.fsutil import write_json
+from trajevo.core.state import Store, tree_digest
 from trajevo.production.wiki import Wiki, WikiError, original_text_guard
 
 ORIGINAL = ("Merge the duplicate customer records in the shared spreadsheet, keeping the most recent phone number, "
@@ -23,12 +24,15 @@ def project(tmp_path):
     return tmp_path, config
 
 
-def run_at(root, config, name, scenes, submissions=None, status="incomplete"):
-    store = Store.create(root / "runs" / name, load_config(config), f"Request for {name}", 50)
-    store.data.update(scenes=scenes, submissions=submissions or {}, status=status)
-    if status not in ("new", "analyzing"):
-        store.data["references"] = {"status": "not_applicable", "reason": "business request"}
+def run_at(root, config, name, directions, submissions=None, status="incomplete", declared=True):
+    store = Store.create(root / "runs" / name, load_config(config), f"Request for {name}")
+    store.data["status"] = status
     store.save()
+    write_json(store.root / "directions.json", directions)
+    for key, item in (submissions or {}).items():
+        store.save_submission(key, item)
+    if declared:
+        write_json(store.root / "references/scope.json", {"status": "not_applicable", "reason": "business request"})
     return store
 
 
@@ -49,11 +53,11 @@ def test_judgement_comes_from_the_log_and_results_from_the_runs(project):
         wiki.record("idea", "inbox-triage", {"title": "again"}, run="r1")
     with pytest.raises(WikiError, match="has no field"):
         wiki.record("lesson", "counts", {"statement": "x", "target": "200"}, run="r1")  # operator choices are not fields
-    run_at(root, config, "r1", [{"id": "s1", "title": "Inbox", "idea": "idea:inbox-triage"},
-                                {"id": "s2", "title": "Dedupe", "idea": "idea:bulk-dedupe"}],
-           {"a": {"scene": "s1", "status": "accepted"},
-            "b": {"scene": "s2", "status": "rejected", "evaluation": {"nop": {"passed": True}}},
-            "c": {"scene": "s2", "status": "rejected", "evaluation": {"nop": {"passed": True}}}})
+    run_at(root, config, "r1", [{"id": "s1", "title": "Inbox", "brief": "b", "count": 1, "idea": "idea:inbox-triage"},
+                                {"id": "s2", "title": "Dedupe", "brief": "b", "count": 1, "idea": "idea:bulk-dedupe"}],
+           {"a": {"direction": "s1", "task": "a", "status": "accepted"},
+            "b": {"direction": "s2", "task": "b", "status": "rejected", "nop": {"passed": True}},
+            "c": {"direction": "s2", "task": "c", "status": "rejected", "nop": {"passed": True}}})
     # A model cannot write results: a forged run event is not a valid record, and a torn line is skipped.
     with (wiki.root / "events.jsonl").open("a", encoding="utf-8") as fh:
         fh.write(json.dumps({"op": "record", "kind": "run", "slug": "r1", "fields": {"status": "completed"}}) + "\n" + '{"op": "rec')
@@ -64,7 +68,7 @@ def test_judgement_comes_from_the_log_and_results_from_the_runs(project):
     pack = wiki.regenerate()
     assert pack.splitlines()[0] == "1 open problems · 1 effective and 1 ineffective ideas · 1 sources · 1 runs"
     assert "problem:entity-leak [high]" in pack and "✘ idea:bulk-dedupe" in pack
-    assert "run:r1 incomplete, 2 scenes, tasks 1 accepted / 2 rejected; mostly nop passed" in pack
+    assert "run:r1 incomplete, 2 directions, tasks 1 accepted / 2 rejected; mostly doing nothing passed" in pack
     assert "avoid idea:bulk-dedupe" in pack
     page = (wiki.root / "pages/idea/inbox-triage.md").read_text(encoding="utf-8")
     assert "result from runs: effective" in page and "→ inspired_by source:crm-bench" in page and "← supports run:r1" in page
@@ -94,96 +98,24 @@ def test_original_task_text_cannot_enter_the_wiki(project):
     assert sorted(wiki.model()[0]) == ["idea:own", "run:r1"]
 
 
-def test_the_analysis_records_through_the_command_and_the_desk_reads_it(project):
+def test_the_desk_and_producers_record_through_the_command(project):
     root, config = project
-    store = run_at(root, config, "r1", [], status="analyzing")
-    command = [sys.executable, "-m", "trajevo.cli", "wiki", "--project", str(root), "--config", str(config), "--run", "r1"]
+    store = run_at(root, config, "r1", [], status="new", declared=False)
+    command = [sys.executable, "-m", "trajevo.cli", "--project", str(root), "--config", str(config), "wiki", "--run", "r1"]
     done = subprocess.run([*command, "source", "crm-bench", "--title", "CRM benchmark", "--summary", "six domains"],
                           capture_output=True, text=True, encoding="utf-8")
     assert done.returncode == 0 and "source:crm-bench CRM benchmark — six domains" in done.stdout  # its own draft
     assert "source:crm-bench" not in (root / ".trajevo/wiki/query_pack.md").read_text(encoding="utf-8")  # not yet shared
-    own_draft = subprocess.run([*command, "show", "source:crm-bench"], capture_output=True, text=True, encoding="utf-8")
-    assert own_draft.returncode == 0 and "# source:crm-bench" in own_draft.stdout
     refused = subprocess.run([*command, "lesson", "x"], capture_output=True, text=True, encoding="utf-8")
     assert refused.returncode == 2 and "needs --statement" in refused.stderr
-    # Task directions are the scenes the desk plans: the analysis cannot record one.
-    idea = subprocess.run([*command, "idea", "x", "--title", "A direction"], capture_output=True, text=True, encoding="utf-8")
-    assert idea.returncode == 2 and "invalid choice: 'idea'" in idea.stderr
-    from trajevo.interfaces.mcp import Desk, handle
-    desk = Desk(root, config)
-
-    def tool(**arguments):
-        reply = handle(desk, {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "wiki", "arguments": arguments}})
-        return reply["result"]
-    assert "source:crm-bench" not in json.loads(tool()["content"][0]["text"])["query_pack"]
-    assert tool(node="source:crm-bench").get("isError")
-    store.data.update(status="prepared", references={"status": "not_applicable", "reason": "business request"})
-    store.save()
-    assert "source:crm-bench" in json.loads(tool()["content"][0]["text"])["query_pack"]
-    assert "# source:crm-bench" in json.loads(tool(node="source:crm-bench")["content"][0]["text"])["page"]
-    assert tool(node="idea:none").get("isError")
+    write_json(store.root / "references/scope.json", {"status": "not_applicable", "reason": "business request"})
+    shown = subprocess.run([*command[:-2], "--run", "desk", "show", "source:crm-bench"], capture_output=True, text=True, encoding="utf-8")
+    assert shown.returncode == 0 and "# source:crm-bench" in shown.stdout  # published once the run declared its references
 
 
-def test_authors_never_receive_the_wiki(project):
-    from trajevo.production.prepare import handoff_author, plan_scenes
+def test_drafts_stay_private_and_originals_are_quarantined_after_they_are_declared(project):
     root, config = project
-    store = run_at(root, config, "r1", [])
-    store.data.update(references={"status": "not_applicable", "reason": "business request"}, inputs=[], status="analyzed")
-    (store.root / "feedback.md").write_text("Route inbound requests", encoding="utf-8")
-    store.save()
-    (scene,) = plan_scenes(store, load_config(config), [{"id": "s1", "title": "Inbox", "prompt": "Route requests", "form": "final_answer"}])
-    Wiki(root).record("lesson", "secret", {"statement": "Analysis-only finding"}, run="r1")
-    author = store.root / "work/s1"
-    author.mkdir(parents=True)
-    handoff_author(store, load_config(config), scene, {"workspace": str(author)})
-    handed = " ".join(p.read_text(encoding="utf-8", errors="replace") for p in author.rglob("*") if p.is_file())
-    assert "Analysis-only finding" not in handed and not list(author.rglob("query_pack.md"))
-
-
-async def test_analysis_is_given_the_wiki_and_planned_scenes_become_ideas(project, monkeypatch):
-    from types import SimpleNamespace
-    from analysis_output import write_analysis
-    from trajevo.core.fsutil import read_json
-    from trajevo.production.prepare import plan_scenes, prepare
-    root, config = project
-    store = run_at(root, config, "r1", [], status="new")
-    store.data["target"] = None
-    store.save()
-    work = store.analysis_workspace
-    monkeypatch.setenv("TRAJEVO_CONFIG", str(config))
-    monkeypatch.setattr("trajevo.agents.threads.TURN_START_GRACE_S", 0)
-
-    class Client:
-        async def poll(self):
-            return {"status": "idle", "pending_permissions": [], "last_error": None}
-        async def start(self, prompt):
-            store.data["actors"]["analysis"]["session"] = "analysis"
-            Wiki(root).record("source", "crm", {"title": "Customer request corpus"}, run="r1")
-            assert "source:crm" not in Wiki(root).model()[0]  # a draft until the host accepts the analysis
-            write_analysis(work)
-            return True
-        async def stop(self):
-            pass
-        def agent_path(self, path):
-            return str(path)
-    monkeypatch.setattr("trajevo.production.prepare.Paseo", lambda *args: Client())
-    async def analysis(*args):
-        work.mkdir(parents=True, exist_ok=True)
-    assert await prepare(store, load_config(config), SimpleNamespace(analysis=analysis))
-    request = read_json(work / "request.json")["wiki"]
-    assert request["query_pack"].endswith("query_pack.md") and request["command"][-2:] == ["--run", "r1"]
-    assert request["command"][request["command"].index("--config") + 1] == str(config.resolve())
-    assert store.data["status"] == "analyzed" and (Wiki(root).root / "pages/source/crm.md").is_file()
-    (scene,) = plan_scenes(store, load_config(config), [{"id": "s1", "title": "Inbox routing", "prompt": "Route requests", "form": "service_state"}])
-    assert scene["idea"] == "idea:r1-s1" and (Wiki(root).root / "pages/idea/r1-s1.md").is_file()
-    plan_scenes(store, load_config(config), [{"id": "s1", "title": "Inbox routing v2", "prompt": "Route requests", "form": "service_state"}])
-    assert Wiki(root).model()[0]["idea:r1-s1"]["title"] == "Inbox routing v2"  # planning again updates the idea
-
-
-def test_drafts_stay_private_and_originals_are_quarantined_after_extraction(project):
-    from trajevo.core.state import tree_digest
-    root, config = project
-    store = run_at(root, config, "r1", [], status="analyzing")
+    store = run_at(root, config, "r1", [], status="new", declared=False)
     wiki = Wiki(root, load_config(config))
     wiki.record("idea", "early-copy", {"title": "Customer operations", "description": ORIGINAL}, run="r1")
     wiki.record("source", "crm", {"title": "Customer operations source"}, run="r1")
@@ -195,8 +127,7 @@ def test_drafts_stay_private_and_originals_are_quarantined_after_extraction(proj
     texts = store.root / "references/texts"
     texts.mkdir(parents=True)
     (texts / "original.txt").write_text(ORIGINAL, encoding="utf-8")
-    store.data.update(status="prepared", references={"status": "ready", "reason": "source extracted", "sha256": tree_digest(texts)})
-    store.save()
+    write_json(store.root / "references/scope.json", {"status": "ready", "reason": "source extracted", "sha256": tree_digest(texts)})
     wiki.regenerate()
     nodes, edges = wiki.model()
     assert "idea:early-copy" not in nodes and {"idea:own", "source:crm"} <= nodes.keys()
@@ -217,25 +148,14 @@ def test_new_sources_recheck_previously_published_pages_and_run_requests(project
     wiki.record("lesson", "late-copy", {"statement": ORIGINAL}, run="earlier")
     page = wiki.root / "pages/lesson/late-copy.md"
     assert page.is_file()
-    later = run_at(root, config, "later", [], status="analyzing")
-    texts = later.analysis_workspace / "references/texts"
+    later = run_at(root, config, "later", [], status="new", declared=False)
+    texts = later.root / "references/texts"
     texts.mkdir(parents=True)
-    (texts / "original.txt").write_text(ORIGINAL, encoding="utf-8")
+    (texts / "original.txt").write_text(ORIGINAL, encoding="utf-8")  # written by the desk, not declared yet
     wiki.regenerate()
     assert "lesson:late-copy" not in wiki.model()[0] and not page.exists()
     public = [wiki.root / "query_pack.md", wiki.root / "index.md", *wiki.root.glob("pages/*/*.md")]
     assert all(ORIGINAL not in path.read_text(encoding="utf-8") for path in public)
-
-
-def test_source_checks_include_working_texts_while_the_frozen_copy_is_incomplete(project):
-    root, config = project
-    store = run_at(root, config, "r1", [], status="analyzing")
-    texts = store.analysis_workspace / "references/texts"
-    texts.mkdir(parents=True)
-    (texts / "original.txt").write_text(ORIGINAL, encoding="utf-8")
-    (store.root / "references/texts").mkdir(parents=True)  # freezing has started, but no files arrived
-    with pytest.raises(WikiError, match="copies original task material"):
-        original_text_guard(root, load_config(config))(ORIGINAL)
 
 
 def test_concurrent_rebuilds_keep_existing_pages_readable_and_serialize_writers(project, monkeypatch):

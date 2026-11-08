@@ -1,5 +1,82 @@
 # Changelog
 
+## [2.2.0] - 2026-11-08
+Not compatible with 2.1 runs: start a new run; a 2.1 run cannot be continued, its files stay.
+### Features
+- Producer sessions run as plain CLI processes on the host (`agents/local.py`): Claude Code (`claude -p --output-format stream-json`, one process per turn joined by `--session-id`/`--resume`) or Codex (`codex exec --json` / `exec resume`), each with a home of its own and gateway tokens only. A turn's state is its process and its last `result` event; a turn that crashed or failed is resumed; one session failing touches no other. Only the desk stays in Paseo. `trajevo web` shows each session's events as they come.
+- Two kinds of assignment. A **build** assignment reads the reference like the desk, may collect material, builds or extends its direction's world (the harness environment in `work/<direction>/environment/`, or a Harbor base image from `work/<direction>/base/` with `trajevo base build`), keeps `summary.md` (the reference described for derivers) and makes one parent task; one per direction at a time, until the direction has `parents` (new in directions.json). Every accepted task starts **derive** assignments: offline (no collect skill, no WebFetch/WebSearch), on a copy of the task, the world it ran on and its report and transcript; a derived harness task always runs on its parent's frozen environment.
+- `summary.md` reaches derive assignments only while it passes the copy check against the originals. Derived tasks keep the script copy checks; their review uses `review.required_derived`, without `not_a_variant`.
+- The run's base images are approved for its Harbor tasks, rebuilt from their frozen context when missing, and exported with the tasks.
+- Shared per run: `materials/` (collected material with sources) and `components/` (reusable pieces). Event `parent_accepted` tells the desk to read a new parent and the summary.
+- A submission whose reference solution is another accepted task's is refused (the same work in other words); a direction keeps places for the parents it still wants; notes and guidance reach derive assignments only when they pass the copy check.
+- An assignment ends by revisions, not by a clock: at most `assignments.max_revisions` (3) evaluated revisions, unscored ones free; one reminder to hand something in after `remind_minutes` (60); `backstop_minutes` (180) only stops a session that never ends.
+- Claude Code sessions run live: `--input-format stream-json` with stdin held by a small relay (`agents/relay.py`) that passes on the host's messages while the session works; the desk's `tell`, reminders and warnings arrive at its next step instead of after its turn. A session whose process ended resumes with `--resume` and the next message.
+- An evaluation `trajevo submit` starts is no descendant of the producer session on Windows either, so ending a session at its deadline never ends its evaluation. A session that will not stop keeps its place until it does.
+### Design Rationale
+- In the 2.2 banking validation (10 tasks, 227 minutes, all accepted) the three assignments that failed were cut by a clock while still improving, and no warning reached them because a session only heard messages between turns; revisions are what the agent-generation literature bounds (AutoEnvScaling: two revisions), and the clock remains only as a backstop.
+- In the 2.1 validation run the host Paseo daemon ran out of memory three times or more; each crash cancelled every session's tool call, which the sessions read as the user declining, and 12 of 13 failed assignments ended that way. Its commands also took about 14 seconds each. Plain CLI processes have none of this.
+- Every 2.1 assignment re-read the reference (over half of the model time) and designed a world from scratch. Environment synthesis work (AWM, EnvScaler, CompoWorld) and terminal-task work (Tmax, SWE-smith, RST) build the world once and derive many tasks cheaply; leakage is guarded where the reference is read, at the parent.
+### Notes & Caveats
+- Derive assignments are kept offline by the tools they are given and their instructions, not by a sandbox; the script copy check still runs on every derived task.
+- `configs/local.yaml`: move `paseo.max_authors` and `paseo.poll_s` to `sessions.max_running` and `sessions.poll_s`; `assignments.fresh_share` and `fresh_minutes` are gone (see `configs/local.example.yaml`).
+
+## [2.1.0] - 2026-11-08
+Not compatible with 2.0 runs: start a new run; a 2.0 run cannot be continued, its files stay.
+### Features
+- Assignments replace one long session per direction. The supervisor hands out as many as the load allows (`trajevo load --producers`, default 8), given to the least served direction first and never more than a direction still needs. Each assignment is a fresh producer session that makes one task within a deadline (`assignments.*_minutes`) and ends when the task is accepted; at the deadline it is told to hand in what it has, and ended after a grace period.
+- A pool of parents per direction: every accepted task joins it. Until a direction has one, its assignments start from nothing; afterwards `assignments.fresh_share` (0.3) stay fresh and the rest derive a harder or different task from a copy of the pool's least used task (its whole package, and on the harness track the environment it ran on), with the parent's report and solver transcript to read.
+- Assignments share what they learn: `trajevo claim` (what a fresh task is about, so parallel assignments choose differently), `trajevo note` (lessons for later assignments) and the desk's `trajevo tell <run> <direction>` (guidance every later assignment reads, delivered to those at work). `trajevo tell <run> <assignment>` answers a blocked one, which gives its place up while it waits.
+- A submission whose request (instruction, persona) mostly repeats another accepted task of the run is refused by script (`leakage.max_sibling_containment`); a task name belongs to the assignment that first handed it in.
+- `trajevo check` also tries Harbor tasks: the reference and doing nothing as native jobs, uncounted.
+- A direction whose assignments keep ending unfinished (`budget.unfinished_assignments`) pauses and the desk is told; its guidance or a new plan resumes it. `trajevo rewind` is gone.
+### Design Rationale
+- In the 2.0 validation run each direction's single session spent most of four hours waiting on the model with a context of about 117k tokens, and only two directions ran. Short, fresh sessions keep contexts small and let the load, not the number of directions, set the parallelism.
+- Agents still build the tasks: AutoEnvScaling measured DeepSeek-V4-Flash at 89% valid environments as an agent that runs its own checks against 3.5% as a one-shot generator (the AWM way). Its curriculum of parents taken from the accepted pool is kept, with parents only from the run itself since originals may not be varied.
+- Environments follow lineages instead of being shared per direction: a derived task copies its parent's environment, so parallel assignments never edit one another's world, and no environment ownership or versioning is needed.
+### Notes & Caveats
+- Each assignment creates a Paseo workspace under the desk's project; long runs list many of them.
+- The duplicate check compares requests only; tests and seed data that a derived task inherits from its parent are expected to overlap.
+
+## [2.0.0] - 2026-11-07
+Not compatible with earlier runs: start a new run; a run of an earlier version cannot be continued, its files stay.
+### Features
+- The desk and producers are one kind of agent on the host: Paseo sessions with no tool restrictions that read the original material directly. The analysis, environment and author roles, author containers, the environment library and acceptance are gone.
+- One boundary is wrapped: `trajevo submit`. It runs synchronously and prints the full report: the reference check (script), a judge review (only `behavior_in_task_description`, `behavior_in_tests` and `not_a_variant` reject; the judge sees the closest originals), reference, nop and solver, with the solver's transcript, tool calls and reasoning coverage. `trajevo check` is the unscored try.
+- Every stage is kept on its own and appended to a hash-chained `ledger.jsonl`; submitting the same snapshot returns its verdict, an unscored stage continues where it stopped, and export, `status` and the supervisor count only verdicts that match the ledger. A kept verdict a crash left unrecorded is recorded when reused; one edited since is refused.
+- `trajevo submit` freezes and checks in the foreground, then evaluates in a process of its own (`trajevo evaluate`) and waits for it: a producer command cut off or a session stopped loses nothing already bought, and submitting again attaches to the running evaluation.
+- The harness track runs in one resident evaluation container per run (the runtime image, no per-environment Dockerfile). Each trial enters with `docker exec` as its own user and directory; keys reach only the runner on stdin; tests arrive after the solver for a verifier running as another user. The Harbor track keeps per-task containers and the configured solver harness.
+- The harness calls the solver through the OpenAI format by default, and export keeps `reasoning_content` on assistant messages. Default model `deepseek-v4.1-flash-1017`.
+- Directions are guidance: an id, title, free-text brief and count. Track, interaction, system prompt, tools, language and difficulty are the producer's, per task, adjusted from the reports. Taxonomy, small directions, quotas and difficulty floors are gone.
+- The supervisor (`trajevo supervise`, started by `trajevo start`) only runs sessions: one producer per open direction up to the load, nudges, resumes after model failures, stops finished directions, follows changed directions. The desk sets the load (`trajevo load --producers --trials --harbor`) from the machine figures in `trajevo status`.
+- MCP is replaced by the `trajevo` CLI and skills: `new`, `references`, `plan`, `start`, `status`, `events`, `tell`, `load`, `submit`, `check`, `done`, `blocked`, `stop`, `rewind`, `fork`, `wiki`. Skills: `trajevo-desk`, `task-texts`, `produce`, `harness-task`, `harbor-task`, `collect`.
+### Design Rationale
+- Every hand-over (analysis, redaction, environment, acceptance, author, relay) cost a launch and lost context, and fixed rules rejected most submissions. Leaving the agents' own work free and guarding only the evaluation keeps what matters: no leaked originals, verdicts that cannot be edited unnoticed, and full feedback.
+- A resident container replaces per-trial containers for tool-only work: a trial needs a process, a user and a directory, not a machine, and Docker was the bottleneck under load.
+- Variants of an original are caught by the judge with the nearest originals in view, since a script only sees copied text.
+### Notes & Caveats
+- Verdicts are not physically isolated from the agents; the ledger exposes edits but not a rewritten chain. Agents get only gateway tokens and by convention never read `configs/`.
+- `configs/local.yaml`: rename `roles.author` to `roles.producer`, drop `roles.analysis`/`environment`, `planning`, `paseo.image/port/timeout_s`, `harbor.review*`, `harness.per_author` and `budget.revisions_per_task/submissions/analysis_retries/infrastructure_errors`; see `configs/local.example.yaml`.
+- Run `trajevo setup` again: it refreshes the desk without MCP and no longer builds an author image.
+
+## [1.5.0] - 2026-11-06
+Not compatible with earlier runs: start a new run; a run of an earlier version cannot be continued.
+### Features
+- Two tracks. The self-built harness (`resources/harness/`, `harness/`) runs business-tool work, conversations and answers without Harbor; Harbor keeps work that needs a terminal, a file system or real software. Harbor's simulated user, the `final_answer` and `terminal_output` forms and their helpers are gone from the Harbor track.
+- The harness: a plain tool-calling loop in the environment's container, with the direction's system prompt and only the environment's tools under their own names. `conversation` adds a simulated user whose tools only they have, recorded apart from the training data. No compaction: limits on tool calls, user turns and tool result size, and a context check before each call; a trial that outgrows its context is rejected with the reason. Reasoning stays in the history as the model sent it.
+- Environment sessions build one package per harness direction (tools, state, seeding, state export, selftests). The host builds and tries it, the desk accepts it (`accept_environment`), and it becomes an immutable version in the project's library (`.trajevo/environments/`) that later runs can reuse. Authors then only write tasks on it, and can try them in their own container (`~/harness/check.py`).
+- Directions replace free-text scenes (`plan_directions`): track, language, capabilities, cautions, sources, harness settings and small directions with caps. The host checks them against `taxonomy.json`, the analysis's grouping of the reference tasks: too narrow a direction or a small direction resting on too few tasks is refused, and so is a workflow that repeats one original.
+- Tasks must add something: a small direction takes at most its cap, a task that repeats another of the run is refused, and a trajectory below its difficulty's tool-call floor does not count.
+- The desk decides by itself: it plans, starts production (no `plan_sha256`), accepts environments and guides authors, reports afterwards and asks only before something irreversible. It keeps asking the analysis what it needs (`ask_analysis`), and sees the full reasons for a rejection instead of a one-line label.
+- Authors and environment sessions no longer receive feedback.md, host paths or the taxonomy; they work from the direction.
+### Design Rationale
+- Harbor is built for terminal work in a container. Forcing conversations and tool-only work through it left a coding agent's prompt and tools in every trajectory, so neither benchmark-style shape could be produced. The runner has no dependencies and adds nothing a plain benchmark harness would not have.
+- Authors asked for 50 to 80 tasks each wrote generators over ad-hoc environments. A fixed environment per direction, small directions with caps and a check for repeats put variety at the level of the plan, as AWM does with scenarios and AutoEnvScaling with assignments.
+- A direction's granularity is judged from the reference's own distribution rather than by opinion. Difficulty is checked on the one solver trial there is; repeated sampling costs several times as much.
+### Notes & Caveats
+- Assignments driven by solver results are not part of this version: tasks follow the planned small directions.
+- `configs/local.yaml` needs `roles.user.harness` other than `terminus-2`, which is no longer accepted.
+- The environment image is built on the host from the accepted package, and `trajevo setup` must run again to rebuild the author image with the new `trajevo-task`.
+
 ## [1.4.7] - 2026-11-05
 ### Changes
 - Analysis reports findings only. prepared.json holds `inputs` (each file or link read, as reference or business material) and `references`; feedback.md has fixed sections (Scope, Structure, Distribution, Interaction and grading, Capabilities, Failure evidence, Cautions). The host refuses scenes in it, missing sections and inputs the request does not name. A finished analysis is `analyzed`.

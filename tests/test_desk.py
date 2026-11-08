@@ -6,8 +6,7 @@ import pytest
 from trajevo.core.config import ConfigError, load_config
 from trajevo.core.fsutil import read_json, write_json
 from trajevo.interfaces import desk as desk_module
-from trajevo.interfaces.desk import link, mcp_servers, merge_provider, settings, setup_desk
-from trajevo.interfaces.mcp import TOOLS
+from trajevo.interfaces.desk import link, merge_provider, settings, setup_desk, trajevo_command
 
 
 @pytest.fixture
@@ -20,12 +19,12 @@ def project(tmp_path):
 
 
 def test_every_tool_runs_without_a_prompt_and_nothing_is_denied(project):
-    rules = settings()["permissions"]
-    assert set(rules["allow"]) == {f"mcp__trajevo__{tool['name']}" for tool in TOOLS} | {"Skill", *desk_module.BUILT_IN}
-    assert "ask" not in rules and "deny" not in rules  # the desk reviews analyses with its own tools
     root, config = project
-    server = mcp_servers(root, config)["mcpServers"]["trajevo"]
-    assert server["type"] == "stdio" and server["args"][-4:] == ["--project", str(root), "--config", str(config)]
+    rules = settings(root, config)
+    assert set(rules["permissions"]["allow"]) == set(desk_module.BUILT_IN) and "Skill" in rules["permissions"]["allow"]
+    assert "ask" not in rules["permissions"] and "deny" not in rules["permissions"]
+    assert rules["env"] == {"TRAJEVO_PROJECT": str(root), "TRAJEVO_CONFIG": str(config)}
+    assert trajevo_command().endswith('" -m trajevo.cli')
 
 
 class FakePaseo:
@@ -80,23 +79,27 @@ async def test_setup_writes_the_desk_and_registers_it_once(project, paseo, tmp_p
     home = tmp_path / "desk"
     assert result == {"desk": str(home), "project": "trajevo-desk", "link": "http://127.0.0.1:6767/h/srv_test/workspace/wks_1"}
     assert (home / "CLAUDE.md").read_text(encoding="utf-8").startswith("# TrajEvo desk")
-    assert (home / ".claude/skills/trajevo-desk/SKILL.md").is_file()
+    assert "-m trajevo.cli" in (home / "CLAUDE.md").read_text(encoding="utf-8")
+    for skill in desk_module.DESK_SKILLS:
+        assert (home / ".claude/skills" / skill / "SKILL.md").is_file()
     directory = read_json(home / ".claude/settings.json")
     assert directory["permissions"] == settings()["permissions"]
+    assert directory["env"]["TRAJEVO_PROJECT"] == str(root.resolve())
     # Any Claude conversation here uses the desk's gateway, whatever provider Paseo picked for it.
     assert directory["env"]["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:18100/r/desk/agent/desk"
     assert directory["env"]["ANTHROPIC_AUTH_TOKEN"] == directory["env"]["ANTHROPIC_API_KEY"]
     assert "example-private-model-key" not in json.dumps(directory)
     state = read_json(tmp_path / "operator-claude/.claude.json")
     assert state["projects"][home.as_posix()]["hasTrustDialogAccepted"] is True
-    assert read_json(home / ".trajevo/claude/settings.json") == settings()
-    assert read_json(home / ".mcp.json")["mcpServers"]["trajevo"]["args"][-3:] == [str(root.resolve()), "--config", str(config_path.resolve())]
+    assert read_json(home / ".trajevo/claude/settings.json") == settings(root.resolve(), config_path.resolve())
+    assert not (home / ".mcp.json").exists()
     saved = read_json(paseo_config)
     assert saved["daemon"] == {"listen": "127.0.0.1:6767"} and saved["agents"]["providers"]["mine"]["label"] == "Mine"
     entry = saved["agents"]["providers"]["trajevo"]
     assert entry["extends"] == "claude" and entry["label"] == "TrajEvo" and "disallowedTools" not in entry
     assert entry["env"]["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:18100/r/desk/agent/desk"
     assert entry["env"]["CLAUDE_CONFIG_DIR"] == str(home / ".trajevo/claude")
+    assert entry["env"]["TRAJEVO_CONFIG"] == str(config_path.resolve())
     assert entry["models"][0]["id"] == config.role("desk").model
     # The provider holds a token for the desk's own gateway, never the upstream key.
     assert "example-private-model-key" not in json.dumps(saved)

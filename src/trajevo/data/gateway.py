@@ -51,8 +51,10 @@ DEFAULT_ALLOWED_PATHS = ("v1/messages", "v1/messages/count_tokens", "v1/chat/com
 # route that drops the thinking a client passes back, while DeepSeek's thinking mode requires it.
 REROUTED_REFUSALS = (re.compile(r"(reasoning_content|content\[\]\.thinking).{0,40}must be passed back"),)
 REFUSAL_RETRIES = 3
-# A streaming model call shows its first bytes at once; a relay silent this long has hung.
-FIRST_BYTE_TIMEOUT_S = 120
+# A streaming model call usually shows its first bytes at once; a relay silent this long has hung.
+# Busy relays queue whole requests before answering, seen taking up to eight minutes and then
+# answering well, so the cut-off is generous: cutting earlier only queues the call again.
+FIRST_BYTE_TIMEOUT_S = 600
 
 
 class _Cfg(BaseModel):

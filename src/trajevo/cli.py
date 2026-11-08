@@ -1,8 +1,9 @@
-"""Paseo authoring, Harbor evaluation and training export.
+"""TrajEvo: the desk plans directions, producer sessions write tasks, `trajevo submit` evaluates
+them, and accepted trajectories are exported for training.
 
-After `trajevo setup`, talk to the desk in Paseo (project `trajevo-desk`); it drives runs through
-the `trajevo mcp` tools, and `trajevo` opens it. `start` is the engine those tools launch: it
-creates a run, continues one, or reuses another run's analysis. `stop` ends a run.
+After `trajevo setup`, talk to the desk in Paseo (project `trajevo-desk`); it works through these
+commands. Producer sessions, one per assignment, use `submit`, `check`, `status`, `claim`, `note`,
+`done` and `blocked`.
 """
 from __future__ import annotations
 
@@ -18,54 +19,85 @@ import time
 from filelock import Timeout as LockTimeout
 
 from trajevo import __version__
-from trajevo.interfaces import runs
 from trajevo.core.config import Config, ConfigError, load_config
-from trajevo.agents.deployment import setup, stop
-from trajevo.data.export import export_run
-from trajevo.production.pipeline import Pipeline
-from trajevo.production.prepare import prepare
+from trajevo.core.fsutil import read_json, write_json
 from trajevo.core.state import Store
-from trajevo.interfaces.notify import Notifier
+from trajevo.interfaces import runs
 
-STARTED = time.time()
+PRODUCER_STATUS = ("done", "blocked")
+PRODUCER_SHARED = ("claim", "note")
 
 
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     root.add_argument("--version", action="version", version=__version__)
-    root.add_argument("--config", default="configs/local.yaml")
+    root.add_argument("--config", default=os.environ.get("TRAJEVO_CONFIG") or "configs/local.yaml")
+    root.add_argument("--project", type=Path, default=Path(os.environ.get("TRAJEVO_PROJECT") or "."))
     root.add_argument("--no-open", action="store_true", help="print the desk's Paseo page without opening it")
     commands = root.add_subparsers(dest="command")
-    tools = commands.add_parser("mcp", help="serve the desk's MCP tools over stdio")
-    tools.add_argument("--project", required=True, type=Path)
-    tools.add_argument("--config", required=True, type=Path)
-    browser = commands.add_parser("web", help="open the read-only progress dashboard")
-    browser.add_argument("--port", type=int, default=8787)
-    browser.add_argument("--no-open", action="store_true", help="do not open the browser automatically")
-    commands.add_parser("setup", help="build images and set up the desk in Paseo").add_argument("--config", default="configs/local.yaml")
-    start = commands.add_parser("start", help="create, continue or fork a production run")
-    start.add_argument("--config", default="configs/local.yaml")
-    start.add_argument("--out", required=True, type=Path)
-    start.add_argument("--prompt", help="request for a new run: business goals, paths or links")
-    start.add_argument("--target", type=int, help="qualifying complete solver trajectories; omit to stop after analysis")
-    start.add_argument("--fork-from", type=Path, help="reuse the finished analysis of another run in a new --out")
-    start.add_argument("--rewind-scene", help="replace this scene's author session before continuing")
-    start.add_argument("--reset-workspace", action="store_true", help="with --rewind-scene: archive the scene workspace too")
-    commands.add_parser("stop", help="stop a run").add_argument("--out", required=True, type=Path)
-    wiki = commands.add_parser("wiki", help="record analysis findings in the project's knowledge base (host analysis)")
-    wiki.add_argument("--project", required=True, type=Path)
-    wiki.add_argument("--config", required=True, type=Path)
-    wiki.add_argument("--run", required=True, help="the run whose analysis records this")
+    commands.add_parser("setup", help="build images and set up the desk in Paseo")
+    web = commands.add_parser("web", help="open the read-only progress dashboard")
+    web.add_argument("--port", type=int, default=8787)
+    web.add_argument("--no-open", action="store_true")
+
+    def run_command(name: str, help: str, positional: bool = True) -> argparse.ArgumentParser:
+        command = commands.add_parser(name, help=help)
+        if positional:
+            command.add_argument("run", nargs="?" if os.environ.get("TRAJEVO_RUN") else None, default=os.environ.get("TRAJEVO_RUN"))
+        command.add_argument("--take-over", action="store_true", help="act on a run another desk conversation started")
+        return command
+
+    new = commands.add_parser("new", help="create a run for a request")
+    new.add_argument("run")
+    new.add_argument("--prompt", required=True, help="the operator's request, in their words")
+    new.add_argument("--input", action="append", default=[], help="a file or directory the request names (repeatable)")
+    references = run_command("references", "declare the run's original-task texts, or that there are none")
+    group = references.add_mutually_exclusive_group(required=True)
+    group.add_argument("--texts", type=Path, help="directory of .txt files, one per original task")
+    group.add_argument("--none", action="store_true", help="the inputs hold no original tasks")
+    references.add_argument("--reason", required=True, help="what the reference material is, or why there is none")
+    plan = run_command("plan", "set the run's directions from a JSON file")
+    plan.add_argument("file", type=Path)
+    run_command("start", "start or continue the run's producers")
+    run_command("supervise", "the supervisor of a run (started by `start`)")
+    evaluate = run_command("evaluate", "evaluate a handed-in revision (started by `submit`)")
+    evaluate.add_argument("key")
+    status = commands.add_parser("status", help="runs, or one run in detail")
+    status.add_argument("run", nargs="?", default=os.environ.get("TRAJEVO_RUN"))
+    status.add_argument("--json", action="store_true")
+    commands.add_parser("events", help="events of this desk conversation's runs not read yet")
+    tell = run_command("tell", "guide a direction's assignments, or answer one assignment")
+    tell.add_argument("target", help="a direction (guidance for its assignments) or an assignment id")
+    tell.add_argument("message")
+    load = run_command("load", "set how much runs at once")
+    load.add_argument("--producers", type=int)
+    load.add_argument("--trials", type=int, help="harness trials at once")
+    load.add_argument("--harbor", type=int, help="Harbor jobs at once")
+    for name in ("submit", "check"):
+        command = commands.add_parser(name, help="evaluate a task (it is counted)" if name == "submit" else "try a task without a model")
+        command.add_argument("task", type=Path, nargs="?")
+        command.add_argument("--run", default=os.environ.get("TRAJEVO_RUN"))
+        command.add_argument("--direction", default=os.environ.get("TRAJEVO_DIRECTION"))
+        command.add_argument("--environment", type=Path, help="the environment of a harness task (default: environment/ beside tasks/)")
+    for name, help in (("done", "a producer gives its assignment up"), ("blocked", "a producer asks the desk"),
+                       ("claim", "a producer says what its new task is about"), ("note", "a producer shares what it learned")):
+        command = commands.add_parser(name, help=help)
+        command.add_argument("note")
+    base = commands.add_parser("base", help="a build assignment's Harbor base image")
+    base.add_argument("action", choices=["build"])
+    run_command("stop", "stop a run")
+    fork = run_command("fork", "a new run with this run's request, references and directions")
+    fork.add_argument("new")
+    wiki = commands.add_parser("wiki", help="the project's knowledge base")
+    wiki.add_argument("--run", default=os.environ.get("TRAJEVO_RUN") or "desk")
     actions = wiki.add_subparsers(dest="action", required=True)
     from trajevo.production.wiki import EDGES, FIELDS
     for kind, fields in FIELDS.items():
-        if kind == "idea":
-            continue  # task directions are the scenes the desk plans, recorded by the host
         record = actions.add_parser(kind, help=f"record or update a {kind}")
         record.add_argument("slug")
         record.add_argument("--update", action="store_true", help="change an existing entry; evidence is appended")
-        for name in fields:
-            record.add_argument(f"--{name}")
+        for field in fields:
+            record.add_argument(f"--{field}")
     link = actions.add_parser("link", help="link two entries")
     link.add_argument("source", help="kind:slug, for example idea:inbox-triage")
     link.add_argument("type", choices=sorted(EDGES))
@@ -76,18 +108,64 @@ def parser() -> argparse.ArgumentParser:
     return root
 
 
-def wiki_command(args: argparse.Namespace) -> int:
-    from trajevo.production.wiki import FIELDS, RUN, Wiki, WikiError
+def agent() -> str | None:
+    return os.environ.get("PASEO_AGENT_ID")
+
+
+def assignment() -> str | None:
+    """The assignment of the producer session running this command."""
+    return os.environ.get("TRAJEVO_ASSIGNMENT") or None
+
+
+def open_run(project: Path, name: str | None) -> Store:
+    if not name:
+        raise ConfigError("name the run")
+    root = runs.run_root(project.resolve(), name)
+    if not (root / "run.json").exists():
+        raise ConfigError(f"no run named {name}")
+    return Store(root)
+
+
+def claim(store: Store, take_over: bool) -> None:
+    """A run another desk conversation started is left alone unless the operator asked."""
+    owner = (store.data.get("desk") or {}).get("agent")
+    if owner and agent() and owner != agent() and not take_over:
+        raise ConfigError(f"{store.root.name} was started by another desk conversation; ask the user, then pass --take-over")
+
+
+def owner(config: Config) -> dict | None:
+    from trajevo.interfaces.desk import desk_project
+    return {"agent": agent(), "project": desk_project(config)} if agent() else None
+
+
+def producer_place(args: argparse.Namespace, project: Path) -> tuple[Store, str]:
+    store = open_run(project, args.run)
+    if not args.direction:
+        raise ConfigError("name the direction (--direction)")
+    store.direction(args.direction)
+    return store, args.direction
+
+
+def task_path(args: argparse.Namespace) -> Path:
+    if args.task is None:
+        raise ConfigError("name the task directory")
+    path = args.task if args.task.is_absolute() else Path.cwd() / args.task
+    return path.resolve()
+
+
+# Commands
+
+
+def wiki_command(args: argparse.Namespace, config: Config, project: Path) -> int:
+    from trajevo.production.wiki import FIELDS, Wiki, WikiError
     try:
-        wiki = Wiki(args.project, load_config(args.config))
-        if not RUN.fullmatch(args.run):
-            raise WikiError("--run must be a run name")
+        wiki = Wiki(project, config)
         if args.action == "show":
             nodes, edges = wiki.model(pending_run=args.run)
             if args.node and args.node not in nodes:
                 raise WikiError(f"unknown node {args.node}")
             if not args.node:
-                wiki.regenerate()  # the shared pages stay published knowledge only
+                wiki.regenerate()
             print(wiki.page(args.node, nodes, edges) if args.node else wiki.pack(pending_run=args.run))
             return 0
         if args.action == "link":
@@ -95,212 +173,352 @@ def wiki_command(args: argparse.Namespace) -> int:
         else:
             fields = {name: getattr(args, name) for name in FIELDS[args.action] if getattr(args, name) is not None}
             wiki.record(args.action, args.slug, fields, run=args.run, update=args.update)
-        print(wiki.pack(pending_run=args.run))  # what this analysis now sees, its own drafts included
+        print(wiki.pack(pending_run=args.run))
         return 0
     except (WikiError, ConfigError) as exc:
         print(f"trajevo wiki: {exc}", file=sys.stderr)
         return 2
 
 
-def open_run(args: argparse.Namespace, config: Config) -> tuple[Store, bool]:
-    """The run to work on and whether it already existed (and so is being continued)."""
-    if args.target is not None and args.target < 1:
-        raise ConfigError("--target must be positive")
-    if args.reset_workspace and not args.rewind_scene:
-        raise ConfigError("--reset-workspace needs --rewind-scene")
-    if args.fork_from:
-        if args.prompt or args.rewind_scene:
-            raise ConfigError("a forked run reuses the source prompt and starts its authors fresh")
-        return runs.fork(Store(args.fork_from), args.out, config, args.target), False
-    if not (args.out / "run.json").exists():
-        if not args.prompt:
-            raise ConfigError("a new run needs --prompt")
-        if args.rewind_scene:
-            raise ConfigError("--rewind-scene applies to an existing run")
-        return Store.create(args.out, config, args.prompt, args.target), False
-    store = Store(args.out)
-    store.check_config(config)
-    if args.prompt and args.prompt != store.data["prompt"]:
-        raise ConfigError("prompt changed; use a new output directory")
-    return store, True
+def status_of(store: Store, config: Config, direction: str | None = None) -> dict:
+    from trajevo.production import ledger
+    from trajevo.production.assignments import bases, lineage, parents_wanted, pool, shared_summary
+    store.reload()
+    good, problems = ledger.trusted(store)
+    members = pool(store, good)
+    work = store.assignments()
+    submissions = store.submissions()
+    now = time.time()
+    directions = []
+    for item in store.directions():
+        if direction and item["id"] != direction:
+            continue
+        mine = [(key, sub) for key, sub in submissions.items() if sub["direction"] == item["id"]]
+        tasks = [a for a in store.assignments().values() if a["direction"] == item["id"]]
+        directions.append({
+            "id": item["id"], "count": item["count"], "accepted_tasks": len(members.get(item["id"], [])),
+            "paused": (store.data.get("paused") or {}).get(item["id"], {}).get("reason"),
+            "accepted": [sub["task"] for _, sub in members.get(item["id"], [])],
+            "parents": {"accepted": sum(lineage(store, key, work)[1] == 0 for key, _ in members.get(item["id"], [])),
+                        "wanted": parents_wanted(item)},
+            "summary_withheld": shared_summary(store, config, item["id"])[1],
+            "base_images": [base["tag"] for base in bases(store, item["id"])],
+            "submissions": {status: sum(sub.get("status") == status for _, sub in mine)
+                            for status in ("accepted", "rejected", "unscored", "evaluating")},
+            "assignments": {status: sum(a["status"] == status for a in tasks)
+                            for status in ("running", "blocked", "evaluating", "accepted", "unfinished", "cancelled")},
+            "live": [{"id": a["id"], "kind": a["kind"], "parent": a.get("parent_task"), "status": a["status"],
+                      "minutes_left": round((a.get("deadline", now) - now) / 60), "note": a.get("note")}
+                     for a in tasks if a["status"] in ("running", "blocked", "evaluating")],
+            "recent": [{"task": sub["task"], "assignment": sub.get("assignment"), "status": sub.get("status"),
+                        "report": f"evaluations/{key}/report.json"} for key, sub in mine[-8:]]})
+    summary = store.root / "export/summary.json"
+    usage = store.root / "reports/usage.json"
+    return {"run": store.root.name, "status": store.data["status"], "active": runs.active(store),
+            "elapsed_min": round(runs.elapsed(store) / 60), "load": store.load(config), "machine": machine(store, config),
+            "directions": directions, "ledger_problems": problems,
+            "trajectories": read_json(summary).get("n_trajectories") if summary.exists() else 0,
+            "usage": {role: {"calls": row["calls"], "errors": row["errors"], "output_tokens": row["usage"].get("output_tokens")}
+                      for role, row in (read_json(usage)["roles"].items() if usage.exists() else [])}}
 
 
-def apply_target(store: Store, target: int | None) -> None:
-    """Give an analysed run its target; call only while holding the run lock."""
-    if target is None or target == store.data["target"]:
-        return
-    if store.data["target"] is not None:
-        raise ConfigError("this run already has a target; use a new output directory for another")
-    store.data["target"] = target
-    store.save()
-
-
-async def release(store: Store) -> None:
-    """A finished run keeps its author containers stopped and removes the rest; continuing starts
-    them again over the same files. An author waiting for an answer in its session page keeps running."""
-    if store.data["status"] == "waiting_permission":
-        return
+def machine(store: Store, config: Config) -> dict:
+    """What the desk judges the load from."""
+    import subprocess
+    from trajevo.core.slots import busy
+    result: dict = {"trials_running": busy(store.root / "private/slots", "trial", store.load(config)["trials"]),
+                    "harbor_running": busy(store.root / "private/slots", "harbor", store.load(config)["harbor"])}
     try:
-        running = await stop(store)
-    except Exception as exc:  # the run's own result or error must survive a failed cleanup
-        print(f"Could not release this run's containers ({exc}); `trajevo stop` tries again.", file=sys.stderr)
-        return
-    if running:
-        print(f"{running} Harbor evaluation(s) keep running in the background and keep the model gateway; "
-              "`trajevo start` collects their results without buying them again, `trajevo stop` ends them.", file=sys.stderr)
+        info = subprocess.run(["docker", "info", "--format", "{{.MemTotal}} {{.NCPU}}"], capture_output=True, text=True, timeout=20)
+        memory, cpus = info.stdout.split()
+        stats = subprocess.run(["docker", "stats", "--no-stream", "--format", "{{.Name}} {{.MemUsage}} {{.CPUPerc}}"],
+                               capture_output=True, text=True, timeout=60)
+        result.update(docker_memory_gb=round(int(memory) / 2**30, 1), docker_cpus=int(cpus),
+                      containers=[line for line in stats.stdout.splitlines() if store.data["id"] in line][:20])
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        result["docker"] = f"unavailable: {exc}"
+    log = store.root / "private/console.log"
+    if log.exists():
+        result["recent_errors"] = [line for line in log.read_text(encoding="utf-8", errors="replace").splitlines()[-200:]
+                                   if "Error" in line or "did not answer" in line][-5:]
+    return result
 
 
-def clear_stale_stop(store: Store) -> None:
-    """Starting again cancels an earlier stop, but not one requested after this process was launched:
-    `runs.launch` passes its launch time, and a stop between launch and this point must still hold."""
-    marker = store.root / "private/stop"
-    launched = float(os.environ.get("TRAJEVO_LAUNCHED_AT") or STARTED)
-    if marker.exists() and marker.stat().st_mtime < launched:
-        marker.unlink(missing_ok=True)
+def events_command() -> dict:
+    from trajevo.interfaces.notify import acknowledge, acknowledged, journal
+    me = agent()
+    if not me:
+        raise ConfigError("events belong to a desk conversation (PASEO_AGENT_ID is not set)")
+    found = []
+    for store in runs.runs(Path(os.environ.get("TRAJEVO_PROJECT") or ".").resolve()):
+        seen = acknowledged(store.root, me)
+        new = [event for event in journal(store.root, me) if event["seq"] > seen]
+        if new:
+            found += new
+            acknowledge(store.root, me, new[-1]["seq"])
+    return {"events": [{"run": event["run"], "kind": event["kind"], "text": event["text"],
+                        "at": time.strftime("%Y-%m-%d %H:%M", time.localtime(event["ts"]))} for event in found]}
 
 
-async def analyse(store: Store, config: Config, pipeline: Pipeline) -> dict:
-    started = time.monotonic()
+async def supervise(store: Store, config: Config, config_path: Path) -> dict:
+    from trajevo.agents.deployment import stop
+    from trajevo.interfaces.notify import Notifier
+    from trajevo.production.submit import evaluating
+    from trajevo.production.supervisor import Supervisor, session_env
+    notifier = Notifier(store, config) if (store.data.get("desk") or {}).get("agent") else None
+    from trajevo.interfaces.desk import trajevo_command
+    command = trajevo_command()
+    env = session_env(str(store.root.parent.parent), str(config_path.resolve()))
     try:
-        await pipeline.deployment.gateway()
-        await prepare(store, config, pipeline.deployment)
-    except BaseException:
-        store.data["status"] = "interrupted"
-        raise
-    finally:
-        store.data["elapsed_s"] += time.monotonic() - started
-        store.save()
-    return {"status": store.data["status"], "out": str(store.root), "feedback": str(store.root / "feedback.md")}
-
-
-async def run_evaluation(store: Store, config: Config, pipeline: Pipeline) -> dict:
-    started = time.monotonic()
-    store.data["scenes"] = [{"id": "manual", "title": "Operator-provided task", "prompt": "Evaluate the supplied task"}]
-    store.data["references"] = {"status": "not_applicable", "reason": "Operator supplied a task, no external original-task corpus declared"}
-    store.save()
-    try:
-        await pipeline.start()
-        store.data["status"] = "evaluating"
-        store.save()
-        report = await pipeline.submit("manual", store.data["evaluation_request"])
-    except BaseException:
-        store.data["status"] = "interrupted"
-        raise
-    finally:
-        store.data["elapsed_s"] += time.monotonic() - started
-        if (store.root / "private/stop").exists():
-            store.data["status"] = "stopped"
-        store.save()
-    summary = export_run(store, config)
-    if store.data["status"] != "stopped":
-        store.data["status"] = "completed" if summary["target_reached"] else (
-            "infrastructure_error" if report.get("retryable") else "incomplete")
-    store.save()
-    return {"status": store.data["status"], "out": str(store.root), "report": report, **summary}
-
-
-async def work(args: argparse.Namespace, config: Config, store: Store, continuing: bool, notifier: Notifier | None) -> dict:
-    with store.lock():
-        if continuing:  # another worker may have saved since it was opened; never write a stale copy
-            store = Store(store.root)
-            apply_target(store, args.target)
-        store.data.update(config=config.public(), config_sha256=config.fingerprint())
-        store.save()
-        clear_stale_stop(store)
-        pipeline = Pipeline(store, config)
-        # Continuing a run is the operator's explicit authorization to retry definite infrastructure errors.
-        pipeline.harbor.retry_failed = continuing
-        watching = None
-        if notifier:
-            notifier.store = store  # the live state the pipeline changes
-            watching = asyncio.create_task(notifier.watch())
-        try:
-            if store.data.get("mode") == "evaluate":
-                return await run_evaluation(store, config, pipeline)
-            if getattr(args, "rewind_scene", None):
-                await pipeline.rewind(args.rewind_scene, args.reset_workspace)
-            if store.data["target"] is None:
-                return await analyse(store, config, pipeline)
-            summary = await pipeline.produce()
-            return {"status": store.data["status"], "out": str(store.root), **summary}
-        finally:
-            if watching:
-                watching.cancel()
-                with suppress(asyncio.CancelledError, Exception):  # a failed watcher must not stop the cleanup
-                    await watching
-            await release(store)
+        with store.lock():
+            store.reload()
+            store.check_config(config)
+            store.data.update(config=config.public(), config_sha256=config.fingerprint())
+            store.save()
+            watching = asyncio.create_task(notifier.watch()) if notifier else None
             if notifier:
-                notifier.scan()  # the last change is recorded while this process still holds the run
+                notifier.store = store
+            try:
+                summary = await Supervisor(store, config, command, env).run()
+            except BaseException:
+                store.data["status"] = "interrupted"
+                store.save()
+                raise
+            finally:
+                if watching:
+                    watching.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await watching
+                if not evaluating(store):
+                    with suppress(Exception):
+                        await stop(store)
+                if notifier:
+                    notifier.scan()
+            return {"status": store.data["status"], **summary}
+    finally:
+        runs.finish_launch(store)
+        if notifier:
+            await notifier.finish()
 
 
-async def settle(store: Store, notifier: Notifier | None) -> None:
-    """The run is free for its next step; this process then announces the last events to the desk."""
-    runs.finish_launch(store)
-    if notifier:
-        await notifier.finish()
+async def check_harbor(store: Store, config: Config, task: Path, target: Path) -> dict:
+    """Unscored try of a Harbor task: its reference passes and doing nothing fails, as native Harbor
+    jobs on a copy of the task. Nothing of it reaches the run's submissions or ledger."""
+    from trajevo.core.fsutil import copy_tree
+    from trajevo.core.slots import slot
+    from trajevo.evaluation.harbor import validate_task
+    from trajevo.production.assignments import bases, ensure_bases
+    from trajevo.production.submit import Submission
+    submission = Submission(store, config)
+    if problems := await submission.harbor.lint(task):
+        return {"problems": ["harbor lint: " + problem for problem in problems]}
+    validate_task(task, config, {item["tag"] for item in bases(store)})
+    await ensure_bases(store, task)
+    copy_tree(task, target / "task")
+    await submission.gateway()
+    await submission.harbor.preflight()
+    problems, results = [], {}
+    for name in ("oracle", "nop"):
+        async with slot(store.root / "private/slots", "harbor", lambda: store.load(config)["harbor"]):
+            results[name] = await submission.harbor.job(target.name, target / "task", name, root=target)
+    oracle, nop = results["oracle"], results["nop"]
+    output = Path(oracle.get("trial") or "") / "verifier/test-stdout.txt"
+    if not oracle.get("graded"):
+        problems.append(f"the reference could not be judged: {oracle.get('problem') or oracle.get('exception')}")
+    elif not oracle.get("passed"):
+        problems.append("the reference fails its verifier" + (":\n" + output.read_text(encoding="utf-8", errors="replace")[-1500:]
+                                                              if output.is_file() else ""))
+    if not nop.get("graded"):
+        problems.append(f"doing nothing could not be judged: {nop.get('problem') or nop.get('exception')}")
+    elif nop.get("passed"):
+        problems.append("doing nothing passes: the verifier does not require the work")
+    return {"problems": problems, "evidence": str(target)}
 
 
-async def open_desk(args: argparse.Namespace) -> dict:
-    import webbrowser
-    from trajevo.interfaces.desk import link
-    page = link(load_config(args.config))
-    if not page:
-        raise ConfigError("the desk is not set up yet: run `trajevo setup` first")
-    print(f"TrajEvo desk: {page}\nIn Paseo, open the project trajevo-desk and talk to the TrajEvo provider there; "
-          "each new workspace of that project is a new, separate conversation.", flush=True)
-    if not args.no_open:
-        await asyncio.to_thread(webbrowser.open, page)
-    return {}
+async def base_command(project: Path) -> dict:
+    """Build the direction's `base/` into the run's own base image, frozen beside its build context."""
+    from trajevo.core.fsutil import write_json
+    from trajevo.core.process import run
+    from trajevo.core.state import freeze
+    me = assignment()
+    store = open_run(project, os.environ.get("TRAJEVO_RUN"))
+    item = store.assignments().get(me or "")
+    if not item or item["kind"] != "build":
+        raise ConfigError("`base build` is for build assignments (TRAJEVO_ASSIGNMENT names one)")
+    source = store.workspace(item["direction"]) / "base"
+    if not (source / "Dockerfile").is_file():
+        raise ConfigError(f"{source} has no Dockerfile")
+    digest, frozen = freeze(source, store.root / "bases", lambda content: content[:12])
+    tag = f"trajevo-base-{store.data['id']}-{item['direction']}:{digest[:12]}"
+    record = frozen.parent / f"{frozen.name}-{item['direction']}.json"
+    if not record.exists():
+        log = store.root / "private" / f"base-{digest[:12]}.log"
+        await run(["docker", "build", "-t", tag, "--label", f"trajevo.run={store.data['id']}", str(frozen)], timeout=3600, log=log)
+        # Written beside the context, outside the digest: it names the image the context built.
+        write_json(record, {"tag": tag, "direction": item["direction"], "digest": digest,
+                                                           "assignment": me, "built_at": time.time()})
+    return {"tag": tag, "context": str(frozen)}
 
 
-async def dispatch(args: argparse.Namespace) -> dict:
+async def check_command(args: argparse.Namespace, config: Config, project: Path) -> dict:
+    from trajevo.agents.deployment import Deployment
+    from trajevo.harness.package import load_environment, load_task, selftests
+    from trajevo.harness.trial import Trials
+    store, direction = producer_place(args, project)
+    trials = Trials(store, config, Deployment(store, config))
+    target = Path(store.root / "private/checks" / f"{direction}-{time.time_ns()}")
+    from trajevo.production.assignments import environment_for
+    if args.task is None:
+        environment = (args.environment or environment_for(store, assignment(), direction, store.workspace(direction) / "tasks/x")).resolve()
+        data = load_environment(environment)
+        frozen = store.environment(environment)[1]
+        tools = await trials.tools(frozen, data)
+        problems = await trials.selftests(frozen, data, selftests(frozen), target)
+        return {"problems": problems, "tools": {side: [tool["name"] for tool in items] for side, items in tools.items()}}
+    task = task_path(args)
+    if (task / "task.toml").is_file():
+        return await check_harbor(store, config, task, target)
+    environment = (args.environment or environment_for(store, assignment(), direction, task)).resolve()
+    data = load_environment(environment)
+    settings = load_task(task, environment, data, config)
+    frozen = store.environment(environment)[1]
+    from trajevo.harness.package import check_tools
+    check_tools(task, settings, await trials.tools(frozen, data))
+    problems = await trials.check(task, frozen, data, settings, target)
+    return {"problems": problems, "evidence": str(target)}
+
+
+async def dispatch(args: argparse.Namespace) -> dict | int:
+    project = args.project.resolve()
     if args.command == "web":
         from trajevo.interfaces.web import serve
-        await serve(Path.cwd(), args.port, not args.no_open)
+        await serve(project, args.port, not args.no_open)
         return {}
-    if args.command == "stop":
-        return await runs.stop(args.out)
+    config_path = Path(args.config)
+    config = load_config(config_path)
     if args.command is None:
-        return await open_desk(args)
-    config = load_config(args.config)
-    os.environ["TRAJEVO_CONFIG"] = str(Path(args.config).resolve())  # the analysis records findings with it
+        import webbrowser
+        from trajevo.interfaces.desk import link
+        page = link(config)
+        if not page:
+            raise ConfigError("the desk is not set up yet: run `trajevo setup` first")
+        print(f"TrajEvo desk: {page}", flush=True)
+        if not args.no_open:
+            await asyncio.to_thread(webbrowser.open, page)
+        return {}
     if args.command == "setup":
+        from trajevo.agents.deployment import setup
         from trajevo.interfaces.desk import setup_desk
-        images = await setup(config)
-        return {**images, "desk": await setup_desk(Path.cwd(), Path(args.config), config)}
-    store, continuing = open_run(args, config)
-    # A run started from a desk conversation reports what happens to it there.
-    notifier = Notifier(store, config) if (store.data.get("desk") or {}).get("agent") else None
-    try:
-        result = await work(args, config, store, continuing, notifier)
-    except (KeyboardInterrupt, asyncio.CancelledError, LockTimeout):
-        raise  # interrupted, or another process holds the run: nothing to report from here
-    except BaseException:
-        await settle(store, notifier)
-        raise
-    await settle(store, notifier)
-    return result
+        return {**await setup(config), "desk": await setup_desk(project, config_path, config)}
+    if args.command == "wiki":
+        return wiki_command(args, config, project)
+    if args.command == "events":
+        return events_command()
+    if args.command == "new":
+        inputs = [str(Path(item).expanduser().resolve()) for item in args.input]
+        for item in inputs:
+            if not Path(item).exists():
+                raise ConfigError(f"input does not exist: {item}")
+        store = Store.create(runs.run_root(project, args.run), config, args.prompt, inputs)
+        if agent():
+            store.update(desk=owner(config))
+        return {"run": args.run, "out": str(store.root), "next": "write the reference texts and `trajevo references`, then `trajevo plan`"}
+    if args.command == "status" and not args.run:
+        return {"runs": [{"run": store.root.name, "status": store.data["status"], "active": runs.active(store),
+                          "this_conversation": not agent() or (store.data.get("desk") or {}).get("agent") == agent(),
+                          "created": time.strftime("%Y-%m-%d %H:%M", time.localtime(store.data["created_at"]))}
+                         for store in runs.runs(project)]}
+    if args.command == "status":
+        return status_of(open_run(project, args.run), config, os.environ.get("TRAJEVO_DIRECTION"))
+    if args.command == "base":
+        return await base_command(project)
+    if args.command in ("submit", "check"):
+        if args.command == "check":
+            return await check_command(args, config, project)
+        from trajevo.production.submit import Submission, spawn, wait
+        store, direction = producer_place(args, project)
+        submission = Submission(store, config)
+        key, _, _ = await submission.hand_in(direction, task_path(args), args.environment, assignment())
+        report = submission.finished(key)
+        if report is None:
+            report = await wait(store, key, spawn(store, key, config_path, project))
+        print(report["text"])
+        return 0 if report["status"] in ("accepted", "rejected") else 3
+    if args.command in PRODUCER_STATUS + PRODUCER_SHARED:
+        name, me = os.environ.get("TRAJEVO_RUN"), assignment()
+        if not me:
+            raise ConfigError(f"`{args.command}` is for producer sessions (TRAJEVO_ASSIGNMENT is not set)")
+        store = open_run(project, name)
+        text = " ".join(args.note.split())[:2000]
+        if not text:
+            raise ConfigError("say it in a few words")
+        if args.command in PRODUCER_STATUS:
+            write_json(store.assignment_dir(me) / ".trajevo/status.json", {"status": args.command, "note": text, "at": time.time()})
+            return {"status": args.command, "assignment": me}
+        shared = store.workspace(store.assignments()[me]["direction"]) / ("claims.md" if args.command == "claim" else "notes.md")
+        runs.append_shared(shared, f"- [{me}] {text}")
+        if args.command == "claim":
+            others = [line for line in shared.read_text(encoding="utf-8").splitlines() if line.startswith("- ") and f"[{me}]" not in line]
+            return {"recorded": str(shared), "claims_of_others": others[-30:]}
+        return {"recorded": str(shared)}
+    store = open_run(project, args.run)
+    if args.command == "supervise":
+        return await supervise(store, config, config_path)
+    if args.command == "evaluate":
+        from trajevo.production.submit import Submission, finish_evaluator
+        try:
+            report = await Submission(store, config).resume(args.key)
+        finally:
+            finish_evaluator(store, args.key)
+        return {"status": report["status"], "key": args.key}
+    claim(store, args.take_over)
+    if args.command == "references":
+        from trajevo.production.references import declare
+        return declare(store, config, None if args.none else args.texts, args.reason)
+    if args.command == "plan":
+        from trajevo.production.directions import plan
+        return {"directions": plan(store, json.loads(args.file.read_text(encoding="utf-8")))}
+    if args.command == "start":
+        if runs.active(store):
+            return {"status": "already active", "run": store.root.name}
+        runs.launch(store, config_path, owner=owner(config))
+        return {"status": "started", "run": store.root.name}
+    if args.command == "tell":
+        runs.tell(store, args.target, args.message)
+        started = False
+        if not runs.active(store) and store.data["status"] not in ("new", "stopped"):
+            # The message wakes the run up; its events still go to the conversation that started it.
+            runs.launch(store, config_path, owner=store.data.get("desk") or owner(config))
+            started = True
+        return {"queued": True, "run_started": started}
+    if args.command == "load":
+        return {"load": store.set_load(config, producers=args.producers, trials=args.trials, harbor=args.harbor),
+                "machine": machine(store, config)}
+    if args.command == "stop":
+        return await runs.stop(store.root)
+    if args.command == "fork":
+        forked = runs.fork(store, runs.run_root(project, args.new), config)
+        if agent():
+            forked.update(desk=owner(config))
+        return {"run": args.new, "out": str(forked.root)}
+    raise ConfigError(f"unknown command {args.command}")
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
-    if args.command == "mcp":
-        from trajevo.interfaces.mcp import serve
-        return serve(args.project, args.config)
-    if args.command == "wiki":
-        return wiki_command(args)
     try:
         result = asyncio.run(dispatch(args))
     except KeyboardInterrupt:
-        print("Interrupted; state and Harbor evidence are preserved. Evaluations already running finish in the "
-              "background: `trajevo start` collects them, `trajevo stop` ends them.", file=sys.stderr)
+        print("Interrupted; evidence is kept. Submitting the same task again continues it.", file=sys.stderr)
         return 130
     except (Exception, LockTimeout) as exc:
         print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
+    if isinstance(result, int):
+        return result
     if result:
         print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 1 if result.get("status") in ("incomplete", "interrupted", "infrastructure_error", "waiting_permission", "budget_exhausted") else 0
+    return 1 if isinstance(result, dict) and result.get("status") in ("incomplete", "interrupted") else 0
 
 
 if __name__ == "__main__":

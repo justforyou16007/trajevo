@@ -1,9 +1,20 @@
-"""Run identity, content-addressed submissions and atomic state."""
+"""A run on disk: its manifest, content-addressed snapshots, submissions, the evaluation ledger and
+the load the desk sets.
+
+    run.json              request, inputs, sessions, assignments, status
+    directions.json       the desk's directions, replaced whenever it plans again
+    load.json             producer sessions and evaluation slots at once, changed by `trajevo load`
+    tasks/<key>/          a submitted task, frozen;   environments/<digest>/   a frozen environment
+    submissions/<key>.json  one submission's verdicts;   evaluations/<key>/   its evidence
+    ledger.jsonl          a hash chain over every verdict, so an edited result is noticed
+"""
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 import secrets
+from typing import Callable
 import time
 import tempfile
 import os
@@ -13,7 +24,12 @@ from filelock import FileLock
 from trajevo.core.config import Config, ConfigError
 from trajevo.core.fsutil import DIRECTORY, FILE, copy_tree, read_json, remove_tree, walk_tree, write_json
 
-SCHEMA = 3
+SCHEMA = 7
+# Limits that may change when a run continues; nothing they produce depends on them.
+ADJUSTABLE = {"paseo": ("max_runs",), "sessions": ("max_running", "poll_s"), "harbor": ("timeout_s", "concurrency"),
+              "harness": ("timeout_s", "concurrency"),
+              "budget": ("seconds", "evaluations", "author_nudges", "infrastructure_retries", "unfinished_assignments"),
+              "assignments": ("max_revisions", "remind_minutes", "backstop_minutes", "grace_minutes", "max_depth")}
 
 
 def tree_digest(root: Path) -> str:
@@ -23,9 +39,34 @@ def tree_digest(root: Path) -> str:
             digest.update(b"directory\0" + rel.encode() + b"\0")
             continue
         if kind != FILE:
-            raise ConfigError(f"links and special files are not allowed in submitted tasks: {rel}")
+            raise ConfigError(f"links and special files are not allowed in submitted work: {rel}")
         digest.update(rel.encode() + b"\0" + path.read_bytes() + b"\0")
     return digest.hexdigest()
+
+
+def freeze(source: Path, parent: Path, name: Callable[[str], str]) -> tuple[str, Path]:
+    """Copy `source` once under `parent`, named by `name(digest)`, and return the digest and the
+    copy. The digest is taken of the copy, so a source changing meanwhile cannot be stored under a
+    name that is not its content. An existing copy must still match."""
+    parent.mkdir(parents=True, exist_ok=True)
+    temporary = Path(tempfile.mkdtemp(dir=parent, prefix=".freeze-"))
+    try:
+        copy_tree(source, temporary)
+        content = tree_digest(temporary)
+        destination = parent / name(content)
+        if destination.exists():
+            if tree_digest(destination) != content:
+                raise ConfigError(f"stored snapshot {destination.name} changed; do not reuse corrupted evidence")
+            return content, destination
+        try:
+            os.replace(temporary, destination)
+        except OSError:
+            if not destination.exists():  # another submission froze the same content first
+                raise
+        return content, destination
+    finally:
+        if temporary.exists():
+            remove_tree(temporary)
 
 
 class Store:
@@ -34,83 +75,145 @@ class Store:
         self.path = self.root / "run.json"
         self.data = read_json(self.path)
         if self.data.get("schema_version") != SCHEMA:
-            raise ConfigError("unsupported run format; create a new --out directory")
+            raise ConfigError("unsupported run format; create a new run")
 
     @classmethod
-    def create(cls, root: Path, config: Config, prompt: str, target: int | None) -> Store:
+    def create(cls, root: Path, config: Config, prompt: str, inputs: list[str] | None = None) -> Store:
         root = root.resolve()
         if root.exists() and any(root.iterdir()):
-            raise ConfigError("--out must be empty for new work; use resume for an existing run")
+            raise ConfigError(f"{root} is not empty; a new run needs a new name")
         root.mkdir(parents=True, exist_ok=True)
         write_json(root / "run.json", {
             "schema_version": SCHEMA, "id": secrets.token_hex(6), "created_at": time.time(),
-            "prompt": prompt, "cwd": str(Path.cwd().resolve()), "target": target,
+            "prompt": prompt, "inputs": list(inputs or []), "cwd": str(Path.cwd().resolve()),
             "config": config.public(), "config_sha256": config.fingerprint(), "status": "new",
-            "elapsed_s": 0, "actors": {}, "services": {}, "scenes": [], "submissions": {},
+            "elapsed_s": 0, "actors": {}, "assignments": {}, "paused": {}, "services": {},
         })
         return cls(root)
 
-    @property
-    def analysis_workspace(self) -> Path:
-        """Where host analysis works. Named after the run, because Paseo lists a session under the
-        last part of its directory and every run's analysis would otherwise read "analysis"."""
-        recorded = self.data["actors"].get("analysis", {}).get("workspace")
-        return Path(recorded) if recorded else self.root / "work" / f"{self.root.name}-analysis"
-
     def save(self) -> None:
-        write_json(self.path, self.data)
+        with self.manifest_lock():
+            write_json(self.path, self.data)
 
-    def checked_revisions(self, scene: str, task: str) -> int:
-        """How many revisions of one task were checked; unscored infrastructure errors do not count."""
-        return sum(item.get("scene") == scene and item.get("task") == task and item.get("status") in ("evaluating", "accepted", "rejected")
-                   for item in self.data["submissions"].values())
-
-    def used_submissions(self) -> int:
-        return sum(item.get("status") in ("evaluating", "accepted", "rejected")
-                   for item in self.data["submissions"].values())
+    def reload(self) -> None:
+        self.data = read_json(self.path)
 
     def lock(self) -> FileLock:
+        """Held by the run's supervisor while it works on the run."""
         return FileLock(str(self.root / ".run.lock"), timeout=0)
+
+    def manifest_lock(self) -> FileLock:
+        """Serializes writes of run.json, which the supervisor and short commands both make."""
+        return FileLock(str(self.root / ".manifest.lock"), timeout=30, is_singleton=True)
+
+    def update(self, **changes) -> None:
+        """Change run.json fields from a process that is not the run's supervisor."""
+        with self.manifest_lock():
+            self.reload()
+            self.data.update(changes)
+            write_json(self.path, self.data)
 
     def check_config(self, config: Config) -> None:
         if self.data["config_sha256"] == config.fingerprint():
             return
         def without_adjustable(data):
-            result = {key: value for key, value in data.items() if key != "desk"}  # the desk is not part of a run
+            result = {key: value for key, value in data.items() if key != "desk"}
             result["roles"] = {name: role for name, role in data["roles"].items() if name != "desk"}
-            # Limits on time, on spending and on how much runs at once may change when continuing;
-            # nothing they produce depends on them.
-            for section, fields in (("paseo", ("timeout_s", "max_authors", "max_runs")), ("harbor", ("timeout_s", "concurrency")),
-                                    ("budget", ("seconds", "submissions", "revisions_per_task"))):
-                result[section] = {key: value for key, value in data[section].items() if key not in fields}
+            for section, fields in ADJUSTABLE.items():
+                result[section] = {key: value for key, value in data.get(section, {}).items() if key not in fields}
             return result
         if without_adjustable(self.data["config"]) != without_adjustable(config.public()):
-            raise ConfigError("execution configuration changed; use a new --out directory")
+            raise ConfigError("the configuration changed in what this run produces with (models, endpoints, export); "
+                              "fork the run to produce with the new configuration")
 
-    def snapshot(self, source: Path, scene: str, name: str, mode: dict | None = None) -> tuple[str, Path]:
-        import json
-        content = tree_digest(source)
-        digest = hashlib.sha256((content + json.dumps(mode or {}, sort_keys=True)).encode()).hexdigest()
-        key = f"{scene}-{name}-{digest[:16]}"
-        destination = self.root / "tasks" / key
-        if not destination.exists():
-            destination.parent.mkdir(exist_ok=True)
-            temporary = Path(tempfile.mkdtemp(dir=destination.parent, prefix=".submit-"))
+    # Load: what runs at once, set by the desk
+
+    def load(self, config: Config) -> dict:
+        path = self.root / "load.json"
+        current = read_json(path) if path.exists() else {}
+        return {"producers": current.get("producers", config.sessions.max_running),
+                "trials": current.get("trials", config.harness.concurrency),
+                "harbor": current.get("harbor", config.harbor.concurrency)}
+
+    def set_load(self, config: Config, **values: int | None) -> dict:
+        with FileLock(str(self.root / "load.json.lock"), timeout=10):
+            current = self.load(config)
+            for name, value in values.items():
+                if value is not None:
+                    if isinstance(value, bool) or not isinstance(value, int) or value < (0 if name == "producers" else 1):
+                        raise ConfigError(f"{name} must be a whole number of at least {0 if name == 'producers' else 1}")
+                    current[name] = value
+            write_json(self.root / "load.json", current)
+            return current
+
+    # Directions and references: their own files, written by the desk's commands while the
+    # supervisor, which owns run.json, may be running.
+
+    def directions(self) -> list[dict]:
+        path = self.root / "directions.json"
+        return read_json(path) if path.is_file() else []
+
+    def direction(self, name: str) -> dict:
+        for item in self.directions():
+            if item["id"] == name:
+                return item
+        raise ConfigError(f"no direction {name} in {self.root.name}")
+
+    def references(self) -> dict | None:
+        path = self.root / "references/scope.json"
+        return read_json(path) if path.is_file() else None
+
+    def workspace(self, direction: str) -> Path:
+        """What a direction's assignments share: notes, claims and the desk's guidance."""
+        return self.root / "work" / direction
+
+    def assignments(self) -> dict[str, dict]:
+        return self.data.get("assignments", {})
+
+    def assignment_dir(self, assignment: str) -> Path:
+        """The workspace of one assignment: its own tasks and, on the harness track, its environment."""
+        item = self.assignments().get(assignment)
+        if item is None:
+            raise ConfigError(f"no assignment {assignment} in {self.root.name}")
+        return self.workspace(item["direction"]) / assignment
+
+    # Submissions
+
+    def snapshot(self, source: Path, direction: str, name: str, extra: str = "") -> tuple[str, Path]:
+        """Freeze a task; its revision names the direction, the task and its content (with `extra`,
+        the environment it runs on)."""
+        def key(content: str) -> str:
+            return f"{direction}-{name}-{hashlib.sha256((content + extra).encode()).hexdigest()[:16]}"
+        content, frozen = freeze(source, self.root / "tasks", key)
+        return frozen.name, frozen
+
+    def environment(self, source: Path) -> tuple[str, Path]:
+        return freeze(source, self.root / "environments", lambda content: content[:16])
+
+    def submission_lock(self, key: str) -> FileLock:
+        (self.root / "submissions").mkdir(exist_ok=True)
+        return FileLock(str(self.root / "submissions" / f".{key}.lock"), timeout=-1)
+
+    def submission(self, key: str) -> dict | None:
+        path = self.root / "submissions" / f"{key}.json"
+        return read_json(path) if path.is_file() else None
+
+    def save_submission(self, key: str, data: dict) -> None:
+        write_json(self.root / "submissions" / f"{key}.json", data)
+
+    def submissions(self) -> dict[str, dict]:
+        """Every submission, oldest first."""
+        found = []
+        for path in (self.root / "submissions").glob("*.json"):
             try:
-                copy_tree(source, temporary)
-                if tree_digest(temporary) != content:
-                    raise ConfigError("task changed during submission; submit it again after writing finishes")
-                os.replace(temporary, destination)
-            finally:
-                if temporary.exists():
-                    remove_tree(temporary)
-        elif tree_digest(destination) != content:
-            raise ConfigError("stored task snapshot changed; do not reuse corrupted evidence")
-        return key, destination
+                found.append((path.stem, read_json(path)))
+            except (OSError, ValueError):
+                continue  # being written; the next read sees it
+        return dict(sorted(found, key=lambda item: (item[1].get("submitted_at", 0), item[0])))
 
-    def task(self, scene: str, relative: str) -> Path:
-        base = (self.root / "work" / scene).resolve()
-        path = (base / relative).resolve()
-        if not path.is_relative_to(base) or path == base or not path.is_dir():
-            raise ConfigError("task must be an existing directory inside this author's workspace")
-        return path
+    def evaluated(self) -> int:
+        return sum(item.get("status") in ("accepted", "rejected") for item in self.submissions().values())
+
+
+def run_digest(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()

@@ -1,8 +1,7 @@
-"""Operations on production runs, shared by the desk's MCP tools, the CLI and the read-only dashboard.
+"""Operations on runs, shared by the CLI and the read-only dashboard.
 
-Every paid action goes through `launch`, which runs `trajevo start` detached, so budgets, evidence
-reuse and interruption recovery stay where they are implemented: in the pipeline itself.
-"""
+`launch` runs a run's supervisor (`trajevo supervise`) detached, so it outlives the desk's command;
+budgets, evidence reuse and interruption recovery stay where they are implemented."""
 from __future__ import annotations
 
 import os
@@ -65,7 +64,7 @@ def public_path(store: Store, value: str) -> Path:
 
 
 def active(store: Store) -> bool:
-    """Whether a TrajEvo process works on this run, including one launched but not yet locked in."""
+    """Whether a supervisor works on this run, including one launched but not yet locked in."""
     launched = store.root / "private/launch.json"
     if launched.exists():
         state = read_json(launched)
@@ -79,21 +78,17 @@ def active(store: Store) -> bool:
         return True
 
 
-def producing(store: Store) -> bool:
-    """A production launch reserves its place before its child persists the target."""
-    if store.data["target"] is not None:
-        return True
-    record = store.root / "private/launch.json"
-    return record.is_file() and read_json(record).get("producing", False) is True
-
-
-def launch(store: Store, config_path: Path, *extra: str, owner: dict | None = None) -> None:
-    """Run `trajevo start` for this run in a detached process that outlives its caller. `owner`
+def launch(store: Store, config_path: Path, owner: dict | None = None) -> None:
+    """Run the supervisor of this run in a detached process that outlives its caller. `owner`
     (`{"agent", "project"}`) is the desk conversation that asked: the run reports its events there."""
     config_path = Path(config_path).resolve()
     from trajevo.core.config import load_config
     config = load_config(config_path)
     store.check_config(config)
+    if not store.directions():
+        raise ConfigError("the run has no directions yet: `trajevo plan` first")
+    if not store.references():
+        raise ConfigError("the run's references are not declared yet: `trajevo references` first")
     try:
         guard = FileLock(str(store.root / ".launch.lock"), timeout=0)
         guard.acquire()
@@ -105,27 +100,24 @@ def launch(store: Store, config_path: Path, *extra: str, owner: dict | None = No
         place.acquire()
         if active(store):
             raise RunBusy("this run is already active")
-        production = store.data["target"] is not None or "--target" in extra
-        if production:  # an analysis needs no authors or trials
-            others = [other.root.name for other in runs(store.root.parent.parent)
-                      if other.root != store.root and active(other) and producing(other)]
-            if len(others) >= config.paseo.max_runs:
-                raise RunBusy(f"{', '.join(others)} is producing and paseo.max_runs is {config.paseo.max_runs}; "
-                              "start this run once that one ended")
+        others = [other.root.name for other in runs(store.root.parent.parent) if other.root != store.root and active(other)]
+        if len(others) >= config.paseo.max_runs:
+            raise RunBusy(f"{', '.join(others)} is producing and paseo.max_runs is {config.paseo.max_runs}; "
+                          "start this run once that one ended")
         if owner:
-            store = Store(store.root)  # nothing works on the run now: this copy is current
-            store.data["desk"] = owner  # events from now on go to this conversation
-            store.save()
-        argv = [sys.executable, "-u", "-m", "trajevo.cli", "start", "--config", str(config_path), "--out", str(store.root), *extra]
+            store.update(desk=owner)  # events from now on go to this conversation
+        (store.root / "private/stop").unlink(missing_ok=True)
+        argv = [sys.executable, "-u", "-m", "trajevo.cli", "--config", str(config_path), "--project", str(store.root.parent.parent),
+                "supervise", store.root.name]
         launched_at = str(time.time())
         log = store.root / "private/console.log"
         log.parent.mkdir(exist_ok=True)
         record = store.root / "private/launch.json"
         # Published before the process exists, so even a process that finishes at once finds its own record.
-        write_json(record, {"pid": None, "running": True, "producing": production, "launched_at": launched_at,
-                            "started_at": time.time(), "elapsed_at_start": store.data.get("elapsed_s", 0)})
+        write_json(record, {"pid": None, "running": True, "launched_at": launched_at, "started_at": time.time(),
+                            "elapsed_at_start": store.data.get("elapsed_s", 0)})
         with log.open("ab", buffering=0) as stream:
-            stream.write(f"\n--- start {' '.join(extra)} {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n".encode())
+            stream.write(f"\n--- start {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n".encode())
             child = subprocess.Popen(argv, cwd=store.data["cwd"],
                                      env=host_env({"PYTHONUNBUFFERED": "1", "TRAJEVO_LAUNCHED_AT": launched_at}),
                                      stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT, **detached_process())
@@ -145,8 +137,8 @@ def launch_lock(store: Store) -> FileLock:
 
 
 def finish_launch(store: Store) -> None:
-    """Called by a launched process when its work on the run is done, before it lingers to pass the
-    last events to the desk: the run can be continued right away."""
+    """Called by a launched supervisor when its work on the run is done, before it lingers to pass
+    the last events to the desk: the run can be continued right away."""
     launched = store.root / "private/launch.json"
     if os.environ.get("TRAJEVO_LAUNCHED_AT") and launched.exists():
         with launch_lock(store):
@@ -155,39 +147,47 @@ def finish_launch(store: Store) -> None:
                 write_json(launched, {**state, "running": False})
 
 
-def fork(source: Store, out: Path, config: Config, target: int | None) -> Store:
-    from trajevo.production.prepare import fork_analysis
-    store = Store.create(out, config, source.data["prompt"], target)
+def fork(source: Store, out: Path, config: Config) -> Store:
+    """A new run with the request, references and directions of another; nothing else is shared."""
+    store = Store.create(out, config, source.data["prompt"], source.data.get("inputs"))
     store.data["cwd"] = source.data["cwd"]
+    store.data["forked_from"] = {"id": source.data["id"], "out": str(source.root)}
     store.save()
-    fork_analysis(source, store)
+    if (source.root / "references").is_dir():
+        copy_tree(source.root / "references", store.root / "references", exclude=(".index",))
+    if (source.root / "directions.json").is_file():
+        write_json(store.root / "directions.json", source.directions())
     return store
 
 
-def create_evaluation(out: Path, config: Config, task: Path, target: int, *, user: bool = False,
-                      persona: str | None = None) -> Store:
-    """A run that evaluates one existing Harbor task instead of producing tasks with authors."""
-    if not task.is_dir() or is_link(task) or not (task / "task.toml").is_file():
-        raise ConfigError("the task must be a Harbor task directory containing task.toml")
-    store = Store.create(out, config, str(task.resolve()), target)
-    store.data["mode"] = "evaluate"
-    store.data["evaluation_request"] = {"task": "task", "simulated_user": user, "persona": persona}
-    store.save()
-    copy_tree(task.resolve(), store.root / "work/manual/task")
-    return store
+def append_shared(path: Path, line: str) -> None:
+    """Append one line to a file several sessions write (notes, claims, guidance)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(path) + ".lock", timeout=30):
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(line.rstrip("\n") + "\n")
 
 
-def tell(store: Store, actor_id: str, text: str) -> None:
-    """Queue an operator message for an agent; it is delivered when the agent is idle."""
-    actor = store.data["actors"].get(actor_id)
-    if actor is None:
-        raise ConfigError(f"no agent {actor_id} in this run")
-    Thread(store.root, actor_id).queue("user", user_body(redact(store, text)), actor.get("epoch", 1))
+def tell(store: Store, target: str, text: str) -> list[str]:
+    """A desk message. To an assignment: delivered when its session is idle (and it wakes a blocked
+    one). To a direction: added to its guidance, which every later assignment reads, and delivered
+    to its assignments at work now. Returns the assignments it went to."""
+    body = user_body(redact(store, text))
+    work = store.assignments()
+    if target in work:
+        Thread(store.root, target).queue("user", body, 1)
+        return [target]
+    store.direction(target)
+    append_shared(store.workspace(target) / "guidance.md", f"- {time.strftime('%Y-%m-%d %H:%M')}: {redact(store, text).strip()}")
+    live = [name for name, item in work.items() if item["direction"] == target and item["status"] in ("running", "blocked")]
+    for name in live:
+        Thread(store.root, name).queue("user", body, 1)
+    return live
 
 
 async def stop(root: Path) -> dict:
-    """Stop a run. If its process holds the lock it is asked to finish; otherwise this is the hard
-    stop: evaluations left in the background end now, unscored, and continuing retries them."""
+    """Stop a run. If its supervisor holds the lock it is asked to finish; otherwise sessions,
+    containers and evaluations still running are ended now."""
     from trajevo.agents.deployment import stop as remove
     store = Store(root)
     marker = store.root / "private/stop"
@@ -195,10 +195,7 @@ async def stop(root: Path) -> dict:
     marker.touch()
     try:
         with store.lock():
-            for submission in store.data["submissions"].values():
-                if submission.get("status") == "evaluating":
-                    submission.update(status="infrastructure_error",
-                                      error="stopped by the operator during evaluation; continuing the run retries it")
+            store.reload()
             store.data["status"] = "stopped"
             store.save()
             await remove(store, terminate_evaluations=True)
@@ -214,4 +211,3 @@ def elapsed(store: Store) -> float:
         state = read_json(launched)
         seconds = max(seconds, state.get("elapsed_at_start", 0) + time.time() - state.get("started_at", time.time()))
     return seconds
-

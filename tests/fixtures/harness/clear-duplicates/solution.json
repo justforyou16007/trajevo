@@ -1,0 +1,5 @@
+{"steps": [{"side": "agent", "tool": "ledger_list_entries", "arguments": {"status": "OPEN"}},
+           {"side": "agent", "tool": "ledger_update_entry", "arguments": {"entry_id": "EX-7", "status": "CLEARED"}},
+           {"side": "agent", "tool": "customer_lookup", "arguments": {"customer_id": "C-31"}},
+           {"side": "agent", "tool": "notice_send", "arguments": {"to": "mara.velden@example.org", "subject": "Duplicate debit refunded", "body": "EX-7 84.10"}}],
+ "answer": "Cleared EX-7 and notified the customer."}

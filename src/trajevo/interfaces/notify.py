@@ -20,7 +20,6 @@ import time
 
 from filelock import FileLock, Timeout as LockTimeout
 
-from trajevo.agents.deployment import outbox
 from trajevo.agents.threads import observe
 from trajevo.core.config import Config
 from trajevo.core.fsutil import append_jsonl, read_json, read_jsonl, write_json, write_text
@@ -28,8 +27,7 @@ from trajevo.core.process import host_env, run
 from trajevo.core.secrets import redact, run_secrets, scrub
 from trajevo.core.state import Store
 
-ENDED = ("completed", "incomplete", "budget_exhausted", "infrastructure_error", "stopped", "interrupted", "waiting_permission")
-VERDICTS = ("accepted", "rejected", "infrastructure_error")
+ENDED = ("completed", "incomplete", "budget_exhausted", "stopped", "interrupted")
 GONE = ("archived", "deleted")
 # A closed conversation wakes up when it is sent a message; one that errored takes the next one.
 READY = ("idle", "closed", "error")
@@ -58,35 +56,79 @@ def acknowledge(root: Path, agent: str, seq: int) -> None:
         write_json(path, {**(read_json(path) if path.exists() else {}), agent: seq})
 
 
+MILESTONE = 5  # accepted tasks between progress notices, when the desk samples what it gets
+
+
 def snapshot(store: Store) -> dict:
-    data = store.data
-    return {"status": data["status"],
-            "tasks": {key: item.get("status") for key, item in data["submissions"].items()},
-            "blocked": {name: (actor.get("declared") or {}).get("note", "") for name, actor in data["actors"].items()
-                        if (actor.get("declared") or {}).get("status") == "blocked"}}
+    from trajevo.production.ledger import accepted
+    progress: dict[str, int] = {}
+    parents: dict[str, list[str]] = {}
+    work = store.assignments()
+    for (direction, name), (key, item) in accepted(store).items():
+        progress[direction] = progress.get(direction, 0) + 1
+        if (work.get(item.get("assignment") or "") or {}).get("kind") == "build":  # a parent a builder made
+            parents.setdefault(direction, []).append(name)
+    actors = store.data["actors"]
+    return {"status": store.data["status"], "progress": progress, "parents": {name: sorted(items) for name, items in parents.items()},
+            "counts": {item["id"]: item["count"] for item in store.directions()},
+            "blocked": {name: (actors.get(name, {}).get("declared") or {}).get("note", "")
+                        for name, item in store.assignments().items() if item["status"] == "blocked"},
+            "failed": {name: actor["failed"] for name, actor in actors.items() if actor.get("failed")},
+            "paused": {name: item.get("reason", "") for name, item in (store.data.get("paused") or {}).items()},
+            "unscored": sum(item.get("status") == "unscored" for item in store.submissions().values())}
+
+
+def why_ended(store: Store, status: str) -> str:
+    """For a run that stopped on a failure, what failed, so the desk can decide from it."""
+    if status not in ("incomplete", "interrupted"):
+        return ""
+    actors = store.data["actors"]
+    causes = [f"direction {name} is paused: {item.get('reason', '')}" for name, item in (store.data.get("paused") or {}).items()]
+    causes += [f"{name} is blocked: {(actors.get(name, {}).get('declared') or {}).get('note', '')}"
+               for name, item in store.assignments().items() if item["status"] == "blocked"]
+    causes += [f"{name}: {actor['failed']}" for name, actor in actors.items() if actor.get("failed")][-3:]
+    log = store.root / "private/console.log"
+    if not causes and log.exists():
+        causes = [line for line in log.read_text(encoding="utf-8", errors="replace").splitlines() if "Error" in line][-2:]
+    return (" Cause: " + " | ".join(causes)[:1500]) if causes else ""
 
 
 def changes(store: Store, before: dict, after: dict) -> list[tuple[str, str]]:
     """Events worth the desk's attention between two snapshots of one run, as (kind, text)."""
-    from trajevo.production.pipeline import describe
     run_name, found = store.root.name, []
-    if after["status"] != before.get("status"):
-        if after["status"] == "analyzed":
-            found.append(("analysis_finished", f"{run_name}: analysis finished. Read its feedback.md and check it against the "
-                                               "request (scope, sections, evidence; revise_analysis if needed), then decide the "
-                                               "scenes with the user and plan_scenes."))
-        elif after["status"] in ENDED:
-            summary = store.root / "export/summary.json"
-            qualifying = read_json(summary).get("n_trajectories", 0) if summary.exists() else 0
-            found.append(("run_ended", f"{run_name}: run ended with status {after['status']} "
-                                       f"({qualifying}/{store.data['target'] or '-'} qualifying trajectories)."))
-    for key, status in after["tasks"].items():
-        if status in VERDICTS and status != before.get("tasks", {}).get(key):
-            item = store.data["submissions"][key]
-            found.append(("task_" + status, f"{run_name}: {item.get('task') or key} {status}: {describe(item)}"))
-    for agent, note in after["blocked"].items():
-        if note != before.get("blocked", {}).get(agent):
-            found.append(("author_question", f"{run_name}: author {agent} is blocked and asks: {note}"))
+    if after["status"] != before.get("status") and after["status"] in ENDED:
+        summary = store.root / "export/summary.json"
+        data = read_json(summary) if summary.exists() else {}
+        found.append(("run_ended", f"{run_name}: run ended with status {after['status']} ({data.get('accepted_tasks', 0)}/"
+                                   f"{data.get('target_tasks') or '-'} accepted tasks, {data.get('n_trajectories', 0)} trajectories)."
+                                   + why_ended(store, after["status"])))
+    total_before, total_after = sum(before.get("progress", {}).values()), sum(after["progress"].values())
+    if total_after // MILESTONE > total_before // MILESTONE:
+        found.append(("progress", f"{run_name}: {total_after} accepted tasks so far "
+                                  f"({', '.join(f'{name} {count}/{after['counts'].get(name, 0)}' for name, count in sorted(after['progress'].items()))}). "
+                                  "Read a few of the newest trajectories in export/ and judge whether they serve the request."))
+    for name, count in after["progress"].items():
+        wanted = after["counts"].get(name)
+        if wanted and count >= wanted > before.get("progress", {}).get(name, 0):
+            found.append(("direction_done", f"{run_name}: direction {name} has its {wanted} accepted tasks."))
+    for name, note in after["blocked"].items():
+        if note != before.get("blocked", {}).get(name):
+            found.append(("assignment_blocked", f"{run_name}: assignment {name} is blocked and asks: {note} "
+                                                f"(answer with `trajevo tell {run_name} {name} \"...\"`)"))
+    for name, tasks in after.get("parents", {}).items():
+        new = [task for task in tasks if task not in before.get("parents", {}).get(name, [])]
+        if new and "parents" in before:
+            found.append(("parent_accepted", f"{run_name}: direction {name} has a new parent task ({', '.join(new)}); "
+                                             f"{len(tasks)} parents so far, and derive assignments start from them. "
+                                             "Read it and the direction's summary.md: derived tasks inherit both."))
+    for name, reason in after.get("paused", {}).items():
+        if name not in before.get("paused", {}):
+            found.append(("direction_stuck", f"{run_name}: direction {name} gets no new assignments: {reason}. "
+                                             f"Read their reports and notes, then guide it with `trajevo tell {run_name} {name} \"...\"` "
+                                             "or change its brief with `trajevo plan`; either resumes it."))
+    if after["unscored"] >= before.get("unscored", 0) + 3:
+        found.append(("unscored", f"{run_name}: {after['unscored']} submissions are unscored (a service failed). "
+                                  "`trajevo status` shows why; the machine may be overloaded (`trajevo load`)."))
     return [(kind, redact(store.root, text)) for kind, text in found]
 
 
@@ -145,7 +187,7 @@ class Notifier:
         return [event for event in journal(root, self.agent) if event["seq"] > seen]
 
     def secrets(self) -> set[str]:
-        """Every credential the desk could be shown, as `trajevo mcp` removes them from its output."""
+        """Every credential the desk could be shown, removed from what it is sent."""
         found = run_secrets(self.config.desk.path() / ".trajevo/state")
         for path in self.store.root.parent.glob("*/run.json"):
             found |= run_secrets(path.parent)
@@ -161,8 +203,8 @@ class Notifier:
         if events and status in READY and not state["pending_permissions"]:
             lines = "\n".join(f"- {event['text']}" for event in events)
             body = (f"# TrajEvo: {len(events)} new event(s) for run `{self.store.root.name}`\n\n{lines}\n\n"
-                    "Call the `events` tool for details, then tell the user what matters and what you suggest next.\n")
-            path = outbox(self.store, f"desk-{self.agent}") / f"inbox/{events[-1]['seq']:05}.md"
+                    "Act on them (`trajevo events` lists every event not read yet) and tell the user what matters.\n")
+            path = self.store.root / "outbox" / f"desk-{self.agent}" / f"inbox/{events[-1]['seq']:05}.md"
             write_text(path, scrub(body, self.secrets()))
             await self.client.send(path)
             with FileLock(str(self.notified) + ".lock", timeout=10):  # an older process may still announce its own

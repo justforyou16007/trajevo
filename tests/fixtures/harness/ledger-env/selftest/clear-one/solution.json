@@ -1,0 +1,1 @@
+{"steps": [{"side": "agent", "tool": "ledger_update_entry", "arguments": {"entry_id": "EX-1", "status": "CLEARED"}}]}

@@ -9,7 +9,7 @@ import time
 import pytest
 
 from trajevo.agents import deployment as deployment_module
-from trajevo.cli import dispatch, parser, release
+from trajevo.interfaces import runs
 from trajevo.core.config import Config, Endpoint
 from trajevo.agents.deployment import Deployment
 from trajevo.core.fsutil import read_json, write_json
@@ -22,7 +22,7 @@ CONFIG = Config(endpoints={"main": Endpoint(upstream="https://example.invalid")}
 
 def store_at(tmp_path, **harbor):
     config = Config(endpoints={"main": Endpoint(upstream="https://example.invalid")}, harbor=harbor)
-    store = Store.create(tmp_path / "out", config, "Audit fresh invoices", 1)
+    store = Store.create(tmp_path / "out", config, "Audit fresh invoices")
     store.data["services"]["gateway"] = {"port": 8100}
     store.save()
     return store, config
@@ -80,17 +80,6 @@ def background_review(tmp_path, store, seconds):
     process = subprocess.Popen([sys.executable, str(script)])
     write_json(store.root / "private/jobs/key-review.pid.json", {"pid": process.pid, "started_at": time.time(), "running": True})
     return process
-
-
-async def test_a_review_left_running_is_collected_instead_of_bought_again(tmp_path):
-    calls = tmp_path / "calls"
-    store, config = store_at(tmp_path, command=[sys.executable, "-c", f"open({str(calls)!r}, 'a').write('bought')"])
-    harbor = Harbor(store, config, Deployment(store, config))
-    harbor.retry_failed = True  # even an explicit continue must not replace live paid work
-    process = background_review(tmp_path, store, 1.5)
-    result = await harbor.review("key", tmp_path)
-    process.wait()
-    assert result["graded"] and result["passed"] and not calls.exists()
 
 
 async def test_a_stop_request_blocks_resumed_and_retried_launches_too(tmp_path, monkeypatch):
@@ -173,7 +162,7 @@ class Docker:
         if argv[1] == "ps" and "label=com.docker.compose.project" in argv:
             return "audit__ab12cd3__env audit__ab12cd3__env-main-1\nother-task__zz__env other-task__zz__env-main-1\n"
         if argv[1] == "ps":
-            return f"trajevo-{run_id}-s1 trajevo-{run_id}-gateway\n"
+            return f"trajevo-{run_id}-eval trajevo-{run_id}-gateway\n"
         if argv[1:3] == ["network", "ls"] and "label=com.docker.compose.project" in argv:
             return "audit__ab12cd3__env audit__ab12cd3__env_default\nother-task__zz__env other-task__zz__env_default\n"
         if argv[1:3] == ["network", "ls"]:
@@ -194,9 +183,6 @@ async def test_cleanup_keeps_the_gateway_for_background_evaluations_unless_told_
     process = subprocess.Popen(sleeper(tmp_path, 60))
     write_json(store.root / "private/jobs/key-oracle.pid.json", {"pid": process.pid, "started_at": time.time(), "running": True})
     docker = Docker(store)
-    async def quiet(current):
-        pass
-    monkeypatch.setattr("trajevo.agents.host.stop_analysis", quiet)
     monkeypatch.setattr("trajevo.agents.deployment.run", docker)
     try:
         running = await deployment_module.stop(store, terminate_evaluations=terminate)
@@ -205,12 +191,12 @@ async def test_cleanup_keeps_the_gateway_for_background_evaluations_unless_told_
     run_id = store.data["id"]
     if terminate:
         assert running == 0 and not read_json(store.root / "private/jobs/key-oracle.pid.json")["running"]
-        assert docker.removed() == [f"trajevo-{run_id}-gateway", "audit__ab12cd3__env-main-1",
-                                    "audit__ab12cd3__env_default", "audit__ab12cd3__env-main:latest"]  # another task's environment stays
+        assert docker.removed() == [f"trajevo-{run_id}-eval", f"trajevo-{run_id}-gateway", "audit__ab12cd3__env-main-1",
+                                    "audit__ab12cd3__env_default", "audit__ab12cd3__env-main:latest",
+                                    f"trajevo-{run_id}"]  # another task's environment stays
     else:
+        # The gateway and the evaluation container stay for the evaluation still running.
         assert running == 1 and docker.removed() == []
-    # The author is stopped and kept, with the network it is attached to: continuing starts it again.
-    assert ["docker", "stop", f"trajevo-{run_id}-s1"] in docker.calls
 
 
 async def test_an_evaluation_that_cannot_be_ended_stays_tracked_with_its_gateway(tmp_path, monkeypatch):
@@ -219,11 +205,8 @@ async def test_an_evaluation_that_cannot_be_ended_stays_tracked_with_its_gateway
     pid_file = store.root / "private/jobs/key-oracle.pid.json"
     write_json(pid_file, {"pid": process.pid, "running": True})
     docker = Docker(store)
-    async def quiet(current):
-        pass
     async def stubborn(pid, created=None, wait_s=15):
         return False  # e.g. access denied
-    monkeypatch.setattr("trajevo.agents.host.stop_analysis", quiet)
     monkeypatch.setattr("trajevo.agents.deployment.run", docker)
     monkeypatch.setattr("trajevo.agents.deployment.terminate_tree", stubborn)
     try:
@@ -231,29 +214,16 @@ async def test_an_evaluation_that_cannot_be_ended_stays_tracked_with_its_gateway
             await deployment_module.stop(store, terminate_evaluations=True)
     finally:
         process.kill()
-    assert read_json(pid_file)["running"] and docker.removed() == []
+    assert read_json(pid_file)["running"] and f"trajevo-{store.data['id']}-gateway" not in docker.removed()
 
 
-async def test_finishing_with_background_evaluations_says_how_to_collect_them(tmp_path, monkeypatch, capsys):
+async def test_the_stop_command_ends_background_work(tmp_path, monkeypatch):
     store, _ = store_at(tmp_path)
-    async def stop(current):
-        return 2
-    monkeypatch.setattr("trajevo.cli.stop", stop)
-    await release(store)
-    assert "2 Harbor evaluation(s) keep running" in capsys.readouterr().err
-
-
-async def test_the_stop_command_ends_background_work_and_leaves_it_retryable(tmp_path, monkeypatch):
-    store, _ = store_at(tmp_path)
-    store.data["submissions"] = {"a": {"status": "evaluating"}, "b": {"status": "accepted"}}
-    store.save()
     calls = []
     async def stop(current, terminate_evaluations=False):
         calls.append(terminate_evaluations)
         return 0
     monkeypatch.setattr("trajevo.agents.deployment.stop", stop)
-    result = await dispatch(parser().parse_args(["stop", "--out", str(store.root)]))
-    submissions = Store(store.root).data["submissions"]
-    assert calls == [True] and result["status"] == "stopped"
-    assert submissions["a"]["status"] == "infrastructure_error" and submissions["b"]["status"] == "accepted"
-    assert Store(store.root).used_submissions() == 1  # interrupted work does not use submission budget
+    result = await runs.stop(store.root)
+    assert calls == [True] and result["status"] == "stopped" and Store(store.root).data["status"] == "stopped"
+    assert (store.root / "private/stop").exists()  # submissions in flight buy nothing new

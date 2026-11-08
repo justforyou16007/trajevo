@@ -1,10 +1,12 @@
-"""Host ↔ agent message threads.
+"""Host → agent message threads.
 
-Each agent (host analysis or a scene author) has one append-only thread. The host queues
-messages (briefs, evaluation reports, user remarks, nudges, validation errors, completion) and
+Each producer session has one append-only thread. The host queues messages (briefs, the desk's
+messages, check-ins, completion) and
 delivers every pending message as one inbox file (in the host-owned outbox, read-only to the
-agent) into the agent's own session, but only while the agent is idle. A delivery whose outcome
-is uncertain counts as delivered: a message is never sent twice into a paid session.
+agent) into the agent's own session: at once to a live session (it reads it at its next step),
+otherwise while the agent is idle. A message sent into a
+session whose outcome is uncertain counts as delivered, so it is not sent twice; a launch that was
+cut short is tried again.
 
 A harness ends an agent's turn when a model call fails for good (an API error), which looks like
 the agent finishing. The gateway records every call, so the host tells the two apart and asks the
@@ -20,12 +22,11 @@ from filelock import FileLock
 
 from trajevo.core.fsutil import append_jsonl, last_jsonl, read_jsonl, write_text
 
-KINDS = ("brief", "report", "user", "nudge", "validation", "done", "resume")
-HEADINGS = {"brief": "Start", "report": "Evaluation report", "user": "Message from the operator",
-            "nudge": "Host check-in", "validation": "Your output needs fixing", "done": "Production finished",
-            "resume": "Interrupted by a model service error"}
+KINDS = ("brief", "user", "nudge", "done", "resume", "deadline", "reminder")
+HEADINGS = {"brief": "Start", "user": "Message from the desk", "nudge": "Host check-in", "done": "Assignment finished",
+            "resume": "Interrupted by a model service error", "deadline": "Time is up", "reminder": "Hand something in"}
 MAX_USER_TEXT = 8000
-# Paseo may still report a just-messaged agent as idle; it has this long to start its turn.
+# A just-messaged agent may still look idle; it has this long to start its turn.
 TURN_START_GRACE_S = 30
 # Turns in a row an agent is asked to resume after a failed model call, per host process.
 MODEL_ERROR_RESUMES = 3
@@ -99,8 +100,9 @@ def compose(messages: list[dict], footer: str) -> str:
 
 async def deliver(thread: Thread, client, actor: dict, outbox: Path, footer: str = "",
                   redact: Callable[[str], str] = lambda text: text) -> bool:
-    """Send every pending message as one inbox file in the host-owned outbox. Call only while
-    the agent is idle. Execution credentials are removed from the whole message first."""
+    """Send every pending message as one inbox file in the host-owned outbox. Call while the agent
+    is idle, or any time for a live session. Execution credentials are removed from the whole
+    message first."""
     messages = thread.pending()
     if not messages:
         return False
@@ -110,12 +112,19 @@ async def deliver(thread: Thread, client, actor: dict, outbox: Path, footer: str
     path.parent.mkdir(parents=True, exist_ok=True)
     write_text(path, redact(compose(messages, footer)))
     thread.mark(seqs, relative, "sending")
+    had_session = bool(actor.get("session"))
     try:
-        if actor.get("session") or not await client.start(f"Read the host message in {client.agent_path(path)} and act on it."):
+        if had_session or not await client.start(f"Read the host message in {client.agent_path(path)} and act on it."):
             await client.send(path)  # an existing (or recovered) session still needs this message
     except RuntimeError:
         # The CLI reported a definite failure: nothing reached the session, so queue it again.
         thread.mark(seqs, relative, "failed")
+        raise
+    except BaseException:
+        if not had_session and not actor.get("session"):
+            # A launch cut short: the next delivery finds the session by its launch label and sends
+            # the messages there, or launches it then. A brief is better twice than never.
+            thread.mark(seqs, relative, "failed")
         raise
     thread.mark(seqs, relative, "sent")
     actor["started_at"] = time.time()
@@ -123,11 +132,17 @@ async def deliver(thread: Thread, client, actor: dict, outbox: Path, footer: str
     return True
 
 
+def log_name(actor_id: str) -> str:
+    """The gateway log of a producer session's own model calls."""
+    return f"{actor_id}-producer"
+
+
 def failed_call(root: Path, actor_id: str) -> dict | None:
     """The agent's last model call, when it failed. Harnesses retry transient failures themselves,
     so an idle agent whose last call failed was stopped by the error, not done with its turn."""
-    record = last_jsonl(root / "private/records" / f"{actor_id}-author.jsonl",
-                        lambda row: row.get("protocol") not in ("probe", "blocked"))
+    record = last_jsonl(root / "private/records" / f"{log_name(actor_id)}.jsonl",
+                        lambda row: row.get("protocol") not in ("probe", "blocked")
+                        and not str(row.get("path", "")).endswith("count_tokens"))  # an optional estimate, not a turn
     if record is None or record.get("client_disconnected"):
         return None  # no call yet, or the turn was stopped on purpose
     response = record.get("response") or {}
@@ -150,7 +165,6 @@ def resume_after_failure(thread: Thread, root: Path, actor_id: str, actor: dict)
     the turn ended normally or this failure was already answered. Call while the agent is idle."""
     record = failed_call(root, actor_id)
     if record is None:
-        actor.pop("model_errors", None)  # the last turn ended normally: the count is of failures in a row
         return None
     if record.get("seq") == actor.get("model_error_seq"):
         return None
@@ -162,54 +176,22 @@ def resume_after_failure(thread: Thread, root: Path, actor_id: str, actor: dict)
     return "resumed"
 
 
-def _why(stage: dict) -> str:
-    """Why a stage was not graded, short enough for a message; details stay in the report file."""
-    exception = stage.get("exception") or {}
-    if exception:
-        return f"{exception.get('exception_type', 'error')}: {' '.join(str(exception.get('exception_message', '')).split())[:300]}"
-    return stage.get("problem") or "no grade recorded"
-
-
-def report_body(request_id: str, task: str, report: dict) -> str:
-    """A concise, author-facing evaluation summary; the full JSON stays in .trajevo/host/reports/."""
-    name = request_id.split("/")[-1]
-    lines = [f"Task `{task}` (request `{name}`, revision `{report.get('task', '—')}`): **{report.get('status', 'not evaluated')}**"
-             + (" — submission budget used" if report.get("budget_counted") else " — no submission budget used")]
-    if report.get("error"):
-        lines.append(f"- Error: {report['error']}")
-    check = report.get("check") or {}
-    if check and not check.get("passed"):
-        lines.append("- Source check failed: " + "; ".join(check.get("reasons", [])))
-    evaluation = report.get("evaluation") or {}
-    review = evaluation.get("review")
-    if review:
-        if not review.get("graded"):
-            lines.append(f"- Rubric review did not finish: {review.get('problem', '')}")
-        elif review.get("failed"):
-            lines.append("- Rubric review failed: " + "; ".join(f"{i['criterion']}: {i['explanation']}" for i in review["failed"]))
-        else:
-            lines.append("- Rubric review passed")
-    for stage_name in ("oracle", "nop"):
-        if evaluation.get(stage_name):
-            stage = evaluation[stage_name]
-            lines.append(f"- {stage_name}: {'passed' if stage.get('passed') else 'failed'} (score {stage.get('score')})"
-                         + ("" if stage.get("graded") else f" — not graded: {_why(stage)}"))
-    for index, attempt in enumerate(evaluation.get("attempts", [])):
-        outcome = "passed" if attempt.get("passed") else f"failed (score {attempt.get('score')})"
-        extra = f"; transcript `{attempt['transcript']}`" if attempt.get("transcript") else (
-            f"; {attempt['transcript_error']}" if attempt.get("transcript_error") else "")
-        problems = f"; trajectory problems: {', '.join(attempt['trajectory_problems'])}" if attempt.get("trajectory_problems") else ""
-        lines.append(f"- solver {index + 1:03}: {outcome if attempt.get('graded') else 'not graded: ' + _why(attempt)}{problems}{extra}")
-    if report.get("status") == "rejected" and report.get("revisions_left") is not None:
-        lines.append(f"- Revisions of this task left: {report['revisions_left']}")
-    if report.get("remaining_trajectories") is not None:
-        lines.append(f"- Global progress: {report['remaining_trajectories']} qualifying trajectories remain")
-    lines.append(f"- Full report: `.trajevo/host/reports/{name}.json`")
-    return "\n".join(lines)
+def resume_after_error(thread: Thread, actor: dict, turn: int | None, reason: str | None) -> str | None:
+    """Queue a request to resume when a turn's process ended without a result (it was killed, or
+    its harness failed before calling the model). Each failed turn is answered once; returns
+    "resumed", "exhausted" after MODEL_ERROR_RESUMES failures in a row, or None."""
+    if turn is None or actor.get("error_turn") == turn:
+        return None
+    if actor.get("model_errors", 0) >= MODEL_ERROR_RESUMES:
+        return "exhausted"
+    actor.update(model_errors=actor.get("model_errors", 0) + 1, error_turn=turn)
+    thread.queue("resume", "Your last turn was cut off" + (f" ({' '.join(str(reason).split())[:300]})" if reason else "")
+                 + ". Nothing you did caused it and your work so far is kept: continue where you left off.", actor.get("epoch", 1))
+    return "resumed"
 
 
 def user_body(text: str) -> str:
     text = text.strip()
     if not text or len(text) > MAX_USER_TEXT:
         raise ValueError(f"message must be 1–{MAX_USER_TEXT} characters")
-    return "The operator of this production run wrote:\n\n> " + "\n> ".join(text.splitlines())
+    return "The desk wrote:\n\n> " + "\n> ".join(text.splitlines())

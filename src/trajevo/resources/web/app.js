@@ -1,6 +1,6 @@
 const $ = id => document.getElementById(id);
 const state = {runs: [], selected: null, detail: null, tab: 'overview', actor: null, file: '', directory: '', polling: false};
-const labels = {new:'准备启动',analyzing:'宿主分析中',analyzed:'分析完成，待定场景',prepared:'场景已定',producing:'正在生产',evaluating:'正在验证',completed:'已完成',incomplete:'未达目标',interrupted:'已中断',infrastructure_error:'运行服务异常，可恢复',stopped:'已停止',budget_exhausted:'预算耗尽',waiting_permission:'等待权限'};
+const labels = {new:'待启动',producing:'正在生产',completed:'已完成',incomplete:'未达目标',interrupted:'已中断',stopped:'已停止',budget_exhausted:'预算耗尽'};
 let timelineUrl = null, timelineLoading = false;
 const actorLog = el('pre', '', 'console'); actorLog.hidden=true; $('paseo').after(actorLog);
 let toastTimer;
@@ -14,7 +14,7 @@ async function api(path) {
   return data;
 }
 function el(tag, text, className) {const node=document.createElement(tag); if(text!==undefined)node.textContent=text; if(className)node.className=className; return node;}
-function badge(run) {return run.active && ['new','analyzed','prepared','interrupted','stopped'].includes(run.status)?'运行中':labels[run.status]||run.status;}
+function badge(run) {return run.active && ['new','interrupted','stopped','incomplete'].includes(run.status)?'运行中':labels[run.status]||run.status;}
 function tone(run) {return run.active?'running':run.status==='completed'?'completed':['incomplete','interrupted','budget_exhausted','waiting_permission'].includes(run.status)?'failed':'';}
 function duration(seconds) {if(!seconds)return '—'; const s=Math.floor(seconds); return s>=3600?`${Math.floor(s/3600)}h ${Math.floor(s%3600/60)}m`:`${Math.floor(s/60)}m ${s%60}s`;}
 async function copy(text) {try {await navigator.clipboard.writeText(text); toast('已复制');}catch {toast('复制失败，请手动选择文本。');}}
@@ -49,51 +49,52 @@ function renderDetail(run) {
   $('stat-trajectories').replaceChildren(document.createTextNode(String(n)),el('small',` / ${target??'—'}`));
   $('progress').style.width=`${target?Math.min(100,n/target*100):0}%`; $('stat-sft').textContent=summary.sft_records||0;
   $('stat-submissions').textContent=run.submissions.length; $('stat-time').textContent=duration(run.elapsed_s);
-  let stage=run.status==='completed'?4:run.submissions.length?2:run.actors.some(a=>a.id!=='analysis')?1:0;
+  let stage=run.status==='completed'?4:run.submissions.length?2:run.actors.length?1:0;
   $('stage-text').textContent=badge(run); $('stages').replaceChildren();
-  ['宿主分析输入，准备场景和素材','持久作者工作区创作与修订','Harbor 求解与内部验收','导出合格的真实求解轨迹'].forEach((text,index)=>{const row=el('li',undefined,index<stage?'done':index===stage?'current':''); row.append(el('span',index<stage?'✓':String(index+1).padStart(2,'0')),el('span',text));$('stages').append(row);});
+  ['总控理解需求并规划方向','出题会话建环境、写题、自测','提交测评：查重、评审、参考解、求解','导出合格的求解轨迹'].forEach((text,index)=>{const row=el('li',undefined,index<stage?'done':index===stage?'current':''); row.append(el('span',index<stage?'✓':String(index+1).padStart(2,'0')),el('span',text));$('stages').append(row);});
   $('submissions').replaceChildren();
   for(const sub of run.submissions) {
-    const row=el('div',undefined,'submission'); let status=sub.accepted?'已接受':sub.status==='infrastructure_error'?'运行服务异常，可恢复':sub.check&&!sub.check.passed?'来源检查未通过':sub.attempts.length?'验证未通过':'等待评估';
+    const row=el('div',undefined,'submission'); let status=sub.accepted?'已接受':sub.status==='unscored'?'服务异常未评分，重新提交即可继续':sub.status==='evaluating'?'测评中':sub.check&&!sub.check.passed?'原题查重未通过':sub.attempts.length?'验证未通过':'未通过评审或参考解';
     const detail=sub.check&&!sub.check.passed?(sub.check.reasons||[]).join('；'):sub.attempts.map((a,i)=>`求解 ${i+1}：${a.graded?(a.passed?'通过':`得分 ${a.score}`):'未评分'}${a.trajectory_problems?.length?' · '+a.trajectory_problems.join('；'):''}`).join(' / ')||'提交后将运行参考解、空操作和真实求解。';
     row.append(el('strong',sub.id),el('span',status,`badge ${sub.accepted?'completed':''}`),el('p',detail)); $('submissions').append(row);
   }
-  if(!run.submissions.length)$('submissions').append(el('p','作者正在准备任务，提交后将在这里显示检查和验证结果。','empty-note'));
+  if(!run.submissions.length)$('submissions').append(el('p','出题会话正在准备任务，提交后将在这里显示测评结果。','empty-note'));
   $('actor-count').textContent=run.actors.length;
   if(state.tab==='authors')renderActors();
 }
 async function refreshDetail() {if(!state.selected)return; const id=state.selected; const run=await api(`/api/runs/${id}`); if(state.selected===id)renderDetail(run);}
 function safeLocalUrl(value) {const url=new URL(value); if(!['http:','https:'].includes(url.protocol)||!['127.0.0.1','localhost','[::1]'].includes(url.hostname))throw new Error('会话地址必须是本地地址。');return url;}
+const STATUS_LABEL={running:'进行中',blocked:'等总控答复',evaluating:'等测评结果',accepted:'已通过',unfinished:'未完成',cancelled:'已取消'};
 function renderActors() {
   if(!state.detail)return; $('actors').replaceChildren();
-  for(const actor of state.detail.actors) {const button=el('button',actor.id==='analysis'?(actor.location==='host'?'输入分析 · 宿主':'输入分析'):actor.id,actor.id===state.actor?'active':'');button.onclick=()=>chooseActor(actor.id);$('actors').append(button);}
-  if(!state.detail.actors.length){$('author-controls').hidden=true;$('author-hint').textContent='宿主分析或作者会话启动后，会显示在这里。';return;}
-  if(!state.actor){const actor=state.detail.actors.find(a=>a.id!=='analysis'&&a.url)||state.detail.actors.find(a=>a.url);if(actor)chooseActor(actor.id);else{$('author-controls').hidden=true;$('author-hint').textContent='会话服务正在启动…';}}
+  for(const actor of state.detail.actors) {const label=actor.kind?`${actor.id} · ${actor.kind==='derive'?'派生自 '+actor.parent_task:'建环境出父题'} · ${STATUS_LABEL[actor.status]||actor.status||''}${actor.minutes_left!=null&&['running','blocked'].includes(actor.status)?' · 剩 '+actor.minutes_left+' 分钟':''}`:actor.id; const button=el('button',label,actor.id===state.actor?'active':'');button.onclick=()=>chooseActor(actor.id);$('actors').append(button);}
+  if(!state.detail.actors.length){$('author-controls').hidden=true;$('author-hint').textContent='出题会话启动后，会显示在这里。';return;}
+  if(!state.actor){const actor=state.detail.actors.find(a=>['running','blocked'].includes(a.status))||state.detail.actors[state.detail.actors.length-1];chooseActor(actor.id);}
 }
 async function chooseActor(id) {
   const actor=state.detail.actors.find(a=>a.id===id); if(!actor)return;
   const request=++actorRequest, run=state.selected; state.actor=id;
   timelineUrl=null; actorLog.hidden=true;
   $('paseo').hidden=true; $('paseo').removeAttribute('src'); $('paseo-link').removeAttribute('href');
-  $('author-controls').hidden=false; $('author-hint').textContent='正在自动连接作者会话…'; renderActors();
+  $('author-controls').hidden=false; $('author-hint').textContent='正在读取出题会话…'; renderActors();
   $('thread-panel').hidden=false; loadThread();
   try {
     const data=await api(`/api/runs/${run}/actors/${encodeURIComponent(id)}/connection`);
     if(request!==actorRequest || state.selected!==run)return;
     if(data.timeline) {
       timelineUrl=data.timeline; actorLog.hidden=false; $('paseo-link').hidden=true;
-      $('author-hint').textContent=`宿主分析 · 会话记录自动更新。工作区：${actor.workspace}`;
+      $('author-hint').textContent=`出题会话 · 记录自动更新。工作区：${actor.workspace}`;
       await loadTimeline(); return;
     }
     if(data.released) {
       $('paseo-link').hidden=true;
-      $('author-hint').textContent=state.detail.active?'作者容器正在启动…':'运行已结束，容器已清理。消息记录仍可查看；在总控对话里继续运行会恢复这个会话。';
+      $('author-hint').textContent='运行已结束。消息记录仍可查看；在总控对话里继续运行会恢复这个会话。';
       return;
     }
     $('paseo-link').hidden=false;
     const url=safeLocalUrl(data.url);
     $('paseo-link').href=url.href; $('paseo').src=url.href; $('paseo').hidden=false;
-    $('author-hint').textContent=`${actor.location==='host'?'宿主分析':'持久作者容器'} · 已自动配置连接。工作区：${actor.workspace}`;
+    $('author-hint').textContent=`出题会话 · 工作区：${actor.workspace}`;
   }catch(error){if(request===actorRequest){$('author-hint').textContent=error.message;toast(error.message);}}
 }
 async function loadTimeline() {
@@ -120,7 +121,7 @@ async function loadThread() {
       const body=el('pre',message.body,'thread-body'); item.append(head,body); $('thread').append(item);
     }
     if(!data.messages.length)$('thread').append(el('p','还没有消息。','empty-note'));
-    const declared=data.declared; $('thread-status').textContent=data.waiting_permission?'会话里有待确认的权限或问题，请在 Paseo 页面处理':declared?(declared.status==='done'?'作者已声明完成':'作者已声明受阻')+(declared.note?`：${declared.note}`:''):'';
+    const declared=data.declared; $('thread-status').textContent=data.waiting_permission?'会话里有待确认的权限或问题，请在 Paseo 页面处理':declared?(declared.status==='done'?'出题会话已声明完成':'出题会话受阻，等总控回复')+(declared.note?`：${declared.note}`:''):'';
   }catch(error){if(run===state.selected)$('thread-status').textContent=error.message;}
   finally{threadLoading=false;}
 }

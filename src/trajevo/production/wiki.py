@@ -1,12 +1,12 @@
-"""The project's analysis knowledge base, shared by the desk and host analysis.
+"""The project's knowledge base, shared by the desk conversations and producers of every run.
 
-Analysis records what it learned: the sources it read (`source:`), scene and task directions
+They record what they learned: the sources they read (`source:`), directions worth trying
 (`idea:`), recurring problems (`problem:`) and lessons (`lesson:`), linked by typed edges. Each
 record appends one event to `.trajevo/wiki/events.jsonl`; pages, the index and a short query pack
 are regenerated from the events together with the runs themselves, whose outcomes the host reads
-from `runs/*/run.json` and no model can write. Operator decisions (targets, budgets) are not
-knowledge and are not recorded. Authors never see the wiki: analysis saw original tasks that must
-not reach them, so every record is also checked against those texts.
+from their submissions. Operator decisions (targets, budgets) are not knowledge and are not
+recorded. Every record is checked against the original tasks of the project's runs, so the wiki
+never carries a source question further.
 """
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ import time
 from filelock import FileLock
 
 from trajevo.core.config import Config, LeakageConfig
-from trajevo.core.fsutil import append_jsonl, read_json, read_jsonl, write_text
+from trajevo.core.fsutil import append_jsonl, read_jsonl, write_text
 from trajevo.core.secrets import redact
 from trajevo.core.state import Store
 
@@ -81,11 +81,10 @@ class Wiki:
         return found
 
     def run_node(self, store: Store, guard=None) -> dict:
-        """What a run shows about the analysis: its scenes, the ideas they tried and how the tasks
-        fared. Targets and counts are the operator's choices, not knowledge, and are left out."""
-        from trajevo.production.pipeline import describe
+        """What a run shows: its directions and how their tasks fared. Targets and counts are the
+        operator's choices, not knowledge, and are left out."""
         data = store.data
-        prepared = (data.get("references") or {}).get("status") in ("ready", "not_applicable")
+        prepared = (store.references() or {}).get("status") in ("ready", "not_applicable")
         def text(value: str, limit: int) -> str:
             value = clean(value, limit)
             if guard:
@@ -95,10 +94,11 @@ class Wiki:
                     return "[source task text omitted]"
             return value
         scenes = []
-        for scene in data["scenes"] if prepared else []:
-            items = [item for item in data["submissions"].values() if item.get("scene") == scene["id"]]
+        submissions = store.submissions().values() if prepared else []
+        for scene in store.directions() if prepared else []:
+            items = [item for item in submissions if item.get("direction") == scene["id"]]
             outcome = Counter(item.get("status") for item in items)
-            reasons = Counter(describe(item).split(":")[0] for item in items if item.get("status") == "rejected")
+            reasons = Counter(reason_of(item) for item in items if item.get("status") == "rejected")
             scenes.append({"id": scene["id"], "title": text(scene.get("title", ""), 120), "idea": scene.get("idea"),
                            "accepted": outcome["accepted"], "rejected": outcome["rejected"],
                            "reasons": [text(f"{reason} ×{count}", MAX_TEXT) for reason, count in reasons.most_common(3)]})
@@ -131,7 +131,7 @@ class Wiki:
     def _model(self, *, pending_run: str | None = None, check_sources: bool = True) -> tuple[dict[str, dict], list[dict]]:
         stores = self.stores()
         published = {store.root.name for store in stores
-                     if (store.data.get("references") or {}).get("status") in ("ready", "not_applicable")}
+                     if (store.references() or {}).get("status") in ("ready", "not_applicable")}
         events = [event for event in self.records() if event["run"] in published or event["run"] == pending_run]
         guard = original_text_guard(self.project, self.leakage) if check_sources else None
         nodes: dict[str, dict] = {}
@@ -299,7 +299,7 @@ class Wiki:
             accepted = sum(s["accepted"] for s in run["scenes"])
             rejected = sum(s["rejected"] for s in run["scenes"])
             reasons = Counter(reason.rsplit(" ×", 1)[0] for s in run["scenes"] for reason in s["reasons"])
-            lines.append(clean(f"- run:{run['slug']} {run['status']}, {len(run['scenes'])} scenes, tasks {accepted} accepted / {rejected} rejected"
+            lines.append(clean(f"- run:{run['slug']} {run['status']}, {len(run['scenes'])} directions, tasks {accepted} accepted / {rejected} rejected"
                                + (f"; mostly {', '.join(r for r, _ in reasons.most_common(2))}" if reasons else ""), MAX_LINE))
         lines += [clean(f"- avoid idea:{i['slug']} {i['title']}", MAX_LINE) for i in ideas if outcome(i) == "ineffective"]
         lines += [clean(f"- lesson:{n['slug']} {n['statement']}", MAX_LINE) for n in of("lesson")]
@@ -344,6 +344,20 @@ class Wiki:
 _INDEXES: dict[tuple, object] = {}
 
 
+def reason_of(item: dict) -> str:
+    """Why a rejected submission was rejected, in a few words."""
+    if not (item.get("check") or {}).get("passed", True):
+        return "copy check"
+    review = item.get("review") or {}
+    if review.get("graded") and not review.get("passed"):
+        return "review: " + ", ".join(entry["criterion"] for entry in review.get("failed", []))
+    if item.get("oracle") and not item["oracle"].get("passed"):
+        return "reference failed"
+    if (item.get("nop") or {}).get("passed"):
+        return "doing nothing passed"
+    return "solver failed"
+
+
 def original_text_guard(project: Path, config: Config | LeakageConfig) -> Callable[[str], None]:
     """Refuses wiki text that copies an original task of any run in the project, so the wiki can be
     read by later analyses and the desk without carrying source questions further."""
@@ -351,15 +365,9 @@ def original_text_guard(project: Path, config: Config | LeakageConfig) -> Callab
     cfg = config.leakage if isinstance(config, Config) else config
     files = []
     for path in sorted((project / "runs").glob("*/run.json")):
-        root = path.parent
-        data = read_json(path)
-        corpora = [root / "references/texts"]
-        if not data.get("references"):  # the frozen copy may still be incomplete
-            recorded = (data.get("actors") or {}).get("analysis", {}).get("workspace")
-            corpora.append((Path(recorded) if recorded else root / "work" / f"{root.name}-analysis") / "references/texts")
-        for texts in corpora:
-            if texts.is_dir():
-                files += [(f"{root.name}/{p.relative_to(texts).as_posix()}", p) for p in sorted(texts.rglob("*.txt"))]
+        texts = path.parent / "references/texts"
+        if texts.is_dir():
+            files += [(f"{path.parent.name}/{p.relative_to(texts).as_posix()}", p) for p in sorted(texts.rglob("*.txt"))]
     key = (str(project.resolve()), cfg.ngram, tuple((name, p.stat().st_size, p.stat().st_mtime_ns) for name, p in files))
     index = _INDEXES.get(key)
     if index is None:

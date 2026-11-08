@@ -1,10 +1,9 @@
-from pathlib import Path
 import sys
 
 import pytest
 
 from trajevo.core.config import Config, ConfigError, Endpoint
-from trajevo.agents.host import command, setup_host, analysis, stop_analysis
+from trajevo.agents.host import command, host_session, setup_host
 from trajevo.agents.deployment import Deployment
 from trajevo.core.fsutil import read_json
 from trajevo.core.state import Store
@@ -44,31 +43,31 @@ async def test_setup_only_checks_installed_cli(monkeypatch):
     assert calls == [[sys.executable, "cli.js", "--version"]]
 
 
-async def test_external_daemon_reused_with_per_session_credentials_and_never_stopped(tmp_path, monkeypatch):
-    config = Config(endpoints={"main": Endpoint(upstream="https://example.invalid", api_key="upstream-secret")},
-                    paseo={"command": [sys.executable, "cli.js"]})
-    store = Store.create(tmp_path / "run", config, "request", 1)
+async def test_a_producer_session_gets_gateway_tokens_only_and_a_home_of_its_own(tmp_path, monkeypatch):
+    config = Config(endpoints={"main": Endpoint(upstream="https://example.invalid", api_key="upstream-secret")})
+    store = Store.create(tmp_path / "runs/r", config, "request")
     store.data["services"]["gateway"] = {"port": 12345}
-    calls = []
-    async def invoke(argv, **kwargs):
-        calls.append(argv)
-        return '{"listen":"127.0.0.1:6767","localDaemon":"running","connectedDaemon":"reachable"}'
-    monkeypatch.setattr("trajevo.agents.host.run", invoke)
-    actor = await analysis(Deployment(store, config))
-    assert actor["external"] and actor["url"] == "http://127.0.0.1:6767"
-    env = read_json(store.root / "private/analysis-env.json")
-    assert env["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1:12345/")
-    assert env["HOME"] == str(store.root / "private/homes/analysis")
-    assert "upstream-secret" not in str(env)
-    assert not (Path(env["HOME"]) / ".paseo").exists()
-    await stop_analysis(store)
-    assert len(calls) == 1 and calls[0][2:4] == ["daemon", "status"]
+
+    async def unexpected(*args, **kwargs):
+        raise AssertionError("a producer session needs no Paseo")
+
+    monkeypatch.setattr("trajevo.agents.host.run", unexpected)
+    work = store.root / "work/ledger/ledger-a001"
+    actor = await host_session(Deployment(store, config), "ledger-a001", "producer", ("produce",), "ledger-a001-producer", work,
+                               "r · ledger-a001", {"TRAJEVO_DIRECTION": "ledger"})
+    assert actor["location"] == "local" and actor["workspace"] == str(work) and "url" not in actor
+    env = read_json(store.root / "private/ledger-a001-env.json")
+    assert env["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1:12345/r/ledger-a001-producer/agent/producer")
+    home = store.root / "private/homes/ledger-a001"
+    assert env["HOME"] == str(home) and env["CLAUDE_CONFIG_DIR"] == str(home / ".claude") and env["TRAJEVO_DIRECTION"] == "ledger"
+    assert "upstream-secret" not in str(env)  # the session reaches the model through the gateway only
+    assert (work / ".claude/skills/produce/SKILL.md").is_file()
 
 
 async def test_unresponsive_docker_fails_before_creating_any_services(tmp_path, monkeypatch):
     import asyncio
     config = Config(endpoints={"main": Endpoint(upstream="https://example.invalid")})
-    store = Store.create(tmp_path / "run", config, "request", 1)
+    store = Store.create(tmp_path / "run", config, "request")
     calls = []
     async def invoke(argv, **kwargs):
         calls.append(argv)
@@ -80,8 +79,7 @@ async def test_unresponsive_docker_fails_before_creating_any_services(tmp_path, 
     assert len(calls) == 1 and "version" in calls[0] and store.data["services"] == {}
 
 
-@pytest.mark.parametrize("review", [True, False])
-async def test_setup_fetches_the_review_image_only_when_reviews_run(monkeypatch, review):
+async def test_setup_builds_the_runtime_and_gateway_images(monkeypatch):
     from trajevo.agents import deployment
     calls = []
     async def invoke(argv, **kwargs):
@@ -93,6 +91,6 @@ async def test_setup_fetches_the_review_image_only_when_reviews_run(monkeypatch,
     monkeypatch.setattr("trajevo.agents.deployment.run", invoke)
     monkeypatch.setattr("trajevo.agents.deployment.inspect", image)
     monkeypatch.setattr("trajevo.agents.host.setup_host", host)
-    config = Config(endpoints={"main": Endpoint(upstream="https://example.invalid")}, harbor={"review": review})
+    config = Config(endpoints={"main": Endpoint(upstream="https://example.invalid")})
     result = await deployment.setup(config)
-    assert (["docker", "pull"] in calls) is review and ("review" in result) is review
+    assert calls == [["docker", "build"], ["docker", "build"]] and set(result) == {"host_paseo", "runtime", "gateway"}

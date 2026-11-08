@@ -1,60 +1,51 @@
 ---
 name: collect
-description: 为具体业务场景按需采集政策、业务参考和真实数据，记录来源与许可；用于出题会话需要外部材料时。
+description: 为具体业务场景按需采集政策、业务参考和真实数据，记录来源与许可；需要外部材料时使用。含 GitHub、Hugging Face、arXiv 的取材脚本。
 ---
 
 # collect：按任务需要准备外部材料
 
-先理解业务场景需要什么：政策、流程、领域数据、应用文档、记录结构或附件。材料可以供出题参考，也可以成为任务输入；纯工具任务不必采集文件。
+先理解业务场景需要什么：政策、流程、领域数据、应用文档、记录结构或附件。材料可以供出题参考，也可以成为任务输入；纯工具任务常常只需要自己写的、像真实业务的数据。
 
 ## 找什么
 
-按 feedback.md 中具体场景的目标和约束选择材料，不要求反馈提供任务类型表。格式不限，例如：
+按 assignment.md 的目标选择材料，格式不限：
 
-- **数据**：公开数据集的原始文件（csv、xlsx、json、parquet、npz、netCDF…），政府和机构的统计报表，真实的 API 返回样例，数据库导出；
-- **文档**：真实的报告、手册、合同范本、表单（docx、pdf、pptx、md）、公开的会议纪要或邮件存档；
+- **数据**：公开数据集的原始文件（csv、xlsx、json、parquet…）、政府和机构的统计报表、真实的 API 返回样例；
+- **文档**：真实的报告、手册、合同范本、表单（docx、pdf、pptx、md）、公开的会议纪要；
 - **代码**：真实的代码仓库（带提交历史更好）、配置文件、构建脚本；
-- **媒体**：图片、音视频、字幕、3D 模型；
-- **日志与运维数据**：服务器日志、网络抓包摘要、监控导出；
-- **科学数据**：晶体结构（cif）、光谱、时间序列、基因序列、地理数据（geojson、shapefile）；
-- **参考**（`reference`）：规范、论文、条款原文等背景知识，按需采集，不设比例配额。
+- **媒体、日志、科学数据**：按任务需要；
+- **参考**：规范、论文、条款原文等背景知识。
 
 ## 不要收
 
-- **LLM / 对话训练数据集**（instruction–response 对、客服对话样本、合成对话）：它们是"处理好的数据"，不是工作对象；
-- **合成数据集**（标明 synthetic / generated 的）；
-- 只有摘要、没有原件的网页；
-- 测评题目本身（题库、题解、榜单样例）：材料会和测评题面做 n-gram 比对，命中的会被排除；
-- 含真实个人隐私的数据（姓名、联系方式、证件号等）：不收，或只收不含个人信息的列。
+- LLM / 对话训练数据集、合成数据集、只有摘要没有原件的网页；
+- 测评题目本身（题库、题解、榜单样例）：提交时会和原题比对，命中的会被拒；
+- 含真实个人隐私的数据。
+
+## 取材脚本（`scripts/`，只用标准库，输出 JSON，走 `HTTPS_PROXY`）
+
+```bash
+python scripts/github.py search-repos "csv parser language:python stars:>200" --limit 10 --sort stars
+python scripts/github.py tree owner/repo --ref main
+python scripts/github.py issues owner/repo --state closed --limit 20
+python scripts/github.py file owner/repo path/in/repo.py materials/repos/x.py --ref main
+python scripts/github.py clone owner/repo materials/repos/repo --ref v1.2.0     # 浅克隆，删除 agent 配置文件
+python scripts/hf.py search "invoice ocr" --limit 10
+python scripts/hf.py info owner/dataset                                        # 许可、gated、文件列表
+python scripts/hf.py rows owner/dataset --config default --split train --length 50
+python scripts/hf.py download owner/dataset data/train.csv materials/ds/train.csv --max-bytes 20000000
+python scripts/arxiv.py search "conservative regridding climate" --limit 10
+python scripts/arxiv.py text 2610.02826 materials/papers/2610.02826.txt
+```
+
+`GITHUB_TOKEN`、`HF_TOKEN` 可提高速率或访问 gated 数据集；arXiv 请求间隔约 3 秒。
 
 ## 产物：`materials/`
 
-- 文件按场景或用途分子目录，例如 `materials/财务报表/某市2023年财政决算.xlsx`、`materials/repos/csvkit/`。
-- `materials/manifest.jsonl`：每份材料一行
-
-  ```json
-  {"file": "财务报表/某市2023年财政决算.xlsx", "kind": "data", "format": "xlsx", "source": "https://…", "license": "CC-BY-4.0", "scenario": "s01", "notes": "3 个 sheet，含合并单元格与手工备注；可以出核对、汇总类任务"}
-  ```
-
-  - `file`：相对 `materials/` 的路径（文件或目录），必须真实存在；
-  - `kind`：`data` / `document` / `code` / `media` / `reference`；
-  - `format`：文件格式（扩展名，目录写主要格式，如 `repo`、`csv`）；
-  - `source`：可追溯的出处（URL + 版本 / 日期）；`license`：许可；`notes`：内容简介、可以出什么题。
-
-  每条需要 `kind` 和 `format`；允许全部为 reference。
-
-## 方法
-
-1. 读 `feedback.md`，判断各场景是否需要材料及所需格式；多个采集者并行时按编号分工。
-2. 按来源选用 skill：GitHub（仓库、真实数据文件、issue 附件）用 `fetch-github`；Hugging Face 数据集的**原始文件**用 `fetch-hf download`（不要只取 rows 样本再转写）；论文用 `fetch-arxiv`；政府开放数据、机构报表等网站直接下载原文件。
-3. 保持原样：不要把 xlsx 转成 csv、不要把 PDF 转成文本再丢掉原件（泄漏检查读得懂 PDF；需要的话可以另存一份文本版作参考）。
-4. 大文件取有代表性的部分：单个文件不超过 20 MB；仓库用浅克隆（`fetch-github clone` 会删掉其中的 agent 配置文件）。
-5. 每拿到一份就写一行 manifest。
-
-采集仅在任务需要时进行。允许只采政策或参考资料，不要求每题使用公开文件；禁止把生成数据伪称为采集数据。
-
-用户提供的文件在 `/workspace/sources/`（原样），场景的 `sources` 写明还能从哪些链接或哪类公开来源采集；只在这些条件内采集。
+- 文件按用途分子目录；保持原样（不要把 xlsx 转成 csv 后丢掉原件）；单个文件不超过 20 MB。
+- `materials/manifest.jsonl`：每份材料一行，`file`、`kind`（data / document / code / media / reference）、`format`、`source`（URL + 版本或日期）、`license`、`notes`（内容简介、可以出什么题）。
 
 ## 需要模拟数据时
 
-确实需要造数据（例如模拟系统里的记录），内容和文件名都要像真实业务：合理的机构名与人名（不得使用真实个人信息）、前后一致的记录、合理的金额与日期、业务化的文件名和字段名。禁止乱码、占位符、lorem ipsum 和 `test1.csv` 这类测试式命名。在 manifest 里把它标为 `"kind": "data", "source": "simulated"` 并说明生成依据。
+确实需要造数据（例如模拟系统里的记录），内容和文件名都要像真实业务：合理的机构名与人名（不得使用真实个人信息）、前后一致的记录、合理的金额与日期、业务化的文件名和字段名。禁止乱码、占位符、lorem ipsum 和 `test1.csv` 这类测试式命名。在 manifest 里标为 `"source": "simulated"` 并说明生成依据。

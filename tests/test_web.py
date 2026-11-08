@@ -1,4 +1,4 @@
-"""The dashboard is read-only: it shows runs, results, files, threads and live author sessions."""
+"""The dashboard is read-only: it shows runs, results, files, threads and producer sessions."""
 from __future__ import annotations
 
 import json
@@ -30,8 +30,10 @@ async def dashboard(tmp_path):
     await client.close()
 
 
-def saved_run(root, name="existing", target=1):
-    return Store.create(root / "runs" / name, load_config(root / "configs/local.yaml"), "Audit original inventory", target)
+def saved_run(root, name="existing"):
+    store = Store.create(root / "runs" / name, load_config(root / "configs/local.yaml"), "Audit original inventory")
+    write_json(store.root / "directions.json", [{"id": "s1", "title": "Inventory", "brief": "b", "count": 1}])
+    return store
 
 
 async def runs_of(client):
@@ -66,11 +68,11 @@ async def test_files_are_text_only_and_do_not_expose_private_or_external_paths(d
 
 async def test_listing_reports_the_working_directory_and_hides_secrets(dashboard):
     client, root = dashboard
-    store = saved_run(root, target=2)
+    store = saved_run(root)
     data = await (await client.get('/api/runs')).json()
     assert data['cwd'] == str(root) and 'example-private-model-key' not in json.dumps(data)
     detail = await (await client.get(f'/api/runs/{store.data["id"]}')).json()
-    assert detail['out'] == str(store.root) and detail['target'] == 2 and detail['active'] is False
+    assert detail['out'] == str(store.root) and detail['target'] == 1 and detail['active'] is False
 
 
 async def test_console_masks_upstream_and_proxy_credentials(dashboard):
@@ -91,12 +93,12 @@ async def test_threads_are_shown_redacted(dashboard):
                                   'declared': {'status': 'blocked', 'note': 'token issued-gateway-token?'}}
     store.save()
     write_json(store.root / 'private/access.json', {'author': 'issued-gateway-token'})
-    Thread(store.root, 's1').queue('report', 'solver used issued-gateway-token', 2)
+    Thread(store.root, 's1').queue('nudge', 'solver used issued-gateway-token', 2)
     await client.get('/api/runs')
     base = f'/api/runs/{store.data["id"]}/actors'
     data = await (await client.get(base + '/s1/thread')).json()
     (report,) = data['messages']
-    assert report['kind'] == 'report' and 'issued-gateway-token' not in json.dumps(data)
+    assert report['kind'] == 'nudge' and 'issued-gateway-token' not in json.dumps(data)
     assert data['declared']['status'] == 'blocked'
     assert (await client.get(base + '/s9/thread')).status == 404
 
@@ -109,64 +111,24 @@ async def test_background_worker_module_really_invokes_cli():
     assert out.decode().strip() == __version__
 
 
-async def test_a_released_author_is_reported_plainly_not_as_an_error(dashboard, monkeypatch):
+async def test_a_session_timeline_is_authenticated_and_redacted(dashboard, monkeypatch):
     client, root = dashboard
     store = saved_run(root)
-    store.data['actors']['s1'] = {'container': 'gone', 'location': 'container'}
+    store.data['actors']['s1'] = {'location':'local', 'external':True, 'role':'producer',
+        'workspace':str(store.root / 'work/s1'), 'session':'own-session'}
+    write_json(store.root / 'private/issued.json', {'producer/job':'scope-private-token'})
+    turn = store.root / 'private/sessions/s1/turn-001.jsonl'
+    turn.parent.mkdir(parents=True)
+    turn.write_text(json.dumps({'type': 'assistant', 'message': {'content': [
+        {'type': 'text', 'text': 'wrote feedback; scope-private-token'}]}}) + '\n', encoding='utf-8')
     store.save()
-    async def inspect(name):
-        return None
-    monkeypatch.setattr('trajevo.agents.deployment.inspect', inspect)
     await client.get('/api/runs')
-    response = await client.get(f'/api/runs/{store.data["id"]}/actors/s1/connection')
-    assert response.status == 200 and await response.json() == {'released': True}
-
-
-async def test_author_connection_is_automatic_and_requires_dashboard_session(dashboard, monkeypatch):
-    client, root = dashboard
-    store = saved_run(root)
-    store.data['actors']['s1'] = {'url': 'http://127.0.0.1:19001', 'workspace': str(store.root / 'work/s1'), 'session': 'session-one'}
-    store.save()
-    calls = []
-    async def connect(current, actor):
-        calls.append((current.root, actor))
-        return 'http://127.0.0.1:19001/trajevo-connect.html#private-bootstrap'
-    monkeypatch.setattr('trajevo.interfaces.web.author_connection', connect)
-    await client.get('/api/runs')
-    base = f'/api/runs/{store.data["id"]}/actors'
-    response = await client.get(base + '/s1/connection')
-    assert response.status == 200
-    assert (await response.json())['url'].endswith('#private-bootstrap')
-    assert response.headers['Cache-Control'] == 'no-store'
-    assert calls == [(store.root, 's1')]
-    assert (await client.get(base + '/unknown/connection')).status == 404
-    public = await (await client.get(f'/api/runs/{store.data["id"]}')).json()
-    assert 'private-bootstrap' not in json.dumps(public)
-    client.session.cookie_jar.clear()
-    assert (await client.get(base + '/s1/connection')).status == 403
-    assert len(calls) == 1
-
-
-async def test_external_host_timeline_is_authenticated_cached_and_redacted(dashboard, monkeypatch):
-    client, root = dashboard
-    store = saved_run(root)
-    store.data['actors']['analysis'] = {'location':'host', 'external':True, 'role':'analysis',
-        'workspace':str(store.analysis_workspace), 'session':'own-session'}
-    write_json(store.root / 'private/issued.json', {'analysis/job':'scope-private-token'})
-    store.save()
-    calls = []
-    async def logs(current):
-        calls.append(current.actor['session'])
-        return 'Read file -> wrote feedback; scope-private-token'
-    monkeypatch.setattr('trajevo.agents.paseo.Paseo.logs', logs)
-    await client.get('/api/runs')
-    base = f'/api/runs/{store.data["id"]}/actors/analysis'
+    base = f'/api/runs/{store.data["id"]}/actors/s1'
     connection = await (await client.get(base + '/connection')).json()
     assert connection == {'timeline':base + '/timeline'}
-    for _ in range(2):
-        response = await client.get(connection['timeline'])
-        assert response.status == 200 and response.headers['Cache-Control'] == 'no-store'
-        assert (await response.json())['text'] == 'Read file -> wrote feedback; [redacted]'
-    assert calls == ['own-session']
+    response = await client.get(connection['timeline'])
+    assert response.status == 200 and response.headers['Cache-Control'] == 'no-store'
+    text = (await response.json())['text']
+    assert '[assistant] wrote feedback; [redacted]' in text and 'scope-private-token' not in text
     client.session.cookie_jar.clear()
     assert (await client.get(connection['timeline'])).status == 403

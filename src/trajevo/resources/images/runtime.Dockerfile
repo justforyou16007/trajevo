@@ -1,4 +1,4 @@
-# Built once, shared by author, solver, reference and verifier containers.
+# Built once, shared by the harness evaluation container and Harbor solver, reference and verifier containers.
 FROM node:22.16.0-bookworm-slim AS node
 FROM ubuntu:24.04@sha256:c4a8d5503dfb2a3eb8ab5f807da5bc69a85730fb49b5cfca2330194ebcc41c7b
 ENV DEBIAN_FRONTEND=noninteractive \
