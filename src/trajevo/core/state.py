@@ -2,7 +2,7 @@
 the load the desk sets.
 
     run.json              request, inputs, sessions, assignments, status
-    directions.json       the desk's directions, replaced whenever it plans again
+    directions.json       the desk's directions, replaced whenever it plans again; target.json the run's target
     load.json             producer sessions and evaluation slots at once, changed by `trajevo load`
     tasks/<key>/          a submitted task, frozen;   environments/<digest>/   a frozen environment
     submissions/<key>.json  one submission's verdicts;   evaluations/<key>/   its evidence
@@ -11,7 +11,6 @@ the load the desk sets.
 from __future__ import annotations
 
 import hashlib
-import json
 from pathlib import Path
 import secrets
 from typing import Callable
@@ -25,16 +24,32 @@ from trajevo.core.config import Config, ConfigError
 from trajevo.core.fsutil import DIRECTORY, FILE, copy_tree, read_json, remove_tree, walk_tree, write_json
 
 SCHEMA = 7
+ARCHIVE = "runs/_archive"  # runs of older formats, kept for what they made and learned
+DEBRIS = ("__pycache__", ".pytest_cache")  # left by running code, never part of a frozen snapshot
+
+
+def run_dirs(project: Path) -> list[Path]:
+    """Every run directory of a project, archived ones too: what reads what runs made (the wiki,
+    its source checks) must see them all."""
+    return sorted(path.parent for pattern in ("runs/*/run.json", f"{ARCHIVE}/*/run.json")
+                  for path in project.glob(pattern))
+
+
 # Limits that may change when a run continues; nothing they produce depends on them.
 ADJUSTABLE = {"paseo": ("max_runs",), "sessions": ("max_running", "poll_s"), "harbor": ("timeout_s", "concurrency"),
               "harness": ("timeout_s", "concurrency"),
               "budget": ("seconds", "evaluations", "author_nudges", "infrastructure_retries", "unfinished_assignments"),
-              "assignments": ("max_revisions", "remind_minutes", "backstop_minutes", "grace_minutes", "max_depth")}
+              "assignments": ("max_revisions", "remind_minutes", "backstop_minutes", "grace_minutes", "max_depth",
+                              "saturation", "over_share"),
+              "export": ("pairs",)}  # retired: runs recorded with it continue without it
 
 
-def tree_digest(root: Path) -> str:
+def tree_digest(root: Path, skip: tuple[str, ...] = ()) -> str:
+    """The content of a tree; directories named in `skip` (anywhere in it) are left out."""
     digest = hashlib.sha256()
     for rel, path, kind in walk_tree(root, include_dirs=True):
+        if skip and set(rel.split("/")) & set(skip):
+            continue
         if kind == DIRECTORY:
             digest.update(b"directory\0" + rel.encode() + b"\0")
             continue
@@ -51,11 +66,11 @@ def freeze(source: Path, parent: Path, name: Callable[[str], str]) -> tuple[str,
     parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(dir=parent, prefix=".freeze-"))
     try:
-        copy_tree(source, temporary)
+        copy_tree(source, temporary, exclude=DEBRIS)
         content = tree_digest(temporary)
         destination = parent / name(content)
         if destination.exists():
-            if tree_digest(destination) != content:
+            if tree_digest(destination, DEBRIS) != content:  # bytecode written into it since does not count
                 raise ConfigError(f"stored snapshot {destination.name} changed; do not reuse corrupted evidence")
             return content, destination
         try:
@@ -70,11 +85,13 @@ def freeze(source: Path, parent: Path, name: Callable[[str], str]) -> tuple[str,
 
 
 class Store:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, any_schema: bool = False):
+        """A run of this format; with `any_schema`, a run of any format, only to read what it made
+        (the wiki and the library), never to continue it."""
         self.root = root.resolve()
         self.path = self.root / "run.json"
         self.data = read_json(self.path)
-        if self.data.get("schema_version") != SCHEMA:
+        if self.data.get("schema_version") != SCHEMA and not any_schema:
             raise ConfigError("unsupported run format; create a new run")
 
     @classmethod
@@ -159,6 +176,14 @@ class Store:
                 return item
         raise ConfigError(f"no direction {name} in {self.root.name}")
 
+    def target(self) -> int:
+        """How many accepted tasks the run wants in all: the desk's target, or the directions' shares
+        added up."""
+        path = self.root / "target.json"
+        if path.is_file():
+            return int(read_json(path)["target"])
+        return sum(item.get("count") or 0 for item in self.directions())
+
     def references(self) -> dict | None:
         path = self.root / "references/scope.json"
         return read_json(path) if path.is_file() else None
@@ -213,7 +238,3 @@ class Store:
 
     def evaluated(self) -> int:
         return sum(item.get("status") in ("accepted", "rejected") for item in self.submissions().values())
-
-
-def run_digest(value: object) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()

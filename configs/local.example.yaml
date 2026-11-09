@@ -24,6 +24,7 @@ sessions:                       # producer sessions: Claude Code / Codex run as 
 desk:
   home: ~/.trajevo/desk          # desk directory written by `trajevo setup`; must be outside any git repository
   title: trajevo-desk            # its project name in Paseo
+  review_minutes: 15            # between the run reports a producing run sends the desk
 harbor:
   version: 0.25.0
   concurrency: 2                # Harbor jobs at once in a run, at first
@@ -49,6 +50,8 @@ assignments:                    # one fresh session per assignment, one task eac
   backstop_minutes: 180         # a hard stop for a session that never ends, not a pace
   grace_minutes: 10             # after the backstop warning, to hand in what it has
   max_depth: 3                  # derivations between a task and its parent task
+  saturation: 3                 # derive assignments failing in a row before a direction's derives wait for a new parent
+  over_share: 2.0               # how far past its share a direction may go while others fall short (its cap)
 review:
   enabled: true
   required: [behavior_in_task_description, behavior_in_tests, not_a_variant]  # the rest is feedback
@@ -59,7 +62,7 @@ budget:
   seconds: null                 # no overall wall-clock deadline; optional seconds
   evaluations: null             # optional cap on evaluated submissions over a run
   author_nudges: 2              # check-ins on an idle assignment with nothing pending; reset by each new submission
-  unfinished_assignments: 4     # in a row in one direction before it pauses for the desk
+  unfinished_assignments: 2     # build assignments failing in a row in one direction before it pauses for the desk
   infrastructure_retries: 3     # retries of a failing service within one submission, then it is unscored
 leakage:
   source_labels: []              # optional names/aliases to reject in final tasks
@@ -68,4 +71,3 @@ leakage:
 export:
   max_tokens: 131072            # Harbor Claude Code solver context window; it compacts at it (100000 at least)
   tokenizer: null                # optional local tokenizer JSON to check segment lengths
-  pairs: false

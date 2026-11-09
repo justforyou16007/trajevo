@@ -23,7 +23,7 @@ import time
 import uuid
 
 from trajevo.core.config import Config, ConfigError
-from trajevo.core.fsutil import read_json, write_json
+from trajevo.core.fsutil import read_json, read_jsonl, write_json
 from trajevo.core.process import detached_process, host_env, process_alive, process_created, terminate_tree
 from trajevo.core.state import Store
 
@@ -52,20 +52,9 @@ def resolve(argv: list[str]) -> list[str]:
     return result
 
 
-def events(path: Path) -> list[dict]:
-    found = []
-    if path.is_file():
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            if line.startswith("{"):
-                try:
-                    found.append(json.loads(line))
-                except ValueError:
-                    pass
-    return found
-
-
 class LocalSession:
-    def __init__(self, store: Store, config: Config, actor_id: str):
+    def __init__(self, store: Store, config: Config | None, actor_id: str):
+        """`config` may be None for a session that is only stopped: stopping needs its process alone."""
         self.store, self.config, self.actor_id = store, config, actor_id
         self.actor = store.data["actors"][actor_id]
         self.dir = store.root / "private/sessions" / actor_id
@@ -175,7 +164,7 @@ class LocalSession:
 
     def codex_thread(self) -> str | None:
         for number in range(1, self.actor.get("turns", 0) + 1):
-            for event in events(self.turn_file(number)):
+            for event in read_jsonl(self.turn_file(number)):
                 if event.get("type") == "thread.started" and event.get("thread_id"):
                     return event["thread_id"]
         return None
@@ -210,24 +199,21 @@ class LocalSession:
         number = (self.actor.get("process") or {}).get("turn") or self.actor.get("turns", 0)
         if not number:
             return "idle", None
-        found = events(self.turn_file(number))
+        found = read_jsonl(self.turn_file(number))
         if self.harness == "codex":
             if any(e.get("type") == "turn.completed" for e in found):
                 return "idle", None
             failed = [e for e in found if e.get("type") in ("turn.failed", "error")]
             reason = (failed[-1].get("error") or {}).get("message") if failed and isinstance(failed[-1].get("error"), dict) else None
             return "error", reason or (failed[-1].get("message") if failed else None) or self._stderr(number)
-        if self.live and self.alive():
+        if self.alive():
             last = self.relay_state().get("last_result") or {}
             return ("error", last.get("result")) if last.get("is_error") else ("idle", None)
         results = [e for e in found if e.get("type") == "result"]
-        if results and not results[-1].get("is_error") and not self.live:
-            return "idle", None
         if results and results[-1].get("is_error"):
             return "error", str(results[-1].get("result") or results[-1].get("subtype"))[:300]
-        if self.live:
-            return "error", self._stderr(number) or "the session's process ended"
-        return "error", self._stderr(number) or "the turn's process ended without a result"
+        # A live session's process answers many messages and ends only when it is stopped or fails.
+        return "error", self._stderr(number) or "the session's process ended"
 
     def _stderr(self, number: int) -> str | None:
         path = self.dir / f"turn-{number:03}.err"
@@ -240,9 +226,9 @@ class LocalSession:
         if self.live:  # one process answers many messages: a failure is told apart by its answer's number too
             number = f"{number}.{self.relay_state().get('results', 0)}"
         if self.running():
-            return {"status": "running", "pending_permissions": [], "last_error": None, "turn": number}
+            return {"status": "running", "last_error": None, "turn": number}
         status, reason = self.outcome()
-        return {"status": status, "pending_permissions": [], "last_error": reason, "turn": number}
+        return {"status": status, "last_error": reason, "turn": number}
 
     async def stop(self) -> None:
         process = self.actor.get("process") or {}
@@ -264,9 +250,9 @@ def _text(value) -> str:
 def transcript(directory: Path, limit: int = 400) -> str:
     """A readable account of a session's turns: what it said, each tool call and its result."""
     lines: list[str] = []
-    for path in sorted(directory.glob("turn-*.jsonl")):
-        lines.append(f"──── {path.stem} ────")
-        for event in events(path):
+    for path in sorted(directory.glob("turn-*.jsonl*")):  # .jsonl.gz once the run is archived
+        lines.append(f"──── {path.name.split('.')[0]} ────")
+        for event in read_jsonl(path):
             kind = event.get("type")
             if kind in ("assistant", "user"):
                 for block in (event.get("message") or {}).get("content") or []:

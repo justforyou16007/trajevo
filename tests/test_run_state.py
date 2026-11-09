@@ -35,6 +35,43 @@ def test_directions_are_guidance_checked_for_shape_only():
             validate(wrong)
 
 
+def test_a_refused_change_of_references_leaves_the_corpus_as_it_was(tmp_path):
+    from trajevo.production import references
+    store = run_at(tmp_path)
+    texts = store.root / "references/texts"
+    texts.mkdir(parents=True)
+    (texts / "a.txt").write_text("The original the submissions were checked against.", encoding="utf-8")
+    references.declare(store, config(), texts, "the originals")
+    store.save_submission("ops-x-1", {"key": "ops-x-1", "direction": "ops", "task": "x", "status": "rejected"})
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "b.txt").write_text("Another corpus.", encoding="utf-8")
+    with pytest.raises(ConfigError, match="fork"):
+        references.declare(store, config(), other, "other originals")
+    assert sorted(path.name for path in texts.iterdir()) == ["a.txt"]
+    references.index(store, config())  # still the declared corpus
+
+
+def test_a_configuration_with_the_retired_pairs_setting_loads_and_its_runs_continue(tmp_path):
+    from trajevo.core.config import load_config
+    path = tmp_path / "local.yaml"
+    path.write_text("endpoints:\n  main:\n    upstream: https://example.invalid\nexport:\n  pairs: false\n", encoding="utf-8")
+    cfg = load_config(path)
+    store = run_at(tmp_path, cfg)
+    store.data["config"]["export"]["pairs"] = False  # as a run of 2.2 recorded it
+    store.data["config_sha256"] = "recorded by 2.2"
+    store.check_config(cfg)
+
+
+def test_the_export_holds_only_what_its_records_use(tmp_path):
+    from trajevo.data.export import export_run
+    store = run_at(tmp_path)
+    for folder in ("tasks/ops-old-1", "environments/0123456789abcdef"):
+        (store.root / "export" / folder).mkdir(parents=True)
+    assert export_run(store, config())["n_trajectories"] == 0
+    assert not any((store.root / "export/tasks").iterdir()) and not any((store.root / "export/environments").iterdir())
+
+
 def test_the_desk_sets_the_load_and_limits_may_change_when_continuing(tmp_path):
     cfg = config(sessions={"max_running": 3})
     store = run_at(tmp_path, cfg)

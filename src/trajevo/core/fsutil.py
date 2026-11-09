@@ -71,11 +71,17 @@ def write_inside(root: Path, relative: str, text: str) -> Path:
 
 
 def read_jsonl(path: Path) -> list[dict]:
-    """The JSON objects of an append-only log, skipping a line torn by an interrupted append."""
+    """The JSON objects of an append-only log (gzipped when it ends in .gz, as an archived run keeps
+    it), skipping a line torn by an interrupted append."""
     if not path.is_file():
         return []
+    if path.suffix == ".gz":
+        import gzip
+        text = gzip.decompress(path.read_bytes()).decode("utf-8-sig", errors="replace")
+    else:
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
     rows = []
-    for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+    for line in text.splitlines():
         try:
             row = json.loads(line)
         except ValueError:
@@ -220,31 +226,3 @@ def copy_tree(src: Path, dst: Path, exclude: Iterable[str] = ()) -> None:
     if dst.exists() and not remove_tree(dst):
         raise OSError(f"cannot remove {dst}")
     shutil.copytree(src, dst, ignore=ignore)
-
-
-def copy_in(src: Path, dst: Path, exclude: Iterable[str] = ()) -> None:
-    if src.is_dir():
-        copy_tree(src, dst, exclude)
-    else:
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
-
-
-_RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(10)), *(f"lpt{i}" for i in range(10))}
-
-
-def safe_part(part: str) -> bool:
-    """A path segment that means the same thing on POSIX and Windows."""
-    if part in ("", ".", "..") or part != part.strip() or part.endswith("."):
-        return False
-    if any(ch in part for ch in ':\\<>"|?*') or any(ord(ch) < 32 for ch in part):
-        return False
-    return part.split(".")[0].lower() not in _RESERVED
-
-
-def safe_relative(name: str) -> str:
-    """A relative path that stays inside its parent on POSIX and Windows, or ValueError."""
-    parts = name.replace("\\", "/").split("/")
-    if not name or name.startswith(("/", "\\")) or not all(safe_part(p) for p in parts):
-        raise ValueError(f"{name!r} must be a plain relative path")
-    return "/".join(parts)

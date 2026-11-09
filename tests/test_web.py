@@ -124,11 +124,10 @@ async def test_a_session_timeline_is_authenticated_and_redacted(dashboard, monke
     store.save()
     await client.get('/api/runs')
     base = f'/api/runs/{store.data["id"]}/actors/s1'
-    connection = await (await client.get(base + '/connection')).json()
-    assert connection == {'timeline':base + '/timeline'}
-    response = await client.get(connection['timeline'])
+    response = await client.get(base + '/timeline')
     assert response.status == 200 and response.headers['Cache-Control'] == 'no-store'
     text = (await response.json())['text']
     assert '[assistant] wrote feedback; [redacted]' in text and 'scope-private-token' not in text
+    assert (await client.get(f'/api/runs/{store.data["id"]}/actors/nobody/timeline')).status == 404
     client.session.cookie_jar.clear()
-    assert (await client.get(connection['timeline'])).status == 403
+    assert (await client.get(base + '/timeline')).status == 403

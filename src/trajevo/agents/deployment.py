@@ -15,7 +15,7 @@ import re
 from aiohttp import ClientError, ClientSession
 from filelock import FileLock
 
-from trajevo.core.config import ROLES, Config, ConfigError, recorded_config
+from trajevo.core.config import ROLES, Config, ConfigError
 from trajevo.core.fsutil import read_json, write_json
 from trajevo.core.process import live_processes, run, terminate_tree
 from trajevo.core.state import Store
@@ -27,6 +27,7 @@ RUNTIME_IMAGE = "trajevo-runtime:24.04"
 # Build assignments read the reference and collect material; derive assignments work offline.
 BUILD_SKILLS = ("produce", "harness-task", "harbor-task", "collect", "task-texts")
 DERIVE_SKILLS = ("derive", "harness-task", "harbor-task")
+ADOPT_SKILLS = ("adopt", "harness-task", "harbor-task")
 
 
 def free_port() -> int:
@@ -192,11 +193,10 @@ async def stop(store: Store, terminate_evaluations: bool = False) -> int:
     from trajevo.agents.local import LocalSession
     label = f"label=trajevo.run={store.data['id']}"
     failures = []
-    config = recorded_config(store.data["config"]) if "endpoints" in store.data["config"] else None
     for actor_id, actor in store.data["actors"].items():
-        if config and actor.get("location") == "local" and actor.get("process"):
+        if actor.get("location") == "local" and actor.get("process"):
             try:
-                await LocalSession(store, config, actor_id).stop()
+                await LocalSession(store, None, actor_id).stop()
             except Exception as exc:
                 failures.append(f"{actor_id}: {type(exc).__name__}: {exc}")
 

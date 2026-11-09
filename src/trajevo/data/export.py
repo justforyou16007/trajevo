@@ -4,37 +4,63 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import asdict
+from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
+import time
 
 from trajevo.core.config import Config
-from trajevo.core.fsutil import copy_tree, write_json, write_jsonl
+from trajevo.core.fsutil import copy_tree, read_json, remove_tree, write_json, write_jsonl
 from trajevo.core.secrets import run_secrets
 from trajevo.core.state import Store
 from trajevo.evaluation.leakage import contains_benchmark_label
-from trajevo.data.trajectory import TRAINABLE_KINDS, build_segments, call_stats, corrupt_lines, load_entries, rollout_issues
+from trajevo.data.trajectory import TRAINABLE_KINDS, Loaded, build_segments, call_stats, corrupt_lines, load, load_entries, rollout_issues
+
+
+def _file_usage(path: Path) -> dict[str, dict]:
+    roles: dict[str, dict] = {}
+    for entry in load_entries(path):
+        role = entry.get("endpoint", "unknown")
+        row = roles.setdefault(role, {"calls": 0, "errors": 0, "latency_s": 0, "calls_without_usage": 0, "usage": {}})
+        row["calls"] += 1
+        # Claude Code asks for a token count the upstream may not offer; its 404 is no failure.
+        if not str(entry.get("path", "")).endswith("count_tokens"):
+            row["errors"] += int(bool(entry.get("error")) or (entry.get("status") or 0) >= 400)
+        row["latency_s"] += entry.get("latency_s", 0)
+        usage = entry.get("response", {}).get("usage") or {}
+        row["calls_without_usage"] += int(not usage)
+        def add(values, prefix=""):
+            for name, value in values.items():
+                key = prefix + name
+                if isinstance(value, dict):
+                    add(value, key + ".")
+                elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                    row["usage"][key] = row["usage"].get(key, 0) + value
+        add(usage)
+    return roles
 
 
 def usage_report(store: Store) -> dict:
-    roles = {}
+    """Model calls, errors, latency and usage per role. Each recording is counted once until it
+    grows (`reports/.usage-files.json` keeps the counts by file), not read again every export."""
+    cache_path = store.root / "reports/.usage-files.json"
+    try:
+        cache = read_json(cache_path) if cache_path.is_file() else {}
+    except (OSError, ValueError):
+        cache = {}
+    files, roles = {}, {}
     for path in sorted((store.root / "private/records").glob("*.jsonl")):
-        for entry in load_entries(path):
-            role = entry.get("endpoint", "unknown")
+        stamp = [path.stat().st_size, path.stat().st_mtime_ns]
+        known = cache.get(path.name)
+        files[path.name] = known if known and known["stamp"] == stamp else {"stamp": stamp, "roles": _file_usage(path)}
+        for role, part in files[path.name]["roles"].items():
             row = roles.setdefault(role, {"calls": 0, "errors": 0, "latency_s": 0, "calls_without_usage": 0, "usage": {}})
-            row["calls"] += 1
-            row["errors"] += int(bool(entry.get("error")) or (entry.get("status") or 0) >= 400)
-            row["latency_s"] += entry.get("latency_s", 0)
-            usage = entry.get("response", {}).get("usage") or {}
-            row["calls_without_usage"] += int(not usage)
-            def add(values, prefix=""):
-                for name, value in values.items():
-                    key = prefix + name
-                    if isinstance(value, dict):
-                        add(value, key + ".")
-                    elif isinstance(value, (int, float)) and not isinstance(value, bool):
-                        row["usage"][key] = row["usage"].get(key, 0) + value
-            add(usage)
+            for name in ("calls", "errors", "latency_s", "calls_without_usage"):
+                row[name] += part[name]
+            for name, value in part["usage"].items():
+                row["usage"][name] = row["usage"].get(name, 0) + value
+    write_json(cache_path, files)
     result = {"roles": roles, "elapsed_s": store.data.get("elapsed_s", 0), "cost_usd": None,
               "note": "Usage counters retain provider names; nested/cache counters may overlap. Pricing is not configured."}
     write_json(store.root / "reports/usage.json", result)
@@ -54,18 +80,28 @@ def fingerprint(segments: list[dict]) -> str:
     return hashlib.sha256(json.dumps(canonical, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
-def trajectory(attempt: dict, config: Config, secrets: list[str]) -> tuple[list[dict], list[str]]:
+@lru_cache(maxsize=4)
+def tokenizer(path: str):
+    from tokenizers import Tokenizer
+    return Tokenizer.from_file(path)
+
+
+def trajectory(attempt: dict, config: Config, secrets: list[str], loaded: Loaded | None = None) -> tuple[list[dict], list[str]]:
+    """The trainable segments of a solver attempt and why it may not be trained on; `loaded` is
+    its recording when the caller has read it already."""
     log = Path(attempt.get("log", ""))
     if not log.is_file():
         return [], ["missing recorded model context"]
     if attempt.get("record_sha256") and hashlib.sha256(log.read_bytes()).hexdigest() != attempt["record_sha256"]:
         return [], ["model recording changed after evaluation"]
-    if corrupt_lines(log):
+    loaded = load(log) if loaded is None else loaded  # read once for every check below
+    if corrupt_lines(loaded):
         return [], ["incomplete recording"]
-    stats = call_stats(log)
-    if stats["unsupported_protocols"] or any(e.get("missing_response_history") for e in load_entries(log)):
+    stats = call_stats(loaded)
+    if stats["unsupported_protocols"] or any(e.get("missing_response_history") or e.get("missing_request_base")
+                                             for e in loaded):
         return [], ["unsupported or missing model context"]
-    segments = build_segments(log, config.export.compaction_markers)
+    segments = build_segments(loaded, config.export.compaction_markers)
     problems = rollout_issues(segments)
     retained = [asdict(s) for s in segments if s.kind in TRAINABLE_KINDS]
     for segment in retained:
@@ -75,8 +111,7 @@ def trajectory(attempt: dict, config: Config, secrets: list[str]) -> tuple[list[
         if contains_benchmark_label(text, config.leakage.source_labels):
             problems.append("source label in model context")
         if config.export.tokenizer:
-            from tokenizers import Tokenizer
-            if len(Tokenizer.from_file(config.export.tokenizer).encode(text).ids) > config.export.max_tokens:
+            if len(tokenizer(config.export.tokenizer).encode(text).ids) > config.export.max_tokens:
                 problems.append("training context exceeds configured length")
     return retained, sorted(set(problems))
 
@@ -96,6 +131,9 @@ def collect(store: Store, config: Config) -> tuple[list[dict], list[dict], Count
             continue
         if key not in counted:
             rejected["superseded revision of an accepted task"] += 1
+            continue
+        if item.get("seed"):
+            rejected["seed from an earlier run"] += 1  # a parent here, exported by the run that made it
             continue
         for index, attempt in enumerate(item.get("attempts", [])):
             name = f"evaluations/{key}/solver-{index + 1:03}.json"
@@ -127,18 +165,33 @@ def export_run(store: Store, config: Config) -> dict:
     records, rollouts, rejected, problems = collect(store, config)
     out = store.root / "export"
     out.mkdir(exist_ok=True)
-    for key in sorted({r["meta"]["task"] for r in records}):
+    (out / "manifest.json").unlink(missing_ok=True)  # until it is written again, the export is incomplete
+    keys = sorted({r["meta"]["task"] for r in records})
+    for key in keys:
         destination = out / "tasks" / key
         if not destination.exists():
             copy_tree(store.root / "tasks" / key, destination)
     # A harness task needs the environment it ran on to run again.
-    for digest in sorted({r["meta"]["environment"] for r in records if r["meta"].get("environment")}):
-        destination = out / "environments" / digest[:16]
+    environments = sorted({r["meta"]["environment"][:16] for r in records if r["meta"].get("environment")})
+    for name in environments:
+        destination = out / "environments" / name
         if not destination.exists():
-            copy_tree(store.root / "environments" / digest[:16], destination)
-    # A Harbor task built on one of the run's base images needs the image's build context.
-    if (store.root / "bases").is_dir() and any(r["meta"].get("track") == "harbor" for r in records):
-        copy_tree(store.root / "bases", out / "bases")
+            copy_tree(store.root / "environments" / name, destination)
+    # The export holds what its records use and nothing else: a task superseded or filtered since goes.
+    for folder, kept in (("tasks", set(keys)), ("environments", set(environments))):
+        for stale in (out / folder).glob("*") if (out / folder).is_dir() else []:
+            if stale.is_dir() and stale.name not in kept:
+                remove_tree(stale)
+    # A Harbor task built on one of the run's base images needs the image's build context, and no other.
+    from trajevo.production.library import run_bases
+    used = {record["digest"][:12]: record for key in keys for record in run_bases(store, store.root / "tasks" / key)}
+    for name, record in used.items():
+        if not (out / "bases" / name).exists():
+            copy_tree(store.root / "bases" / name, out / "bases" / name)
+        write_json(out / "bases" / f"{name}.json", {"tag": record["tag"], "digest": record["digest"]})
+    for stale in (out / "bases").glob("*") if (out / "bases").is_dir() else []:
+        if stale.name.split(".")[0] not in used:
+            remove_tree(stale) if stale.is_dir() else stale.unlink()
     write_jsonl(out / "trajectories.jsonl", records)
     write_jsonl(out / "rollouts.jsonl", rollouts)
     count = write_jsonl(out / "sft.jsonl", ({"messages": segment["messages"], "tools": segment["tools"],
@@ -148,11 +201,32 @@ def export_run(store: Store, config: Config) -> dict:
     trajectories = Counter(record["meta"]["direction"] for record in records)
     directions = {item["id"]: {"count": item.get("count"), "accepted_tasks": tasks[item["id"]], "trajectories": trajectories[item["id"]]}
                   for item in store.directions()}
-    target = sum(item.get("count") or 0 for item in store.directions()) or None
+    target = store.target() or None
     summary = {"target_tasks": target, "accepted_tasks": sum(tasks.values()), "n_trajectories": len(records), "sft_records": count,
-               "target_reached": bool(directions) and all(d["accepted_tasks"] >= (d["count"] or 0) for d in directions.values()),
+               "target_reached": bool(target) and sum(tasks.values()) >= target,
                "directions": directions, "filtered": dict(rejected), "ledger_problems": problems,
                "elapsed_s": store.data.get("elapsed_s", 0), "cost_usd": None,
                "cost_note": "Endpoint prices are unknown; raw usage is recorded separately, never treated as free."}
     write_json(out / "summary.json", summary)
+    write_manifest(store, out)
     return summary
+
+
+def write_manifest(store: Store, out: Path) -> None:
+    """`manifest.json`, written last: what made this export (the TrajEvo version, the run and its
+    configuration, the harness that ran the trials) and the size and hash of every file of it. An
+    export without a manifest, or whose files do not match it, is still being written."""
+    from trajevo import __version__
+    from trajevo.agents.deployment import ASSETS, RUNTIME_IMAGE
+    from trajevo.core.state import tree_digest
+    files = {}
+    for path in sorted(out.rglob("*")):
+        if path.is_file() and path != out / "manifest.json":
+            files[path.relative_to(out).as_posix()] = {"bytes": path.stat().st_size,
+                                                      "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    write_json(out / "manifest.json", {
+        "trajevo": __version__, "run": store.root.name, "run_id": store.data["id"],
+        "config_sha256": store.data.get("config_sha256"), "written_at": time.time(),
+        # The harness installed when exporting; trials of a run that spans upgrades may have used an earlier one.
+        "installed_harness_sha256": tree_digest(ASSETS / "harness", ("__pycache__",)), "runtime_image": RUNTIME_IMAGE,
+        "files": files})

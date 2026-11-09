@@ -7,13 +7,16 @@ desk agent understands the request and plans directions, producer sessions write
 `trajevo submit` reviews and solves them in isolation, and the accepted trajectories are exported
 for training. Any input material works.
 
-There are two tracks, chosen by the producer per task:
-- **The self-built harness** (business tool calling, conversations with a simulated user): the
-  solving agent has only a system prompt and business tools, so the trajectory has that shape. The
-  environment is the producer's MCP tool servers and business state, run in the run's evaluation
-  container.
-- **Harbor** (tasks that need a terminal, files or real software): solved by the configured harness
-  (Claude Code, Codex, ...); Harbor runs each task's containers, reference, nop and verifier.
+There are two tracks, chosen by what the data should teach:
+- **The self-built harness** (calling one domain's tools well: choosing the tool, exact arguments,
+  chains, reading before writing, recovering from errors, keeping to a policy, asking the
+  customer): the solving agent has only a system prompt and business tools, no terminal or files,
+  and its long context is never compacted, so its tasks are hard in tool use and fit one
+  conversation. The environment is the producer's MCP tool servers and business state, run in the
+  run's evaluation container.
+- **Harbor** (tasks that need a terminal, files, real software or a long horizon): solved by the
+  configured harness (Claude Code, Codex, ...); Harbor runs each task's containers, reference, nop
+  and verifier.
 
 ## Install and configure
 
@@ -49,12 +52,18 @@ trajectories carry the reasoning. See [configs](configs/README.md).
 Open Paseo and start a conversation in the `trajevo-desk` project (`trajevo` prints and opens it).
 Say what data you want, from which material, and how much. The desk then works on its own:
 
-1. **Understands the request**: reads the material you named (a subagent for a large corpus): the
-   kind of work, the interaction, the tools, how success is judged, the distribution.
+1. **Understands the request**: reads the wiki (what earlier runs learned) and the project library
+   (what they made, below) first; then the material you named (a subagent for a large corpus): the
+   kind of work, the interaction, the tools, how success is judged, the distribution. Its analysis
+   goes to `references/analysis.md`. It does not finish the analysis first: once one direction is
+   clear it starts it, and adds directions while the first ones produce.
 2. **Creates the run**: `trajevo new` records the request and inputs; the task-texts skill writes
-   the original tasks as reference texts and `trajevo references` freezes them; `trajevo plan` sets
-   the directions: a free-text brief per direction (what to read, what to make, what to train, what
-   to watch out for), a count and how many parent tasks (`parents`).
+   the original tasks as reference texts (or the library's texts of the same material are used) and
+   `trajevo references` freezes them; `trajevo plan` sets the run's `target` and the directions: a
+   free-text brief per direction (what to read, what to make, what to train, what to watch out for),
+   its share of the target (`count`), optionally how far past it it may go (`cap`, twice the share
+   by default), how many parent tasks at least (`parents`), and optionally where to start in the
+   library: a `world` of an earlier run and `seeds`, accepted tasks of earlier runs as parents.
 3. **Produces**: `trajevo start` starts the supervisor, which hands out assignments: each is a
    fresh session (Claude Code or Codex run as CLI processes on the host, without Paseo, followed on
    `trajevo web`) that makes one task with up to three evaluated revisions, as many at once as the load
@@ -62,27 +71,45 @@ Say what data you want, from which material, and how much. The desk then works o
    - A **build** assignment reads the material like the desk and may collect more; it builds or
      extends the direction's world (the harness environment, or a Harbor base image with its
      material), writes `summary.md` (what the reference is like, checked against the originals)
-     and makes one parent task. One runs per direction at a time, until the direction has its parents.
-   - Each accepted task starts **derive** assignments: offline (no network tools, no reference)
+     and makes one parent task. One runs per direction at a time: while it has fewer parents than
+     it wants, while it has nothing to derive from, and when its derivations stop working.
+   - Each accepted task starts **derive** assignments at once, beside the direction's next build:
+     offline (no network tools, no reference)
      they copy it and the world it ran on, which they may not change, and make a harder or
-     different task.
-   A producer decides the track, the interaction, the system prompt, the tools and the difficulty,
-   tries its task with `trajevo check` and submits it with `trajevo submit`; the session ends when
-   the task is accepted.
+     different task. On the harness track they name the tool-use skill they add; their page lists
+     the tools no accepted task uses yet.
+   - Each seed gets an **adopt** assignment: offline, it brings the seed and its environment up to
+     the current format and hands it in again in full. Accepted, it is a parent to derive from; it
+     is neither counted among the run's tasks nor exported.
+   - **Places follow what works**: directions below their share first, then those that can take
+     more. A direction whose derive assignments keep failing is saturated (its derives wait while a
+     build makes a new parent); one whose builds keep failing is paused for the desk. What they
+     leave goes to the directions that produce, until the run has its target.
+   A producer decides the interaction, the system prompt, the tools and the difficulty, tries its
+   task with `trajevo check` and submits it with `trajevo submit`; the session ends when the task
+   is accepted.
 4. **Evaluates**: every submission is checked against the originals (a copy is refused by script)
    and against the run's accepted tasks (a request that mostly repeats one is refused), reviewed by a judge (only "the verifier's demands follow from the description", "the checks are
-   decisive" and, for parent tasks, "not a variant of an original" reject; the rest is feedback; the judge sees the
+   decisive" and, for parent tasks, "not a variant of an original" reject; the rest, such as "fits
+   the track", is feedback; the judge sees the
    closest originals), then the reference, doing nothing and the solver run. The report, with the
    solver's full transcript, goes straight back to the producer, which revises or raises the
    difficulty.
-5. **Adjusts**: progress, new parent tasks, finished directions, blocked assignments, paused directions (several
-   assignments in a row without an accepted task) and the run's end are pushed to the desk
-   conversation that started it. The desk samples new trajectories, guides a direction or answers
-   an assignment (`trajevo tell`), changes directions (`trajevo plan`) and the load (`trajevo load`).
+5. **Steers**: every 15 minutes of production (`desk.review_minutes`) the run sends the desk a
+   report: each direction's accepted and rejected tasks in the interval and why, saturated or
+   paused directions, how many assignments wait for a place, the host's memory, the trials,
+   unscored submissions and model errors. New parent tasks, saturated and paused directions, seeds
+   that could not come in, blocked assignments and the run's end come as events of their own. The
+   desk sets the load from it (`trajevo load`: its job), moves shares or adds and drops directions
+   (`trajevo plan`), and guides a direction or answers an assignment (`trajevo tell`).
    You can step in at any time.
+6. **Keeps what it made**: when a run ends the host adds its reference texts, the desk's analysis,
+   the plan and how each direction fared, the worlds and the accepted tasks to the project library
+   `.trajevo/library/`; the desk notes items and retires what should not be reused (nothing is
+   deleted). A similar request later starts from there; to start from scratch, tell the desk.
 
 The desk asks you only before deleting or cleaning up. It and build assignments have no tool
-restrictions (derive assignments have no network tools), but by convention never read the keys in the configuration, never edit a run's
+restrictions (derive and adopt assignments have no network tools), but by convention never read the keys in the configuration, never edit a run's
 verdicts and never touch other Docker containers or Paseo sessions; verdicts are also checked
 against a hash-chained ledger (below).
 
@@ -93,9 +120,9 @@ against a hash-chained ledger (below).
 ```bash
 trajevo new <run> --prompt "<request>" --input <path> ...
 trajevo references <run> --texts runs/<run>/references/texts --reason "<what they are>"   # or --none --reason
-trajevo plan <run> directions.json           # [{"id", "title", "brief", "count", "parents"}], also while it runs
+trajevo plan <run> plan.json                 # {"target", "directions": [{"id", "title", "brief", "count", "cap", "parents", "world", "seeds"}]}, also while it runs
 trajevo start <run>                          # start or continue
-trajevo status [<run>]                       # directions, sessions, recent verdicts, machine load, usage
+trajevo status [<run>]                       # target, directions, saturation, tool coverage, places wanted, sessions, verdicts, machine, usage
 trajevo events                               # this conversation's unread events
 trajevo tell <run> <direction|assignment> "<message>"   # wakes a stopped run
 trajevo load <run> --producers N --trials N --harbor N
@@ -105,7 +132,9 @@ trajevo claim "<what>" / trajevo note "<lesson>"   # producer: claim a topic / s
 trajevo base build                           # build assignment: the direction's base/ as the run's Harbor base image
 trajevo done "<why>" / trajevo blocked "<question>"
 trajevo stop <run> / trajevo fork <run> <new>
+trajevo archive <run>                        # once a run has ended: compress session traffic, drop what only resuming needed
 trajevo wiki show | trajevo wiki lesson <slug> --statement "..."
+trajevo library [list|show <id>|add <run>|add-world <dir> <name>|note <id> "<note>"|retire <id> "<why>"]   # the project library
 ```
 
 One supervisor works on a run at a time; `paseo.max_runs` bounds the runs producing at once.
@@ -131,22 +160,35 @@ Changing models or endpoints needs a `fork`; limits (load, time, budget) can cha
 
 ```text
 runs/<run>/
-  run.json, directions.json, load.json, references/
+  run.json, directions.json, target.json, load.json, references/ (with the desk's analysis.md)
   work/<direction>/        the direction's world (environment/ or base/), summary.md, notes.md, claims.md,
                            guidance.md; one <assignment>/ each: assignment.md, CLAUDE.md, tasks/, and for a
-                           derived one environment/ (a copy) and parent/
+                           derived one environment/ (a copy) and parent/, for an adopted one environment/
+                           (its own) and earlier/
   materials/, components/  material build assignments collected (with sources) and reusable pieces
   bases/<digest>/          frozen Harbor base image build contexts
   tasks/<revision>/, environments/<digest>/   frozen snapshots
   submissions/<revision>.json, evaluations/<revision>/   verdicts, evidence, reports, solver transcripts
   ledger.jsonl, events.jsonl
-  private/                 keys, session homes, raw model records: never share
-  export/                  sft.jsonl, trajectories.jsonl, rollouts.jsonl, tasks/, environments/, summary.json
+  private/                 keys, session homes (removed as each assignment ends), session events, model
+                           records (stored incrementally: each call keeps its new messages): never share
+  export/                  sft.jsonl, trajectories.jsonl, rollouts.jsonl, tasks/, environments/, bases/ (those used),
+                           summary.json, manifest.json (written last: version, configuration hash, harness and
+                           runtime image, size and hash of every file; without it the export is still being written)
 ```
 
 Each `sft.jsonl` line has `messages` (OpenAI format, assistant messages with `reasoning_content`)
 and `tools`; `meta` records the direction, track, environment and tool calls. A task counts once,
-by its latest accepted revision. Training context comes from the gateway's records, never rewritten.
+by its latest accepted revision; a seed is not exported (it belongs to the run that made it). The
+export holds only the tasks and environments its records use. Training context comes from the
+gateway's records, never rewritten.
+
+The project library is `.trajevo/library/` in the project: `references/<sha16>/` (the original
+texts, each run's analysis in `analyses/`, its plan and results in `plans/`),
+`worlds/<run>--<direction>/` (the world's environment or base image, with summary.md and notes.md),
+`tasks/<revision>/` (an accepted task with its report and transcript), `environments/` and
+`bases/`. Each item's `item.json` records the run it came from and its format; an item older than
+the current format is marked outdated, and build or adopt assignments bring it up to date first.
 
 ## Development
 

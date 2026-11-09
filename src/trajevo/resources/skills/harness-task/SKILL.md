@@ -8,6 +8,27 @@ back office), with no shell or files, as in tool-calling and customer-service be
 gets a system prompt, its instruction (or a simulated user to talk to) and the tools; the verifier
 judges the state it leaves and what it said.
 
+## What this track trains
+
+Calling one domain's tools well. The harness has nothing else: no shell, no files, no memory
+beyond the conversation and no compaction of a long context. So every task here should be hard in
+how the tools are used, and fit one conversation:
+
+- **choosing the tool**: among neighbours that look alike (`crm_find_contact` and
+  `crm_search_accounts`), and knowing which one the situation calls for;
+- **exact arguments**: identifiers, enums, formats and units read from earlier results, never guessed;
+- **chains**: one call's result decides the next call's arguments or whether to make it;
+- **reading before writing**: checking the record, the policy or the balance before changing it;
+- **recovering**: a call that fails with an error the agent can act on (a missing field, a stale
+  version, a rate limit, a page that must be fetched next);
+- **keeping to rules**: a policy in the data that forbids or requires an action, and refusing what
+  the user may not have;
+- **conversation**: asking the customer for what is missing, confirming before an irreversible step.
+
+Size tasks for one context: a reference solution of a few to a few dozen calls, tool results kept
+short (list tools page and filter; `max_tool_result_chars` cuts the rest). A task that needs a
+thousand-row export or hours of steps belongs on the Harbor track.
+
 ## The environment
 
 The simulated business world of a direction, in `work/<direction>/environment/`. Build assignments
@@ -44,6 +65,9 @@ environment/
 - Model real systems: names like `crm_update_case`, argument names and errors as a real API has
   them, descriptions written for a colleague who has never seen the system. Give list and search
   tools filters and paging. A failing call returns `isError` with a message an agent can act on.
+- Offer a catalogue, not a tool per task: the operations a real system has (read, search, create,
+  update, cancel, their bulk and admin forms), so a task must pick its tools among others that
+  look plausible. The task's `tools` setting offers each task its share of them.
 - Rules, policies and exceptions live in the data the tools return (documents, records,
   configuration), so tasks can leave them for the agent to find; offer a document search when the
   work needs a knowledge base. Same state and calls give the same result: no clocks or randomness,
@@ -90,12 +114,19 @@ everything it said in a conversation (`answer()` only its last message, often a 
 spelling of a date, amount or phrase. For a semantic answer use `judge(question, criteria)` and pin
 its decisive facts with exact checks too. A wrong or missing result fails; a broken verifier raises.
 
+When the way matters and the state cannot show it (identity verified before the card was frozen, a
+forbidden tool never called), check the calls: `actions()` lists the agent's calls in order, with
+their arguments and whether they failed. Check the one step the rule is about, never the whole
+sequence: other orders and extra reads are fine.
+
 ## Tasks worth having
 
 - Say what is wanted, not how; rules, thresholds and exceptions stay in the data.
 - Real work: several goals in one request, facts carried between apps, records that look in scope
   and are not, a rule that changed. Let the reports tell you whether it is hard enough: a solver
   that finishes in a handful of calls learns little.
+- Hard in the tool use (above), not in arithmetic or prose: the difficulty is in what to call, with
+  what, in which order, and what to do when a call fails.
 - Everything the verifier demands follows from the request, the tools and their data.
 - Each negative check names its boundary and catches a real mistake.
 - A persona gives facts only when asked, may be mistaken or withhold things, and has a goal the

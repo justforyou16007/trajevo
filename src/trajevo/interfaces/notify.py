@@ -35,6 +35,7 @@ READY = ("idle", "closed", "error")
 # the run's journal either way, and the desk reads them with `events` when the operator returns.
 FINISH_WAIT_S = 24 * 3600
 PAUSE_S = 5
+FINISH_PAUSE_MAX_S = 300  # after a run ends, between tries to tell a conversation that does not take messages
 
 
 def journal(root: Path, agent: str | None = None) -> list[dict]:
@@ -65,14 +66,19 @@ def snapshot(store: Store) -> dict:
     parents: dict[str, list[str]] = {}
     work = store.assignments()
     for (direction, name), (key, item) in accepted(store).items():
-        progress[direction] = progress.get(direction, 0) + 1
-        if (work.get(item.get("assignment") or "") or {}).get("kind") == "build":  # a parent a builder made
+        kind = (work.get(item.get("assignment") or "") or {}).get("kind")
+        if kind != "adopt":  # a seed is a parent here, not a task of this run
+            progress[direction] = progress.get(direction, 0) + 1
+        if kind in ("build", "adopt"):  # a parent a builder made, or a seed handed in again
             parents.setdefault(direction, []).append(name)
     actors = store.data["actors"]
     return {"status": store.data["status"], "progress": progress, "parents": {name: sorted(items) for name, items in parents.items()},
-            "counts": {item["id"]: item["count"] for item in store.directions()},
+            "counts": {item["id"]: item["count"] for item in store.directions()}, "target": store.target(),
             "blocked": {name: (actors.get(name, {}).get("declared") or {}).get("note", "")
                         for name, item in store.assignments().items() if item["status"] == "blocked"},
+            "seeds_dropped": {name: f"{item.get('seed')}: {item.get('note', '')}" for name, item in work.items()
+                              if item["kind"] == "adopt" and item["status"] == "unfinished"},
+            "saturated": {name: item.get("reason", "") for name, item in (store.data.get("saturated") or {}).items()},
             "failed": {name: actor["failed"] for name, actor in actors.items() if actor.get("failed")},
             "paused": {name: item.get("reason", "") for name, item in (store.data.get("paused") or {}).items()},
             "unscored": sum(item.get("status") == "unscored" for item in store.submissions().values())}
@@ -104,13 +110,21 @@ def changes(store: Store, before: dict, after: dict) -> list[tuple[str, str]]:
                                    + why_ended(store, after["status"])))
     total_before, total_after = sum(before.get("progress", {}).values()), sum(after["progress"].values())
     if total_after // MILESTONE > total_before // MILESTONE:
-        found.append(("progress", f"{run_name}: {total_after} accepted tasks so far "
+        found.append(("progress", f"{run_name}: {total_after}/{after.get('target') or '-'} accepted tasks so far "
                                   f"({', '.join(f'{name} {count}/{after['counts'].get(name, 0)}' for name, count in sorted(after['progress'].items()))}). "
                                   "Read a few of the newest trajectories in export/ and judge whether they serve the request."))
     for name, count in after["progress"].items():
         wanted = after["counts"].get(name)
         if wanted and count >= wanted > before.get("progress", {}).get(name, 0):
-            found.append(("direction_done", f"{run_name}: direction {name} has its {wanted} accepted tasks."))
+            found.append(("direction_done", f"{run_name}: direction {name} has its share of {wanted} accepted tasks; it "
+                                            "goes on while other directions fall short, up to its cap."))
+    for name, reason in after.get("saturated", {}).items():
+        if name not in before.get("saturated", {}) and "saturated" in before:
+            found.append(("direction_saturated", f"{run_name}: direction {name} is saturated: {reason}. Its derive "
+                                                 "assignments wait while a build assignment makes a new parent, and other "
+                                                 "directions take its places. Read the failed reports: if its world is used "
+                                                 f"up, say what to add (`trajevo tell {run_name} {name} \"...\"`); if it will "
+                                                 "not give more, lower its count with `trajevo plan` or add a direction."))
     for name, note in after["blocked"].items():
         if note != before.get("blocked", {}).get(name):
             found.append(("assignment_blocked", f"{run_name}: assignment {name} is blocked and asks: {note} "
@@ -121,11 +135,17 @@ def changes(store: Store, before: dict, after: dict) -> list[tuple[str, str]]:
             found.append(("parent_accepted", f"{run_name}: direction {name} has a new parent task ({', '.join(new)}); "
                                              f"{len(tasks)} parents so far, and derive assignments start from them. "
                                              "Read it and the direction's summary.md: derived tasks inherit both."))
+    for name, note in after.get("seeds_dropped", {}).items():
+        if name not in before.get("seeds_dropped", {}) and "seeds_dropped" in before:
+            found.append(("seed_dropped", f"{run_name}: {name} could not bring its seed into this run ({note}). Retire "
+                                          "the seed in the library if it is not worth another try, or raise the direction's "
+                                          "`parents` with `trajevo plan` so a build assignment makes one instead."))
     for name, reason in after.get("paused", {}).items():
         if name not in before.get("paused", {}):
             found.append(("direction_stuck", f"{run_name}: direction {name} gets no new assignments: {reason}. "
                                              f"Read their reports and notes, then guide it with `trajevo tell {run_name} {name} \"...\"` "
-                                             "or change its brief with `trajevo plan`; either resumes it."))
+                                             "or change its brief with `trajevo plan`; either resumes it. Meanwhile other "
+                                             "directions take its share; drop it (count 0) if it will not work."))
     if after["unscored"] >= before.get("unscored", 0) + 3:
         found.append(("unscored", f"{run_name}: {after['unscored']} submissions are unscored (a service failed). "
                                   "`trajevo status` shows why; the machine may be overloaded (`trajevo load`)."))
@@ -166,13 +186,13 @@ class Notifier:
         self.launched = os.environ.get("TRAJEVO_LAUNCHED_AT")  # set by `runs.launch`
 
     def scan(self) -> list[tuple[str, str]]:
-        """Record what changed since the last scan. Call only while holding the run. The first scan
-        of a run is only its baseline."""
+        """Record what changed since the last scan, and the run report when one is due. Call only
+        while holding the run. The first scan of a run is only its baseline."""
         current = snapshot(self.store)
         if not self.saved.exists():
             write_json(self.saved, current)
             return []
-        new = changes(self.store, read_json(self.saved), current)
+        new = changes(self.store, read_json(self.saved), current) + self.due_report(current)
         if new:
             seq = max((event["seq"] for event in journal(self.store.root)), default=0)
             append_jsonl(self.store.root / "events.jsonl", [
@@ -180,6 +200,21 @@ class Notifier:
                 for index, (kind, text) in enumerate(new)])
         write_json(self.saved, current)
         return new
+
+    def due_report(self, current: dict) -> list[tuple[str, str]]:
+        """The run report, every `desk.review_minutes` while the run produces."""
+        from trajevo.interfaces.digest import model_errors, report
+        path = self.store.root / "private/desk-report.json"
+        state = read_json(path) if path.is_file() else None
+        now = time.time()
+        if state is None or current["status"] != "producing":
+            write_json(path, {"at": now, "errors": model_errors(self.store)})
+            return []
+        if now - state["at"] < self.config.desk.review_minutes * 60:
+            return []
+        text = report(self.store, self.config, state["at"], state.get("errors", {}))
+        write_json(path, {"at": now, "errors": model_errors(self.store)})
+        return [("report", redact(self.store.root, text))]
 
     def unannounced(self) -> list[dict]:
         root = self.store.root
@@ -234,6 +269,7 @@ class Notifier:
         """After the run was freed: wait until every event is announced, the conversation is gone,
         or another process works on the run. Records nothing new; `scan` ran while holding the run."""
         deadline = time.monotonic() + FINISH_WAIT_S
+        delay = interval
         while self.unannounced() and not self.superseded() and time.monotonic() < deadline:
             try:
                 if await self.deliver() in GONE:
@@ -241,4 +277,5 @@ class Notifier:
             except (RuntimeError, asyncio.TimeoutError, ValueError, KeyError, OSError, LockTimeout):
                 pass
             if self.unannounced():
-                await asyncio.sleep(interval)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, FINISH_PAUSE_MAX_S)  # a closed conversation is asked less and less often

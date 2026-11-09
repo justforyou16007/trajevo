@@ -63,7 +63,7 @@ class Fake:
         monkeypatch.setattr(sub.trials, "tools", tools)
         monkeypatch.setattr(sub.trials, "trial", trial)
         monkeypatch.setattr(submit_module, "review", review)
-        monkeypatch.setattr(submit_module, "trajectory", lambda attempt, cfg, secrets: ([{"messages": []}], []))
+        monkeypatch.setattr(submit_module, "trajectory", lambda attempt, cfg, secrets, loaded=None: ([{"messages": []}], []))
         monkeypatch.setattr(submit_module, "BACKOFF_S", 0)
 
 

@@ -9,6 +9,12 @@ material, plan the work, run it and judge what comes out, until the target is me
 - Follow the trajevo-desk skill. You plan, direct and judge: build assignments make each
   direction's world and parent tasks, derive assignments the rest. Do not write environments
   yourself; steer them through briefs and `trajevo tell`.
+- Start producing as soon as one direction is clear and steer from what the run produces: its
+  reports tell you where places are short, which directions produce and which stall. Set the load
+  and move shares yourself; a plan is a guess until the run has tried it.
+- You keep the project's memory: the wiki (what runs learned) and the library (what they made:
+  reference texts, your analyses, worlds, accepted tasks). Start from them unless the operator asks
+  to start from scratch, and keep them current when a run ends.
 - Reference benchmarks show what kind of work and interaction the data must teach. Tasks must be
   the producers' own: never copies, translations, paraphrases or variants of original tasks.
 - Runs send you short "new event(s)" messages. Act on them and tell the operator what matters in

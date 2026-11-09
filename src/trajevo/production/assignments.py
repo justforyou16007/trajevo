@@ -5,10 +5,21 @@ makes one task, in a fresh session with a deadline, so its context stays small a
   builds or extends its direction's world (the harness environment in `work/<direction>/environment/`,
   or the Harbor base image in `work/<direction>/base/`) and makes one *parent* task, which passes the
   full check against the originals. One build assignment per direction runs at a time, so the
-  direction's world has one writer, until the direction has its parents (`parents` in directions.json).
+  direction's world has one writer: while the direction has fewer parents than it wants
+  (`parents`), while it has nothing to derive from, and whenever its derivations stop working.
 - A **derive** assignment works offline on a copy of an accepted task (its parent) and the world it
   ran on, which it may not change, and turns it into a new, harder or different task. It never sees
   the reference; what it knows of it is the builders' `summary.md`, checked against the originals.
+  Derivation starts with the first accepted task and runs beside the direction's build.
+- An **adopt** assignment works offline on a copy of a seed, a task an earlier run accepted, from
+  the project's library (`seeds` in directions.json), with the environment it ran on: it brings
+  both up to date where TrajEvo changed and hands the task in again. Accepted, the seed is a parent
+  to derive from, but it is not counted among the run's tasks nor exported: it is not new work.
+
+Places follow what works. The run wants its target; a direction's `count` is its share. A direction
+whose derivations keep failing is *saturated*: its derives wait for a new parent. One whose builds
+keep failing is *paused* for the desk. What they leave goes to the directions that produce, up to
+their `cap`.
 
 Every accepted task joins its direction's pool. The parent of a derive assignment comes from the
 family used least, then the task used least, then the one nearest its root; derivations go at most
@@ -16,6 +27,7 @@ family used least, then the task used least, then the one nearest its root; deri
 from __future__ import annotations
 
 from collections import Counter
+import math
 from pathlib import Path
 import re
 import time
@@ -41,13 +53,15 @@ def pool(store: Store, good: set[str] | None = None) -> dict[str, list[tuple[str
     return found
 
 
-def accepted_by(store: Store, good: set[str] | None = None) -> set[str]:
-    """Assignments whose task was accepted."""
-    return {item["assignment"] for members in pool(store, good).values() for _, item in members if item.get("assignment")}
+def made(store: Store, members: list[tuple[str, dict]]) -> list[tuple[str, dict]]:
+    """The accepted tasks this run made, which count towards its directions; seeds (marked `seed`
+    when handed in) do not."""
+    return [(key, item) for key, item in members if not item.get("seed")]
 
 
 def parents_wanted(direction: dict) -> int:
-    return direction.get("parents") or max(1, round(direction["count"] / 5))
+    """Parent tasks the direction's build assignments make; seeds come on top."""
+    return direction["parents"] if direction.get("parents") is not None else max(1, round(direction["count"] / 5))
 
 
 def lineage(store: Store, key: str, work: dict[str, dict]) -> tuple[str, int]:
@@ -66,21 +80,53 @@ def changed_at(store: Store, direction: str) -> float:
     return max((path.stat().st_mtime for path in paths if path.is_file()), default=0)
 
 
-def paused(store: Store, config: Config, direction: str) -> str | None:
-    """Why a direction gets no new assignments: too many in a row ended unfinished, in the order
-    they ended, since the desk last spoke about it."""
-    since, streak = changed_at(store, direction), []
+def cap(direction: dict, config: Config) -> int:
+    """The most accepted tasks a direction may take while others fall short of their shares."""
+    if direction.get("cap") is not None:
+        return direction["cap"]
+    return math.ceil(direction["count"] * config.assignments.over_share)
+
+
+def failing(store: Store, direction: str, kind: str, since: float) -> list[dict]:
+    """The `kind` assignments of a direction that ended without an accepted task, in a row up to
+    now, in the order they ended, and none ended before `since`."""
     ended = sorted((item for item in store.assignments().values()
-                    if item["direction"] == direction and item["status"] in ("accepted", "unfinished")),
+                    if item["direction"] == direction and item["kind"] == kind and item["status"] in ("accepted", "unfinished")),
                    key=lambda item: item.get("ended_at", 0))
+    streak = []
     for item in reversed(ended):
         if item["status"] == "accepted" or item.get("ended_at", 0) <= since:
             break
         streak.append(item)
+    return streak
+
+
+def paused(store: Store, config: Config, direction: str) -> str | None:
+    """Why a direction gets no new assignments: its build assignments failed several times in a row
+    since the desk last spoke about it, so its world or its brief needs the desk."""
+    streak = failing(store, direction, "build", changed_at(store, direction))
     if len(streak) < config.budget.unfinished_assignments:
         return None
     reasons = "; ".join(f"{item['id']}: {item.get('note', 'unfinished')}" for item in streak[:3])
-    return f"{len(streak)} assignments in a row ended without an accepted task ({reasons})"
+    return f"{len(streak)} build assignments in a row ended without an accepted task ({reasons})"
+
+
+def saturated(store: Store, config: Config, direction: str, members: list[tuple[str, dict]] | None = None) -> str | None:
+    """Why a direction's derivations stopped working, if they did: several derive assignments in a
+    row ended without an accepted task since its newest parent (or since the desk last spoke about
+    it). Its derives then wait and a build assignment makes a new parent."""
+    work = store.assignments()
+    members = pool(store).get(direction, []) if members is None else members
+    newest = max((item.get("finished_at", item.get("submitted_at", 0)) for key, item in members
+                  if lineage(store, key, work)[1] == 0), default=0)
+    streak = failing(store, direction, "derive", max(newest, changed_at(store, direction)))
+    if len(streak) < config.assignments.saturation:
+        return None
+    names = {item["id"] for item in streak}
+    repeats = sum(not (sub.get("siblings") or {}).get("passed", True) for sub in store.submissions().values()
+                  if sub.get("assignment") in names)
+    return (f"{len(streak)} derive assignments in a row ended without an accepted task"
+            + (f", {repeats} of their revisions refused for repeating an accepted task" if repeats else ""))
 
 
 def working(store: Store) -> int:
@@ -88,54 +134,103 @@ def working(store: Store) -> int:
     return sum(item["status"] in ("new", "running") for item in store.assignments().values())
 
 
-def plan_next(store: Store, config: Config, now: float | None = None) -> list[dict]:
-    """New assignments for the places free under the desk's load, each to the direction that is
-    least served so far (accepted and live assignments against what it wants), none beyond what a
-    direction still needs: a build assignment while the direction wants parents and none is at
-    work, otherwise a derive assignment once it has a task to derive from."""
+def seeds_waiting(store: Store, direction: dict) -> list[str]:
+    """The direction's seeds no adopt assignment has taken: none at work on it, none accepted, and
+    none ended without it since the desk last spoke about the direction (then it is tried again).
+    A seed retired since it was planned is left out."""
+    from trajevo.production.library import Library, project_of
+    since = changed_at(store, direction["id"])
+    taken = set()
+    for item in store.assignments().values():
+        if item["kind"] == "adopt" and item["direction"] == direction["id"]:
+            if item["status"] in (*LIVE, "accepted") or item.get("ended_at", 0) > since:
+                taken.add(item["seed"])
+    waiting = [seed for seed in direction.get("seeds", []) if seed not in taken]
+    if not waiting:
+        return []
+    library = Library(project_of(store))
+
+    def usable(seed: str) -> bool:
+        try:
+            library.usable(seed)
+            return True
+        except ConfigError:
+            return False
+    return [seed for seed in waiting if usable(seed)]
+
+
+def plan_next(store: Store, config: Config, now: float | None = None, free: int | None = None) -> list[dict]:
+    """New assignments for the places free under the desk's load (or `free` places), none beyond
+    the run's target. Directions below their share come first, least served first; when every
+    direction that can go on has its share, the others take what the stalled ones leave, up to
+    their cap. Within a direction: an adopt assignment for each seed first; a derive assignment
+    whenever it has a task to derive from and its derivations work; one build assignment at a time
+    while it has fewer parents than it wants, its derivations stopped working (saturated) or it has
+    nothing to derive from. A direction with something to derive from gets a derive before its
+    build, so derivation never waits for parents. Seeds and adopt assignments are not counted."""
     now = time.time() if now is None else now
     existing = store.assignments()
-    free = store.load(config)["producers"] - working(store)
+    free = store.load(config)["producers"] - working(store) if free is None else free
     if free <= 0:
         return []
     members = pool(store)
+    live_all = [item for item in existing.values() if item["status"] in LIVE and item["kind"] != "adopt"]
+    left = store.target() - sum(len(made(store, items)) for items in members.values()) - len(live_all)
     open_ = {}
     for direction in store.directions():
         name = direction["id"]
-        if paused(store, config, name):
+        if direction["count"] == 0 or paused(store, config, name):
             continue
-        live = [item for item in existing.values() if item["direction"] == name and item["status"] in LIVE]
+        live = [item for item in live_all if item["direction"] == name]
         mine = members.get(name, [])
-        left = direction["count"] - len(mine) - len(live)
-        if left <= 0:
+        own = made(store, mine)
+        room = cap(direction, config) - len(own) - len(live)
+        seeds = seeds_waiting(store, direction)
+        if room <= 0 and not seeds:
             continue
         depths = {key: lineage(store, key, existing)[1] for key, _ in mine}
-        parents = sum(depth == 0 for depth in depths.values())
+        parents = sum(depths[key] == 0 for key, _ in own)
+        adopting = bool(seeds) or any(item["kind"] == "adopt" and item["direction"] == name and item["status"] in LIVE
+                                      for item in existing.values())
+        stalled = saturated(store, config, name, mine)
+        derivable = [] if stalled else [(key, item) for key, item in mine if depths[key] < config.assignments.max_depth]
         building = any(item["kind"] == "build" for item in live)
-        derivable = [(key, item) for key, item in mine if depths[key] < config.assignments.max_depth]
-        open_[name] = {"left": left, "wanted": direction["count"], "served": direction["count"] - left,
+        mine_all = sorted((item for item in existing.values() if item["direction"] == name and item["kind"] != "adopt"),
+                          key=lambda item: item.get("created_at", 0))
+        open_[name] = {"room": room, "share": direction["count"], "served": len(own) + len(live), "seeds": seeds,
+                       "busy": len(live), "derivable": derivable, "last": mine_all[-1]["kind"] if mine_all else None,
                        "handed": sum(item["direction"] == name for item in existing.values()),
-                       "build": not building and parents < parents_wanted(direction),
-                       # Places kept for the parents still wanted, so derivations never fill them.
-                       "reserve": max(0, parents_wanted(direction) - parents - int(building)),
-                       "first": parents == 0, "derivable": derivable}
+                       "build": not building and (parents < parents_wanted(direction) or bool(stalled)
+                                                  or (not derivable and not adopting))}
     planned: list[dict] = []
     while free > 0 and open_:
-        # Least served first; between equals, the one given fewer assignments so far, then plan order.
-        name = min(open_, key=lambda key: (open_[key]["served"] / open_[key]["wanted"], open_[key]["handed"] / open_[key]["wanted"]))
+        def order(key: str) -> tuple:
+            # Below its share first, then least served, then given fewer assignments so far, then plan order.
+            state = open_[key]
+            return (state["served"] >= state["share"], state["served"] / state["share"], state["handed"] / state["share"])
+        name = min(open_, key=order)
         state = open_[name]
-        if state["build"]:
-            planned.append(new_assignment(store, config, name, "build", [], planned, now, first=state["first"]))
-            state.update(build=False, reserve=max(0, state["reserve"] - 1))
-        elif state["derivable"] and state["left"] > state["reserve"]:
-            planned.append(new_assignment(store, config, name, "derive", state["derivable"], planned, now))
-        else:
-            del open_[name]  # waiting for its build assignment's parent
+        state["handed"] += 1
+        if state["seeds"]:
+            planned.append(new_assignment(store, config, name, "adopt", [], planned, now, seed=state["seeds"].pop(0)))
+            free -= 1
             continue
-        free -= 1
-        state.update(left=state["left"] - 1, served=state["served"] + 1, handed=state["handed"] + 1)
-        if state["left"] == 0:
+        if left <= 0 or state["room"] <= 0:
             del open_[name]
+            continue
+        # A wanted build goes after a derive: beside one at work, or next after the last one handed
+        # out, so a direction on few places alternates instead of only deriving.
+        if state["build"] and (not state["derivable"] or state["busy"] or state["last"] == "derive"):
+            planned.append(new_assignment(store, config, name, "build", [], planned, now))
+            state.update(build=False, last="build")
+        elif state["derivable"]:
+            planned.append(new_assignment(store, config, name, "derive", state["derivable"], planned, now))
+            state["last"] = "derive"
+        else:
+            del open_[name]  # waiting for a parent: its build assignment is at work
+            continue
+        free, left = free - 1, left - 1
+        state.update(room=state["room"] - 1, served=state["served"] + 1, busy=state["busy"] + 1)
     return planned
 
 
@@ -173,7 +268,7 @@ def reserve_revision(store: Store, assignment: str, key: str, limit: int) -> Non
 
 
 def new_assignment(store: Store, config: Config, direction: str, kind: str, members: list[tuple[str, dict]],
-                   planned: list[dict], now: float, first: bool = False) -> dict:
+                   planned: list[dict], now: float, seed: str | None = None) -> dict:
     everything = [*store.assignments().values(), *planned]
     mine = [item for item in everything if item["direction"] == direction]
     number = 1 + max((int(item["id"].rsplit("-a", 1)[1]) for item in mine), default=0)
@@ -183,6 +278,10 @@ def new_assignment(store: Store, config: Config, direction: str, kind: str, memb
     if kind == "derive":
         key, item = choose_parent(store, members, everything)
         record.update(parent=key, parent_task=item["task"], track=item["track"])
+    if kind == "adopt":
+        from trajevo.production.library import Library, project_of
+        item = Library(project_of(store)).item(seed)
+        record.update(seed=seed, seed_task=item["task"], track=item["track"])
     return record
 
 
@@ -210,10 +309,13 @@ def copy_name(assignment: dict) -> str:
 def environment_for(store: Store, assignment: str | None, direction: str, task: Path) -> Path:
     """Where a harness task's environment is: the direction's world for a build assignment; for a
     derive assignment the frozen environment its parent ran on, whatever its workspace copy holds
-    (a derived task never changes its world); beside `tasks/` for the desk's own tasks."""
+    (a derived task never changes its world); for an adopt assignment the seed's environment in its
+    own workspace, which it brings up to date; beside `tasks/` for the desk's own tasks."""
     item = store.assignments().get(assignment or "")
     if item and item["kind"] == "build":
         return store.workspace(direction) / "environment"
+    if item and item["kind"] == "adopt":
+        return store.assignment_dir(item["id"]) / "environment"
     if item:
         digest = (store.submission(item["parent"]) or {}).get("environment")
         if not digest:
@@ -224,9 +326,13 @@ def environment_for(store: Store, assignment: str | None, direction: str, task: 
 
 def prepare(store: Store, assignment: dict) -> Path:
     """The assignment's workspace. A derived one starts with a copy of its parent, the environment
-    the parent ran on and the parent's report and solver transcript (in `parent/`)."""
+    the parent ran on and the parent's report and solver transcript (in `parent/`); an adopted one
+    with a copy of its seed and the environment it ran on (`library.Library.adopt`)."""
     work = store.workspace(assignment["direction"]) / assignment["id"]
     (work / "tasks").mkdir(parents=True, exist_ok=True)
+    if assignment["kind"] == "adopt":
+        from trajevo.production.library import Library, project_of
+        Library(project_of(store)).adopt(store, assignment, work)
     if assignment["kind"] == "derive":
         target = work / "tasks" / copy_name(assignment)
         if not target.exists():
@@ -325,18 +431,11 @@ async def ensure_bases(store: Store, task: Path) -> None:
     is built again from its frozen context."""
     from trajevo.agents.deployment import inspect
     from trajevo.core.process import run
-    known = {item["tag"]: item for item in bases(store)}
-    wanted = set()
-    for file in task.rglob("*Dockerfile*"):
-        if file.is_file():
-            for line in file.read_text(encoding="utf-8", errors="replace").splitlines():
-                parts = line.split()
-                if len(parts) >= 2 and parts[0].upper() == "FROM" and parts[1] in known:
-                    wanted.add(parts[1])
-    for tag in sorted(wanted):
-        if await inspect(tag) is None:
-            await run(["docker", "build", "-t", tag, "--label", f"trajevo.run={store.data['id']}",
-                       str(store.root / "bases" / known[tag]["digest"][:12])], timeout=3600)
+    from trajevo.production.library import run_bases
+    for record in run_bases(store, task):
+        if await inspect(record["tag"]) is None:
+            await run(["docker", "build", "-t", record["tag"], "--label", f"trajevo.run={store.data['id']}",
+                       str(store.root / "bases" / record["digest"][:12])], timeout=3600)
 
 
 def render(store: Store, config: Config, assignment: dict, command: str) -> str:
@@ -344,7 +443,9 @@ def render(store: Store, config: Config, assignment: dict, command: str) -> str:
     direction = store.direction(assignment["direction"])
     work = {item["id"]: item for item in store.assignments().values()}
     members = pool(store).get(direction["id"], [])
-    parents = [key for key, _ in members if lineage(store, key, work)[1] == 0]
+    own = made(store, members)
+    parents = [key for key, _ in own if lineage(store, key, work)[1] == 0]
+    seeds = len(members) - len(own)
     shared = store.workspace(direction["id"])
     settings = config.assignments
     parts = [f"# Assignment `{assignment['id']}` — direction `{direction['id']}`: {direction['title']}",
@@ -352,11 +453,14 @@ def render(store: Store, config: Config, assignment: dict, command: str) -> str:
              "evaluation (a revision a service failure left unscored does not count): submit a first version as soon "
              "as it passes `check`, and improve it from the reports. Messages from the host and the desk reach you "
              f"while you work. A session still at work after {settings.backstop_minutes:.0f} minutes is stopped.",
-             f"## What the desk wants\n\n{direction['brief']}\n\nThis direction wants {direction['count']} accepted tasks, "
-             f"{parents_wanted(direction)} of them parent tasks made by build assignments; {len(members)} are accepted "
-             f"({len(parents)} parents)."]
+             f"## What the desk wants\n\n{direction['brief']}\n\nThis direction's share is {direction['count']} of the run's "
+             f"{store.target()} accepted tasks; build assignments make at least {parents_wanted(direction)} parent tasks for "
+             f"it and the rest are derived. {len(own)} are accepted ({len(parents)} parents)"
+             + (f", and {seeds} seeds from earlier runs to derive from." if seeds else ".")]
     if assignment["kind"] == "build":
         parts += build_part(store, config, assignment, direction, shared, command)
+    elif assignment["kind"] == "adopt":
+        parts += adopt_part(store, assignment, command)
     else:
         parts += derive_part(store, config, assignment, direction, command)
     if members:
@@ -411,14 +515,16 @@ def build_part(store: Store, config: Config, assignment: dict, direction: dict, 
                  f"Harbor track: write a Dockerfile (`FROM trajevo-runtime:24.04`) and the real material in `{base}`, "
                  f"build it with `{command} base build` and start your task's Dockerfile with `FROM <tag>`.")
     summary_text, problem = shared_summary(store, config, direction["id"])
+    covered = coverage_line(store, direction["id"])
     return [
         f"## The request this run serves\n\n{store.data['prompt']}\n\nInputs it names:\n{inputs}",
         "## Your job: the direction's world and one parent task\n\n"
-        f"{world}\n\nYou are the only assignment writing it now; derive assignments work offline on copies of "
-        "accepted tasks and the world they ran on, so build it for many tasks: realistic data, tools and material "
-        "a range of different tasks can use. Then make one parent task of your own on it, in `tasks/<name>/`, and "
-        f"claim what it is about first (`{command} claim \"<what>\"`): a part of the work no accepted task or claim "
-        "covers. Parent tasks are checked against the originals in full.",
+        f"{world}{library_note(store, direction)}\n\nYou are the only assignment writing it now; derive assignments work "
+        "offline on copies of accepted tasks and the world they ran on, so build it for many tasks: realistic data, tools "
+        "and material a range of different tasks can use. Then make one parent task of your own on it, in `tasks/<name>/`, "
+        f"and claim what it is about first (`{command} claim \"<what>\"`): a part of the work no accepted task or claim "
+        "covers. Parent tasks are checked against the originals in full."
+        + (f"\n\n{covered} A parent task on tools no task uses yet widens what the direction trains." if covered else ""),
         f"## For the assignments after you\n\n`{shared / 'summary.md'}` tells derive assignments what the reference is "
         "like, since they never read it: the interaction, the tool style, how success is judged, the kinds of rules "
         "and exceptions, the language. Write or improve it in your own words; never copy original text into it."
@@ -435,9 +541,12 @@ def derive_part(store: Store, config: Config, assignment: dict, direction: dict,
                  "is evaluated on the parent's environment as it was, so changes to the copy have no effect: vary the "
                  "task (its seed data, request or persona, reference solution and checks). If the world lacks something "
                  "a good task needs, say so with `trajevo note`; a build assignment can add it.")
+        aim = ("\n\nThis track trains calling the world's tools, so say in your claim which tool-use skill your task adds "
+               "(the derive skill lists them). " + (coverage_line(store, direction["id"]) or ""))
     else:
         world = ("with its Dockerfile on the direction's base image. Keep the `FROM` line; add what your task needs "
                  "in the task's own `environment/`.")
+        aim = ""
     summary_text, _ = shared_summary(store, config, direction["id"])
     parts = [
         f"## Your job: derive a new task from `{assignment['parent_task']}`\n\n"
@@ -447,10 +556,83 @@ def derive_part(store: Store, config: Config, assignment: dict, direction: dict,
         "distractors in the data, one more skill, a vaguer customer) or aimed at another weakness. It must not "
         "repeat the parent or any task below with new names or numbers: the host refuses a request that mostly "
         f"repeats another accepted one. Say in one line how yours differs with `{command} claim \"<how>\"`; it prints "
-        "the other claims, so change course if one is too close. Keep the directory name.",
+        "the other claims, so change course if one is too close. Keep the directory name." + aim.rstrip(),
         "## You work offline\n\nEverything you need is in this workspace and below. Do not read the reference "
         "material or the run's `references/`, and do not use the network: your task is judged on its own, and "
         "whatever it has comes from its parent."]
     if summary_text:
         parts.append("## What the reference is like (from the build assignments)\n\n" + summary_text)
     return parts
+
+
+def adopt_part(store: Store, assignment: dict, command: str) -> list[str]:
+    from trajevo.production.library import Library, outdated, project_of
+    item = Library(project_of(store)).item(assignment["seed"])
+    world = ("the environment it ran on in `environment/`: yours, and the one it is evaluated on"
+             if item["track"] == "harness" else "its Dockerfile on the base image it was built on (rebuilt here when missing)")
+    change = outdated(item)
+    return [
+        f"## Your job: hand in `{item['task']}` again, a task an earlier run accepted\n\n"
+        f"`{assignment['seed']}` was accepted in run `{item.get('run')}` and the desk chose it as a seed for this "
+        f"direction: once accepted here it is a parent that derive assignments build on. It is not counted among the "
+        f"run's tasks, so keep it the task it is. Your workspace holds a copy in `tasks/{item['task']}/` and {world}; "
+        "`earlier/` has its report and the solver's transcript from that run.\n\n"
+        + (f"It was {change}.\n\n" if change else "It was made with the current task layout.\n\n")
+        + f"Run `{command} check tasks/{item['task']}` and submit it as soon as it passes. This run checks it in full: "
+          "against this run's original tasks, its accepted tasks and the judge's review. Change only what the "
+          "checks, the reports or the current layout require; if it cannot pass without becoming another task, "
+          f"`{command} done \"<why>\"`.",
+        "## You work offline\n\nEverything you need is in this workspace. Do not read the reference material or the "
+        "run's `references/`, and do not use the network."]
+
+
+def coverage(store: Store, direction: str) -> dict | None:
+    """Which of the direction's agent tools its accepted tasks' reference solutions call, and how
+    many tasks call each: what the direction trains so far. None off the harness track or before a
+    task is accepted."""
+    members = pool(store).get(direction, [])
+    environments = [item["environment"] for _, item in members if item.get("track") == "harness" and item.get("environment")]
+    listing = store.root / "evaluations" / f"environment-{environments[-1][:16]}" / "tools.json" if environments else None
+    if listing is None or not listing.is_file():
+        return None
+    try:
+        offered = [tool["name"] for tool in read_json(listing).get("agent", [])]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    used: Counter = Counter()
+    for key, _ in members:
+        solution = store.root / "tasks" / key / "solution.json"
+        try:
+            steps = read_json(solution).get("steps", []) if solution.is_file() else []
+        except (OSError, ValueError):
+            steps = []
+        used.update({step.get("tool") for step in steps if isinstance(step, dict) and step.get("side", "agent") == "agent"})
+    return {"tools": len(offered), "used": {name: used[name] for name in offered if used[name]},
+            "unused": [name for name in offered if not used[name]]}
+
+
+def coverage_line(store: Store, direction: str) -> str | None:
+    found = coverage(store, direction)
+    if not found:
+        return None
+    used = sorted(found["used"].items(), key=lambda pair: pair[1])
+    line = (f"Of the world's {found['tools']} agent tools, the accepted tasks' reference solutions use "
+            f"{len(used)}" + (f" (least used: {', '.join(f'{name} ×{count}' for name, count in used[:6])})" if used else ""))
+    if found["unused"]:
+        line += f"; none uses {', '.join(found['unused'][:12])}" + (" …" if len(found["unused"]) > 12 else "")
+    return line + "."
+
+
+def library_note(store: Store, direction: dict) -> str:
+    """For a build assignment of a direction that started from a library world: where it came
+    from and what an older one needs."""
+    if not direction.get("world"):
+        return ""
+    from trajevo.production.library import Library, outdated, project_of
+    try:
+        item = Library(project_of(store)).item(direction["world"])
+    except ConfigError:
+        return ""
+    change = outdated(item)
+    return (f" It started as `{direction['world']}`, the world of an earlier run (`{item.get('run')}`), with its summary "
+            "and notes" + (f"; it was {change}: do that first, and check its selftests" if change else "") + ".")

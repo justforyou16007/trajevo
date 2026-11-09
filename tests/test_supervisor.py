@@ -155,13 +155,14 @@ async def test_desk_guidance_reaches_running_assignments_and_later_ones(tmp_path
     assert "refunds above 500" in (store.workspace("ops") / "guidance.md").read_text(encoding="utf-8")
 
 
-async def test_idle_assignments_end_and_a_direction_that_keeps_failing_pauses(tmp_path, monkeypatch):
+async def test_failing_derivations_bring_a_build_and_failing_builds_pause_the_direction(tmp_path, monkeypatch):
     store, cfg, sup = wired(tmp_path, monkeypatch, ONE, budget={"author_nudges": 1, "unfinished_assignments": 2})
     store.set_load(cfg, producers=1)
     await asyncio.wait_for(sup.run(), 10)
     assert store.data["status"] == "incomplete"
     ended = [item for item in store.assignments().values() if item["status"] == "unfinished"]
-    assert len(ended) == 2 and "ops" in store.data["paused"]
+    assert [item["kind"] for item in ended] == ["derive"] * 3 + ["build"] * 2  # saturated after 3, paused after 2 builds
+    assert "ops" in store.data["saturated"] and "ops" in store.data["paused"]
     assert all("You are idle" in "\n".join(Session.sessions[item["id"]].sent) for item in ended)
 
 
@@ -170,6 +171,17 @@ async def test_the_run_completes_when_every_direction_has_its_tasks(tmp_path, mo
     accept(store, "ops", "t1")
     await asyncio.wait_for(sup.run(), 10)
     assert store.data["status"] == "completed" and store.assignments() == {}
+    assert len(list((tmp_path / ".trajevo/library/tasks").iterdir())) == 1  # kept for later runs
+
+
+async def test_assignments_left_when_the_run_completes_are_cancelled_not_stopped(tmp_path, monkeypatch):
+    store, cfg, sup = wired(tmp_path, monkeypatch, [{"id": "ops", "title": "Ops", "brief": "b", "count": 2}])
+    store.set_load(cfg, producers=1)
+    await sup.fill()
+    accept(store, "ops", "t2", at=2)
+    await asyncio.wait_for(sup.run(), 10)
+    item = store.assignments()["ops-a001"]
+    assert store.data["status"] == "completed" and item["status"] == "cancelled" and "stopped_at" not in item
 
 
 async def test_continuing_gives_stopped_time_back_and_resumes_failed_sessions(tmp_path, monkeypatch):

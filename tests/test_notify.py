@@ -72,6 +72,26 @@ def test_run_changes_become_events_once_and_redacted(tmp_path, config):
     assert read_json(store.root / "private/desk-snapshot.json")["status"] == "producing"
 
 
+async def test_a_producing_run_sends_its_desk_a_report_every_interval(tmp_path, config):
+    store = owned_run(tmp_path, config)
+    store.data["status"] = "producing"
+    notifier = Notifier(store, load_config(config), Client())
+    store.set_load(load_config(config), producers=1)
+    notifier.scan()  # the baseline
+    store.save_submission("s1-t1", {"direction": "s1", "task": "t1", "track": "harness", "status": "accepted", "submitted_at": 1,
+                                    "finished_at": time.time()})
+    ledger.record(store, "s1-t1", "submission", store.root / "submissions" / "s1-t1.json")
+    store.save_submission("s1-t2", {"direction": "s1", "task": "t2", "status": "rejected", "finished_at": time.time(),
+                                    "attempts": [{"graded": True, "passed": False}]})
+    assert [kind for kind, _ in notifier.scan()] == []  # not due yet
+    report = read_json(store.root / "private/desk-report.json")
+    write_json(store.root / "private/desk-report.json", {**report, "at": report["at"] - 16 * 60})
+    (kind, text), = notifier.scan()
+    assert kind == "report" and "1/5 accepted tasks" in text and "- s1: 1/5 (cap 10); +1 -1; rejected for solver failed" in text
+    assert "Places:" in text and "Machine:" in text and "trajevo load" in text
+    assert "3 more assignments would start with more places" in text  # 4 tasks left, one place under the load
+
+
 async def test_notices_reach_the_conversation_only_when_it_can_take_them(tmp_path, config):
     store = owned_run(tmp_path, config)
     write_json(store.root / "private/access.json", {"producer": "own-token"})

@@ -82,12 +82,13 @@ async def host_session(deployment, actor_id: str, role: str, skills: tuple[str, 
     work.mkdir(parents=True, exist_ok=True)
     for folder in (".claude", ".codex"):
         (home / folder).mkdir(parents=True, exist_ok=True)
-    for folder in (".claude/skills", ".agents/skills"):
-        for skill in skills:
-            # Refreshed on every start, so a continued session reads the current skills.
-            target = work / folder / skill
-            shutil.rmtree(target, ignore_errors=True)
-            shutil.copytree(Path(__file__).resolve().parents[1] / "resources/skills" / skill, target)
+    # Where the session's CLI looks for skills: Claude Code in .claude/skills, Codex in .agents/skills.
+    folder = ".agents/skills" if config.role(role).harness == "codex" else ".claude/skills"
+    for skill in skills:
+        # Refreshed on every start, so a continued session reads the current skills.
+        target = work / folder / skill
+        shutil.rmtree(target, ignore_errors=True)
+        shutil.copytree(Path(__file__).resolve().parents[1] / "resources/skills" / skill, target)
     env = {**deployment.model_env(role, log_id, local=True), **(extra_env or {}),
            "HOME": str(home), "USERPROFILE": str(home), "CLAUDE_CONFIG_DIR": str(home / ".claude"), "CODEX_HOME": str(home / ".codex")}
     if config.role(role).harness == "codex":

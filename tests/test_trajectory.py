@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from trajevo.data.trajectory import AUX, COMPACTION, CONTINUATION, MAIN, SUBAGENT, build_segments, render_transcript, signature, summarize
+from trajevo.data.trajectory import AUX, COMPACTION, CONTINUATION, MAIN, SUBAGENT, build_segments, render_transcript, signature
 
 TOOLS = [{"type": "function", "function": {"name": "sh"}}]
 MARKERS = ["summarize the conversation"]
@@ -48,7 +48,7 @@ def test_single_chain_final_call_is_the_trajectory(tmp_path: Path) -> None:
     segments = build_segments(log, MARKERS)
     assert [s.kind for s in segments] == [MAIN]
     assert segments[0].messages[-1] == a2 and len(segments[0].messages) == 5
-    assert summarize(segments)["n_calls"] == 2
+    assert sum(s.n_calls for s in segments) == 2
 
 
 def test_rewritten_history_and_reordered_args_still_link(tmp_path: Path) -> None:
@@ -75,7 +75,7 @@ def test_in_place_compaction_then_continuation(tmp_path: Path) -> None:
     segments = build_segments(log, MARKERS)
     assert [(s.kind, s.compacted) for s in segments] == [(MAIN, True), (CONTINUATION, False)]
     assert segments[0].messages[-1]["content"] == summary["content"]
-    assert summarize(segments)["n_compactions"] == 1
+    assert sum(s.kind == COMPACTION or s.compacted for s in segments) == 1
     transcript = render_transcript(segments)
     assert "compaction summary" in transcript and "starts from a summary" in transcript
 

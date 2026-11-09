@@ -16,7 +16,7 @@ from trajevo.core.state import Store
 from trajevo.production import ledger, references
 
 CRITERIA = ("behavior_in_task_description", "behavior_in_tests", "not_a_variant", "negative_checks_bounded",
-            "work_is_required", "solution_is_derived", "realistic_materials", "language")
+            "work_is_required", "solution_is_derived", "realistic_materials", "language", "fits_the_track")
 MATERIAL_LIMIT = 60_000
 ORIGINAL_LIMIT = 6_000
 TIMEOUT_S = 1800  # a judge reasoning through its whole budget takes longer than aiohttp's five-minute default

@@ -11,7 +11,7 @@ from trajevo.production import ledger
 TWO = [{"id": "a", "title": "A", "brief": "Work on a", "count": 3}, {"id": "b", "title": "B", "brief": "Work on b", "count": 2}]
 
 
-def accept(store, direction, task, assignment=None, at=1.0, track="harness", instruction=None):
+def accept(store, direction, task, assignment=None, at=1.0, track="harness", instruction=None, seed=None):
     """An accepted task as `trajevo submit` leaves it: frozen, its environment kept, in the ledger."""
     key = f"{direction}-{task}-{int(at * 1000):016x}"
     frozen = store.root / "tasks" / key
@@ -22,7 +22,7 @@ def accept(store, direction, task, assignment=None, at=1.0, track="harness", ins
     (store.root / "environments" / digest[:16] / "servers").mkdir(parents=True, exist_ok=True)
     write_json(store.root / "environments" / digest[:16] / "environment.json", {"servers": []})
     store.save_submission(key, {"key": key, "direction": direction, "task": task, "track": track, "environment": digest,
-                                "status": "accepted", "submitted_at": at, "assignment": assignment,
+                                "status": "accepted", "submitted_at": at, "assignment": assignment, **({"seed": seed} if seed else {}),
                                 "attempts": [{"graded": True, "passed": True, "agent_tool_calls": 7}]})
     ledger.record(store, key, "submission", store.root / "submissions" / f"{key}.json")
     return key
@@ -45,7 +45,7 @@ def test_each_direction_starts_with_one_build_assignment(tmp_path):
     assert planner.plan_next(store, cfg) == []  # nothing to derive from yet, and one builder each
 
 
-def test_an_accepted_parent_starts_derivation_and_builds_go_on_until_the_parents(tmp_path):
+def test_derivation_starts_with_the_first_parent_beside_the_next_build(tmp_path):
     store = run_at(tmp_path, directions=[{"id": "a", "title": "A", "brief": "b", "count": 10, "parents": 2}])
     cfg = config()
     store.data["assignments"]["a-a001"] = {"id": "a-a001", "direction": "a", "kind": "build", "parent": None,
@@ -53,11 +53,12 @@ def test_an_accepted_parent_starts_derivation_and_builds_go_on_until_the_parents
     first = accept(store, "a", "t1", assignment="a-a001", at=1)
     store.set_load(cfg, producers=4)
     planned = planner.plan_next(store, cfg)
-    assert [item["kind"] for item in planned] == ["build", "derive", "derive", "derive"]
-    assert all(item["parent"] == first for item in planned[1:])
+    assert [item["kind"] for item in planned] == ["derive", "build", "derive", "derive"]  # derivation never waits
+    assert all(item["parent"] == first for item in planned if item["kind"] == "derive")
     adopt(store, planned)
-    store.data["assignments"]["a-a002"]["status"] = "accepted"
-    accept(store, "a", "t2", assignment="a-a002", at=2)  # the second parent: no more builds
+    build = next(item["id"] for item in planned if item["kind"] == "build")
+    store.data["assignments"][build]["status"] = "accepted"
+    accept(store, "a", "t2", assignment=build, at=2)  # the second parent: no more builds
     store.set_load(cfg, producers=6)
     assert [item["kind"] for item in planner.plan_next(store, cfg)] == ["derive", "derive", "derive"]
 
@@ -149,12 +150,68 @@ def test_trouble_summarises_why_a_task_was_refused():
     assert planner.trouble(item) == "behavior_in_tests: checks the wording; the solver failed: wrong total"
 
 
-def test_places_for_the_parents_still_wanted_are_kept_from_derivations(tmp_path):
+def test_on_one_place_a_direction_alternates_derives_with_the_builds_it_wants(tmp_path):
+    store = run_at(tmp_path, directions=[{"id": "a", "title": "A", "brief": "b", "count": 10, "parents": 3}])
+    cfg = config()
+    store.set_load(cfg, producers=1)
+    store.data["assignments"]["a-a001"] = {"id": "a-a001", "direction": "a", "kind": "build", "parent": None,
+                                           "status": "accepted", "created_at": 1}
+    accept(store, "a", "t1", assignment="a-a001", at=1)
+    kinds = []
+    for round_ in range(4):  # each assignment ends (unfinished, so nothing new to count) before the next place
+        (item,) = planner.plan_next(store, cfg, now=10 + round_)
+        kinds.append(item["kind"])
+        store.data["assignments"][item["id"]] = {**item, "status": "cancelled", "ended_at": 10 + round_}
+    assert kinds == ["derive", "build", "derive", "build"]
+
+
+def test_the_first_plan_fixes_the_target_and_later_shares_do_not_move_it(tmp_path):
+    from trajevo.production.directions import plan
+    store = run_at(tmp_path, directions=[{"id": "a", "title": "A", "brief": "b", "count": 20},
+                                         {"id": "b", "title": "B", "brief": "b", "count": 20}])
+    plan(store, [{"id": "a", "brief": "b", "count": 30}, {"id": "b", "brief": "b", "count": 0}])
+    assert store.target() == 40  # b dropped: a takes its places, the run still wants 40
+    plan(store, {"target": 50, "directions": [{"id": "a", "brief": "b", "count": 30}]})
+    assert store.target() == 50
+
+
+def test_nothing_is_handed_out_beyond_the_run_target(tmp_path):
     store = run_at(tmp_path, directions=[{"id": "a", "title": "A", "brief": "b", "count": 3, "parents": 3}])
     cfg = config()
     accept(store, "a", "one", at=1)
     store.set_load(cfg, producers=4)
-    assert [item["kind"] for item in planner.plan_next(store, cfg)] == ["build"]  # the other place waits for a parent
+    assert [item["kind"] for item in planner.plan_next(store, cfg)] == ["derive", "build"]  # two tasks are left
+
+
+def test_a_saturated_direction_waits_for_a_new_parent_and_others_take_its_places(tmp_path):
+    store = run_at(tmp_path, directions=[{"id": "a", "title": "A", "brief": "b", "count": 4, "parents": 1},
+                                         {"id": "b", "title": "B", "brief": "b", "count": 4, "parents": 1}])
+    cfg = config(assignments={"saturation": 2})
+    os.utime(store.root / "directions.json", (1, 1))
+    for direction in ("a", "b"):
+        store.data["assignments"][f"{direction}-a001"] = {"id": f"{direction}-a001", "direction": direction, "kind": "build",
+                                                          "status": "accepted", "created_at": 1, "ended_at": 2}
+        accept(store, direction, f"{direction}-root", assignment=f"{direction}-a001", at=1)
+    now = time.time()
+    for number in (2, 3):
+        store.data["assignments"][f"a-a00{number}"] = {"id": f"a-a00{number}", "direction": "a", "kind": "derive",
+                                                       "parent": None, "status": "unfinished", "created_at": number,
+                                                       "ended_at": now + number, "note": "its 3 revisions were not accepted"}
+    assert "2 derive assignments in a row" in planner.saturated(store, cfg, "a")
+    store.set_load(cfg, producers=8)
+    kinds = [(item["direction"], item["kind"]) for item in planner.plan_next(store, cfg)]
+    assert ("a", "build") in kinds and ("a", "derive") not in kinds  # a new parent, no more derivation for now
+    assert kinds.count(("b", "derive")) == 5  # b takes what a leaves, past its share: 8 wanted, 1 in a, 1 accepted in b
+    assert planner.cap({"count": 4}, cfg) == 8
+
+
+def test_the_run_completes_on_its_target_not_on_every_share(tmp_path):
+    store = run_at(tmp_path, directions=[{"id": "a", "title": "A", "brief": "b", "count": 1},
+                                         {"id": "b", "title": "B", "brief": "b", "count": 1}])
+    write_json(store.root / "target.json", {"target": 2})
+    accept(store, "a", "one", at=1)
+    accept(store, "a", "two", at=2)
+    assert planner.plan_next(store, config()) == []  # a took b's share: the run has its two
 
 
 def test_notes_reach_derivers_only_when_they_do_not_repeat_an_original(tmp_path):

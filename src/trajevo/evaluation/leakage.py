@@ -337,6 +337,10 @@ def _private_texts(task: Path, cfg: LeakageConfig, private_paths: Iterable[str] 
 
 def _secret_problems(task_dir: Path, agent_texts: dict[str, str], cfg: LeakageConfig, private_paths: Iterable[str] = ()) -> list[str]:
     problems = []
+    environment = {file_digest(path): rel for rel, path, kind in walk_tree(task_dir / "environment") if kind == FILE}
+    public = {label: shingles(text, cfg.secret_ngram) for label, text in agent_texts.items()}
+    streams = {label: " " + " ".join(tokens(text)) + " " for label, text in agent_texts.items()}
+
     def strings(value: object) -> list[str]:
         if isinstance(value, str):
             return [value] if len(tokens(value)) >= cfg.secret_min_field_tokens else []
@@ -355,18 +359,37 @@ def _secret_problems(task_dir: Path, agent_texts: dict[str, str], cfg: LeakageCo
         grams = shingles(" ".join(fields), cfg.secret_ngram) if fields else shingles(text, cfg.secret_ngram)
         if len(tokens(text)) < cfg.secret_min_field_tokens:
             continue
-        for label, public in agent_texts.items():
-            copied = len(grams) > 1 and containment(grams, shingles(public, cfg.secret_ngram)) > cfg.secret_containment
-            stream = " " + " ".join(tokens(public)) + " "
+        for label in agent_texts:
+            copied = len(grams) > 1 and containment(grams, public[label]) > cfg.secret_containment
+            stream = streams[label]
             if fields and sum(" " + " ".join(tokens(f)) + " " in stream for f in fields) / len(fields) > cfg.secret_containment:
                 copied = True
             if copied:
                 problems.append(f"{label} contains most of {name}")
-        digest = file_digest(task_dir / name)
-        for rel, path, kind in walk_tree(task_dir / "environment"):
-            if kind == FILE and file_digest(path) == digest:
-                problems.append(f"environment/{rel} is a copy of {name}")
+        if (digest := file_digest(task_dir / name)) in environment:
+            problems.append(f"environment/{environment[digest]} is a copy of {name}")
     return problems
+
+
+def _copied(texts: dict[str, str], shared: list[str], unchecked: list[str], index: LeakageIndex, cfg: LeakageConfig,
+            label: str = "") -> tuple[float, list[str]]:
+    """The copy policy every checked piece of work shares: no benchmark labels in any file, not too
+    much of an original, no long verbatim span, no original file reused, no file that cannot be read.
+    Returns the closest containment and the reasons it fails."""
+    prefix = f"{label}: " if label else ""
+    all_text = "\n".join(texts.values())
+    score, _ = index.closest(all_text)
+    reasons = [f"{name}: benchmark labels belong in host provenance, not authored content"
+               for name, text in texts.items() if contains_benchmark_label(text, cfg.source_labels)]
+    if score > cfg.max_containment:
+        reasons.append(f"{prefix}too similar to a benchmark task (containment {score} > {cfg.max_containment})")
+    elif index.copied_span(all_text):
+        reasons.append(f"{prefix}copies a long verbatim span from a benchmark task")
+    if shared:
+        reasons.append(f"{prefix}reuses benchmark text verbatim: {shared[:5]}")
+    if unchecked and not cfg.allow_unchecked_binaries:
+        reasons.append(f"{prefix}files that cannot be checked (provide a text version): {unchecked[:5]}")
+    return score, reasons
 
 
 def check_task(task_dir: Path, index: LeakageIndex, cfg: LeakageConfig, private_paths: Iterable[str] = ()) -> dict[str, Any]:
@@ -381,21 +404,8 @@ def check_task(task_dir: Path, index: LeakageIndex, cfg: LeakageConfig, private_
             text, _ = file_text(path, cfg.max_text_file_bytes)
             if text:
                 extra[relative] = text
-    all_text = "\n".join([*agent_texts.values(), *private.values(), *extra.values()])
-    score, _ = index.closest(all_text)
-    shared = index.shared_files(task_dir / "environment")
-    reasons = []
-    for name, text in {**agent_texts, **private, **extra}.items():
-        if contains_benchmark_label(text, cfg.source_labels):
-            reasons.append(f"{name}: benchmark labels belong in host provenance, not authored task content")
-    if score > cfg.max_containment:
-        reasons.append(f"too similar to a benchmark task (containment {score} > {cfg.max_containment})")
-    elif index.copied_span(all_text):
-        reasons.append("copies a long verbatim span from a benchmark task")
-    if shared:
-        reasons.append(f"reuses benchmark text verbatim: {shared[:5]}")
-    if unchecked and not cfg.allow_unchecked_binaries:
-        reasons.append(f"files that cannot be checked (provide a text version): {unchecked[:5]}")
+    score, reasons = _copied({**agent_texts, **private, **extra}, index.shared_files(task_dir / "environment"),
+                             unchecked, index, cfg)
     reasons += _secret_problems(task_dir, agent_texts, cfg, private_paths)
     return {"passed": not reasons, "reasons": reasons, "max_containment": score,
             "unchecked_files": [f"environment/{p}" for p in unchecked]}
@@ -414,22 +424,9 @@ def check_harness_task(task_dir: Path, environment_dir: Path, index: LeakageInde
             text, _ = file_text(path, cfg.max_text_file_bytes)
             private[f"tests/{rel}"] = text or ""
     private = {name: text for name, text in private.items() if text.strip()}
-    all_text = "\n".join([*agent_texts.values(), *private.values(), _read(task_dir / "task.json")])
-    score, _ = index.closest(all_text)
-    reasons = []
-    for name, text in {**agent_texts, **private}.items():
-        if contains_benchmark_label(text, cfg.source_labels):
-            reasons.append(f"{name}: benchmark labels belong in host provenance, not authored task content")
-    if score > cfg.max_containment:
-        reasons.append(f"too similar to a benchmark task (containment {score} > {cfg.max_containment})")
-    elif index.copied_span(all_text):
-        reasons.append("copies a long verbatim span from a benchmark task")
-    shared = index.shared_files(task_dir) + index.shared_files(environment_dir)
-    if shared:
-        reasons.append(f"reuses benchmark text verbatim: {shared[:5]}")
     unchecked = [f"seed/{name}" for name in unchecked] + [f"environment/{name}" for name in more]
-    if unchecked and not cfg.allow_unchecked_binaries:
-        reasons.append(f"files that cannot be checked (provide a text version): {unchecked[:5]}")
+    score, reasons = _copied({**agent_texts, **private, "task.json": _read(task_dir / "task.json")},
+                             index.shared_files(task_dir) + index.shared_files(environment_dir), unchecked, index, cfg)
     visible = {"instruction.md": agent_texts["instruction.md"], "system.md": agent_texts["system.md"], "seed": seed}
     for name, text in private.items():
         if name.startswith("tests/") and name.endswith(".py"):
@@ -441,3 +438,10 @@ def check_harness_task(task_dir: Path, environment_dir: Path, index: LeakageInde
             if public and containment(grams, shingles(public, cfg.secret_ngram)) > cfg.secret_containment:
                 reasons.append(f"{label} contains most of {name}")
     return {"passed": not reasons, "reasons": reasons, "max_containment": score, "unchecked_files": unchecked}
+
+
+def check_material(directory: Path, label: str, index: LeakageIndex, cfg: LeakageConfig) -> list[str]:
+    """Why material a task is built on (a Harbor base image's context) repeats an original, if it
+    does: the same copy checks as the task's own visible files."""
+    text, unchecked = dir_text(directory, cfg.max_text_file_bytes)
+    return _copied({label: text}, index.shared_files(directory), unchecked, index, cfg, label)[1]

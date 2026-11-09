@@ -41,6 +41,7 @@ import yaml
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
+from trajevo.data.compact import Recent
 from trajevo.data.records import anthropic_response_record
 
 log = logging.getLogger(__name__)
@@ -231,6 +232,7 @@ class Gateway:
         self._locks: dict[str, asyncio.Lock] = {}
         self._seq: dict[str, int] = {}
         self._inflight: dict[str, int] = {}
+        self._recent = Recent()
         self._session: ClientSession | None = None
         self._runner: web.AppRunner | None = None
 
@@ -284,7 +286,11 @@ class Gateway:
         async with lock:
             if run_id not in self._seq:
                 self._seq[run_id] = await asyncio.to_thread(_count_lines, path)
-            line = json.dumps({"seq": self._seq[run_id], **record}, ensure_ascii=False) + "\n"
+            seq = self._seq[run_id]
+            if "request" in record:  # kept as its difference from a recent request of the same log
+                stored, delta = self._recent.compact(run_id, seq, record["request"])
+                record = {**record, "request": stored, **({"delta": delta} if delta else {})}
+            line = json.dumps({"seq": seq, **record}, ensure_ascii=False) + "\n"
             self._seq[run_id] += 1
             await asyncio.to_thread(_append_line, path, line)
 

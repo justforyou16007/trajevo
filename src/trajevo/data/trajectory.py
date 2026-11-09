@@ -117,7 +117,14 @@ def _entry_ok(entry: dict[str, Any]) -> bool:
     )
 
 
-LogPaths = Path | list[Path] | tuple[Path, ...]
+class Loaded(list):
+    """A recording read once: its entries merged in time order, and how many lines were unreadable.
+    Every function here that takes log paths takes one too, so a caller that checks a recording
+    several ways reads it once."""
+    bad = 0
+
+
+LogPaths = Path | list[Path] | tuple[Path, ...] | Loaded
 
 
 def _paths(logs: LogPaths) -> list[Path]:
@@ -125,7 +132,9 @@ def _paths(logs: LogPaths) -> list[Path]:
 
 
 def _read_log(path: Path) -> tuple[list[dict[str, Any]], int]:
-    """(entries, number of unreadable lines) — a gateway killed mid-append leaves a partial line."""
+    """(entries, number of unreadable lines) — a gateway killed mid-append leaves a partial line.
+    Requests the gateway stored as differences come back whole (`compact.expand`)."""
+    from trajevo.data.compact import expand
     entries, bad = [], 0
     if not path.exists():
         return entries, bad
@@ -143,18 +152,23 @@ def _read_log(path: Path) -> tuple[list[dict[str, Any]], int]:
                 entries.append(entry)
             else:
                 bad += 1
+    expand(entries)
     return entries, bad
 
 
 def corrupt_lines(logs: LogPaths) -> int:
-    return sum(_read_log(path)[1] for path in _paths(logs))
+    return load(logs).bad
 
 
-def load_entries(logs: LogPaths) -> list[dict[str, Any]]:
-    """Entries of several gateway logs merged in time order (e.g. student log + local sim log)."""
-    merged = []
+def load(logs: LogPaths) -> Loaded:
+    """Read gateway logs once (see `Loaded`); a `Loaded` comes back as it is."""
+    if isinstance(logs, Loaded):
+        return logs
+    merged, bad = [], 0
     for index, path in enumerate(_paths(logs)):
-        for entry in _read_log(path)[0]:
+        found, unreadable = _read_log(path)
+        bad += unreadable
+        for entry in found:
             merged.append((float(entry.get("ts") or 0), index, int(entry.get("seq") or 0), entry))
     merged.sort(key=lambda item: item[:3])
     entries = [entry for *_, entry in merged]
@@ -176,7 +190,14 @@ def load_entries(logs: LogPaths) -> list[dict[str, Any]]:
         response = entry.get("response") or {}
         if response.get("response_id") and not entry.get("missing_response_history"):
             responses[response["response_id"]] = items + response.get("output", [])
-    return entries
+    loaded = Loaded(entries)
+    loaded.bad = bad
+    return loaded
+
+
+def load_entries(logs: LogPaths) -> list[dict[str, Any]]:
+    """Entries of several gateway logs merged in time order (e.g. student log + local sim log)."""
+    return load(logs)
 
 
 def _normalize(entry: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None, str | None] | None:
@@ -526,17 +547,6 @@ def sim_replies(segments: list[Segment]) -> list[str]:
                 if message.get("role") == "assistant" and (text := residue(text_of(message.get("content")))):
                     out.append(text)
     return list(dict.fromkeys(out))
-
-
-def summarize(segments: list[Segment]) -> dict[str, int]:
-    return {
-        "n_segments": len(segments),
-        "n_compactions": sum(s.kind == COMPACTION or s.compacted for s in segments),
-        "n_subagents": sum(s.kind == SUBAGENT for s in segments),
-        "n_aux": sum(s.kind == AUX for s in segments),
-        "n_usersim": sum(s.kind == USERSIM for s in segments),
-        "n_calls": sum(s.n_calls for s in segments),
-    }
 
 
 def _clip(text: str, limit: int) -> str:

@@ -30,6 +30,12 @@ Something the parent does not. The solver passed the parent, so go further:
 - a customer who is vague, mistaken or withholds something (conversation tasks);
 - or aim at another weakness the transcript shows.
 
+On the harness track the task trains tool use, so add a tool-use skill the parent does not ask
+for: choosing among similar tools, exact arguments taken from earlier results, a chain where one
+result decides the next call, reading before writing, recovering from a tool's error, a policy that
+forbids or requires an action, asking the customer for what is missing. Tools no accepted task uses
+yet (`assignment.md` lists them) are a good place to go. Say which skill in your claim.
+
 Changing names and numbers is not a new task, and the host refuses a request that mostly repeats an
 accepted one. Claim it in one line (`trajevo claim "<how yours differs>"`); it prints the other
 claims, so change course if one is too close.

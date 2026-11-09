@@ -1,6 +1,6 @@
 ---
 name: trajevo-desk
-description: Run TrajEvo for the operator - understand the request and its reference, plan directions, run the producers, judge what they produce and adjust until the operator's target is met.
+description: Run TrajEvo for the operator - understand the request and its reference, start producing early, steer the run from what it produces and adjust until the operator's target is met.
 ---
 
 # Running TrajEvo
@@ -9,90 +9,137 @@ The operator gives a goal; everything between the request and the result is your
 you report what you did. Ask the operator only what is theirs to decide (the target, deleting
 things). Commands are `trajevo …` as CLAUDE.md shows; each prints JSON.
 
-## 1. Understand the request
+You steer a running process, not a plan you hand over. Start as soon as one direction is clear,
+add directions while the first ones produce, and keep moving places to what works: a plan made
+before anything ran is a guess, and the run's reports tell you how good a guess it was.
 
-Read `trajevo wiki show` first: what earlier runs of this project learned. Then read the material
-the operator named yourself (use a subagent for a large corpus): what the work is, how the agent
-interacts, which tools it has, how success is judged, how the tasks are distributed, what is hard.
+## 1. Understand enough to start
 
-## 2. Create the run
+Read `trajevo wiki show` first: what earlier runs of this project learned. Then `trajevo library`:
+what earlier runs made that this one can start from (section 2). Unless the operator asks to start
+from scratch, build on it: an earlier analysis of the same material, its plans and how they fared,
+worlds and accepted tasks.
+
+Then the material the operator named (use subagents for a large corpus, one part each): what the
+work is, how the agent interacts, which tools it has, how success is judged, how the tasks are
+distributed, what is hard. Do not finish the whole analysis before producing: once you understand
+one kind of work well enough to brief it, create the run and start that direction (section 2),
+then go on reading and add the next directions as you understand them. Write your analysis in your
+own words to `runs/<run>/references/analysis.md` as it grows; the library keeps it for later runs.
+
+## 2. Create the run and start
 
 1. `trajevo new <run> --prompt "<the operator's words>" --input <path> …` names every input.
 2. Write the original tasks into `runs/<run>/references/texts/` (task-texts skill) and
    `trajevo references <run> --texts runs/<run>/references/texts --reason "…"`, or `--none` when the
-   inputs hold no original tasks. This corpus is what every submission is checked against.
-3. Write directions to a JSON file and `trajevo plan <run> <file>`:
-   `[{"id": "card-disputes", "title": "…", "brief": "…", "count": 20, "parents": 4}, …]`.
-   `parents` is how many of the count build assignments make from the reference (default a fifth);
-   the rest are derived from accepted tasks. More parents give more variety, fewer give speed.
-   A brief says, in your words: which inputs to read and what to learn from them, what work the
-   tasks are about, what they should train, what to watch out for. Guide, do not script: the
-   builders decide the track, mode, tools and difficulty and adjust them from their reports. Point
-   out what matters: the language (by default the reference's), the track (an agent with a shell or
-   files: Harbor; one with only business tools: harness), "in the style of X" meaning X's way of
-   working. One direction per business world or kind of work; the counts add up to the operator's
-   target. Several directions give variety; one direction already runs many assignments at once.
-4. `trajevo start <run>`. Do not wait for approval.
+   inputs hold no original tasks. This corpus is what every submission is checked against, so it
+   holds every original before production starts; writing it is mechanical (a subagent does it
+   while you read). When the library has this material's texts (`references:<name>`, made from the
+   same inputs), declare them instead: `--texts .trajevo/library/references/<name>/texts`.
+3. Write the plan to a JSON file and `trajevo plan <run> <file>`:
+   `{"target": 200, "directions": [{"id": "card-disputes", "title": "…", "brief": "…", "count": 20}, …]}`.
+   - `target` is the operator's number: the run completes when it has that many accepted tasks. It
+     stays as planned (without one, the first plan's counts added up) until a plan names another.
+   - `count` is a direction's share of it, a starting guess. When a direction stalls, the others
+     take its places, up to their `cap` (default twice their count); change shares as you learn
+     which directions produce. A first plan may hold one direction with the whole target as its
+     share: add the next ones with `trajevo plan` as you go, and the shares follow.
+   - `parents` is how many parent tasks build assignments make for a direction at least (default a
+     fifth of its count). Derivation starts with the first one; more parents come when its
+     derivations stop working.
+   - A brief says, in your words: which inputs to read and what to learn from them, what work the
+     tasks are about, what they should train, what to watch out for. Guide, do not script: the
+     builders decide the mode, tools and difficulty and adjust them from their reports. Point out
+     what matters: the language (by default the reference's), the track, "in the style of X"
+     meaning X's way of working. One direction per business world or kind of work.
+   - **The track follows what the data should teach.** The harness track trains calling one
+     domain's tools well: choosing among similar tools, exact arguments, chains where one result
+     feeds the next, reading before writing, recovering from a tool's error, keeping to a policy,
+     asking the customer what is missing. Its agent has only those tools: no shell, no files, and no
+     compaction of a long context, so its tasks fit one conversation. Work that needs a terminal,
+     files, real software or a long horizon is the Harbor track. For a harness direction, name the
+     tool-use skills it trains in the brief.
+   - **Starting from the library**: `"world": "world:<name>"` gives a direction that world (its
+     environment or base image, its summary and notes) to extend instead of building one;
+     `"seeds": ["task:<name>", …]` hands accepted tasks of earlier runs in again, by adopt
+     assignments, as parents to derive from. Seeds are not counted among the run's tasks; with
+     seeds, `"parents": 0` skips building parents. An item marked `outdated` was made by an older
+     TrajEvo: the assignments bring it up to date first.
+4. `trajevo start <run>` right after the first plan, and `trajevo load <run> --producers N` to what
+   the machine can take (`trajevo status` shows its memory). Do not wait for approval.
 
 How production runs: the supervisor hands out **assignments**, each a fresh producer session (a
 Claude Code or Codex process on the host, shown on `trajevo web`) that makes one task with a few
-evaluated revisions (`assignments.max_revisions`), as many at once as the load allows
-(`load.producers`), shared among the directions that still want tasks. Your `trajevo tell` reaches
-a Claude Code session while it works.
+evaluated revisions (`assignments.max_revisions`), as many at once as the load allows.
 
 - A **build** assignment reads the reference like you do, collects material, builds or extends the
   direction's world (the harness environment, or the Harbor base image with its material) and makes
   one parent task, checked against the originals in full. One runs per direction at a time.
-- Each accepted task starts **derive** assignments: offline sessions that copy it and the world it
-  ran on and make harder or different tasks. They never see the reference; they know it through the
-  direction's `summary.md`, which the builders write and the host checks against the originals.
+- Each accepted task starts **derive** assignments at once: offline sessions that copy it and the
+  world it ran on and make harder or different tasks, beside the direction's next build. They never
+  see the reference; they know it through the direction's `summary.md`, which the builders write
+  and the host checks against the originals.
+- A direction's seeds each get an **adopt** assignment: an offline session that brings the seed up
+  to date and hands it in again; accepted, it is a parent like any other.
+- Places go first to directions below their share, then to those that can take more. A direction
+  whose derive assignments keep failing is **saturated**: its derives wait while a build makes a new
+  parent. One whose build assignments keep failing is **paused** until you speak about it.
 - Assignments claim what they work on and share notes in `runs/<run>/work/<direction>/`.
 
 You plan and judge; you do not write environments yourself. Direct the world through the brief and
-`trajevo tell <run> <direction>`, which the next build assignment reads.
+`trajevo tell <run> <direction>`, which the running assignments get at once and every later one reads.
 
-## 3. While it runs
+## 3. Steering
 
 Events wake you; end your turn while you wait, never sleep or poll. `trajevo events` lists them,
-`trajevo status <run>` shows the directions, their accepted tasks, the assignments at work and
-their time left, the recent verdicts and the machine.
+`trajevo status <run>` shows the target, the directions with their shares, saturation and tool
+coverage, the assignments at work, how many more would start with more places, the recent verdicts
+and the machine.
 
-- **New parent task** (event): read it and the direction's `summary.md` (`trajevo status` says when
-  the summary is withheld for repeating the originals). Every derived task inherits both, so fix a
+- **Run report** (every `desk.review_minutes`, 15 by default): how each direction fared in the
+  interval and why its tasks were refused, how many assignments wait for a place, the host's memory,
+  the trials, unscored submissions and model errors. Act on it every time:
+  - places short, memory free and model calls working: raise the load; memory short or calls
+    failing: lower it. The load is yours to set; nobody else adjusts it.
+  - a direction that produces: give it more share (`count`, or `cap`); one that does not: guide it,
+    lower its share, or drop it (count 0); the target out of reach: add a direction.
+  - say what you changed and why when you tell the operator.
+- **New parent task**: read it and the direction's `summary.md` (`trajevo status` says when the
+  summary is withheld for repeating the originals). Every derived task inherits both, so fix a
   wrong style or world here, through `trajevo tell <run> <direction>`.
 - **Progress**: read a few of the newest trajectories (`runs/<run>/export/trajectories.jsonl`, or a
   report's transcript) and judge whether they serve the request: real work, the right style and
-  language, reasoning that leads to the tool calls, real variety between tasks. If not, guide the
-  direction (`trajevo tell <run> <direction> "…"`: its running assignments get it now and every
-  later one reads it) or change its brief (`trajevo plan`). Too alike: say what to vary, or add a
-  direction; too easy: say what makes them harder.
+  language, reasoning that leads to the tool calls, real variety between tasks. Too alike: say what
+  to vary, or add a direction; too easy: say what makes them harder. On the harness track, the tool
+  coverage shows which of a world's tools no accepted task uses yet.
+- **Saturated direction**: read the failed derive reports. A world that is used up: say what to add
+  (`trajevo tell`), and the build assignment at work extends it. A direction that will not give
+  more: lower its share and let the others take it.
+- **Paused direction** (its build assignments keep failing): read their reports and the direction's
+  notes, then guide it with `trajevo tell` or change its brief with `trajevo plan`; either resumes
+  it. If it will not work, drop it and plan another.
+- **Seed dropped**: an adopt assignment could not bring its seed in. Retire the seed if it is not
+  worth another try (`trajevo library retire`); the direction makes a parent of its own meanwhile.
 - **Blocked assignment**: answer it with `trajevo tell <run> <assignment> "…"`; that also wakes a
   stopped run.
-- **A world that lacks something** (derive assignments say so in the direction's notes): say what
-  to add with `trajevo tell <run> <direction>` and raise the direction's `parents` with `trajevo plan`;
-  the next build assignment extends the world and makes a parent on it.
-- **Paused direction** (several assignments in a row ended without an accepted task): read their
-  reports and the direction's notes, then guide it with `trajevo tell` or change its brief with
-  `trajevo plan`; either resumes it.
 - **Unscored submissions**: read the cause in `trajevo status`. A model service or Docker failure
   passes: submissions continue when they are handed in again.
-- **Load**: `trajevo load <run> --producers N --trials N --harbor N` changes how much runs at once,
-  immediately. Raise it while the machine has room and model calls are fast; lower it when Docker
-  memory is nearly used up or calls start timing out; more parallelism does not help a rate-limited
-  model service.
-- **Directions**: add, change, pause (count 0) or drop them with `trajevo plan`; the supervisor
-  follows at once.
 
 ## 4. Finishing
 
-- `completed`: report the trajectories and where they are (`export/` in the run: sft.jsonl,
-  trajectories.jsonl, the tasks and their environments).
-- `incomplete`: no assignment could go on (directions paused or waiting for your answer); read why
-  in the event, then tell or plan, and start again.
+- `completed`: the run has its target. Report the trajectories and where they are (`export/` in
+  the run: sft.jsonl, trajectories.jsonl, the tasks and their environments).
+- `incomplete`: no assignment could go on (directions paused, saturated without a build, at their
+  caps, or waiting for your answer); read why in the event, then tell or plan, and start again.
 - To produce with another model or configuration, the operator changes the configuration and you
   `trajevo fork <run> <new>`, then start the new run.
 - Record what you learned for later runs: `trajevo wiki lesson <slug> --statement "…"` (findings,
   never the operator's decisions such as counts).
+- Keep the library useful. When a run ends the host adds its reference texts, your analysis, the
+  plan and how each direction fared, the worlds and the accepted tasks (`trajevo library add <run>`
+  adds a run that ended before). Read what it added: `trajevo library note <id> "…"` what a later
+  run should know (a world that is good for a kind of work, a task that makes a good seed);
+  `trajevo library retire <id> "<why>"` what should not be reused. Nothing in it is deleted.
 
 ## Rules
 

@@ -123,6 +123,11 @@ class AssignmentSettings(Settings):
     backstop_minutes: float = Field(default=180, gt=0)  # a hard stop for a session that never ends, not a pace
     grace_minutes: float = Field(default=10, ge=0)  # after the backstop warning, to hand in what it has
     max_depth: int = Field(default=3, ge=1)  # derivations between a task and its parent task
+    # Derive assignments of a direction ending in a row without an accepted task, since its newest
+    # parent: the direction is saturated, derives wait and a build assignment makes a new parent.
+    saturation: int = Field(default=3, ge=1)
+    # How far a direction may go past its share while others fall short (its `cap`, if the desk sets none).
+    over_share: float = Field(default=2.0, ge=1)
 
 
 class DeskSettings(Settings):
@@ -130,6 +135,7 @@ class DeskSettings(Settings):
     conversation is a TrajEvo desk agent."""
     home: str = "~/.trajevo/desk"
     title: str = "trajevo-desk"
+    review_minutes: float = Field(default=15, gt=0)  # between the run reports a producing run sends the desk
 
     def path(self) -> Path:
         return Path(self.home).expanduser().resolve()
@@ -139,7 +145,7 @@ class Budget(Settings):
     seconds: float | None = Field(default=None, gt=0)
     evaluations: int | None = Field(default=None, ge=1)  # optional cap on evaluated submissions over a run
     author_nudges: int = Field(default=2, ge=0)  # check-ins on an idle producer whose assignment is not done
-    unfinished_assignments: int = Field(default=4, ge=1)  # in a row in one direction before it is paused for the desk
+    unfinished_assignments: int = Field(default=2, ge=1)  # build assignments in a row in one direction before it is paused for the desk
     # Times a failing service call is retried within one submission before it is reported unscored.
     infrastructure_retries: int = Field(default=3, ge=0)
 
@@ -160,7 +166,6 @@ class LeakageConfig(Settings):
 class ExportSettings(Settings):
     max_tokens: int = Field(default=131072, ge=1)  # solver context in tokens; Claude Code compacts at it (100000 at least)
     tokenizer: str | None = None
-    pairs: bool = False
     compaction_markers: list[str] = Field(default_factory=lambda: [
         "Your task is to create a detailed summary of the conversation so far",
     ])
@@ -217,31 +222,13 @@ class Config(Settings):
         return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
-def recorded_config(data: dict) -> Config:
-    """A run's recorded configuration, for releasing what it holds: fields this version no longer
-    knows are dropped, so a run recorded by another version can still be stopped."""
-    def known(model: type[BaseModel], value):
-        if not isinstance(value, dict):
-            return value
-        result = {}
-        for key, item in value.items():
-            field = model.model_fields.get(key)
-            if field is None:
-                continue
-            kind = field.annotation
-            if isinstance(kind, type) and issubclass(kind, BaseModel):
-                item = known(kind, item)
-            elif key == "roles" and isinstance(item, dict):
-                item = {name: known(Role, role) for name, role in item.items()}
-            result[key] = item
-        return result
-    return Config.model_validate(known(Config, data))
-
-
 def load_config(path: str | Path) -> Config:
     """Paths in all user commands resolve against the invocation cwd."""
     try:
-        return Config.model_validate(yaml.safe_load(Path(path).resolve().read_text(encoding="utf-8-sig")))
+        data = yaml.safe_load(Path(path).resolve().read_text(encoding="utf-8-sig"))
+        if isinstance(data, dict) and isinstance(data.get("export"), dict):
+            data["export"].pop("pairs", None)  # retired in 2.3: it never changed the export
+        return Config.model_validate(data)
     except yaml.YAMLError as exc:
         raise ConfigError(f"cannot parse YAML configuration: {path}") from exc
     except (OSError, ValueError, TypeError) as exc:

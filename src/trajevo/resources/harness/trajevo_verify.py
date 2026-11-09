@@ -17,7 +17,6 @@ import os
 import re
 from pathlib import Path
 import sys
-import urllib.request
 
 OUT = Path(os.environ.get("TRAJEVO_OUT", "/trial/out"))
 VERDICT = Path(os.environ.get("TRAJEVO_VERDICT", "/verdict"))
@@ -62,17 +61,13 @@ def state(name: str):
 
 def judge(question: str, criteria: str) -> tuple[bool, str]:
     """Ask the judge model whether the agent's final answer meets the criteria. Errors raise."""
+    from model import Model  # the harness's model client, on the verifier's path
     prompt = (f"Decide whether an agent's answer meets the criteria. Reply with JSON only: "
               f'{{"pass": true or false, "reason": "<one sentence>"}}.\n\nQuestion:\n{question}\n\n'
               f"Criteria:\n{criteria}\n\nAnswer:\n{answer()}")
-    body = {"model": os.environ["JUDGE_MODEL"], "max_tokens": 16000, "messages": [{"role": "user", "content": prompt}]}
-    request = urllib.request.Request(os.environ["JUDGE_BASE_URL"].rstrip("/") + "/v1/messages",
-                                     data=json.dumps(body).encode("utf-8"),
-                                     headers={"Content-Type": "application/json", "x-api-key": os.environ["JUDGE_API_KEY"],
-                                              "anthropic-version": "2023-06-01"})
-    with urllib.request.urlopen(request, timeout=600) as response:
-        data = json.loads(response.read().decode("utf-8"))
-    text = "".join(block.get("text", "") for block in data.get("content", []) if block.get("type") == "text")
+    client = Model({"protocol": "anthropic", "base_url": os.environ["JUDGE_BASE_URL"], "model": os.environ["JUDGE_MODEL"],
+                    "key": os.environ["JUDGE_API_KEY"], "max_output_tokens": 16000})
+    text = client.complete("", [client.user(prompt)], []).text
     verdict = json.loads(text[text.index("{"):text.rindex("}") + 1])
     return bool(verdict["pass"]), str(verdict.get("reason", ""))
 

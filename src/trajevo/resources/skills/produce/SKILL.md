@@ -20,14 +20,22 @@ source in `materials/sources.md`.
 
 ## 2. The world
 
-- **Track**, if the direction has none yet. An agent that only calls business tools, alone or
-  talking to a customer: the harness track (harness-task skill), its environment in the direction's
-  `environment/`. An agent that needs a shell, files or real software: the Harbor track
-  (harbor-task skill), its base image from the direction's `base/` (`trajevo base build`). "In the
-  style of X" means X's way of working: its interaction, its tools, how it is judged.
+- **Track**, if the direction has none yet, by what the data should teach. Calling one domain's
+  business tools well, alone or talking to a customer: the harness track (harness-task skill), its
+  environment in the direction's `environment/`. Its agent has only those tools, no shell or files,
+  and its context is never compacted, so this track is for tool use, not long work. Work that needs
+  a shell, files, real software or a long horizon: the Harbor track (harbor-task skill), its base
+  image from the direction's `base/` (`trajevo base build`). "In the style of X" means X's way of
+  working: its interaction, its tools, how it is judged.
 - **Build it for many tasks.** Realistic organisations, people, records and documents, tools a
   range of different tasks can use, rules and exceptions that live in the data. Start with what
-  your parent task needs and shape it so more fit; later builders extend it.
+  your parent task needs and shape it so more fit; later builders extend it. On the harness track
+  the tools are what the data teaches: a catalogue like a real system's, with neighbours easy to
+  confuse, arguments and errors as a real API has them (the harness-task skill says more).
+  `assignment.md` shows which tools the accepted tasks use and which none does yet.
+- **A world from the library.** When the direction started from an earlier run's world,
+  `assignment.md` says so: read its summary and notes, run its selftests, and bring it up to date
+  first if it was made by an older TrajEvo.
 - **Keep it working.** Accepted tasks keep the frozen copy they ran on, but derive assignments
   build on the current one: never break a tool or a format earlier tasks use.
 - **Reusable pieces** (an MCP server scaffold, a shared service) go to the run's `components/`.

@@ -21,7 +21,7 @@ from filelock import FileLock
 from trajevo.core.config import Config, LeakageConfig
 from trajevo.core.fsutil import append_jsonl, read_jsonl, write_text
 from trajevo.core.secrets import redact
-from trajevo.core.state import Store
+from trajevo.core.state import Store, run_dirs
 
 WIKI = Path(".trajevo/wiki")
 SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
@@ -56,11 +56,6 @@ def kind_of(node: str) -> str:
     return node.split(":", 1)[0]
 
 
-def project_of(store: Store) -> Path:
-    """The project a run belongs to: runs live in `<project>/runs/`."""
-    return store.root.parent.parent if store.root.parent.name == "runs" else Path(store.data["cwd"])
-
-
 class Wiki:
     def __init__(self, project: Path, config: Config | None = None):
         self.project = project.resolve()
@@ -72,10 +67,12 @@ class Wiki:
     # Facts: the runs themselves
 
     def stores(self) -> list[Store]:
+        """Every run of the project, of whatever format and archived ones too: what an older run
+        learned stays published."""
         found = []
-        for path in sorted((self.project / "runs").glob("*/run.json")):
+        for root in run_dirs(self.project):
             try:
-                found.append(Store(path.parent))
+                found.append(Store(root, any_schema=True))
             except (OSError, ValueError, KeyError):
                 continue
         return found
@@ -99,11 +96,13 @@ class Wiki:
             items = [item for item in submissions if item.get("direction") == scene["id"]]
             outcome = Counter(item.get("status") for item in items)
             reasons = Counter(reason_of(item) for item in items if item.get("status") == "rejected")
+            # A task accepted in several revisions is one task.
+            accepted = len({item.get("task") for item in items if item.get("status") == "accepted"})
             scenes.append({"id": scene["id"], "title": text(scene.get("title", ""), 120), "idea": scene.get("idea"),
-                           "accepted": outcome["accepted"], "rejected": outcome["rejected"],
+                           "accepted": accepted, "rejected": outcome["rejected"],
                            "reasons": [text(f"{reason} ×{count}", MAX_TEXT) for reason, count in reasons.most_common(3)]})
-        return {"kind": "run", "slug": store.root.name, "status": data["status"], "created": data.get("created_at", 0),
-                "request": text(redact(store.root, data["prompt"]), 300) if prepared else "[analysis pending]", "scenes": scenes}
+        return {"kind": "run", "slug": store.root.name, "status": data.get("status", "unknown"), "created": data.get("created_at", 0),
+                "request": text(redact(store.root, data.get("prompt", "")), 300) if prepared else "[analysis pending]", "scenes": scenes}
 
     # Judgement: the event log
 
@@ -130,8 +129,10 @@ class Wiki:
 
     def _model(self, *, pending_run: str | None = None, check_sources: bool = True) -> tuple[dict[str, dict], list[dict]]:
         stores = self.stores()
-        published = {store.root.name for store in stores
-                     if (store.references() or {}).get("status") in ("ready", "not_applicable")}
+        # A run's analysis is published once its references are declared, whatever its format; what
+        # the desk records outside a run (`--run desk`, the default) is published at once.
+        published = {"desk", *(store.root.name for store in stores
+                               if (store.references() or {}).get("status") in ("ready", "not_applicable"))}
         events = [event for event in self.records() if event["run"] in published or event["run"] == pending_run]
         guard = original_text_guard(self.project, self.leakage) if check_sources else None
         nodes: dict[str, dict] = {}
@@ -364,10 +365,12 @@ def original_text_guard(project: Path, config: Config | LeakageConfig) -> Callab
     from trajevo.evaluation.leakage import LeakageIndex
     cfg = config.leakage if isinstance(config, Config) else config
     files = []
-    for path in sorted((project / "runs").glob("*/run.json")):
-        texts = path.parent / "references/texts"
+    # Every run's originals, archived runs' too, and those the library keeps of runs since removed.
+    corpora = [(run.name, run / "references/texts") for run in run_dirs(project)]
+    corpora += [(f"library-{shelf.name}", shelf / "texts") for shelf in sorted((project / ".trajevo/library/references").glob("*"))]
+    for name, texts in corpora:
         if texts.is_dir():
-            files += [(f"{path.parent.name}/{p.relative_to(texts).as_posix()}", p) for p in sorted(texts.rglob("*.txt"))]
+            files += [(f"{name}/{p.relative_to(texts).as_posix()}", p) for p in sorted(texts.rglob("*.txt"))]
     key = (str(project.resolve()), cfg.ngram, tuple((name, p.stat().st_size, p.stat().st_mtime_ns) for name, p in files))
     index = _INDEXES.get(key)
     if index is None:

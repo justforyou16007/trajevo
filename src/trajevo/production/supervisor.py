@@ -13,19 +13,21 @@ import json
 import sys
 import time
 
-from trajevo.agents.deployment import ASSETS, BUILD_SKILLS, DERIVE_SKILLS, Deployment
+from trajevo.agents.deployment import ADOPT_SKILLS, ASSETS, BUILD_SKILLS, DERIVE_SKILLS, Deployment
 from trajevo.agents.host import host_session
 from trajevo.agents.local import LocalSession
 from trajevo.agents.threads import Thread, deliver, log_name, observe, resume_after_error, resume_after_failure
 from trajevo.core.config import Config, ConfigError
-from trajevo.core.fsutil import read_json, write_inside, write_text
+from trajevo.core.fsutil import read_json, remove_tree, write_inside, write_text
 from trajevo.core.secrets import redact
 from trajevo.core.state import Store
 from trajevo.data.export import export_run
 from trajevo.production import assignments as planner
 from trajevo.production.submit import evaluating
 
-IDLE = {"status": "idle", "pending_permissions": []}
+IDLE = {"status": "idle"}
+# What each kind of assignment's session gets: its skills and its role (CLAUDE.md / AGENTS.md).
+SESSIONS = {"build": (BUILD_SKILLS, "builder"), "derive": (DERIVE_SKILLS, "deriver"), "adopt": (ADOPT_SKILLS, "adopter")}
 # Rounds in a row a session may fail to answer (a busy machine) before its assignment is ended.
 SLOW_ROUNDS = 10
 EXPORT_EVERY_S = 120
@@ -49,13 +51,14 @@ class Supervisor:
         return self.store.data.setdefault("assignments", {})
 
     def accepted(self) -> tuple[dict[str, int], set[str]]:
-        """Accepted tasks per direction and the assignments that made them, counted as export
-        counts them; counted again when the ledger grows."""
+        """Tasks this run made per direction (seeds handed in again are not counted) and the
+        assignments whose task was accepted, as export counts them; counted again when the ledger
+        grows."""
         path = self.store.root / "ledger.jsonl"
         stamp = (path.stat().st_size, path.stat().st_mtime_ns) if path.is_file() else None
         if self.counted[0] != stamp or stamp is None:
             members = planner.pool(self.store)
-            self.counted = (stamp, {name: len(items) for name, items in members.items()},
+            self.counted = (stamp, {name: len(planner.made(self.store, items)) for name, items in members.items()},
                             {item["assignment"] for items in members.values() for _, item in items if item.get("assignment")})
         return self.counted[1], self.counted[2]
 
@@ -63,8 +66,13 @@ class Supervisor:
         return self.accepted()[0]
 
     def open_directions(self) -> list[dict]:
+        """The directions that may still take tasks: none once the run has its target, otherwise
+        those below their cap."""
         progress = self.progress()
-        return [item for item in self.store.directions() if progress.get(item["id"], 0) < item["count"]]
+        if sum(progress.values()) >= self.store.target():
+            return []
+        return [item for item in self.store.directions()
+                if item["count"] and progress.get(item["id"], 0) < planner.cap(item, self.config)]
 
     def declared(self, assignment: str) -> dict | None:
         path = self.store.assignment_dir(assignment) / ".trajevo/status.json"
@@ -86,11 +94,11 @@ class Supervisor:
         item["started_at"] = time.time()
         item["deadline"] = item["started_at"] + item["minutes"] * 60
         env = {**self.env, "TRAJEVO_RUN": self.store.root.name, "TRAJEVO_DIRECTION": item["direction"], "TRAJEVO_ASSIGNMENT": name}
-        build = item["kind"] == "build"
-        actor = await host_session(self.deployment, name, "producer", BUILD_SKILLS if build else DERIVE_SKILLS, log_name(name),
+        skills, role_name = SESSIONS[item["kind"]]
+        actor = await host_session(self.deployment, name, "producer", skills, log_name(name),
                                    work, f"{self.store.root.name} · {name}", env)
-        actor.update(assignment=name, offline=not build)  # a derive session gets no network tools
-        role = (ASSETS / f"roles/{'builder' if build else 'deriver'}.md").read_text(encoding="utf-8")
+        actor.update(assignment=name, offline=item["kind"] != "build")  # only a build session gets network tools
+        role = (ASSETS / f"roles/{role_name}.md").read_text(encoding="utf-8")
         for file in ("CLAUDE.md", "AGENTS.md"):
             write_inside(work, file, role)
         write_text(work / "assignment.md", planner.render(self.store, self.config, item, self.command))
@@ -99,7 +107,7 @@ class Supervisor:
             self.tell(name, "brief", BRIEF)
         item["status"] = "running"
         self.store.save()
-        origin = f", from {item['parent_task']}" if item.get("parent") else ""
+        origin = f", from {item['parent_task']}" if item.get("parent") else f", seed {item['seed']}" if item.get("seed") else ""
         print(f"Assignment {name} ({item['kind']}{origin}): {actor['workspace']}", flush=True)
 
     async def retire(self, name: str) -> bool:
@@ -144,6 +152,9 @@ class Supervisor:
             item["note"] = note[:300]
         if status in planner.ENDED:
             item["ended_at"] = time.time()
+            # Its session's home (CLI settings, the CLI's own copy of the conversation) only served
+            # to resume it; the session's events stay in private/sessions/.
+            remove_tree(self.store.root / "private/homes" / name)
 
     async def finish(self, name: str, kind: str, body: str, status: str, note: str = "") -> None:
         """Tell the session why it ends, then end it."""
@@ -165,12 +176,14 @@ class Supervisor:
                 else:
                     self.settle(name, "unfinished", item.get("note") or "its submission was not accepted")
         paused = self.store.data.setdefault("paused", {})
+        saturated = self.store.data.setdefault("saturated", {})
         for direction in self.store.directions():
-            reason = planner.paused(self.store, self.config, direction["id"])
-            if reason and direction["id"] not in paused:
-                paused[direction["id"]] = {"since": time.time(), "reason": reason}
-            elif not reason:
-                paused.pop(direction["id"], None)
+            for record, reason in ((paused, planner.paused(self.store, self.config, direction["id"])),
+                                   (saturated, planner.saturated(self.store, self.config, direction["id"]))):
+                if reason and direction["id"] not in record:
+                    record[direction["id"]] = {"since": time.time(), "reason": reason}
+                elif not reason:
+                    record.pop(direction["id"], None)
         started = 0
         for item in planner.plan_next(self.store, self.config):
             try:
@@ -245,8 +258,9 @@ class Supervisor:
                                   "accepted")
                 continue
             if item["direction"] not in open_ids:
-                await self.finish(name, "done", "This direction has all the tasks it wants, or the desk paused it. "
-                                  "Stop now; the session ends.", "cancelled", "its direction was complete or paused")
+                await self.finish(name, "done", "The run has its tasks, or this direction has all it may take or was paused "
+                                  "by the desk. Stop now; the session ends.", "cancelled",
+                                  "the run had its target, or its direction its cap")
                 continue
             settings = self.config.assignments
             if name not in live and planner.revisions(self.store, name) >= settings.max_revisions:
@@ -279,10 +293,6 @@ class Supervisor:
                 alive = True
                 continue
             actor.pop("slow_rounds", None)
-            if state["pending_permissions"]:
-                actor["waiting_permission"] = True
-                continue
-            actor.pop("waiting_permission", None)
             if observe(actor, state) == "running":
                 alive = True
                 if self.clients[name].live and Thread(self.store.root, name).pending():
@@ -379,7 +389,7 @@ class Supervisor:
                 if self.config.budget.seconds is not None and elapsed >= self.config.budget.seconds:
                     self.store.data["status"] = "budget_exhausted"
                     break
-                if not self.open_directions() and self.store.directions():
+                if self.store.directions() and sum(self.progress().values()) >= self.store.target():
                     self.store.data["status"] = "completed"
                     break
                 alive = await self.tend()
@@ -393,13 +403,27 @@ class Supervisor:
                 self.export()
                 await asyncio.sleep(self.config.sessions.poll_s)
         finally:
+            completed = self.store.data["status"] == "completed"
             for name in list(self.clients):
                 await self.retire(name)
                 if self.assignments.get(name, {}).get("status") in ("running", "blocked"):
-                    self.assignments[name]["stopped_at"] = time.time()
+                    if completed:  # nothing is left for it: it does not wait to be resumed
+                        self.settle(name, "cancelled", "the run was complete")
+                    else:
+                        self.assignments[name]["stopped_at"] = time.time()
             self.store.data["elapsed_s"] = before + time.monotonic() - started
             self.store.save()
+            self.keep()  # also when the run is stopped or interrupted: what it accepted so far is kept
         return self.export(force=True)
+
+    def keep(self) -> None:
+        """Add what the run made to the project's library, for later runs to start from."""
+        from trajevo.production.library import Library, project_of
+        try:
+            added = Library(project_of(self.store)).add(self.store.root)
+            print(f"Library: {added['added']}", flush=True)
+        except Exception as exc:  # the run's own result stands; `trajevo library add` tries again
+            print(f"The run could not be added to the library ({type(exc).__name__}: {exc}).", file=sys.stderr)
 
 
 def session_env(project: str, config_path: str) -> dict[str, str]:

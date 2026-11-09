@@ -29,16 +29,17 @@
 | harness.attempts | 自建线每道题的 solver 采样次数，默认 1 |
 | harness.timeout_s | 单个试次时限，默认 3600 秒 |
 | harness.reasoning_on/reasoning_off | 题目开或关 reasoning 时附加到请求的字段，按服务商填写；模拟用户总用后者 |
-| review.enabled/required/required_derived | 是否评审（默认开启）；父题会拒题的评审项，默认 `behavior_in_task_description`、`behavior_in_tests`、`not_a_variant`；派生题的拒题项默认去掉 `not_a_variant`（派生方看不到原题）。其余只作反馈 |
-| assignments | 派单不按时间结束，按次数：`max_revisions`（每个派单最多提交几个被评分的版本，默认 3，未评分的不算）；`remind_minutes`（这么久还没提交就提醒它先交一版，默认 60）；`backstop_minutes`（只防会话卡死的硬上限，默认 180）和 `grace_minutes`（到上限提醒后的宽限，默认 10）；`max_depth`（从父题最多派生几代，默认 3） |
+| review.enabled/required/required_derived | 是否评审（默认开启）；父题会拒题的评审项，默认 `behavior_in_task_description`、`behavior_in_tests`、`not_a_variant`；派生题的拒题项默认去掉 `not_a_variant`（派生方看不到原题）。其余只作反馈，包括 `fits_the_track`（自建线的题难在工具调用、一段对话内能完成） |
+| assignments | 派单不按时间结束，按次数：`max_revisions`（每个派单最多提交几个被评分的版本，默认 3，未评分的不算）；`remind_minutes`（这么久还没提交就提醒它先交一版，默认 60）；`backstop_minutes`（只防会话卡死的硬上限，默认 180）和 `grace_minutes`（到上限提醒后的宽限，默认 10）；`max_depth`（从父题最多派生几代，默认 3）；`saturation`（最新父题之后连续几个 derive 派单没通过就算饱和，暂停派生、由 build 出新父题，默认 3）；`over_share`（其他方向不够时，一个方向最多做到份额的几倍，即默认的 `cap`，默认 2） |
+| desk.review_minutes | 生产中给总控推运行概况的间隔，默认 15 分钟 |
 | review.max_tokens/nearest_originals | 评审回复的输出上限（默认 32000）；给评审看的最相近原题数（默认 3） |
 | budget.seconds | 可选的总生产时限，默认不限 |
 | budget.evaluations | 一个运行最多评分的提交数，默认不限 |
 | budget.author_nudges | 派单会话空闲、题还没通过、没有待处理事项时的连续提醒次数，新的提交清零；用完仍空闲则派单结束 |
-| budget.unfinished_assignments | 同一方向连续多少个派单没交出通过的题就暂停这个方向，默认 4；总控 `tell` 或 `plan` 后恢复 |
+| budget.unfinished_assignments | 同一方向连续多少个 build 派单没交出通过的题就暂停这个方向，默认 2；总控 `tell` 或 `plan` 后恢复 |
 | budget.infrastructure_retries | 一次提交内模型服务或容器故障的退避重试次数，用完报告为未评分，再提交续上 |
 | leakage | 来源别名、文本重合阈值、私有材料保护参数；`max_sibling_containment`（默认 0.6）是新题请求与本运行其他已通过题的重合上限 |
-| export | `max_tokens` 是 Harbor 线 Claude Code solver 的上下文窗口（在此处自动压缩，最小 100000），一次运行因此可能拆成多段；可选本地 tokenizer JSON 用于导出时核对长度；偏好对开关 |
+| export | `max_tokens` 是 Harbor 线 Claude Code solver 的上下文窗口（在此处自动压缩，最小 100000），一次运行因此可能拆成多段；可选本地 tokenizer JSON 用于导出时核对长度 |
 
 继续已有运行时允许调整 `paseo.max_runs`、`sessions.max_running/poll_s`、`harbor.timeout_s/concurrency`、`harness.timeout_s/concurrency`、`assignments` 和 `budget`；模型、endpoint、导出这类决定产出的设置变了要 `trajevo fork`。运行中的并发以 `load.json` 为准，配置只给初始值。
 

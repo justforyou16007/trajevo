@@ -1,5 +1,74 @@
 # Changelog
 
+## [2.5.0] - 2026-11-09
+Compatible with 2.2–2.4 runs. The gateway image changes: run `trajevo setup` after upgrading so recordings are stored incrementally.
+### Features
+- **Incremental model recordings** (`data/compact.py`): the gateway stores each request as its difference from a recent one of the same log (equal fields named, a conversation only its new messages); every reader rebuilds it exactly. An agent resends its whole conversation every call, so a whole-request log grew with the square of its length (one producer session of 363 calls: 128 MB).
+- **`trajevo archive <run>`** (`production/archive.py`) for an ended run: producer recordings rewritten incrementally, session event streams gzipped (the progress page still reads them), session homes, check scratch and finished job records removed. Export inputs, evaluations, the ledger and solver recordings stay as they are. Session homes are also removed as each assignment ends.
+- **Export manifest**: `export/manifest.json`, written last, names the TrajEvo version, the run and its configuration hash, the harness's hash and the runtime image, and the size and hash of every exported file; an export without it is still being written. The export carries only the base image contexts its tasks use.
+- **Archived runs**: runs of older formats live in `runs/_archive/`; the wiki and the wiki's source checks read them, the library keeps what they made. `trajevo library add-world <dir> <name>` adds an environment made outside a run.
+### Simplified
+- One copy policy for tasks, harness tasks and base contexts (`leakage._copied`), which also fixes the harness check leaving `task.json` out of the benchmark-label check; a task's private files are compared with a precomputed index of the environment instead of rehashing it per file.
+- A recording is read once per check (`trajectory.load`), the tokenizer once per export, and usage counted once per recording until it grows.
+- Doing nothing is not bought when the reference already failed.
+- Seeds are marked on their submission when handed in (`seed`); counting and export read the mark instead of the assignment bookkeeping. Accepted tasks counted one way everywhere (submit reports, wiki: one task across its revisions).
+- `trajevo status` from a producer session skips Docker and console queries; a finished run asks a closed desk conversation less and less often (up to every 5 minutes) instead of every 5 seconds.
+- Removed: `recorded_config` (stopping a session needs its process only), the unused name validator, `trajectory.summarize`, the duplicate JSONL and Dockerfile-base readers, the verifier judge's own HTTP client (it uses the harness model client), the web page's connection endpoint, the second copy of every producer's skills.
+- Snapshots leave out `__pycache__` and stay valid when bytecode appears in them later.
+### Notes & Caveats
+- A run continued after `archive` starts its sessions anew.
+- Recordings written before 2.5 stay whole until archived; old and new records read the same.
+
+## [2.4.0] - 2026-11-09
+Compatible with 2.2 and 2.3 runs: a run without a target wants the sum of its directions' counts, as before.
+### Features
+- **A target, and places that follow what works.** `trajevo plan` takes `{"target": N, "directions": [...]}` (`target.json`); the run completes at its target. A direction's `count` is its share: places go first to directions below their share, then to those that can take more, up to their `cap` (new, default `count × assignments.over_share`, 2). A direction that stalls leaves its places to the ones that produce.
+- **Derivation never waits for parents.** A direction derives from its first accepted task at once, beside its build assignment: given places, a direction with something to derive from gets a derive first, then its build. No places are held back for parents still wanted.
+- **Saturation.** When `assignments.saturation` (3) derive assignments of a direction in a row end without an accepted task since its newest parent, the direction is saturated: its derives wait while a build assignment makes a new parent, whatever its `parents`. Event `direction_saturated`; `trajevo status` shows it.
+- **Paused means failing builds.** A direction pauses for the desk when `budget.unfinished_assignments` (now 2) build assignments in a row fail; failing derives saturate it instead. A direction with nothing to derive from (a dropped seed, or every parent at the depth limit) gets a build.
+- **Run report** every `desk.review_minutes` (15) while a run produces (`interfaces/digest.py`): each direction's accepted and rejected tasks in the interval with the main reasons, saturated and paused directions, what is at work, how many more assignments would start with more places, the host's free memory, trial and Harbor slots, unscored submissions and model errors, and what to adjust from it. `trajevo status` adds the target, caps, saturation, `waiting_for_places` and host memory.
+- **The desk steers.** The desk skill and role: start producing as soon as one direction is clear and add the others while it produces; the plan is a guess until the run has tried it; set the load and move shares from the reports.
+- **Incremental request records** (`data/compact.py`): the gateway stores each recorded request as its difference from a recent request of the same log (equal fields named, a conversation kept as its new messages); readers rebuild every request exactly. On the 200-task run's largest logs: 353 MB to 33 MB (9%), every request identical on reading back. Agents resend their whole conversation with each call, so whole requests grew with the square of a session's length (one producer session: 363 calls, 128 MB).
+### Fixes
+- Usage reports no longer count Claude Code's token-count requests, which the upstream answers 404, as model errors (924 of the 200-task run's 1,085 producer "errors").
+### Design Rationale
+- Environment-scaling work (AutoEnvScaling's pool, AWM's per-scenario pipelines, APIGen-MT's filtered blueprints) schedules from what has been accepted and over-generates where it works, instead of fixing per-branch quotas up front. In the 200-task run under 2.2 all 25 parents came before most derivations, because builds took every place and places were held for parents still wanted; a failed parent or a direction that stops yielding left its quota stuck.
+- Shares with caps keep the operator's balance between directions as a preference, not a rule, and still bound how far one direction can take over.
+- The report gives the desk numbers to act on at a steady pace: milestone events said what happened, not where places were short or whether the machine could take more, and the desk never changed the load on its own.
+### Notes & Caveats
+- The target is fixed by the first plan (the counts' sum when none is named; for a run planned before 2.4, at its next plan): later shares move places, not the goal, until a plan names another target.
+- With few places a direction alternates derive and build assignments, so the parents it wants still come.
+- `parents` is now a minimum; more parents follow saturation.
+- `budget.unfinished_assignments` counts build assignments only, default 2 (was 4, any assignment).
+- The report's "would start with more places" counts up to 50.
+- Incremental records need the new gateway image (`trajevo setup` rebuilds it); a gateway started from the old image keeps writing whole requests, and a log may mix both. Logs written before stay as they are (solver logs are hash-checked by export, so they are never rewritten). A request whose base line was lost to a crash is marked `missing_request_base`, and its trajectory is not exported.
+
+## [2.3.0] - 2026-11-09
+Compatible with 2.2 runs (same run format): a 2.2 run continues under 2.3.
+### Features
+- **Project library** (`.trajevo/library/`, `production/library.py`, `trajevo library list|show|add|note|retire`): what earlier runs made, kept for later ones. When a run ends the supervisor adds its reference texts with the desk's analysis (`references/analysis.md`), its plan and how each direction fared, each direction's world as its newest accepted task ran on it (environment or base image context, summary.md, notes.md) and its accepted tasks with their report and transcript. Each item records its run and format; items of runs before 2.2 are marked outdated. The desk notes and retires items; nothing is deleted.
+- **Starting from the library**: a direction may name a `world` (copied into it at `trajevo plan` while it has none; its builders extend it) and `seeds`, accepted tasks of earlier runs. Each seed gets an **adopt** assignment (adopt skill, adopter role, offline): it brings the seed and its environment up to date and hands it in to the new run's full checks. An accepted seed is a parent to derive from; it is not counted among the direction's tasks and not exported. With seeds, `parents` may be 0. A seed that could not come in is tried again after the desk speaks about the direction; event `seed_dropped`.
+- **The harness track trains tool use**: the desk chooses the track by what the data should teach, and the skills say what the harness track is for (choosing among similar tools, exact arguments, chains, reading before writing, recovering from errors, policies, asking the customer) and what it lacks (no shell, files or compaction, so a task fits one conversation). Verifiers may check calls with `actions()` when the state cannot show a rule. Derive assignments name the tool-use skill they add. New feedback-only review criterion `fits_the_track`.
+- **Tool coverage**: build and derive pages and `trajevo status` show which of a harness direction's tools its accepted tasks' reference solutions use, and which none does.
+- The wiki reads runs of every format again, and publishes what the desk records outside a run: before, only the newest run format's runs (and none of the desk's lessons) reached `trajevo wiki show`.
+### Fixes
+- A Harbor task's base image contexts are copy-checked against the run's originals with the task: before, material a build assignment put into a base image was never checked, and a library base would have entered a run unchecked.
+- A retired library item, or one whose environment or base context is missing, cannot be named as a world or seed; `trajevo plan` checks every one before it copies anything.
+- `trajevo references` refuses a change for a run with submissions before it copies anything, so the declared corpus stays intact.
+- The export holds only the tasks and environments its records use: superseded or filtered ones are removed.
+- When a run completes, assignments still running end as cancelled instead of staying `running` with a stop time.
+### Removed
+- `export.pairs` (it never changed the export; a configuration that still has it loads, and runs recorded with it continue), unused helpers (`copy_in`, `safe_relative`, `run_digest`, `accepted_by`, `project_of` in the wiki), the unused `first` argument of assignments, the pending-permission handling no local session reports, and the Paseo iframe of the progress page.
+### Design Rationale
+- The library keeps work products and the wiki keeps knowledge: an earlier analysis saves the desk its reading, an earlier world saves a build assignment its first hour (most of a build's time went into the world), and a seed starts derivation at once. Everything reused passes the new run's checks again (copy check against its own originals, its accepted tasks, the judge), so the library never carries a question past the leak checks.
+- Seeds are not counted, so a run's tasks are always new work and the same task never appears in two runs' exports.
+- Formats instead of migrations: TrajEvo does not convert old items itself; it says what changed, and an assignment, which can read the current skills and test the result, brings an item up to date.
+- Choosing the harness track by what it trains keeps tasks that need a terminal or a long horizon off a harness that cannot run them, and points harness tasks at what makes tool-use data valuable (tool variety over task count, as SynthAPI reports).
+### Notes & Caveats
+- A run adds itself to the library only when its supervisor ends; add earlier runs with `trajevo library add <run>`.
+- A library world of a Harbor direction brings its base image context; the image is built again under its old tag when missing.
+- Tool coverage counts the reference solutions' agent calls; what the solver actually called is in the transcripts.
+
 ## [2.2.0] - 2026-11-08
 Not compatible with 2.1 runs: start a new run; a 2.1 run cannot be continued, its files stay.
 ### Features

@@ -21,7 +21,7 @@ from filelock import Timeout as LockTimeout
 from trajevo import __version__
 from trajevo.core.config import Config, ConfigError, load_config
 from trajevo.core.fsutil import read_json, write_json
-from trajevo.core.state import Store
+from trajevo.core.state import ARCHIVE, Store
 from trajevo.interfaces import runs
 
 PRODUCER_STATUS = ("done", "blocked")
@@ -86,6 +86,7 @@ def parser() -> argparse.ArgumentParser:
     base = commands.add_parser("base", help="a build assignment's Harbor base image")
     base.add_argument("action", choices=["build"])
     run_command("stop", "stop a run")
+    run_command("archive", "shrink an ended run to what is worth keeping (see production/archive.py)")
     fork = run_command("fork", "a new run with this run's request, references and directions")
     fork.add_argument("new")
     wiki = commands.add_parser("wiki", help="the project's knowledge base")
@@ -105,6 +106,22 @@ def parser() -> argparse.ArgumentParser:
     link.add_argument("--evidence", default="")
     show = actions.add_parser("show", help="print the query pack, or one entry's page")
     show.add_argument("node", nargs="?")
+    library = commands.add_parser("library", help="the project's library: earlier runs' references, worlds and tasks")
+    shelves = library.add_subparsers(dest="action")
+    listing = shelves.add_parser("list", help="every item, newest first (the default)")
+    listing.add_argument("--all", action="store_true", help="retired items too")
+    shelves.add_parser("show", help="one item and its files").add_argument("id")
+    shelves.add_parser("add", help="add what a run made (done when a run ends)").add_argument("run")
+    world = shelves.add_parser("add-world", help="add a harness environment made outside a run, as a world")
+    world.add_argument("directory", type=Path)
+    world.add_argument("name")
+    world.add_argument("--note", default="")
+    note = shelves.add_parser("note", help="the desk's note on an item")
+    note.add_argument("id")
+    note.add_argument("text")
+    retire = shelves.add_parser("retire", help="keep an item from later runs (it is not deleted)")
+    retire.add_argument("id")
+    retire.add_argument("reason")
     return root
 
 
@@ -180,9 +197,28 @@ def wiki_command(args: argparse.Namespace, config: Config, project: Path) -> int
         return 2
 
 
+def library_command(args: argparse.Namespace, project: Path) -> dict:
+    from trajevo.production.library import Library
+    library = Library(project)
+    if args.action == "show":
+        return library.show(args.id)
+    if args.action == "add":
+        root = runs.run_root(project, args.run)
+        if not (root / "run.json").is_file() and (project / ARCHIVE / args.run / "run.json").is_file():
+            root = project / ARCHIVE / args.run
+        return library.add(root)
+    if args.action == "add-world":
+        return library.add_world(args.directory, args.name, args.note)
+    if args.action == "note":
+        return library.note(args.id, args.text)
+    if args.action == "retire":
+        return library.retire(args.id, args.reason)
+    return {"library": str(library.root), "items": library.listing(retired=getattr(args, "all", False))}
+
+
 def status_of(store: Store, config: Config, direction: str | None = None) -> dict:
     from trajevo.production import ledger
-    from trajevo.production.assignments import bases, lineage, parents_wanted, pool, shared_summary
+    from trajevo.production.assignments import bases, cap, coverage, lineage, made, parents_wanted, pool, shared_summary
     store.reload()
     good, problems = ledger.trusted(store)
     members = pool(store, good)
@@ -195,27 +231,38 @@ def status_of(store: Store, config: Config, direction: str | None = None) -> dic
             continue
         mine = [(key, sub) for key, sub in submissions.items() if sub["direction"] == item["id"]]
         tasks = [a for a in store.assignments().values() if a["direction"] == item["id"]]
+        own = made(store, members.get(item["id"], []))
         directions.append({
-            "id": item["id"], "count": item["count"], "accepted_tasks": len(members.get(item["id"], [])),
+            "id": item["id"], "count": item["count"], "cap": cap(item, config), "accepted_tasks": len(own),
             "paused": (store.data.get("paused") or {}).get(item["id"], {}).get("reason"),
-            "accepted": [sub["task"] for _, sub in members.get(item["id"], [])],
-            "parents": {"accepted": sum(lineage(store, key, work)[1] == 0 for key, _ in members.get(item["id"], [])),
+            "saturated": (store.data.get("saturated") or {}).get(item["id"], {}).get("reason"),
+            "accepted": [sub["task"] for _, sub in own],
+            "parents": {"accepted": sum(lineage(store, key, work)[1] == 0 for key, _ in own),
                         "wanted": parents_wanted(item)},
+            **({"world": item["world"]} if item.get("world") else {}),
+            **({"seeds": {"named": len(item["seeds"]), "accepted": len(members.get(item["id"], [])) - len(own)}}
+               if item.get("seeds") else {}),
+            "tool_coverage": coverage(store, item["id"]),
             "summary_withheld": shared_summary(store, config, item["id"])[1],
             "base_images": [base["tag"] for base in bases(store, item["id"])],
             "submissions": {status: sum(sub.get("status") == status for _, sub in mine)
                             for status in ("accepted", "rejected", "unscored", "evaluating")},
             "assignments": {status: sum(a["status"] == status for a in tasks)
                             for status in ("running", "blocked", "evaluating", "accepted", "unfinished", "cancelled")},
-            "live": [{"id": a["id"], "kind": a["kind"], "parent": a.get("parent_task"), "status": a["status"],
+            "live": [{"id": a["id"], "kind": a["kind"], "parent": a.get("parent_task") or a.get("seed"), "status": a["status"],
                       "minutes_left": round((a.get("deadline", now) - now) / 60), "note": a.get("note")}
                      for a in tasks if a["status"] in ("running", "blocked", "evaluating")],
             "recent": [{"task": sub["task"], "assignment": sub.get("assignment"), "status": sub.get("status"),
                         "report": f"evaluations/{key}/report.json"} for key, sub in mine[-8:]]})
     summary = store.root / "export/summary.json"
     usage = store.root / "reports/usage.json"
+    from trajevo.interfaces.digest import demand
     return {"run": store.root.name, "status": store.data["status"], "active": runs.active(store),
-            "elapsed_min": round(runs.elapsed(store) / 60), "load": store.load(config), "machine": machine(store, config),
+            "elapsed_min": round(runs.elapsed(store) / 60), "target": store.target(),
+            "accepted_tasks": sum(len(made(store, items)) for items in members.values()),
+            "load": store.load(config),
+            # The machine and the places are the desk's to judge; a producer asking about its direction skips them.
+            **({} if assignment() else {"waiting_for_places": demand(store, config), "machine": machine(store, config)}),
             "directions": directions, "ledger_problems": problems,
             "trajectories": read_json(summary).get("n_trajectories") if summary.exists() else 0,
             "usage": {role: {"calls": row["calls"], "errors": row["errors"], "output_tokens": row["usage"].get("output_tokens")}
@@ -225,9 +272,12 @@ def status_of(store: Store, config: Config, direction: str | None = None) -> dic
 def machine(store: Store, config: Config) -> dict:
     """What the desk judges the load from."""
     import subprocess
+    from trajevo.core.process import host_memory_gb
     from trajevo.core.slots import busy
     result: dict = {"trials_running": busy(store.root / "private/slots", "trial", store.load(config)["trials"]),
                     "harbor_running": busy(store.root / "private/slots", "harbor", store.load(config)["harbor"])}
+    if memory := host_memory_gb():
+        result.update(host_memory_free_gb=memory[0], host_memory_gb=memory[1])
     try:
         info = subprocess.run(["docker", "info", "--format", "{{.MemTotal}} {{.NCPU}}"], capture_output=True, text=True, timeout=20)
         memory, cpus = info.stdout.split()
@@ -412,6 +462,8 @@ async def dispatch(args: argparse.Namespace) -> dict | int:
         return {**await setup(config), "desk": await setup_desk(project, config_path, config)}
     if args.command == "wiki":
         return wiki_command(args, config, project)
+    if args.command == "library":
+        return library_command(args, project)
     if args.command == "events":
         return events_command()
     if args.command == "new":
@@ -477,7 +529,8 @@ async def dispatch(args: argparse.Namespace) -> dict | int:
         return declare(store, config, None if args.none else args.texts, args.reason)
     if args.command == "plan":
         from trajevo.production.directions import plan
-        return {"directions": plan(store, json.loads(args.file.read_text(encoding="utf-8")))}
+        directions, notes = plan(store, json.loads(args.file.read_text(encoding="utf-8")))
+        return {"target": store.target(), "directions": directions, **({"library": notes} if notes else {})}
     if args.command == "start":
         if runs.active(store):
             return {"status": "already active", "run": store.root.name}
@@ -496,6 +549,9 @@ async def dispatch(args: argparse.Namespace) -> dict | int:
                 "machine": machine(store, config)}
     if args.command == "stop":
         return await runs.stop(store.root)
+    if args.command == "archive":
+        from trajevo.production.archive import archive
+        return archive(store, runs.active(store))
     if args.command == "fork":
         forked = runs.fork(store, runs.run_root(project, args.new), config)
         if agent():

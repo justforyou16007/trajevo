@@ -38,14 +38,14 @@
         <div class="quick-links"><button data-file="directions.json">查看方向 ↗</button><button data-file="export/summary.json">查看导出统计 ↗</button><button data-file="reports/usage.json">查看模型用量 ↗</button></div>
       </section>
       <section id="authors" class="tab-panel" hidden>
-        <div class="panel author-bar"><div id="actors" class="actor-list"></div><div class="author-controls" id="author-controls" hidden><a id="paseo-link" target="_blank" rel="noopener noreferrer">新窗口打开 ↗</a><button id="reconnect-author" class="secondary">重新连接</button></div></div>
+        <div class="panel author-bar"><div id="actors" class="actor-list"></div><div class="author-controls" id="author-controls" hidden><button id="reconnect-author" class="secondary">重新连接</button></div></div>
         <p class="muted" id="author-hint">出题会话启动后，会显示在这里。</p>
         <article class="panel thread-panel" id="thread-panel" hidden>
           <div class="panel-heading"><h2>消息往来</h2><span id="thread-status"></span></div>
           <ol id="thread" class="thread"></ol>
           <p class="muted">给出题会话带话、调整方向等操作请在总控对话里说。</p>
         </article>
-        <iframe id="paseo" title="Paseo 出题会话" hidden sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads"></iframe>
+        <pre id="actor-log" class="console" hidden></pre>
       </section>
       <section id="files" class="tab-panel" hidden>
         <div class="file-layout panel"><div class="file-browser"><div class="panel-heading"><h2>输出文件</h2><button id="files-root" class="text-button">根目录</button></div><div id="breadcrumbs" class="breadcrumbs"></div><div id="file-list"></div></div><div class="file-view"><div class="panel-heading"><span id="file-name">选择文件预览</span><button id="copy-file" class="text-button" hidden>复制路径</button></div><p class="muted" id="file-note">反馈、任务环境、验证结果和训练数据均保存在同一个输出目录。</p><pre id="file-content"></pre></div></div>

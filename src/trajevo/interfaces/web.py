@@ -50,7 +50,7 @@ class Dashboard:
                 "session": actor.get("session"), "location": actor.get("location", "host"),
                 "declared": (actor.get("declared") or {}).get("status"),
                 "waiting_permission": bool(actor.get("waiting_permission")),
-                **{key: work.get(name, {}).get(key) for key in ("direction", "kind", "parent_task", "status")},
+                **{key: work.get(name, {}).get(key) for key in ("direction", "kind", "parent_task", "seed", "status")},
                 "minutes_left": round((work[name]["deadline"] - time.time()) / 60) if work.get(name, {}).get("deadline") else None}
                 for name, actor in data["actors"].items()]
             result["scenes"] = store.directions()
@@ -160,13 +160,6 @@ def create_app(cwd: Path) -> web.Application:
         # Redact before truncating so a boundary cannot expose half a key.
         return web.json_response({"text": runs.redact(store, path.read_text(encoding="utf-8", errors="replace"))[-64000:]})
 
-    async def connection(request):
-        store = dashboard.store(request.match_info["id"])
-        actor = request.match_info["actor"]
-        if actor not in store.data["actors"]:
-            raise web.HTTPNotFound()
-        return web.json_response({"timeline": f"/api/runs/{store.data['id']}/actors/{actor}/timeline"})
-
     timeline_cache, timeline_locks = {}, {}
 
     async def timeline(request):
@@ -189,7 +182,6 @@ def create_app(cwd: Path) -> web.Application:
 
     app.add_routes([web.get("/", index), web.get("/assets/{name}", assets), web.get("/api/runs", listing),
         web.get("/api/runs/{id}", detail), web.get("/api/runs/{id}/files", files), web.get("/api/runs/{id}/console", console),
-        web.get("/api/runs/{id}/actors/{actor}/connection", connection),
         web.get("/api/runs/{id}/actors/{actor}/thread", thread),
         web.get("/api/runs/{id}/actors/{actor}/timeline", timeline)])
     return app

@@ -1,5 +1,5 @@
 """Shared helpers in core: append-only logs and credential redaction."""
-from trajevo.core.config import Config, Endpoint, recorded_config
+from trajevo.core.config import Config, Endpoint
 from trajevo.core.fsutil import append_jsonl, read_jsonl, write_json
 from trajevo.core.secrets import redact, run_secrets, scrub
 
@@ -36,13 +36,3 @@ def test_the_last_log_row_is_found_from_the_end(tmp_path):
     assert last_jsonl(log)["seq"] == 3
     assert last_jsonl(log, lambda row: row["kind"] == "call")["seq"] == 2
     assert last_jsonl(log, lambda row: False) is None
-
-
-def test_recorded_config_drops_fields_this_version_does_not_know():
-    data = Config(endpoints={"main": Endpoint(upstream="https://x.example")}).public()
-    data["paseo"]["timeout_s"] = None
-    data["paseo"]["max_authors"] = 6
-    data["planning"] = {"max_small_per_direction": 8}
-    data["roles"] = {"producer": {"harness": "claude-code", "image": "old"}}
-    config = recorded_config(data)
-    assert config.sessions.poll_s == 3 and config.role("producer").harness == "claude-code"

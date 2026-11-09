@@ -12,17 +12,21 @@
 | `agents/` | 出题会话的 CLI 进程（`local.py`）、会话的 home 与令牌（`host.py`）、网关服务（`deployment.py`）、消息线程 |
 | `harness/` | 自建线：环境与任务格式（`package.py`）、测评容器（`container.py`）、试次与验证（`trial.py`） |
 | `evaluation/` | Harbor lint 与试次（`harbor.py`）、原题查重（`leakage.py`） |
-| `production/` | 提交测评（`submit.py`）、评审（`review.py`）、原题库（`references.py`）、方向（`directions.py`）、派单（`assignments.py`）、账本（`ledger.py`）、监督进程（`supervisor.py`）、知识库（`wiki.py`） |
+| `production/` | 提交测评（`submit.py`）、评审（`review.py`）、原题库（`references.py`）、方向（`directions.py`）、派单（`assignments.py`）、账本（`ledger.py`）、监督进程（`supervisor.py`）、知识库（`wiki.py`）、项目库（`library.py`） |
 | `data/` | 网关、协议归一化、轨迹重建与质检、训练导出 |
 | `interfaces/` | 运行操作（`runs.py`）、总控的准备与 Paseo 注册（`desk.py`）、事件推送（`notify.py`）、只读网页 |
-| `resources/` | `roles/`（desk、builder、deriver）、`skills/`、`harness/`（runner、launch、评审提示）、`images/`、`web/` |
+| `resources/` | `roles/`（desk、builder、deriver、adopter）、`skills/`、`harness/`（runner、launch、评审提示）、`images/`、`web/` |
+
+项目根目录的 `.trajevo/` 是跨运行的记忆：`wiki/`（学到的东西）和 `library/`（做出来的东西，见根 README）。它们不随运行删除；要完全重来，让总控建运行时不读它们即可。
 
 ## 继续、重开与分叉
 
 - `trajevo start <运行>` 启动或继续。会话进程（Claude Code 和它的转发进程，或 Codex 的一轮）不随监督进程退出；继续时监督进程按进程号接管，把停下的时间补回硬上限，再按负载补位。
 - `trajevo fork <运行> <新运行>`：复用请求、原题库和方向，换配置重新生产。
 - 配置身份检查允许改并发、时长、预算这类限额；模型、endpoint、导出设置变化需要 fork。
-- `run.json` 带格式版本；其他版本创建的运行不能继续，已有产物仍保留。
+- `run.json` 带格式版本；其他版本创建的运行不能继续，移到 `runs/_archive/`，已有产物仍保留：wiki 和查重照样读它们，`trajevo library add` 把它们加进项目库（标为 outdated），作为新运行的起点。
+- 运行结束后可以 `trajevo archive <运行>`：出题会话的模型记录改写成增量形式、会话事件流 gzip 压缩，删掉会话 home、自测临时文件和已结束的作业记录；导出要用的输入、测评证据、账本和 solver 记录原样保留。归档后继续运行，会话会重新开始。
+- 运行完成时，还在跑的派单结束为已取消（不再等待继续）；停止或中断时它们记下停止时间，继续时补回。
 
 ## 消息往来
 

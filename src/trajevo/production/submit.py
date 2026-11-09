@@ -30,9 +30,9 @@ from trajevo.core.secrets import redact, run_secrets
 from trajevo.core.slots import slot
 from trajevo.core.state import Store, tree_digest
 from trajevo.data.export import trajectory
-from trajevo.data.trajectory import build_segments, render_transcript
+from trajevo.data.trajectory import build_segments, load, render_transcript
 from trajevo.evaluation.harbor import Harbor, validate_task
-from trajevo.evaluation.leakage import LeakageIndex, check_harness_task, check_task
+from trajevo.evaluation.leakage import LeakageIndex, check_harness_task, check_material, check_task
 from trajevo.harness.package import check_tools, load_environment, load_task
 from trajevo.harness.trial import Trials
 from trajevo.production import assignments, ledger, references
@@ -85,8 +85,8 @@ class Submission:
         references.index(self.store, self.config)  # declared and unchanged; refuses before anything else
         sources = [task]
         if track == "harness":
-            if (self.store.assignments().get(assignment or "") or {}).get("kind") == "derive":
-                environment = None  # its world is its parent's, whatever is named
+            if (self.store.assignments().get(assignment or "") or {}).get("kind") in ("derive", "adopt"):
+                environment = None  # its world is its parent's, or the seed's in its workspace, whatever is named
             environment = (environment or assignments.environment_for(self.store, assignment, direction, task)).resolve()
             if not (environment / "environment.json").is_file():
                 raise ConfigError(f"{environment} is not an environment (no environment.json)")
@@ -98,8 +98,11 @@ class Submission:
                     raise ConfigError(f"{path.name} contains an execution credential")
         digest = self.store.environment(environment)[0] if track == "harness" else ""
         key, _ = self.store.snapshot(task, direction, slug(task), digest)
+        made_by = self.store.assignments().get(assignment or "") or {}
         meta = {"direction": direction, "task": task.name, "track": track, "environment": digest or None,
-                **({"assignment": assignment} if assignment else {})}
+                **({"assignment": assignment} if assignment else {}),
+                # A seed handed in again: a parent here, not counted and not exported.
+                **({"seed": made_by["seed"]} if made_by.get("kind") == "adopt" else {})}
         write_json(self.store.root / "evaluations" / key / "handed.json", meta)
         prepared = await self.prepare(key, meta)  # a revision refused here is the producer's to fix, not counted
         if assignment:
@@ -190,6 +193,13 @@ class Submission:
             check = check_harness_task(task, prepared["environment_dir"], index, self.config.leakage)
         else:
             check = check_task(task, index, self.config.leakage)
+            # The base images it builds on are what its agent sees too, whoever made them.
+            from trajevo.production.library import run_bases
+            more = [reason for record in run_bases(self.store, task)
+                    for reason in check_material(self.store.root / "bases" / record["digest"][:12], f"base image {record['tag']}",
+                                                 index, self.config.leakage)]
+            if more:
+                check = {**check, "passed": False, "reasons": [*check["reasons"], *more]}
         result: dict = {"check": check}
         if not check["passed"]:
             return {**result, "status": "rejected"}
@@ -224,17 +234,22 @@ class Submission:
                 return job
             attempts_wanted, solver_mode = self.config.harbor.attempts, None
         result["oracle"] = await self.retrying(stage("oracle", "replay"))
-        result["nop"] = await self.retrying(stage("nop", "nop"))
-        stages = [result["oracle"], result["nop"]]
-        references_pass = result["oracle"]["graded"] and result["oracle"]["passed"] and result["nop"]["graded"] and not result["nop"]["passed"]
+        stages = [result["oracle"]]
+        if result["oracle"]["graded"] and result["oracle"]["passed"]:  # nothing else is bought for a failed reference
+            result["nop"] = await self.retrying(stage("nop", "nop"))
+            stages.append(result["nop"])
+        nop = result.get("nop") or {}
+        references_pass = result["oracle"]["graded"] and result["oracle"]["passed"] and nop.get("graded") and not nop.get("passed")
         attempts = []
         if references_pass:
             for index_ in range(attempts_wanted):
                 attempt = await self.retrying(stage(f"solver-{index_ + 1:03}", solver_mode))
+                log = Path(attempt.get("log", ""))
+                loaded = load(log) if attempt.get("graded") and log.is_file() else None  # read once for both
                 if attempt.get("graded") and attempt.get("passed"):
-                    segments, problems = trajectory(attempt, self.config, list(run_secrets(self.store.root, self.config)))
+                    segments, problems = trajectory(attempt, self.config, list(run_secrets(self.store.root, self.config)), loaded)
                     attempt["trajectory_problems"] = problems or ([] if segments else ["no trainable context"])
-                attempt.update(self.transcript(key, index_, attempt))
+                attempt.update(self.transcript(key, index_, attempt, loaded))
                 attempts.append(attempt)
         result["attempts"] = attempts
         stages += attempts
@@ -264,13 +279,13 @@ class Submission:
         with FileLock(str(self.store.root / "private/gateway.lock"), timeout=300):
             await self.deployment.gateway()
 
-    def transcript(self, key: str, index: int, attempt: dict) -> dict:
+    def transcript(self, key: str, index: int, attempt: dict, loaded=None) -> dict:
         """The solver's conversation as text next to its evidence, for the producer to read."""
         log = Path(attempt.get("log", ""))
         if not attempt.get("graded") or not log.is_file():
             return {}
         try:
-            segments = build_segments(log, self.config.export.compaction_markers)
+            segments = build_segments(loaded if loaded is not None else log, self.config.export.compaction_markers)
             text = self.redact(render_transcript(segments))
         except Exception as exc:  # a malformed recording must not hide the verdict
             return {"transcript_error": self.redact(f"{type(exc).__name__}: {exc}")[-500:]}
@@ -424,7 +439,8 @@ def siblings(store: Store, config: Config, task: Path, meta: dict) -> dict:
 
 
 def direction_progress(store: Store, direction: str) -> dict:
-    accepted = sum(1 for (name, _), _ in ledger.accepted(store).items() if name == direction)
+    """The tasks this run made in a direction, counted as the supervisor counts them (seeds are not)."""
+    accepted = len(assignments.made(store, assignments.pool(store).get(direction, [])))
     count = next((item.get("count") for item in store.directions() if item["id"] == direction), None)
     return {"accepted_tasks": accepted, "count": count}
 

@@ -26,17 +26,18 @@ def declare(store: Store, config: Config, texts: Path | None, reason: str) -> di
         texts = texts.resolve()
         if not texts.is_dir() or not any(texts.rglob("*.txt")):
             raise ConfigError(f"{texts} holds no .txt files; write one text per original task with the task-texts skill")
-        if texts != destination.resolve():
-            copy_tree(texts, destination)
-        references = {"status": "ready", "reason": reason.strip(), "sha256": tree_digest(destination),
-                      "count": len(list(destination.rglob("*.txt")))}
+        references = {"status": "ready", "reason": reason.strip(), "sha256": tree_digest(texts),
+                      "count": len(list(texts.rglob("*.txt")))}
     else:
         if destination.exists() and any(destination.rglob("*.txt")):
             raise ConfigError("references/texts holds texts; declare them, or remove them first")
         references = {"status": "not_applicable", "reason": reason.strip()}
+    # Refused before anything is copied: the corpus the submissions were checked against stays.
     previous = store.references()
     if previous and previous != references and store.submissions():
         raise ConfigError("this run already has submissions checked against its references; fork it to change them")
+    if texts is not None and texts != destination.resolve():
+        copy_tree(texts, destination)
     write_json(store.root / "references/scope.json", references)
     return references
 

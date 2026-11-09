@@ -27,3 +27,7 @@ Criteria:
 - `realistic_materials`: data and names read like real business data, without placeholders,
   gibberish or test-style names.
 - `language`: instruction, persona and data are in the task's language.
+- `fits_the_track`: on the harness track, the task is hard in its tool use (which tools, with what
+  arguments, in which order, what to do when one fails or a rule forbids an action), not in prose
+  or arithmetic, and a solver can finish it within one conversation through the tools alone. On the
+  Harbor track, the work needs the terminal, files or software the task provides.

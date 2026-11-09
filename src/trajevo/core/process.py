@@ -92,6 +92,29 @@ def process_alive(pid: int, created: float | None = None) -> bool:
         return True
 
 
+def host_memory_gb() -> tuple[float, float] | None:
+    """The host's (available, total) memory in GB, where it can be told: producer sessions run on
+    the host, outside Docker."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        class Status(ctypes.Structure):
+            _fields_ = [("length", wintypes.DWORD), ("load", wintypes.DWORD), ("total", ctypes.c_ulonglong),
+                        ("available", ctypes.c_ulonglong), ("page_total", ctypes.c_ulonglong),
+                        ("page_available", ctypes.c_ulonglong), ("virtual_total", ctypes.c_ulonglong),
+                        ("virtual_available", ctypes.c_ulonglong), ("extended", ctypes.c_ulonglong)]
+        status = Status(length=ctypes.sizeof(Status))
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return None
+        return round(status.available / 2**30, 1), round(status.total / 2**30, 1)
+    try:
+        fields = {line.split(":")[0]: int(line.split()[1]) for line in Path("/proc/meminfo").read_text().splitlines()}
+        return round(fields["MemAvailable"] / 2**20, 1), round(fields["MemTotal"] / 2**20, 1)
+    except (OSError, KeyError, ValueError, IndexError):
+        return None
+
+
 def host_env(extra: dict | None = None) -> dict[str, str]:
     """Native tools get OS/Docker settings, not unrelated host model credentials."""
     names = {"PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "WINDIR", "COMSPEC",

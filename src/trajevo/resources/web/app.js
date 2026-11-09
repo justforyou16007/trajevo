@@ -2,9 +2,9 @@ const $ = id => document.getElementById(id);
 const state = {runs: [], selected: null, detail: null, tab: 'overview', actor: null, file: '', directory: '', polling: false};
 const labels = {new:'待启动',producing:'正在生产',completed:'已完成',incomplete:'未达目标',interrupted:'已中断',stopped:'已停止',budget_exhausted:'预算耗尽'};
 let timelineUrl = null, timelineLoading = false;
-const actorLog = el('pre', '', 'console'); actorLog.hidden=true; $('paseo').after(actorLog);
+const actorLog = $('actor-log');
 let toastTimer;
-let actorRequest = 0;
+
 function toast(message) { $('toast').textContent=message; $('toast').hidden=false; clearTimeout(toastTimer); toastTimer=setTimeout(()=>$('toast').hidden=true,4500); }
 async function api(path) {
   const response=await fetch(path);
@@ -29,7 +29,7 @@ function renderRuns() {
 }
 async function select(id) {
   timelineUrl=null; actorLog.hidden=true; $('thread-panel').hidden=true;
-  actorRequest++; state.selected=id; state.actor=null; state.file=''; state.directory=''; $('paseo').removeAttribute('src'); $('paseo').hidden=true;
+  state.selected=id; state.actor=null; state.file=''; state.directory='';
   $('file-list').replaceChildren();$('file-content').textContent='';$('file-name').textContent='选择文件预览';$('copy-file').hidden=true;
   location.hash=id; renderRuns(); await refreshDetail();if(state.tab==='files')await loadFiles('');if(state.tab==='logs')await loadConsole();
 }
@@ -63,39 +63,21 @@ function renderDetail(run) {
   if(state.tab==='authors')renderActors();
 }
 async function refreshDetail() {if(!state.selected)return; const id=state.selected; const run=await api(`/api/runs/${id}`); if(state.selected===id)renderDetail(run);}
-function safeLocalUrl(value) {const url=new URL(value); if(!['http:','https:'].includes(url.protocol)||!['127.0.0.1','localhost','[::1]'].includes(url.hostname))throw new Error('会话地址必须是本地地址。');return url;}
 const STATUS_LABEL={running:'进行中',blocked:'等总控答复',evaluating:'等测评结果',accepted:'已通过',unfinished:'未完成',cancelled:'已取消'};
 function renderActors() {
   if(!state.detail)return; $('actors').replaceChildren();
-  for(const actor of state.detail.actors) {const label=actor.kind?`${actor.id} · ${actor.kind==='derive'?'派生自 '+actor.parent_task:'建环境出父题'} · ${STATUS_LABEL[actor.status]||actor.status||''}${actor.minutes_left!=null&&['running','blocked'].includes(actor.status)?' · 剩 '+actor.minutes_left+' 分钟':''}`:actor.id; const button=el('button',label,actor.id===state.actor?'active':'');button.onclick=()=>chooseActor(actor.id);$('actors').append(button);}
+  for(const actor of state.detail.actors) {const what=actor.kind==='derive'?'派生自 '+actor.parent_task:actor.kind==='adopt'?'接入种子 '+actor.seed:'建环境出父题'; const label=actor.kind?`${actor.id} · ${what} · ${STATUS_LABEL[actor.status]||actor.status||''}${actor.minutes_left!=null&&['running','blocked'].includes(actor.status)?' · 剩 '+actor.minutes_left+' 分钟':''}`:actor.id; const button=el('button',label,actor.id===state.actor?'active':'');button.onclick=()=>chooseActor(actor.id);$('actors').append(button);}
   if(!state.detail.actors.length){$('author-controls').hidden=true;$('author-hint').textContent='出题会话启动后，会显示在这里。';return;}
   if(!state.actor){const actor=state.detail.actors.find(a=>['running','blocked'].includes(a.status))||state.detail.actors[state.detail.actors.length-1];chooseActor(actor.id);}
 }
 async function chooseActor(id) {
   const actor=state.detail.actors.find(a=>a.id===id); if(!actor)return;
-  const request=++actorRequest, run=state.selected; state.actor=id;
-  timelineUrl=null; actorLog.hidden=true;
-  $('paseo').hidden=true; $('paseo').removeAttribute('src'); $('paseo-link').removeAttribute('href');
-  $('author-controls').hidden=false; $('author-hint').textContent='正在读取出题会话…'; renderActors();
+  state.actor=id;
+  $('author-controls').hidden=false; renderActors();
   $('thread-panel').hidden=false; loadThread();
-  try {
-    const data=await api(`/api/runs/${run}/actors/${encodeURIComponent(id)}/connection`);
-    if(request!==actorRequest || state.selected!==run)return;
-    if(data.timeline) {
-      timelineUrl=data.timeline; actorLog.hidden=false; $('paseo-link').hidden=true;
-      $('author-hint').textContent=`出题会话 · 记录自动更新。工作区：${actor.workspace}`;
-      await loadTimeline(); return;
-    }
-    if(data.released) {
-      $('paseo-link').hidden=true;
-      $('author-hint').textContent='运行已结束。消息记录仍可查看；在总控对话里继续运行会恢复这个会话。';
-      return;
-    }
-    $('paseo-link').hidden=false;
-    const url=safeLocalUrl(data.url);
-    $('paseo-link').href=url.href; $('paseo').src=url.href; $('paseo').hidden=false;
-    $('author-hint').textContent=`出题会话 · 工作区：${actor.workspace}`;
-  }catch(error){if(request===actorRequest){$('author-hint').textContent=error.message;toast(error.message);}}
+  timelineUrl=`/api/runs/${state.selected}/actors/${encodeURIComponent(id)}/timeline`; actorLog.hidden=false;
+  $('author-hint').textContent=`出题会话 · 记录自动更新。工作区：${actor.workspace}`;
+  await loadTimeline();
 }
 async function loadTimeline() {
   if(!timelineUrl || timelineLoading || state.tab!=='authors')return;
@@ -147,5 +129,5 @@ document.querySelectorAll('.tab').forEach(button=>button.onclick=()=>showTab(but
 document.querySelectorAll('[data-file]').forEach(button=>button.onclick=async()=>{showTab('files',false);await loadFiles('');await loadFiles(button.dataset.file);});
 $('files-root').onclick=()=>loadFiles('');$('copy-file').onclick=()=>copy(`${state.detail.out}/${state.file}`);
 $('reconnect-author').onclick=()=>chooseActor(state.actor);
-window.addEventListener('hashchange',()=>{const id=location.hash.slice(1);if(id&&id!==state.selected&&state.runs.some(run=>run.id===id))select(id).catch(error=>toast(error.message));else if(!id){state.selected=null;state.detail=null;$('detail').hidden=true;$('empty').hidden=false;$('paseo').removeAttribute('src');renderRuns();}});
+window.addEventListener('hashchange',()=>{const id=location.hash.slice(1);if(id&&id!==state.selected&&state.runs.some(run=>run.id===id))select(id).catch(error=>toast(error.message));else if(!id){state.selected=null;state.detail=null;$('detail').hidden=true;$('empty').hidden=false;renderRuns();}});
 (async()=>{try{await poll();const id=location.hash.slice(1);if(state.runs.some(r=>r.id===id))await select(id);}catch(error){toast(error.message);}setInterval(poll,2500);})();
