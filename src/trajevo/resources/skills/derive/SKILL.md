@@ -14,10 +14,27 @@ claims, recent rejections and how many revisions you may hand in.
 You work offline: everything you need is here. Do not read the reference material or the run's
 `references/`, and do not use the network.
 
+## Work in few steps
+
+Every step is a model call, and the calls are what an assignment's time goes into. `assignment.md`
+already shows the parent's files (whole when they are small) and, on the harness track, the tools
+of its world with their arguments, so:
+
+- Read `assignment.md` once and work from it. Open a parent file only when the page describes it
+  instead of showing it, and the solver's transcript for where it struggled.
+- Do not read the environment's server sources to learn its tools: the page lists them. Look at
+  `environment/seed.py` only when you need the seed format, and a server only when you must know
+  exactly how it stores or answers something.
+- Write a changed file whole with one `Write` rather than many small edits; write new seed files
+  whole too. Do not read a file again that you have just written.
+- Get a first version through `trajevo check` and submit it; let the report tell you what to
+  improve rather than polishing before anything is judged.
+
 ## 1. Read the parent
 
-Its request, data, reference solution and checks; then the transcript: how the solver went about
-it, where it hesitated, what it got wrong before it got it right, what it never had to do.
+Its request, data, reference solution and checks (on your page); then the transcript: how the
+solver went about it, where it hesitated, what it got wrong before it got it right, what it never
+had to do.
 
 ## 2. Decide what your task teaches
 

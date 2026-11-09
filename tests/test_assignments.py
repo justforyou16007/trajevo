@@ -123,6 +123,13 @@ def test_a_derive_assignment_starts_from_its_parent_and_works_offline(tmp_path):
     page = planner.render(store, cfg, store.assignments()[planned["id"]], "trajevo")
     assert "You work offline" in page and "Ledger work" in page and "Inputs it names" not in page
     assert store.data["prompt"] not in page  # the request names the reference; a deriver does not need it
+    assert "### `instruction.md`" in page and "Do the clear-dupes-a002 work" in page  # the parent's files, on the page
+    write_json(store.root / "evaluations" / f"environment-{store.submission(key)['environment'][:16]}" / "tools.json",
+               {"agent": [{"name": "ledger_clear", "description": "Clear an entry.",
+                           "inputSchema": {"properties": {"entry_id": {"type": "string"}, "note": {"type": "string"}},
+                                           "required": ["entry_id"]}}], "user": []})
+    page = planner.render(store, cfg, store.assignments()[planned["id"]], "trajevo")
+    assert "`ledger_clear(entry_id: string, note?: string)`: Clear an entry." in page
 
 
 def test_the_summary_reaches_derivers_unless_it_repeats_an_original(tmp_path):

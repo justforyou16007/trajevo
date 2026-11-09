@@ -560,8 +560,27 @@ def derive_part(store: Store, config: Config, assignment: dict, direction: dict,
         "## You work offline\n\nEverything you need is in this workspace and below. Do not read the reference "
         "material or the run's `references/`, and do not use the network: your task is judged on its own, and "
         "whatever it has comes from its parent."]
+    parts += parent_part(store, assignment, copy)
     if summary_text:
         parts.append("## What the reference is like (from the build assignments)\n\n" + summary_text)
+    return parts
+
+
+def parent_part(store: Store, assignment: dict, copy: str) -> list[str]:
+    """The parent as the page shows it: how it fared, its files and the tools its world offers,
+    so the session reads them here rather than one file at a time."""
+    from trajevo.production.parent import parent_files, tool_list
+    work = store.workspace(assignment["direction"]) / assignment["id"]
+    parent = store.submission(assignment["parent"]) or {}
+    attempts = parent.get("attempts") or [{}]
+    parts = [f"## The parent, `{assignment['parent_task']}`\n\nThe solver passed it with {attempts[0].get('agent_tool_calls', '?')} "
+             f"tool calls; its transcript is `parent/solver-001.md` (read it for where the solver hesitated). Your copy "
+             f"(`tasks/{copy}/`) holds these files:\n\n{parent_files(work / 'tasks' / copy)}"]
+    if assignment.get("track") == "harness" and (tools := tool_list(store, parent.get("environment"))):
+        parts.append("## The tools of its world\n\nAs the host lists them (`?` marks an optional argument). This is "
+                     "what the agent can call; you need not read the servers' sources to use them. Read a server only "
+                     "when you must know how it stores or answers something, and the seed format in "
+                     f"`environment/seed.py`.\n\n{tools}")
     return parts
 
 
