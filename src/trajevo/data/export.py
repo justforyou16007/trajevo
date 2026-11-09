@@ -15,30 +15,45 @@ from trajevo.core.fsutil import copy_tree, read_json, remove_tree, write_json, w
 from trajevo.core.secrets import run_secrets
 from trajevo.core.state import Store
 from trajevo.evaluation.leakage import contains_benchmark_label
-from trajevo.data.trajectory import TRAINABLE_KINDS, Loaded, build_segments, call_stats, corrupt_lines, load, load_entries, rollout_issues
+from trajevo.data.trajectory import TRAINABLE_KINDS, Loaded, build_segments, call_stats, corrupt_lines, load, rollout_issues
 
 
 def _file_usage(path: Path) -> dict[str, dict]:
+    """Usage counts of one recording, read a line at a time: they need no request, and a producer's
+    recording runs to hundreds of megabytes."""
     roles: dict[str, dict] = {}
-    for entry in load_entries(path):
-        role = entry.get("endpoint", "unknown")
-        row = roles.setdefault(role, {"calls": 0, "errors": 0, "latency_s": 0, "calls_without_usage": 0, "usage": {}})
-        row["calls"] += 1
-        # Claude Code asks for a token count the upstream may not offer; its 404 is no failure.
-        if not str(entry.get("path", "")).endswith("count_tokens"):
-            row["errors"] += int(bool(entry.get("error")) or (entry.get("status") or 0) >= 400)
-        row["latency_s"] += entry.get("latency_s", 0)
-        usage = entry.get("response", {}).get("usage") or {}
-        row["calls_without_usage"] += int(not usage)
-        def add(values, prefix=""):
-            for name, value in values.items():
-                key = prefix + name
-                if isinstance(value, dict):
-                    add(value, key + ".")
-                elif isinstance(value, (int, float)) and not isinstance(value, bool):
-                    row["usage"][key] = row["usage"].get(key, 0) + value
-        add(usage)
+    with path.open(encoding="utf-8", errors="replace") as lines:
+        for line in lines:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue  # a line torn by an interrupted append
+            if not isinstance(entry, dict):
+                continue
+            entry.pop("request", None)
+            _count(roles, entry)
     return roles
+
+
+def _count(roles: dict[str, dict], entry: dict) -> None:
+    role = entry.get("endpoint", "unknown")
+    row = roles.setdefault(role, {"calls": 0, "errors": 0, "latency_s": 0, "calls_without_usage": 0, "usage": {}})
+    row["calls"] += 1
+    # Claude Code asks for a token count the upstream may not offer; its 404 is no failure.
+    if not str(entry.get("path", "")).endswith("count_tokens"):
+        row["errors"] += int(bool(entry.get("error")) or (entry.get("status") or 0) >= 400)
+    row["latency_s"] += entry.get("latency_s", 0)
+    usage = (entry.get("response") or {}).get("usage") or {}
+    row["calls_without_usage"] += int(not usage)
+
+    def add(values, prefix=""):
+        for name, value in values.items():
+            key = prefix + name
+            if isinstance(value, dict):
+                add(value, key + ".")
+            elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                row["usage"][key] = row["usage"].get(key, 0) + value
+    add(usage)
 
 
 def usage_report(store: Store) -> dict:

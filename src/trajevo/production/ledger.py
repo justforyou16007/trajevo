@@ -49,18 +49,33 @@ def verify(store: Store) -> tuple[dict[str, str], list[str]]:
 
 
 def trusted(store: Store) -> tuple[set[str], list[str]]:
-    """Verdict files (relative paths) that match the ledger, and every mismatch found."""
+    """Verdict files (relative paths) that match the ledger, and every mismatch found. A file is
+    hashed again whenever its size or modification time changes; a long-lived process (the
+    supervisor, the progress page) does not rehash a thousand unchanged verdicts every round."""
     latest, problems = verify(store)
     good = set()
     for relative, digest in latest.items():
         path = store.root / relative
         if not path.is_file():
             problems.append(f"{relative} is recorded but missing")
-        elif file_digest(path) != digest:
+        elif _digest(path) != digest:
             problems.append(f"{relative} was changed after the host wrote it")
         else:
             good.add(relative)
     return good, problems
+
+
+_DIGESTS: dict[str, tuple[int, int, str]] = {}
+
+
+def _digest(path: Path) -> str:
+    stat = path.stat()
+    known = _DIGESTS.get(str(path))
+    if known and known[:2] == (stat.st_size, stat.st_mtime_ns):
+        return known[2]
+    digest = file_digest(path)
+    _DIGESTS[str(path)] = (stat.st_size, stat.st_mtime_ns, digest)
+    return digest
 
 
 def ensure(store: Store, key: str, stage: str, path: Path) -> None:

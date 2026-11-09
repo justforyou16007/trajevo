@@ -14,7 +14,8 @@ from aiohttp import web
 from trajevo.interfaces import runs
 from trajevo.core.config import ConfigError
 from trajevo.agents.deployment import ASSETS
-from trajevo.core.fsutil import is_link, read_json
+from trajevo.core.fsutil import is_link, read_json, read_jsonl
+from trajevo.core.secrets import run_secrets, scrub
 from trajevo.core.state import Store
 from trajevo.agents.threads import Thread
 
@@ -34,31 +35,75 @@ class Dashboard:
     def store(self, identity: str) -> Store:
         if identity not in self.roots:
             raise web.HTTPNotFound(text="unknown run")
-        return Store(self.roots[identity])
+        try:
+            return Store(self.roots[identity])
+        except ValueError:  # run.json caught while the supervisor replaced it: read it again
+            time.sleep(0.2)
+            return Store(self.roots[identity])
 
     def describe(self, store: Store, *, detail: bool = False) -> dict:
         data = store.data
         summary = store.root / "export/summary.json"
         result = {"id": data["id"], "name": store.root.name, "out": str(store.root),
             "prompt": runs.redact(store, data["prompt"]), "created_at": data["created_at"],
-            "status": data["status"], "active": runs.active(store),
-            "target": sum(item.get("count") or 0 for item in store.directions()) or None,
+            "status": data["status"], "active": runs.active(store), "target": store.target() or None,
             "elapsed_s": runs.elapsed(store), "summary": read_json(summary) if summary.exists() else None}
         if detail:
-            work = store.assignments()
-            result["actors"] = [{"id": name, "url": actor.get("url"), "workspace": actor.get("workspace"),
-                "session": actor.get("session"), "location": actor.get("location", "host"),
-                "declared": (actor.get("declared") or {}).get("status"),
-                "waiting_permission": bool(actor.get("waiting_permission")),
-                **{key: work.get(name, {}).get(key) for key in ("direction", "kind", "parent_task", "seed", "status")},
-                "minutes_left": round((work[name]["deadline"] - time.time()) / 60) if work.get(name, {}).get("deadline") else None}
-                for name, actor in data["actors"].items()]
-            result["scenes"] = store.directions()
-            result["submissions"] = [{"id": name, "scene": item["direction"], "check": item.get("check"),
-                "status": item.get("status"), "accepted": item.get("status") == "accepted",
-                "attempts": [{k: a.get(k) for k in ("graded", "passed", "score", "elapsed_s", "trajectory_problems")}
-                    for a in item.get("attempts", [])]} for name, item in store.submissions().items()]
+            result.update(production(store))
+            result["load"] = read_json(store.root / "load.json") if (store.root / "load.json").is_file() else None
+            reports = [event for event in read_jsonl(store.root / "events.jsonl") if event.get("kind") == "report"]
+            result["report"] = {"ts": reports[-1]["ts"], "text": runs.redact(store, reports[-1]["text"])} if reports else None
         return result
+
+
+def production(store: Store) -> dict:
+    """What the page shows of production: each direction's progress, and its assignments as a
+    tree, a derived task under the assignment whose task it derives from, each with its revisions."""
+    import math
+    from trajevo.production import assignments as planner
+    submissions, work = store.submissions(), store.assignments()
+    members = planner.pool(store)
+    counted = {key for items in members.values() for key, _ in items}
+    over_share = ((store.data.get("config") or {}).get("assignments") or {}).get("over_share", 2.0)
+    actors = store.data.get("actors", {})
+    held = run_secrets(store.root)  # read once: every revision is redacted with them
+
+    def clean(text: str) -> str:
+        return scrub(text, held)
+    revisions: dict[str, list[dict]] = {}
+    for key, item in submissions.items():
+        attempts = item.get("attempts") or []
+        revisions.setdefault(item.get("assignment") or f"desk:{key}", []).append({
+            "key": key, "task": item.get("task"), "direction": item.get("direction"), "status": item.get("status"), "counted": key in counted,
+            "seed": bool(item.get("seed")), "why": clean(planner.trouble(item)) if item.get("status") == "rejected" else "",
+            "tool_calls": attempts[0].get("agent_tool_calls") if attempts else None,
+            "error": clean(item.get("error") or "")[:300]})
+    nodes = []
+    for name, item in [*work.items(), *((ident, {"id": ident, "direction": items[0]["direction"], "kind": "desk"})
+                                         for ident, items in revisions.items() if ident.startswith("desk:"))]:
+        own = revisions.get(name, [])
+        parent_key = item.get("parent")
+        nodes.append({
+            "id": name, "direction": item.get("direction"), "kind": item.get("kind"), "status": item.get("status"),
+            "parent": (submissions.get(parent_key) or {}).get("assignment") if parent_key else None,
+            "parent_task": item.get("parent_task"), "seed": item.get("seed"), "note": clean(item.get("note") or ""),
+            "task": next((r["task"] for r in reversed(own)), None) or item.get("seed_task"),
+            "accepted": any(r["counted"] for r in own), "revisions": own, "session": bool((actors.get(name) or {}).get("session")),
+            "workspace": (actors.get(name) or {}).get("workspace"), "created_at": item.get("created_at", 0),
+            "minutes_left": round((item["deadline"] - time.time()) / 60) if item.get("deadline") and item.get("status") in ("running", "blocked") else None})
+    directions = []
+    for direction in store.directions():
+        mine = [node for node in nodes if node["direction"] == direction["id"]]
+        own = planner.made(store, members.get(direction["id"], []))
+        directions.append({
+            "id": direction["id"], "title": direction.get("title"), "count": direction["count"],
+            "cap": direction.get("cap") or math.ceil(direction["count"] * over_share), "accepted": len(own),
+            "parents": sum(node["accepted"] and node["kind"] in ("build", "adopt") for node in mine),
+            "rejected": sum(r["status"] == "rejected" for node in mine for r in node["revisions"]),
+            "live": {kind: sum(node["kind"] == kind and node["status"] in planner.LIVE for node in mine) for kind in ("build", "derive", "adopt")},
+            "saturated": ((store.data.get("saturated") or {}).get(direction["id"]) or {}).get("reason"),
+            "paused": ((store.data.get("paused") or {}).get(direction["id"]) or {}).get("reason")})
+    return {"directions": directions, "nodes": sorted(nodes, key=lambda node: node["created_at"])}
 
 
 DASHBOARD = web.AppKey("dashboard", Dashboard)
@@ -112,7 +157,9 @@ def create_app(cwd: Path) -> web.Application:
                                   "runs": sorted(items, key=lambda item: item["created_at"], reverse=True)})
 
     async def detail(request):
-        return web.json_response(dashboard.describe(dashboard.store(request.match_info["id"]), detail=True))
+        # Off the event loop: a large run takes a second, and the page polls other endpoints meanwhile.
+        store = dashboard.store(request.match_info["id"])
+        return web.json_response(await asyncio.to_thread(dashboard.describe, store, detail=True))
 
     async def thread(request):
         store = dashboard.store(request.match_info["id"])

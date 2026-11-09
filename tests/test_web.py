@@ -75,6 +75,31 @@ async def test_listing_reports_the_working_directory_and_hides_secrets(dashboard
     assert detail['out'] == str(store.root) and detail['target'] == 1 and detail['active'] is False
 
 
+async def test_a_derived_task_sits_under_the_assignment_whose_task_it_derives_from(dashboard):
+    from trajevo.production import ledger
+    client, root = dashboard
+    store = saved_run(root)
+    store.data["assignments"] = {
+        "s1-a001": {"id": "s1-a001", "direction": "s1", "kind": "build", "status": "accepted", "created_at": 1},
+        "s1-a002": {"id": "s1-a002", "direction": "s1", "kind": "derive", "status": "running", "created_at": 2,
+                    "parent": "s1-root-1", "parent_task": "root"}}
+    store.save()
+    store.save_submission("s1-root-1", {"key": "s1-root-1", "direction": "s1", "task": "root", "track": "harness",
+                                        "status": "accepted", "assignment": "s1-a001", "submitted_at": 1,
+                                        "attempts": [{"graded": True, "passed": True, "agent_tool_calls": 9}]})
+    ledger.record(store, "s1-root-1", "submission", store.root / "submissions/s1-root-1.json")
+    store.save_submission("s1-child-1", {"key": "s1-child-1", "direction": "s1", "task": "child", "track": "harness",
+                                         "status": "rejected", "assignment": "s1-a002", "submitted_at": 2,
+                                         "attempts": [{"graded": True, "passed": False, "problem": "wrong total"}]})
+    await runs_of(client)
+    detail = await (await client.get(f'/api/runs/{store.data["id"]}')).json()
+    nodes = {node["id"]: node for node in detail["nodes"]}
+    assert nodes["s1-a002"]["parent"] == "s1-a001" and nodes["s1-a001"]["accepted"] and not nodes["s1-a002"]["accepted"]
+    assert nodes["s1-a001"]["revisions"][0]["tool_calls"] == 9 and "wrong total" in nodes["s1-a002"]["revisions"][0]["why"]
+    (direction,) = detail["directions"]
+    assert direction["accepted"] == 1 and direction["parents"] == 1 and direction["live"]["derive"] == 1 and direction["rejected"] == 1
+
+
 async def test_console_masks_upstream_and_proxy_credentials(dashboard):
     client, root = dashboard
     store = saved_run(root)
