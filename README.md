@@ -67,7 +67,7 @@ trajevo claim "<做什么>" / trajevo note "<经验>"   # 出题会话：登记�
 trajevo base build                           # build 派单：把方向的 base/ 构建成本运行的 Harbor 基础镜像
 trajevo done "<原因>" / trajevo blocked "<问题>"
 trajevo stop <运行> / trajevo fork <运行> <新运行>
-trajevo archive <运行>                       # 运行结束后：压缩会话记录、删掉只为续跑留的文件
+trajevo archive <运行>                       # 压缩已结束派单的会话记录、删掉只为续跑留的文件；运行结束后整份归档
 trajevo wiki show | trajevo wiki lesson <slug> --statement "..."
 trajevo library [list|show <id>|add <运行>|add-world <目录> <名字>|note <id> "<备注>"|retire <id> "<原因>"]   # 项目库
 ```

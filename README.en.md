@@ -132,7 +132,7 @@ trajevo claim "<what>" / trajevo note "<lesson>"   # producer: claim a topic / s
 trajevo base build                           # build assignment: the direction's base/ as the run's Harbor base image
 trajevo done "<why>" / trajevo blocked "<question>"
 trajevo stop <run> / trajevo fork <run> <new>
-trajevo archive <run>                        # once a run has ended: compress session traffic, drop what only resuming needed
+trajevo archive <run>                        # compress ended assignments' session traffic; the whole run once it has ended
 trajevo wiki show | trajevo wiki lesson <slug> --statement "..."
 trajevo library [list|show <id>|add <run>|add-world <dir> <name>|note <id> "<note>"|retire <id> "<why>"]   # the project library
 ```

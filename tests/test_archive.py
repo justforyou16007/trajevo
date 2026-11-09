@@ -2,11 +2,8 @@
 manifest and only the base contexts it uses, nop not bought after a failed reference, legacy worlds."""
 import json
 
-import pytest
-
 from conftest import config, run_at
 from test_assignments import accept
-from trajevo.core.config import ConfigError
 from trajevo.core.fsutil import read_jsonl, write_json
 from trajevo.core.state import freeze, tree_digest
 from trajevo.data.export import export_run
@@ -40,8 +37,10 @@ def test_an_ended_run_keeps_its_evidence_and_shrinks_its_session_traffic(tmp_pat
     for name in ("homes/ops-a001/.claude", "checks/x"):
         (private / name).mkdir(parents=True)
         (private / name / "f").write_text("x" * 1000, encoding="utf-8")
-    with pytest.raises(ConfigError, match="once it has ended"):
-        archive(store, active=False)
+    store.data["assignments"] = {"ops-a001": {"id": "ops-a001", "direction": "ops", "kind": "derive", "status": "running"}}
+    store.save()
+    size = records.stat().st_size
+    assert archive(store, active=True)["assignments"] == 0 and records.stat().st_size == size  # at work: untouched
     store.update(status="completed")
     size = records.stat().st_size
     solver_bytes = solver.read_bytes()
@@ -53,6 +52,30 @@ def test_an_ended_run_keeps_its_evidence_and_shrinks_its_session_traffic(tmp_pat
     assert result["private_mb_after"] <= result["private_mb_before"]
     from trajevo.agents.local import transcript
     assert "[turn ended] ok" in transcript(turn.parent)  # the progress page still reads it
+
+
+def test_a_producing_run_sheds_what_its_ended_assignments_leave(tmp_path):
+    from trajevo.data.compact import Recent
+    store = run_at(tmp_path)
+    private = store.root / "private"
+    requests = conversation(20)
+    recent, lines = Recent(), []
+    for n, request in enumerate(requests[:10]):  # half already stored incrementally by a 2.5 gateway
+        stored, delta = recent.compact("x", n, request)
+        lines.append({"seq": n, "request": stored, **({"delta": delta} if delta else {})})
+    lines += [{"seq": n, "request": request} for n, request in enumerate(requests[10:], 10)]
+    for name in ("ops-a001", "ops-a002"):
+        (private / "records").mkdir(parents=True, exist_ok=True)
+        (private / f"records/{name}-producer.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+        (private / f"homes/{name}").mkdir(parents=True)
+    store.data["status"] = "producing"
+    store.data["assignments"] = {"ops-a001": {"id": "ops-a001", "status": "accepted"}, "ops-a002": {"id": "ops-a002", "status": "running"}}
+    store.save()
+    result = archive(store, active=True)
+    assert result["assignments"] == 1 and not result["whole_run"]
+    assert not (private / "homes/ops-a001").exists() and (private / "homes/ops-a002").exists()
+    assert [e["request"] for e in load_entries(private / "records/ops-a001-producer.jsonl")] == requests
+    assert (private / "records/ops-a001-producer.jsonl").stat().st_size < (private / "records/ops-a002-producer.jsonl").stat().st_size
 
 
 def test_snapshots_leave_out_bytecode_and_stay_valid_when_it_appears(tmp_path):

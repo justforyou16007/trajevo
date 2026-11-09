@@ -4,7 +4,7 @@
 Compatible with 2.2–2.4 runs. The gateway image changes: run `trajevo setup` after upgrading so recordings are stored incrementally.
 ### Features
 - **Incremental model recordings** (`data/compact.py`): the gateway stores each request as its difference from a recent one of the same log (equal fields named, a conversation only its new messages); every reader rebuilds it exactly. An agent resends its whole conversation every call, so a whole-request log grew with the square of its length (one producer session of 363 calls: 128 MB).
-- **`trajevo archive <run>`** (`production/archive.py`) for an ended run: producer recordings rewritten incrementally, session event streams gzipped (the progress page still reads them), session homes, check scratch and finished job records removed. Export inputs, evaluations, the ledger and solver recordings stay as they are. Session homes are also removed as each assignment ends.
+- **`trajevo archive <run>`** (`production/archive.py`); on a producing run it shrinks the assignments that have ended, on an ended run all of it: producer recordings rewritten incrementally, session event streams gzipped (the progress page still reads them), session homes, check scratch and finished job records removed. Export inputs, evaluations, the ledger and solver recordings stay as they are. Session homes are also removed as each assignment ends.
 - **Export manifest**: `export/manifest.json`, written last, names the TrajEvo version, the run and its configuration hash, the harness's hash and the runtime image, and the size and hash of every exported file; an export without it is still being written. The export carries only the base image contexts its tasks use.
 - **Archived runs**: runs of older formats live in `runs/_archive/`; the wiki and the wiki's source checks read them, the library keeps what they made. `trajevo library add-world <dir> <name>` adds an environment made outside a run.
 ### Simplified
@@ -18,6 +18,7 @@ Compatible with 2.2–2.4 runs. The gateway image changes: run `trajevo setup` a
 ### Notes & Caveats
 - A run continued after `archive` starts its sessions anew.
 - Recordings written before 2.5 stay whole until archived; old and new records read the same.
+- Incremental records need the new gateway image (`trajevo setup` rebuilds it); a gateway started from the old image keeps writing whole requests, and a log may mix both. Logs written before stay as they are (solver logs are hash-checked by export, so they are never rewritten). A request whose base line was lost to a crash is marked `missing_request_base`, and its trajectory is not exported.
 
 ## [2.4.0] - 2026-11-09
 Compatible with 2.2 and 2.3 runs: a run without a target wants the sum of its directions' counts, as before.
@@ -28,7 +29,6 @@ Compatible with 2.2 and 2.3 runs: a run without a target wants the sum of its di
 - **Paused means failing builds.** A direction pauses for the desk when `budget.unfinished_assignments` (now 2) build assignments in a row fail; failing derives saturate it instead. A direction with nothing to derive from (a dropped seed, or every parent at the depth limit) gets a build.
 - **Run report** every `desk.review_minutes` (15) while a run produces (`interfaces/digest.py`): each direction's accepted and rejected tasks in the interval with the main reasons, saturated and paused directions, what is at work, how many more assignments would start with more places, the host's free memory, trial and Harbor slots, unscored submissions and model errors, and what to adjust from it. `trajevo status` adds the target, caps, saturation, `waiting_for_places` and host memory.
 - **The desk steers.** The desk skill and role: start producing as soon as one direction is clear and add the others while it produces; the plan is a guess until the run has tried it; set the load and move shares from the reports.
-- **Incremental request records** (`data/compact.py`): the gateway stores each recorded request as its difference from a recent request of the same log (equal fields named, a conversation kept as its new messages); readers rebuild every request exactly. On the 200-task run's largest logs: 353 MB to 33 MB (9%), every request identical on reading back. Agents resend their whole conversation with each call, so whole requests grew with the square of a session's length (one producer session: 363 calls, 128 MB).
 ### Fixes
 - Usage reports no longer count Claude Code's token-count requests, which the upstream answers 404, as model errors (924 of the 200-task run's 1,085 producer "errors").
 ### Design Rationale
@@ -41,7 +41,6 @@ Compatible with 2.2 and 2.3 runs: a run without a target wants the sum of its di
 - `parents` is now a minimum; more parents follow saturation.
 - `budget.unfinished_assignments` counts build assignments only, default 2 (was 4, any assignment).
 - The report's "would start with more places" counts up to 50.
-- Incremental records need the new gateway image (`trajevo setup` rebuilds it); a gateway started from the old image keeps writing whole requests, and a log may mix both. Logs written before stay as they are (solver logs are hash-checked by export, so they are never rewritten). A request whose base line was lost to a crash is marked `missing_request_base`, and its trajectory is not exported.
 
 ## [2.3.0] - 2026-11-09
 Compatible with 2.2 runs (same run format): a 2.2 run continues under 2.3.
