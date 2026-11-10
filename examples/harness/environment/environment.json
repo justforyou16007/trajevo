@@ -1,0 +1,11 @@
+{
+  "name": "card-servicing",
+  "title": "A retail bank's card servicing back office",
+  "servers": [
+    {"name": "cards", "command": ["python3", "servers/cards.py"], "side": "agent"},
+    {"name": "customer_app", "command": ["python3", "servers/customer_app.py"], "side": "user"}
+  ],
+  "seed": ["python3", "seed.py"],
+  "export": ["python3", "export.py"],
+  "modes": ["tool_calling", "conversation"]
+}

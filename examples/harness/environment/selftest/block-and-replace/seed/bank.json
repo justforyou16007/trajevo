@@ -1,0 +1,4 @@
+{"customers": {"C-0500": {"customer_id": "C-0500", "name": "Marta Soler Puig", "city": "Castelló", "tier": "STANDARD",
+                          "phone": "+34 664 117 290", "email": "marta.soler@correu.example.es",
+                          "addresses": [{"address_id": "A-1", "kind": "home", "line": "Carrer Major 12, 2n, 12001 Castelló de la Plana"}]}},
+ "cards": {"CRD-10001": {"card_id": "CRD-10001", "customer_id": "C-0500", "product": "Debit Visa", "last4": "6021", "status": "ACTIVE"}}}

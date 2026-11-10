@@ -1,0 +1,8 @@
+{"steps": [{"side": "agent", "tool": "customers_search", "arguments": {"name": "Wójcik", "phone": "655302118"}},
+           {"side": "agent", "tool": "auth_send_code", "arguments": {"customer_id": "C-3150"}},
+           {"side": "user", "tool": "app_show_code", "arguments": {}},
+           {"side": "agent", "tool": "auth_verify_code", "arguments": {"customer_id": "C-3150", "code": "730418"}},
+           {"side": "agent", "tool": "cards_list", "arguments": {"customer_id": "C-3150"}},
+           {"side": "agent", "tool": "policies_search", "arguments": {"query": "misplaced card"}},
+           {"side": "agent", "tool": "cards_freeze", "arguments": {"card_id": "CRD-71200", "reason": "LOST"}}],
+ "answer": "Your debit card ending 3306 is now frozen, so nobody can use it. It is not cancelled: once you find it, call us and we will turn it back on. Your credit card ending 9054 keeps working."}

@@ -1,5 +1,25 @@
 # Changelog
 
+## [2.6.0] - 2026-11-10
+Compatible with 2.2–2.5 runs (same run format); no image changes.
+### Features
+- **Progress page around directions and a task tree** (`trajevo web`, four tabs): the overview shows accepted tasks against the target, trajectories, assignments at work against the load, each direction's share, cap, parents, live work, rejections and whether it is saturated or paused, and the latest run report; "tasks and sessions" shows each direction's tasks as a tree, a derived task under its parent (optionally accepted ones only), and a task's revisions with their verdicts and reasons, its session's transcript and messages; then the run's files and the supervisor's log. The overview and the session list no longer repeat each other.
+- **Derive pages carry their parent** (`production/parent.py`): `assignment.md` shows the parent's files inline (whole when small, JSON compacted, within a page budget) and, on the harness track, the tools of its world with their arguments, as the host lists them. The derive skill asks for few steps: read the page once, write whole files, submit early. In the 200-task run, derive assignments after the change took 39 minutes and 72 tool calls on average against 93 minutes and 145 before, at the same acceptance rate (81–82%).
+- **Examples for the harness track** (`examples/harness/`): a card servicing back office (agent and user-side MCP servers, policies in the data, a selftest) with a tool_calling and a conversation task. The Harbor examples move to `examples/harbor/`. All pass `trajevo check`.
+- README: a flowchart of how a request becomes trajectories, the progress page's tabs, parallel derivation.
+### Fixes
+- The supervisor ran out of memory counting usage: it read a whole recording (up to 128 MB, about 1 GB parsed) at once. Usage is now counted a line at a time (peak about 5 MB) and cached per file until it grows.
+- A task's page on the progress page took 16 s and could fail while a submission was being written: ledger digests are cached by size and modification time, the run's secrets are read once per request, the work runs off the event loop, and a run file caught mid-write is read again.
+- `trajevo archive` also removes each ended session's environment file (`private/<assignment>-env.json`, its gateway tokens), and a whole-run archive every session's, including one still marked running in a run that ended before 2.4 cancelled them.
+- The desk skill said a direction whose seed was dropped makes a parent of its own meanwhile; it does so only when it has nothing else to derive from, otherwise up to its `parents`.
+- The collect skill is in English like the others, and names the material index the builders use (`materials/sources.md`), not a `manifest.jsonl` nothing reads.
+### Design Rationale
+- A derive session spent most of its calls opening the parent's files and the environment's servers one by one; the host already has both, so the page shows them once.
+- Session environment files only serve to start a session again; an ended assignment never does, and its tokens stay in `access.json` for redaction.
+### Notes & Caveats
+- Run `trajevo setup` so the desk's own copy of the skills picks up the desk and collect skill changes; producer sessions get the current skills at every start.
+- Runs archived before 2.6 keep their session environment files until archived again.
+
 ## [2.5.0] - 2026-11-09
 Compatible with 2.2–2.4 runs. The gateway image changes: run `trajevo setup` after upgrading so recordings are stored incrementally.
 ### Features

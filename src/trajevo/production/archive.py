@@ -8,8 +8,9 @@ What a run writes while it produces serves three readers, and an ended assignmen
 - **kept smaller**: producer sessions' model recordings, rewritten as incremental records
   (`data/compact.py`; every request reads back the same), and their CLI event streams, gzipped
   (the progress page reads them as they are).
-- **removed**: what only served to resume or run sessions and evaluations: session homes, `trajevo
-  check` scratch, finished job records, the empty task the tool listing used.
+- **removed**: what only served to resume or run sessions and evaluations: session homes, ended
+  sessions' environments, `trajevo check` scratch, finished job records, the empty task the tool
+  listing used.
 
 A run that has ended is archived whole; a run still producing, assignment by assignment as they
 end (a later archive takes the ones that ended since). A run continued after it was archived whole
@@ -104,10 +105,12 @@ def _gzip_events(directory: Path) -> None:
 
 
 def shrink(root: Path, assignment: str) -> None:
-    """What an ended assignment leaves behind, smaller: its home removed, its recording rewritten
-    incrementally, its session events gzipped."""
+    """What an ended assignment leaves behind, smaller: its home and its session's environment
+    (gateway tokens, kept in access.json too) removed, its recording rewritten incrementally, its
+    session events gzipped."""
     private = root / "private"
     _remove(private / "homes" / assignment)
+    (private / f"{assignment}-env.json").unlink(missing_ok=True)
     record = private / "records" / f"{assignment}-producer.jsonl"
     if record.is_file():
         _compact_records(record)

@@ -39,6 +39,7 @@ def test_an_ended_run_keeps_its_evidence_and_shrinks_its_session_traffic(tmp_pat
         (private / name / "f").write_text("x" * 1000, encoding="utf-8")
     store.data["assignments"] = {"ops-a001": {"id": "ops-a001", "direction": "ops", "kind": "derive", "status": "running"}}
     store.save()
+    write_json(private / "ops-a001-env.json", {"ANTHROPIC_AUTH_TOKEN": "t"})
     size = records.stat().st_size
     assert archive(store, active=True)["assignments"] == 0 and records.stat().st_size == size  # at work: untouched
     store.update(status="completed")
@@ -48,6 +49,7 @@ def test_an_ended_run_keeps_its_evidence_and_shrinks_its_session_traffic(tmp_pat
     assert records.stat().st_size < size / 5 and [e["request"] for e in load_entries(records)] == requests
     assert solver.read_bytes() == solver_bytes  # export checks solver recordings against their hashes
     assert not (private / "homes").exists() and not (private / "checks").exists()
+    assert not (private / "ops-a001-env.json").exists()  # still marked running, but the run has ended
     assert read_jsonl(turn.with_name("turn-001.jsonl.gz"))[0]["result"] == "done" and not turn.exists()
     assert result["private_mb_after"] <= result["private_mb_before"]
     from trajevo.agents.local import transcript
@@ -68,12 +70,14 @@ def test_a_producing_run_sheds_what_its_ended_assignments_leave(tmp_path):
         (private / "records").mkdir(parents=True, exist_ok=True)
         (private / f"records/{name}-producer.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
         (private / f"homes/{name}").mkdir(parents=True)
+        write_json(private / f"{name}-env.json", {"ANTHROPIC_AUTH_TOKEN": "t"})
     store.data["status"] = "producing"
     store.data["assignments"] = {"ops-a001": {"id": "ops-a001", "status": "accepted"}, "ops-a002": {"id": "ops-a002", "status": "running"}}
     store.save()
     result = archive(store, active=True)
     assert result["assignments"] == 1 and not result["whole_run"]
     assert not (private / "homes/ops-a001").exists() and (private / "homes/ops-a002").exists()
+    assert not (private / "ops-a001-env.json").exists() and (private / "ops-a002-env.json").exists()
     assert [e["request"] for e in load_entries(private / "records/ops-a001-producer.jsonl")] == requests
     assert (private / "records/ops-a001-producer.jsonl").stat().st_size < (private / "records/ops-a002-producer.jsonl").stat().st_size
 

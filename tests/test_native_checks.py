@@ -12,7 +12,7 @@ pytestmark = pytest.mark.native_harbor
 
 
 def task_at(root):
-    shutil.copytree(REPO / "examples/tasks/order-audit", root)
+    shutil.copytree(REPO / "examples/harbor/order-audit", root)
     return root
 
 

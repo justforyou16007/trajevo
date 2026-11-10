@@ -1,0 +1,11 @@
+{"customers": {
+  "C-3150": {"customer_id": "C-3150", "name": "Tomasz Wójcik", "city": "Valencia", "tier": "STANDARD",
+             "phone": "+34 655 302 118", "email": "tomasz.wojcik@poczta.example.pl",
+             "addresses": [{"address_id": "A-1", "kind": "home", "line": "Carrer de Borriana 19, 5a, 46005 València"}]},
+  "C-2890": {"customer_id": "C-2890", "name": "Anna Wójcik", "city": "Valencia", "tier": "STANDARD",
+             "phone": "+34 655 302 119", "email": "anna.wojcik@poczta.example.pl",
+             "addresses": [{"address_id": "A-1", "kind": "home", "line": "Carrer de Borriana 19, 5a, 46005 València"}]}},
+ "cards": {
+  "CRD-71200": {"card_id": "CRD-71200", "customer_id": "C-3150", "product": "Debit Visa", "last4": "3306", "status": "ACTIVE"},
+  "CRD-71201": {"card_id": "CRD-71201", "customer_id": "C-3150", "product": "Mastercard Gold credit", "last4": "9054", "status": "ACTIVE"},
+  "CRD-68415": {"card_id": "CRD-68415", "customer_id": "C-2890", "product": "Debit Visa", "last4": "3307", "status": "ACTIVE"}}}

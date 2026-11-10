@@ -1,0 +1,17 @@
+{"customers": {
+  "C-1042": {"customer_id": "C-1042", "name": "Lucía Ferrer Gil", "city": "Valencia", "tier": "PREMIER",
+             "phone": "+34 611 204 873", "email": "lucia.ferrer.gil@correu.example.es",
+             "addresses": [{"address_id": "A-1", "kind": "home", "line": "Carrer de Sueca 41, 3a, 46006 València"},
+                           {"address_id": "A-2", "kind": "work", "line": "Avinguda d'Aragó 30, planta 6, 46021 València"}]},
+  "C-2318": {"customer_id": "C-2318", "name": "Lucía Ferrer Martín", "city": "Madrid", "tier": "STANDARD",
+             "phone": "+34 622 918 450", "email": "l.ferrer.martin@correo.example.es",
+             "addresses": [{"address_id": "A-1", "kind": "home", "line": "Calle de Embajadores 88, 4º B, 28012 Madrid"}]},
+  "C-0977": {"customer_id": "C-0977", "name": "Jordi Ferrer Roig", "city": "Valencia", "tier": "STANDARD",
+             "phone": "+34 633 450 873", "email": "jordi.ferrer@correu.example.es",
+             "addresses": [{"address_id": "A-1", "kind": "home", "line": "Carrer de Cuba 7, 1a, 46006 València"}]}},
+ "cards": {
+  "CRD-55231": {"card_id": "CRD-55231", "customer_id": "C-1042", "product": "Visa Platinum credit", "last4": "4417", "status": "ACTIVE"},
+  "CRD-55232": {"card_id": "CRD-55232", "customer_id": "C-1042", "product": "Debit Mastercard", "last4": "8120", "status": "ACTIVE"},
+  "CRD-40011": {"card_id": "CRD-40011", "customer_id": "C-1042", "product": "Visa Classic credit", "last4": "2093", "status": "CLOSED"},
+  "CRD-61002": {"card_id": "CRD-61002", "customer_id": "C-2318", "product": "Visa Classic credit", "last4": "7781", "status": "ACTIVE"},
+  "CRD-38740": {"card_id": "CRD-38740", "customer_id": "C-0977", "product": "Debit Visa", "last4": "5512", "status": "ACTIVE"}}}

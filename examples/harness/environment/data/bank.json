@@ -1,0 +1,15 @@
+{
+ "fees": {"express_delivery": "15.00"},
+ "policies": [
+  {"policy_id": "POL-CARD-01", "title": "Lost, misplaced or stolen cards",
+   "text": "A card the customer knows was stolen, or lost somewhere public, is blocked with reason STOLEN or LOST and a replacement is ordered. A card the customer has only misplaced and expects to find (at home, in a car, at work) is frozen with reason LOST instead, so it can be unfrozen when it turns up; no replacement is ordered unless the customer asks for one."},
+  {"policy_id": "POL-CARD-02", "title": "Verifying the customer before card changes",
+   "text": "When you speak with the customer yourself, verify them with a one-time code before you freeze, block or replace any of their cards: send it with auth_send_code and check the code they read from their app with auth_verify_code. Requests from a branch or the back office arrive with the identity already checked at the counter."},
+  {"policy_id": "POL-CARD-03", "title": "Replacement card delivery",
+   "text": "Replacements go to the customer's home address unless they ask for another address on file. PREMIER customers get EXPRESS delivery at no charge. Other customers get STANDARD delivery unless they ask for EXPRESS, which costs the express delivery fee."},
+  {"policy_id": "POL-CARD-04", "title": "Case notes for branch requests",
+   "text": "Every block or replacement made on a branch request gets a case note on the customer that names the card by its last four digits and gives the replacement order number."},
+  {"policy_id": "POL-CARD-05", "title": "Unrecognised transactions",
+   "text": "A customer who reports transactions they do not recognise, and still has the card, gets the card frozen with reason SUSPECTED_FRAUD while the fraud team reviews them. Do not block it before the review."}
+ ]
+}

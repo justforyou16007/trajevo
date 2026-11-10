@@ -49,6 +49,27 @@ trajectories carry the reasoning. See [configs](configs/README.md).
 
 ## Use: talk to the desk
 
+```mermaid
+flowchart TD
+    U([You]) -->|request and material| D[Desk<br/>Claude Code in Paseo]
+    W[(Wiki and library<br/>.trajevo/)] -.->|what earlier runs learned and made| D
+    D -->|new / references / plan / start| S[Supervisor<br/>hands out assignments by load and share]
+    S --> B[build assignment<br/>reads the reference, builds the world, makes a parent task]
+    S --> V[derive assignment<br/>offline, a new task from an accepted one]
+    S --> A[adopt assignment<br/>offline, brings in a seed from the library]
+    B -->|trajevo submit| E{Evaluation<br/>copy checks · review · reference · nop · solver}
+    V -->|trajevo submit| E
+    A -->|trajevo submit| E
+    E -->|refused: report and transcript| B
+    E -->|refused: report and transcript| V
+    E -->|accepted| P[(Direction's pool)]
+    P -->|parents| V
+    P --> X[Export<br/>sft.jsonl · trajectories.jsonl · manifest.json]
+    S -->|run report every 15 min · events| D
+    D -->|load / plan / tell| S
+    X -->|when the run ends| W
+```
+
 Open Paseo and start a conversation in the `trajevo-desk` project (`trajevo` prints and opens it).
 Say what data you want, from which material, and how much. The desk then works on its own:
 
@@ -73,8 +94,9 @@ Say what data you want, from which material, and how much. The desk then works o
      material), writes `summary.md` (what the reference is like, checked against the originals)
      and makes one parent task. One runs per direction at a time: while it has fewer parents than
      it wants, while it has nothing to derive from, and when its derivations stop working.
-   - Each accepted task starts **derive** assignments at once, beside the direction's next build:
-     offline (no network tools, no reference)
+   - Each accepted task starts **derive** assignments at once, beside the direction's next build,
+     several from one task when places allow; their page carries the parent's files and the tools of
+     its world, so the session need not open them one by one. Offline (no network tools, no reference)
      they copy it and the world it ran on, which they may not change, and make a harder or
      different task. On the harness track they name the tool-use skill they add; their page lists
      the tools no accepted task uses yet.
@@ -113,7 +135,14 @@ restrictions (derive and adopt assignments have no network tools), but by conven
 verdicts and never touch other Docker containers or Paseo sessions; verdicts are also checked
 against a hash-chained ledger (below).
 
-`trajevo web` opens a read-only progress page, with each assignment's session as it runs.
+`trajevo web` opens a read-only progress page (http://127.0.0.1:8787 by default):
+- **Overview**: accepted tasks against the target, trajectories, assignments at work against the load;
+  each direction's share, cap, parents, live work, rejections and whether it is saturated or paused;
+  the latest run report.
+- **Tasks and sessions**: each direction's tasks as a tree, a derived task under its parent, optionally
+  accepted ones only; a task shows each revision's verdict and why it was refused, its session's
+  transcript and its messages.
+- **Files** and **Log**: the run's files (never `private/`) and the supervisor's output.
 
 ## Commands
 
@@ -196,3 +225,6 @@ the current format is marked outdated, and build or adopt assignments bring it u
 uv sync --extra dev
 uv run python -m pytest -q
 ```
+
+`examples/` holds complete tasks of both tracks (a harness environment with two tasks, three Harbor
+tasks) that `trajevo check` can try; see `examples/README.md`.

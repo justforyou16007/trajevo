@@ -1,0 +1,9 @@
+{"steps": [{"side": "agent", "tool": "customers_search", "arguments": {"name": "Lucía Ferrer", "phone": "4873"}},
+           {"side": "agent", "tool": "cards_list", "arguments": {"customer_id": "C-1042"}},
+           {"side": "agent", "tool": "policies_search", "arguments": {"query": "stolen card"}},
+           {"side": "agent", "tool": "policies_search", "arguments": {"query": "replacement delivery case note"}},
+           {"side": "agent", "tool": "customers_get", "arguments": {"customer_id": "C-1042"}},
+           {"side": "agent", "tool": "cards_block", "arguments": {"card_id": "CRD-55231", "reason": "STOLEN"}},
+           {"side": "agent", "tool": "cards_order_replacement", "arguments": {"card_id": "CRD-55231", "address_id": "A-1", "delivery": "EXPRESS"}},
+           {"side": "agent", "tool": "case_notes_add", "arguments": {"customer_id": "C-1042", "text": "Branch request: credit card ending 4417 stolen with wallet, blocked (STOLEN). Replacement RPL-1001 sent express to home address, no charge (PREMIER)."}}],
+ "answer": "Blocked Lucía Ferrer Gil's credit card ending 4417 as stolen, ordered replacement RPL-1001 by express delivery to her home address at no charge, and added a case note. Her debit card ending 8120 is unchanged."}

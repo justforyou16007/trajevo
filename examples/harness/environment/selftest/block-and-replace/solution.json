@@ -1,0 +1,2 @@
+{"steps": [{"side": "agent", "tool": "cards_block", "arguments": {"card_id": "CRD-10001", "reason": "LOST"}},
+           {"side": "agent", "tool": "cards_order_replacement", "arguments": {"card_id": "CRD-10001", "address_id": "A-1", "delivery": "EXPRESS"}}]}

@@ -119,7 +119,9 @@ and the machine.
   notes, then guide it with `trajevo tell` or change its brief with `trajevo plan`; either resumes
   it. If it will not work, drop it and plan another.
 - **Seed dropped**: an adopt assignment could not bring its seed in. Retire the seed if it is not
-  worth another try (`trajevo library retire`); the direction makes a parent of its own meanwhile.
+  worth another try (`trajevo library retire`). A direction left with nothing to derive from builds
+  a parent of its own; one that still has other parents builds more only up to its `parents`
+  (raise it with `trajevo plan`).
 - **Blocked assignment**: answer it with `trajevo tell <run> <assignment> "…"`; that also wakes a
   stopped run.
 - **Unscored submissions**: read the cause in `trajevo status`. A model service or Docker failure
