@@ -87,6 +87,9 @@ def parser() -> argparse.ArgumentParser:
     base.add_argument("action", choices=["build"])
     run_command("stop", "stop a run")
     run_command("archive", "shrink an ended run to what is worth keeping (see production/archive.py)")
+    merge = commands.add_parser("merge", help="the exports of several runs as one dataset, in exports/<name>/")
+    merge.add_argument("name")
+    merge.add_argument("runs", nargs="+")
     fork = run_command("fork", "a new run with this run's request, references and directions")
     fork.add_argument("new")
     wiki = commands.add_parser("wiki", help="the project's knowledge base")
@@ -484,6 +487,9 @@ async def dispatch(args: argparse.Namespace) -> dict | int:
         return status_of(open_run(project, args.run), config, os.environ.get("TRAJEVO_DIRECTION"))
     if args.command == "base":
         return await base_command(project)
+    if args.command == "merge":
+        from trajevo.production.merge import merge
+        return await asyncio.to_thread(merge, project, args.name, args.runs, config)
     if args.command in ("submit", "check"):
         if args.command == "check":
             return await check_command(args, config, project)

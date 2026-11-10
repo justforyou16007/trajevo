@@ -227,6 +227,15 @@ def export_run(store: Store, config: Config) -> dict:
     return summary
 
 
+def file_hashes(out: Path, known: dict[str, dict] | None = None) -> dict[str, dict]:
+    """The size and hash of every file of an export but its manifest; `known` holds those of
+    files copied unchanged from an export already checked."""
+    known = known or {}
+    return {path.relative_to(out).as_posix(): known.get(path.relative_to(out).as_posix())
+            or {"bytes": path.stat().st_size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+            for path in sorted(out.rglob("*")) if path.is_file() and path != out / "manifest.json"}
+
+
 def write_manifest(store: Store, out: Path) -> None:
     """`manifest.json`, written last: what made this export (the TrajEvo version, the run and its
     configuration, the harness that ran the trials) and the size and hash of every file of it. An
@@ -234,11 +243,7 @@ def write_manifest(store: Store, out: Path) -> None:
     from trajevo import __version__
     from trajevo.agents.deployment import ASSETS, RUNTIME_IMAGE
     from trajevo.core.state import tree_digest
-    files = {}
-    for path in sorted(out.rglob("*")):
-        if path.is_file() and path != out / "manifest.json":
-            files[path.relative_to(out).as_posix()] = {"bytes": path.stat().st_size,
-                                                      "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    files = file_hashes(out)
     write_json(out / "manifest.json", {
         "trajevo": __version__, "run": store.root.name, "run_id": store.data["id"],
         "config_sha256": store.data.get("config_sha256"), "written_at": time.time(),

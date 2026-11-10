@@ -413,13 +413,17 @@ def solution_digest(task: Path) -> str | None:
 
 
 def siblings(store: Store, config: Config, task: Path, meta: dict) -> dict:
-    """The run's other accepted tasks: a request that mostly repeats one of them (in either
-    direction of containment), or a reference solution that is one of theirs, adds nothing and is
-    refused. Revisions of the same task do not count."""
-    others = [(key, item) for (direction, name), (key, item) in ledger.accepted(store).items()
+    """The run's other accepted tasks, and those earlier runs of the project accepted (the
+    library's), so runs merged into one dataset never repeat each other: a request that mostly
+    repeats one of them (in either direction of containment), or a reference solution that is one
+    of theirs, adds nothing and is refused. Revisions of the same task do not count, nor a seed's
+    own earlier copy."""
+    from trajevo.production.library import earlier_tasks
+    others = [(item["task"], store.root / "tasks" / key) for (direction, name), (key, item) in ledger.accepted(store).items()
               if (direction, name) != (meta.get("direction"), meta.get("task"))]
+    others += earlier_tasks(store, meta.get("seed"))
     mine = solution_digest(task)
-    same = [item["task"] for key, item in others if mine and solution_digest(store.root / "tasks" / key) == mine]
+    same = [name for name, path in others if mine and solution_digest(path) == mine]
     if same:
         return {"passed": False, "closest": same[0], "score": 1.0,
                 "reasons": [f"its reference solution is the accepted task {same[0]}'s: the work is the same; "
@@ -427,7 +431,7 @@ def siblings(store: Store, config: Config, task: Path, meta: dict) -> dict:
     text = request_text(task)
     if not text.strip():
         return {"passed": True}
-    docs = [(item["task"], request_text(store.root / "tasks" / key)) for key, item in others]
+    docs = [(name, request_text(path)) for name, path in others]
     index = LeakageIndex.build([doc for doc in docs if doc[1].strip()], config.leakage.ngram)
     (covered, name), (repeated, other) = index.closest(text), index.nearest(text)
     score, closest = max((covered, name), (repeated, other), key=lambda pair: pair[0])
@@ -467,7 +471,7 @@ def render(key: str, report: dict) -> str:
         lines.append("- copy check failed: " + "; ".join(check.get("reasons", [])))
     near = report.get("siblings") or {}
     if near and not near.get("passed"):
-        lines.append("- repeats another task of this run: " + "; ".join(near.get("reasons", [])))
+        lines.append("- repeats an accepted task (of this run or an earlier one): " + "; ".join(near.get("reasons", [])))
     verdict = report.get("review") or {}
     if verdict.get("graded") and not verdict.get("skipped"):
         lines.append("- review: " + ("passed" if verdict.get("passed") else "rejected"))

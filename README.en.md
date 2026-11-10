@@ -111,7 +111,7 @@ Say what data you want, from which material, and how much. The desk then works o
    task with `trajevo check` and submits it with `trajevo submit`; the session ends when the task
    is accepted.
 4. **Evaluates**: every submission is checked against the originals (a copy is refused by script)
-   and against the run's accepted tasks (a request that mostly repeats one is refused), reviewed by a judge (only "the verifier's demands follow from the description", "the checks are
+   and against the accepted tasks of this run and of earlier runs in the library (the same reference solution, or a request that mostly repeats one, is refused), reviewed by a judge (only "the verifier's demands follow from the description", "the checks are
    decisive" and, for parent tasks, "not a variant of an original" reject; the rest, such as "fits
    the track", is feedback; the judge sees the
    closest originals), then the reference, doing nothing and the solver run. The report, with the
@@ -162,6 +162,7 @@ trajevo base build                           # build assignment: the direction's
 trajevo done "<why>" / trajevo blocked "<question>"
 trajevo stop <run> / trajevo fork <run> <new>
 trajevo archive <run>                        # compress ended assignments' session traffic; the whole run once it has ended
+trajevo merge <name> <run> <run> ...         # several runs' exports as one dataset in exports/<name>/, repeats across runs left out
 trajevo wiki show | trajevo wiki lesson <slug> --statement "..."
 trajevo library [list|show <id>|add <run>|add-world <dir> <name>|note <id> "<note>"|retire <id> "<why>"]   # the project library
 ```

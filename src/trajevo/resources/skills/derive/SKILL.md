@@ -53,6 +53,17 @@ result decides the next call, reading before writing, recovering from a tool's e
 forbids or requires an action, asking the customer for what is missing. Tools no accepted task uses
 yet (`assignment.md` lists them) are a good place to go. Say which skill in your claim.
 
+Other ways to differ that a parent rarely has:
+
+- **Another outcome**: the request, in your data, is not allowed, not possible, someone else's to
+  decide, or possible only in part. The right work is to find out, leave the rest unchanged, say
+  why and offer what can be done or hand it over as the rules say.
+- **Trouble on the way**: seed data that makes a call fail the way the world fails (a missing
+  field, a record changed meanwhile, a page to fetch next, an id that does not exist), and a
+  reference that reads the error and recovers.
+- **More to choose from**: offer most of the world's tools (`tools` in `task.json`), or need one
+  whose exact use is written only in the world's documents.
+
 Changing names and numbers is not a new task, and the host refuses a request that mostly repeats an
 accepted one. Claim it in one line (`trajevo claim "<how yours differs>"`); it prints the other
 claims, so change course if one is too close.

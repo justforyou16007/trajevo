@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.7.0] - 2026-11-10
+Compatible with 2.2–2.6 runs (same run format); no image changes.
+### Features
+- **No repeats across runs.** A submission is also checked against the tasks earlier runs of the project accepted (the library's, retired ones aside): the same reference solution, or a request that mostly repeats one (`leakage.max_sibling_containment`), is refused, naming the run it repeats. A seed is not compared with its own earlier copy.
+- **`trajevo merge <name> <run> <run> …`** (`production/merge.py`): several runs' exports as one dataset in `exports/<name>/`. Each export must match its manifest; records carry their run in `meta.run`; tasks, environments and base contexts are copied once; a task that repeats one of an earlier run in the list is left out with its records and named in `summary.json`; the manifest names each source export by its manifest's hash.
+- **Skills ask for what agents get wrong, in general terms.** The harness-task skill: some tasks offer most of a world's tools, some tools are used as the world's documents say, the world fails as real systems do and tasks have the agent recover; and a share of tasks whose right outcome is not doing what was asked (not allowed, not possible, someone else's to decide, possible only in part), checked by what stays unchanged and the reason given. The derive skill offers the same as ways for a derived task to differ. The desk skill: briefs ask for these besides the reference's own work, an evaluation of a model is read for such general asks (never one benchmark's interface), and a later run on the same material plans on what the earlier runs did not cover.
+### Design Rationale
+- A model evaluated on the two references of the 200-task run failed mostly in ways the run's data barely trained: it never had to stop, hand over or refuse (0 of 200 reference solutions end without a change, against about 13% of the tau2 banking tasks), its calls rarely failed (2.2%), and it always chose among about 20 tools picked for the task. These are general abilities, so the skills ask for them without imitating either benchmark's interface.
+- A second run on the same worlds would otherwise remake the first run's tasks; the library already holds them, so the check reads it rather than a list of runs.
+### Notes & Caveats
+- The cross-run check adds about 5 s per submission with 200 library tasks.
+- `exports/` is ignored by git like `runs/`.
+
 ## [2.6.0] - 2026-11-10
 Compatible with 2.2–2.5 runs (same run format); no image changes.
 ### Features

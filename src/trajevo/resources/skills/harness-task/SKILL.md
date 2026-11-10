@@ -67,7 +67,14 @@ environment/
   tools filters and paging. A failing call returns `isError` with a message an agent can act on.
 - Offer a catalogue, not a tool per task: the operations a real system has (read, search, create,
   update, cancel, their bulk and admin forms), so a task must pick its tools among others that
-  look plausible. The task's `tools` setting offers each task its share of them.
+  look plausible. The task's `tools` setting offers each task its share of them; some tasks should
+  offer most of the catalogue, so the agent must find the right tool among many.
+- Let the world teach its own use: tools whose exact use (an argument's allowed values, the order
+  of steps, a procedure for a rare case) is written in the world's documents rather than in the
+  tool's description, so an agent learns to look it up before calling.
+- Fail as a real system does, with an error the agent can act on: a missing or malformed field, a
+  record changed since it was read, a page that must be fetched next, an action the account may not
+  take, an identifier that does not exist. Tasks then put those situations in the agent's way.
 - Rules, policies and exceptions live in the data the tools return (documents, records,
   configuration), so tasks can leave them for the agent to find; offer a document search when the
   work needs a knowledge base. Same state and calls give the same result: no clocks or randomness,
@@ -127,6 +134,15 @@ sequence: other orders and extra reads are fine.
   that finishes in a handful of calls learns little.
 - Hard in the tool use (above), not in arithmetic or prose: the difficulty is in what to call, with
   what, in which order, and what to do when a call fails.
+- Not every right outcome is doing what was asked. Real requests are sometimes not allowed, not
+  possible with what the records hold, or someone else's to decide: the right work is then to find
+  that out, change nothing it should not, say why, and offer what can be done or hand it over as
+  the rules say. Some requests can be done only in part. Give a share of tasks such an outcome; the
+  verifier checks the state left untouched, the hand-over or partial action, and that the reason was
+  told (`replies()`).
+- Let a task meet trouble on the way: a call that fails for a reason the data sets up (above), and
+  the reference recovers from it. The agent should read the error and correct the call, not retry
+  blindly or give up.
 - Everything the verifier demands follows from the request, the tools and their data.
 - Each negative check names its boundary and catches a real mistake.
 - A persona gives facts only when asked, may be mistaken or withhold things, and has a goal the

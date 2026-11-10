@@ -227,11 +227,31 @@ async def test_a_request_that_repeats_another_accepted_task_is_refused(tmp_path,
     sub2 = Submission(store, config())
     fake = Fake(monkeypatch, sub2, {"oracle": PASS, "nop": FAIL, "solver-001": PASS})
     report = await sub2.submit("ops", work / "tasks/clear-duplicates-again")
-    assert report["status"] == "rejected" and fake.bought == [] and "repeats another task of this run" in report["text"]
+    assert report["status"] == "rejected" and fake.bought == [] and "repeats an accepted task" in report["text"]
     (work / "tasks/clear-duplicates/instruction.md").write_text("Clear every open duplicate debit, and notify the customer.")
     sub3 = Submission(store, config())
     Fake(monkeypatch, sub3, {"oracle": PASS, "nop": FAIL, "solver-001": PASS})
     assert (await sub3.submit("ops", work / "tasks/clear-duplicates"))["siblings"]["passed"]  # its own revision is no repeat
+
+
+async def test_a_task_an_earlier_run_accepted_is_not_made_again(tmp_path, monkeypatch):
+    from trajevo.production.library import Library
+    first = run_at(tmp_path, name="first")
+    work = workspace(first)
+    sub = Submission(first, config())
+    Fake(monkeypatch, sub, {"oracle": PASS, "nop": FAIL, "solver-001": PASS})
+    assert (await sub.submit("ops", work / "tasks/clear-duplicates"))["status"] == "accepted"
+    Library(tmp_path).add(first.root)
+    second = run_at(tmp_path, name="second")
+    again = workspace(second)
+    shutil.copytree(again / "tasks/clear-duplicates", again / "tasks/clear-duplicates-anew")
+    sub2 = Submission(second, config())
+    fake = Fake(monkeypatch, sub2, {"oracle": PASS, "nop": FAIL, "solver-001": PASS})
+    report = await sub2.submit("ops", again / "tasks/clear-duplicates-anew")
+    assert report["status"] == "rejected" and fake.bought == [] and "accepted in run first" in report["text"]
+    seed = next(item["id"] for item in Library(tmp_path).items("task"))
+    key, meta, _ = await sub2.hand_in("ops", again / "tasks/clear-duplicates")
+    assert submit_module.siblings(second, config(), second.root / "tasks" / key, {**meta, "seed": seed})["passed"]
 
 
 async def test_a_task_name_belongs_to_the_assignment_that_first_handed_it_in(tmp_path, monkeypatch):

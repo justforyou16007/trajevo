@@ -59,6 +59,17 @@ own words to `runs/<run>/references/analysis.md` as it grows; the library keeps 
      compaction of a long context, so its tasks fit one conversation. Work that needs a terminal,
      files, real software or a long horizon is the Harbor track. For a harness direction, name the
      tool-use skills it trains in the brief.
+   - **Ask for what the reference's agents get wrong, not only what they do.** Besides the
+     reference's work, a direction's tasks should also cover: requests whose right outcome is not
+     doing them as asked (not allowed, not possible, someone else's to decide, possible only in
+     part), calls that fail on the way and are recovered from, and finding the right tool among
+     many or learning a tool's use from the world's documents. When an evaluation of a model on
+     this kind of work is at hand, read where it failed and turn that into such general asks, never
+     into one benchmark's interface or wording.
+   - **A later run on the same material** adds what the earlier runs lack: compare their accepted
+     tasks (the library's) with the reference for kinds of work and outcomes nobody covered, start
+     directions from the library's worlds, and plan the new run's shares on those gaps. Tasks that
+     repeat an earlier run's are refused at submission.
    - **Starting from the library**: `"world": "world:<name>"` gives a direction that world (its
      environment or base image, its summary and notes) to extend instead of building one;
      `"seeds": ["task:<name>", …]` hands accepted tasks of earlier runs in again, by adopt
@@ -130,7 +141,8 @@ and the machine.
 ## 4. Finishing
 
 - `completed`: the run has its target. Report the trajectories and where they are (`export/` in
-  the run: sft.jsonl, trajectories.jsonl, the tasks and their environments).
+  the run: sft.jsonl, trajectories.jsonl, the tasks and their environments). Runs meant as one
+  dataset are merged with `trajevo merge <name> <run> <run> …` into `exports/<name>/`.
 - `incomplete`: no assignment could go on (directions paused, saturated without a build, at their
   caps, or waiting for your answer); read why in the event, then tell or plan, and start again.
 - To produce with another model or configuration, the operator changes the configuration and you

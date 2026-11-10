@@ -154,7 +154,7 @@ class LeakageConfig(Settings):
     source_labels: list[str] = Field(default_factory=list)
     ngram: int = Field(default=8, ge=2)
     max_containment: float = Field(default=0.3, ge=0, le=1)
-    max_sibling_containment: float = Field(default=0.6, ge=0, le=1)  # of another accepted task's request in this run
+    max_sibling_containment: float = Field(default=0.6, ge=0, le=1)  # of another accepted task's request, in this run or an earlier one
     min_shared_file_bytes: int = Field(default=256, ge=1)
     max_text_file_bytes: int = Field(default=20 * 1024 * 1024, ge=1024)
     allow_unchecked_binaries: bool = False

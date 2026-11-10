@@ -57,7 +57,7 @@ variant of one. `trajevo check tasks/<name>` tries it without the solver: the re
 and doing nothing must fail. Then `trajevo submit tasks/<name>`, in the background: it takes
 minutes, goes on if your command is cut off, and submitting the same task again waits for it.
 
-The report has: a copy check against the original tasks, a check against the run's accepted tasks,
+The report has: a copy check against the original tasks, a check against the accepted tasks of this run and earlier ones,
 the judge's review (blocking criteria reject the task; feedback criteria are advice), the reference,
 doing nothing, and the solver's attempt with its transcript. The task is accepted when the reference
 passes, doing nothing fails and the solver passes with a clean recording. "Unscored" means a

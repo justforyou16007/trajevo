@@ -368,6 +368,16 @@ def accepted_tasks(store: Store) -> list[tuple[str, dict]]:
     return sorted(members, key=lambda member: member[1].get("submitted_at", 0))
 
 
+def earlier_tasks(store: Store, seed: str | None = None) -> list[tuple[str, Path]]:
+    """Tasks earlier runs of the project accepted, as the library keeps them (retired ones left
+    out), each named with its run: a new task must not repeat them either. A seed handed in again
+    is not compared with its own earlier copy."""
+    library = Library(project_of(store))
+    return [(f"{item['task']} (accepted in run {item.get('run')})", library.path(item["id"]) / "task")
+            for item in library.items("task")
+            if item.get("run") != store.root.name and item["id"] != seed and (library.path(item["id"]) / "task").is_dir()]
+
+
 def run_bases(store: Store, task: Path) -> list[dict]:
     """The run's base image records a Harbor task's Dockerfiles start from."""
     from trajevo.production.assignments import bases

@@ -38,7 +38,7 @@
 | budget.author_nudges | 派单会话空闲、题还没通过、没有待处理事项时的连续提醒次数，新的提交清零；用完仍空闲则派单结束 |
 | budget.unfinished_assignments | 同一方向连续多少个 build 派单没交出通过的题就暂停这个方向，默认 2；总控 `tell` 或 `plan` 后恢复 |
 | budget.infrastructure_retries | 一次提交内模型服务或容器故障的退避重试次数，用完报告为未评分，再提交续上 |
-| leakage | 来源别名、文本重合阈值、私有材料保护参数；`max_sibling_containment`（默认 0.6）是新题请求与本运行其他已通过题的重合上限 |
+| leakage | 来源别名、文本重合阈值、私有材料保护参数；`max_sibling_containment`（默认 0.6）是新题请求与本运行其他已通过题、以及项目库里早先运行已通过题的重合上限；`trajevo merge` 合并导出时用同一阈值剔除跨运行重复 |
 | export | `max_tokens` 是 Harbor 线 Claude Code solver 的上下文窗口（在此处自动压缩，最小 100000），一次运行因此可能拆成多段；可选本地 tokenizer JSON 用于导出时核对长度 |
 
 继续已有运行时允许调整 `paseo.max_runs`、`sessions.max_running/poll_s`、`harbor.timeout_s/concurrency`、`harness.timeout_s/concurrency`、`assignments` 和 `budget`；模型、endpoint、导出这类决定产出的设置变了要 `trajevo fork`。运行中的并发以 `load.json` 为准，配置只给初始值。
