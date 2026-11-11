@@ -106,7 +106,8 @@ class Submission:
         write_json(self.store.root / "evaluations" / key / "handed.json", meta)
         prepared = await self.prepare(key, meta)  # a revision refused here is the producer's to fix, not counted
         if assignment:
-            assignments.reserve_revision(self.store, assignment, key, self.config.assignments.max_revisions)
+            assignments.reserve_revision(self.store, assignment, key,
+                                         assignments.revision_limit(self.store.assignments().get(assignment) or {}, self.config))
         return key, meta, prepared
 
     def own_name(self, direction: str, name: str, assignment: str | None) -> None:

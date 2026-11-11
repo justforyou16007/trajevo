@@ -75,7 +75,7 @@ def snapshot(store: Store) -> dict:
     return {"status": store.data["status"], "progress": progress, "parents": {name: sorted(items) for name, items in parents.items()},
             "counts": {item["id"]: item["count"] for item in store.directions()}, "target": store.target(),
             "blocked": {name: (actors.get(name, {}).get("declared") or {}).get("note", "")
-                        for name, item in store.assignments().items() if item["status"] == "blocked"},
+                        for name, item in store.assignments().items() if item["status"] == "blocked" and not item.get("deciding")},
             "seeds_dropped": {name: f"{item.get('seed')}: {item.get('note', '')}" for name, item in work.items()
                               if item["kind"] == "adopt" and item["status"] == "unfinished"},
             "saturated": {name: item.get("reason", "") for name, item in (store.data.get("saturated") or {}).items()},
@@ -203,17 +203,17 @@ class Notifier:
 
     def due_report(self, current: dict) -> list[tuple[str, str]]:
         """The run report, every `desk.review_minutes` while the run produces."""
-        from trajevo.interfaces.digest import model_errors, report
+        from trajevo.interfaces.digest import model_calls, report
         path = self.store.root / "private/desk-report.json"
         state = read_json(path) if path.is_file() else None
         now = time.time()
         if state is None or current["status"] != "producing":
-            write_json(path, {"at": now, "errors": model_errors(self.store)})
+            write_json(path, {"at": now, "calls": model_calls(self.store)})
             return []
         if now - state["at"] < self.config.desk.review_minutes * 60:
             return []
-        text = report(self.store, self.config, state["at"], state.get("errors", {}))
-        write_json(path, {"at": now, "errors": model_errors(self.store)})
+        text = report(self.store, self.config, state["at"], state.get("calls") or state.get("errors", {}))
+        write_json(path, {"at": now, "calls": model_calls(self.store)})
         return [("report", redact(self.store.root, text))]
 
     def unannounced(self) -> list[dict]:

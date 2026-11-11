@@ -107,11 +107,18 @@ Events wake you; end your turn while you wait, never sleep or poll. `trajevo eve
 coverage, the assignments at work, how many more would start with more places, the recent verdicts
 and the machine.
 
-- **Run report** (every `desk.review_minutes`, 15 by default): how each direction fared in the
-  interval and why its tasks were refused, how many assignments wait for a place, the host's memory,
-  the trials, unscored submissions and model errors. Act on it every time:
-  - places short, memory free and model calls working: raise the load; memory short or calls
-    failing: lower it. The load is yours to set; nobody else adjusts it.
+- **Run report** (every `desk.review_minutes`, 30 by default): how each direction fared in the
+  interval and why its tasks were refused, how many assignments wait for a place, and the machine
+  as measured: free memory and commit room, what the producer sessions hold each, the CPU, the
+  programs holding the most memory, the trials, and each role's model calls that succeeded. Act on
+  it every time:
+  - the load is yours to set from these numbers; nobody else adjusts it, and a figure someone
+    mentions is an input, not a setting. Work out from them how many more sessions the machine can
+    take (what a session holds against free memory and commit room, leaving a margin), raise the
+    load while places are short and calls succeed, and lower it when memory runs short or calls
+    fail. Change it in steps and see the next report before the next step.
+  - keep the trials in step with the producers: trials all busy while submissions wait means
+    raise them; the CPU says whether the machine can run more.
   - a direction that produces: give it more share (`count`, or `cap`); one that does not: guide it,
     lower its share, or drop it (count 0); the target out of reach: add a direction.
   - say what you changed and why when you tell the operator.
@@ -135,6 +142,13 @@ and the machine.
   (raise it with `trajevo plan`).
 - **Blocked assignment**: answer it with `trajevo tell <run> <assignment> "…"`; that also wakes a
   stopped run.
+- **Revisions used up** (the run report lists them under "Waiting for your decision", each with
+  its last verdict and its default): the session waits, its place free. Going on is worth it when
+  the task is close or its fault is clear: `trajevo tell <run> <assignment> "<what to change>"`
+  gives the same session one revision more (up to `assignments.extra_revisions`). When it went
+  wrong at the root, `trajevo end <run> <assignment> --reason "…"` ends it and a new assignment
+  starts afresh; add `--drop-parent` when that parent will not give a good derived task. Without
+  a word within `assignments.decide_minutes`, a near miss goes on once and the rest end.
 - **Unscored submissions**: read the cause in `trajevo status`. A model service or Docker failure
   passes: submissions continue when they are handed in again.
 

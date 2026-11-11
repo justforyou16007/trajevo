@@ -69,6 +69,10 @@ def parser() -> argparse.ArgumentParser:
     tell = run_command("tell", "guide a direction's assignments, or answer one assignment")
     tell.add_argument("target", help="a direction (guidance for its assignments) or an assignment id")
     tell.add_argument("message")
+    end = run_command("end", "end one assignment (one waiting for a decision, or any at work)")
+    end.add_argument("assignment")
+    end.add_argument("--reason", required=True)
+    end.add_argument("--drop-parent", action="store_true", help="derive no more from this derive assignment's parent")
     load = run_command("load", "set how much runs at once")
     load.add_argument("--producers", type=int)
     load.add_argument("--trials", type=int, help="harness trials at once")
@@ -252,7 +256,8 @@ def status_of(store: Store, config: Config, direction: str | None = None) -> dic
                             for status in ("accepted", "rejected", "unscored", "evaluating")},
             "assignments": {status: sum(a["status"] == status for a in tasks)
                             for status in ("running", "blocked", "evaluating", "accepted", "unfinished", "cancelled")},
-            "live": [{"id": a["id"], "kind": a["kind"], "parent": a.get("parent_task") or a.get("seed"), "status": a["status"],
+            "live": [{"id": a["id"], "kind": a["kind"], "parent": a.get("parent_task") or a.get("seed"),
+                      "status": "waiting for the desk's decision" if a.get("deciding") else a["status"],
                       "minutes_left": round((a.get("deadline", now) - now) / 60), "note": a.get("note")}
                      for a in tasks if a["status"] in ("running", "blocked", "evaluating")],
             "recent": [{"task": sub["task"], "assignment": sub.get("assignment"), "status": sub.get("status"),
@@ -275,12 +280,14 @@ def status_of(store: Store, config: Config, direction: str | None = None) -> dic
 def machine(store: Store, config: Config) -> dict:
     """What the desk judges the load from."""
     import subprocess
-    from trajevo.core.process import host_memory_gb
+    from trajevo.core.process import host_commit_gb, host_memory_gb
     from trajevo.core.slots import busy
     result: dict = {"trials_running": busy(store.root / "private/slots", "trial", store.load(config)["trials"]),
                     "harbor_running": busy(store.root / "private/slots", "harbor", store.load(config)["harbor"])}
     if memory := host_memory_gb():
         result.update(host_memory_free_gb=memory[0], host_memory_gb=memory[1])
+    if commit := host_commit_gb():
+        result.update(host_commit_free_gb=commit[0], host_commit_limit_gb=commit[1])
     try:
         info = subprocess.run(["docker", "info", "--format", "{{.MemTotal}} {{.NCPU}}"], capture_output=True, text=True, timeout=20)
         memory, cpus = info.stdout.split()
@@ -550,6 +557,15 @@ async def dispatch(args: argparse.Namespace) -> dict | int:
             runs.launch(store, config_path, owner=store.data.get("desk") or owner(config))
             started = True
         return {"queued": True, "run_started": started}
+    if args.command == "end":
+        item = store.assignments().get(args.assignment)
+        if item is None or item["status"] not in ("running", "blocked"):
+            raise ConfigError(f"{args.assignment} is not an assignment at work or waiting in {store.root.name}")
+        from trajevo.production.assignments import decision_path
+        write_json(decision_path(store, args.assignment), {"reason": " ".join(args.reason.split())[:300],
+                                                           "drop_parent": args.drop_parent, "at": time.time()})
+        return {"ending": args.assignment, "drop_parent": args.drop_parent and bool(item.get("parent")),
+                "note": "the supervisor ends it at its next round"}
     if args.command == "load":
         return {"load": store.set_load(config, producers=args.producers, trials=args.trials, harbor=args.harbor),
                 "machine": machine(store, config)}

@@ -156,6 +156,36 @@ class Supervisor:
             # to resume it; the session's events stay in private/sessions/.
             remove_tree(self.store.root / "private/homes" / name)
 
+    async def hold(self, name: str, now: float) -> None:
+        """An assignment that used its revisions waits for the desk, its place and its session's
+        process freed (the session resumes if it goes on): the desk tells it to go on, with one
+        revision more, or ends it. The run report lists it with the default it gets otherwise."""
+        item = self.assignments[name]
+        near = planner.near_miss(self.store, name)
+        await self.retire(name)
+        item.update(status="blocked", blocked_at=now,
+                    deciding={"since": now, "near_miss": near, "default": "one more revision" if near else "end"})
+        print(f"{name} used its revisions; the desk decides ({near or 'not a near miss'}).", flush=True)
+
+    def decision(self, name: str) -> dict | None:
+        path = planner.decision_path(self.store, name)
+        try:
+            return read_json(path) if path.is_file() else None
+        except (OSError, ValueError):
+            return None
+
+    async def end_by_desk(self, name: str, decision: dict) -> None:
+        """The desk ended an assignment (`trajevo end`), and maybe derivation from its parent."""
+        item = self.assignments[name]
+        if decision.get("drop_parent") and item.get("parent"):
+            dropped = self.store.data.setdefault("dropped_parents", [])
+            if item["parent"] not in dropped:
+                dropped.append(item["parent"])
+        reason = decision.get("reason") or "the desk ended it"
+        await self.finish(name, "done", f"The desk ended this assignment: {reason}. Stop now; the session ends.",
+                          "unfinished", f"ended by the desk: {reason}")
+        planner.decision_path(self.store, name).unlink(missing_ok=True)
+
     async def finish(self, name: str, kind: str, body: str, status: str, note: str = "") -> None:
         """Tell the session why it ends, then end it."""
         self.tell(name, kind, body)
@@ -263,10 +293,17 @@ class Supervisor:
                                   "the run had its target, or its direction its cap")
                 continue
             settings = self.config.assignments
-            if name not in live and planner.revisions(self.store, name) >= settings.max_revisions:
-                await self.finish(name, "done", f"Your {settings.max_revisions} revisions were evaluated and none was accepted: "
-                                  "this assignment ends. Record with `trajevo note` what the next assignment should know.",
-                                  "unfinished", f"its {settings.max_revisions} revisions were not accepted")
+            if decision := self.decision(name):
+                await self.end_by_desk(name, decision)
+                continue
+            limit = planner.revision_limit(item, self.config)
+            if item["status"] == "running" and name not in live and planner.revisions(self.store, name) >= limit:
+                if item.get("granted", 0) >= settings.extra_revisions:
+                    await self.finish(name, "done", f"Your {limit} revisions were evaluated and none was accepted: this "
+                                      "assignment ends. Record with `trajevo note` what the next assignment should know.",
+                                      "unfinished", f"its {limit} revisions were not accepted")
+                else:
+                    await self.hold(name, now)
                 continue
             # The grace runs from the warning, however late a resumed supervisor gives it.
             if item["status"] == "running" and item.get("warned_at") and now >= item["warned_at"] + settings.grace_minutes * 60:
@@ -299,6 +336,18 @@ class Supervisor:
                     await self.deliver_now(name)  # it reads it at its next step
                 continue
             thread = Thread(self.store.root, name)
+            if item.get("deciding") and not thread.pending():
+                if now < item["deciding"]["since"] + settings.decide_minutes * 60:
+                    alive = True  # the run waits for the decision, or for its default
+                    continue
+                if not item["deciding"].get("near_miss"):  # the desk said nothing: the default
+                    await self.end(name, "unfinished", f"its {planner.revision_limit(item, self.config)} revisions were not accepted")
+                    continue
+                self.tell(name, "user", "Your revision came close, so you get one more. Read its report, fix what failed "
+                          "(make the task shorter or clearer rather than adding to it) and submit again.")
+            if item.get("deciding") and thread.pending():  # the desk went on (or the default did): one revision more
+                item.pop("deciding")
+                item["granted"] = item.get("granted", 0) + 1
             if item["status"] == "blocked":
                 # The desk answered: the same session works on, with its time back, once a place is free.
                 if thread.pending() and planner.working(self.store) < self.store.load(self.config)["producers"]:
@@ -315,8 +364,10 @@ class Supervisor:
             if resumed is None and state["status"] == "idle":
                 actor.pop("model_errors", None)  # a turn ended well: the count is of failures in a row
             if resumed == "exhausted":
+                # The model service or the session's process failed, not the producer: it is not
+                # counted against the direction (no pause, no saturation), and its place is offered again.
                 actor["failed"] = "its turns failed several times in a row"
-                await self.end(name, "unfinished", actor["failed"])
+                await self.end(name, "cancelled", actor["failed"])
                 continue
             declared = self.declared(name)
             if declared and thread.pending():  # answered before the declaration was seen: it is spent

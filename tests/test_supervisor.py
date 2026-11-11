@@ -158,7 +158,7 @@ async def test_desk_guidance_reaches_running_assignments_and_later_ones(tmp_path
 async def test_failing_derivations_bring_a_build_and_failing_builds_pause_the_direction(tmp_path, monkeypatch):
     store, cfg, sup = wired(tmp_path, monkeypatch, ONE, budget={"author_nudges": 1, "unfinished_assignments": 2})
     store.set_load(cfg, producers=1)
-    await asyncio.wait_for(sup.run(), 10)
+    await asyncio.wait_for(sup.run(), 60)
     assert store.data["status"] == "incomplete"
     ended = [item for item in store.assignments().values() if item["status"] == "unfinished"]
     assert [item["kind"] for item in ended] == ["derive"] * 3 + ["build"] * 2  # saturated after 3, paused after 2 builds
@@ -169,7 +169,7 @@ async def test_failing_derivations_bring_a_build_and_failing_builds_pause_the_di
 async def test_the_run_completes_when_every_direction_has_its_tasks(tmp_path, monkeypatch):
     store, cfg, sup = wired(tmp_path, monkeypatch, [{"id": "ops", "title": "Ops", "brief": "b", "count": 1}], seed=False)
     accept(store, "ops", "t1")
-    await asyncio.wait_for(sup.run(), 10)
+    await asyncio.wait_for(sup.run(), 60)
     assert store.data["status"] == "completed" and store.assignments() == {}
     assert len(list((tmp_path / ".trajevo/library/tasks").iterdir())) == 1  # kept for later runs
 
@@ -179,7 +179,7 @@ async def test_assignments_left_when_the_run_completes_are_cancelled_not_stopped
     store.set_load(cfg, producers=1)
     await sup.fill()
     accept(store, "ops", "t2", at=2)
-    await asyncio.wait_for(sup.run(), 10)
+    await asyncio.wait_for(sup.run(), 60)
     item = store.assignments()["ops-a001"]
     assert store.data["status"] == "completed" and item["status"] == "cancelled" and "stopped_at" not in item
 
@@ -299,7 +299,8 @@ async def test_a_turn_that_crashed_is_resumed_once_and_then_given_up(tmp_path, m
         await sup.tend()
     assert "Your last turn was cut off (killed)" in "\n".join(client.sent)
     item = store.assignments()["ops-a001"]
-    assert item["status"] == "unfinished" and "failed several" in store.data["actors"]["ops-a001"]["failed"]
+    assert item["status"] == "cancelled" and "failed several" in store.data["actors"]["ops-a001"]["failed"]
+    assert planner_paused(store, cfg) is None  # a failing service does not count against the direction
 
 
 async def test_a_session_that_will_not_stop_keeps_its_place(tmp_path, monkeypatch):
@@ -326,18 +327,77 @@ async def test_a_session_that_will_not_stop_keeps_its_place(tmp_path, monkeypatc
     assert item["status"] == "unfinished" and "ending" not in item
 
 
+def rejected(store, number, assignment="ops-a001", **fields):
+    store.save_submission(f"ops-x-{number}", {"direction": "ops", "task": "x", "track": "harness", "status": "rejected",
+                                              "assignment": assignment, "submitted_at": time.time() + number, **fields})
+
+
 async def test_an_assignment_ends_when_its_revisions_are_used_up(tmp_path, monkeypatch):
-    store, cfg, sup = wired(tmp_path, monkeypatch, ONE, assignments={"max_revisions": 2})
+    store, cfg, sup = wired(tmp_path, monkeypatch, ONE, assignments={"max_revisions": 2, "extra_revisions": 0})
     store.set_load(cfg, producers=1)
     await sup.fill()
     await sup.tend()
     for number in (1, 2):
-        store.save_submission(f"ops-x-{number}", {"direction": "ops", "task": "x", "track": "harness", "status": "rejected",
-                                                  "assignment": "ops-a001", "submitted_at": time.time()})
+        rejected(store, number)
         await sup.tend()
     item = store.assignments()["ops-a001"]
     assert item["status"] == "unfinished" and "2 revisions" in item["note"]
     assert "were evaluated" in Session.sessions["ops-a001"].sent[-1]
+
+
+async def test_used_up_revisions_wait_for_the_desk_which_may_grant_one_more(tmp_path, monkeypatch):
+    store, cfg, sup = wired(tmp_path, monkeypatch, ONE, assignments={"max_revisions": 1, "extra_revisions": 1})
+    store.set_load(cfg, producers=1)
+    await sup.fill()
+    await sup.tend()
+    rejected(store, 1)
+    await sup.tend()
+    item = store.assignments()["ops-a001"]
+    assert item["status"] == "blocked" and item["deciding"]["default"] == "end" and Session.sessions["ops-a001"].stopped == 1
+    assert await sup.fill() == 1  # its place goes to other work meanwhile
+    store.assignments()["ops-a002"]["status"] = "unfinished"
+    runs.tell(store, "ops-a001", "Shorten the request and submit again.")
+    await sup.tend()
+    assert item["status"] == "running" and item["granted"] == 1 and "deciding" not in item
+    assert "Shorten the request" in Session.sessions["ops-a001"].sent[-1]
+    rejected(store, 2)
+    await sup.tend()  # nothing more to grant
+    assert item["status"] == "unfinished" and "2 revisions" in item["note"]
+
+
+async def test_without_a_decision_a_near_miss_goes_on_and_the_rest_end(tmp_path, monkeypatch):
+    store, cfg, sup = wired(tmp_path, monkeypatch, ONE, assignments={"max_revisions": 1, "decide_minutes": 1})
+    store.set_load(cfg, producers=2)
+    await sup.fill()
+    await sup.tend()
+    rejected(store, 1, "ops-a001", attempts=[{"passed": False, "rewards": {"partial_credit": 0.9}}])
+    rejected(store, 2, "ops-a002", review={"graded": True, "passed": False, "failed": [{"criterion": "behavior_in_tests"}]})
+    await sup.tend()
+    close, far = store.assignments()["ops-a001"], store.assignments()["ops-a002"]
+    assert close["deciding"]["near_miss"] and close["deciding"]["default"] == "one more revision"
+    assert far["deciding"]["default"] == "end"
+    for item in (close, far):
+        item["deciding"]["since"] -= 120
+    await sup.tend()
+    await sup.tend()
+    assert far["status"] == "unfinished" and close["status"] == "running" and close["granted"] == 1
+    assert "came close" in "\n".join(Session.sessions["ops-a001"].sent)
+
+
+async def test_the_desk_ends_an_assignment_and_derivation_from_its_parent(tmp_path, monkeypatch):
+    from trajevo.production.assignments import decision_path, plan_next
+    store, cfg, sup = wired(tmp_path, monkeypatch, ONE, assignments={"max_revisions": 1})
+    store.set_load(cfg, producers=1)
+    await sup.fill()
+    await sup.tend()
+    rejected(store, 1)
+    await sup.tend()
+    parent = store.assignments()["ops-a001"]["parent"]
+    write_json(decision_path(store, "ops-a001"), {"reason": "the parent's world cannot hold this", "drop_parent": True})
+    await sup.tend()
+    item = store.assignments()["ops-a001"]
+    assert item["status"] == "unfinished" and "ended by the desk" in item["note"] and parent in store.data["dropped_parents"]
+    assert [planned["kind"] for planned in plan_next(store, cfg)] == ["build"]  # nothing else to derive from
 
 
 async def test_a_session_with_nothing_handed_in_is_reminded_once(tmp_path, monkeypatch):

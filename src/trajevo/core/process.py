@@ -115,6 +115,26 @@ def host_memory_gb() -> tuple[float, float] | None:
         return None
 
 
+def host_commit_gb() -> tuple[float, float] | None:
+    """The host's (available, limit) commit charge in GB on Windows: memory processes reserved, in
+    RAM or the page file. A new process fails when it runs out, however much RAM is free, so it is
+    what bounds the producer sessions there."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class Status(ctypes.Structure):
+        _fields_ = [("length", wintypes.DWORD), ("load", wintypes.DWORD), ("total", ctypes.c_ulonglong),
+                    ("available", ctypes.c_ulonglong), ("page_total", ctypes.c_ulonglong),
+                    ("page_available", ctypes.c_ulonglong), ("virtual_total", ctypes.c_ulonglong),
+                    ("virtual_available", ctypes.c_ulonglong), ("extended", ctypes.c_ulonglong)]
+    status = Status(length=ctypes.sizeof(Status))
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return None
+    return round(status.page_available / 2**30, 1), round(status.page_total / 2**30, 1)
+
+
 def host_env(extra: dict | None = None) -> dict[str, str]:
     """Native tools get OS/Docker settings, not unrelated host model credentials."""
     names = {"PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "WINDIR", "COMSPEC",

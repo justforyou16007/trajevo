@@ -30,8 +30,8 @@
 | harness.timeout_s | 单个试次时限，默认 3600 秒 |
 | harness.reasoning_on/reasoning_off | 题目开或关 reasoning 时附加到请求的字段，按服务商填写；模拟用户总用后者 |
 | review.enabled/required/required_derived | 是否评审（默认开启）；父题会拒题的评审项，默认 `behavior_in_task_description`、`behavior_in_tests`、`not_a_variant`；派生题的拒题项默认去掉 `not_a_variant`（派生方看不到原题）。其余只作反馈，包括 `fits_the_track`（自建线的题难在工具调用、一段对话内能完成） |
-| assignments | 派单不按时间结束，按次数：`max_revisions`（每个派单最多提交几个被评分的版本，默认 3，未评分的不算）；`remind_minutes`（这么久还没提交就提醒它先交一版，默认 60）；`backstop_minutes`（只防会话卡死的硬上限，默认 180）和 `grace_minutes`（到上限提醒后的宽限，默认 10）；`max_depth`（从父题最多派生几代，默认 3）；`saturation`（最新父题之后连续几个 derive 派单没通过就算饱和，暂停派生、由 build 出新父题，默认 3）；`over_share`（其他方向不够时，一个方向最多做到份额的几倍，即默认的 `cap`，默认 2） |
-| desk.review_minutes | 生产中给总控推运行概况的间隔，默认 15 分钟 |
+| assignments | 派单不按时间结束，按次数：`max_revisions`（每个派单最多提交几个被评分的版本，默认 3，未评分的不算）；用完后派单挂起、让出名额，由总控决定：`trajevo tell` 让同一个会话再交一版，`trajevo end` 结束它（`--drop-parent` 同时不再从这道父题派生），一共最多追加 `extra_revisions` 版（默认 2）；`decide_minutes`（默认 20）内总控没决定时，差一点就过的（solver 只是没过，部分分不低于 0.8 或工具调用次数用完）自动再给一版，其余结束；`remind_minutes`（这么久还没提交就提醒它先交一版，默认 60）；`backstop_minutes`（只防会话卡死的硬上限，默认 180）和 `grace_minutes`（到上限提醒后的宽限，默认 10）；`max_depth`（从父题最多派生几代，默认 3）；`saturation`（最新父题之后连续几个 derive 派单没通过就算饱和，暂停派生、由 build 出新父题，默认 3）；`over_share`（其他方向不够时，一个方向最多做到份额的几倍，即默认的 `cap`，默认 2） |
+| desk.review_minutes | 生产中给总控推运行概况的间隔，默认 30 分钟 |
 | review.max_tokens/nearest_originals | 评审回复的输出上限（默认 32000）；给评审看的最相近原题数（默认 3） |
 | budget.seconds | 可选的总生产时限，默认不限 |
 | budget.evaluations | 一个运行最多评分的提交数，默认不限 |

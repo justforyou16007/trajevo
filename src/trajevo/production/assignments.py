@@ -193,7 +193,9 @@ def plan_next(store: Store, config: Config, now: float | None = None, free: int 
         adopting = bool(seeds) or any(item["kind"] == "adopt" and item["direction"] == name and item["status"] in LIVE
                                       for item in existing.values())
         stalled = saturated(store, config, name, mine)
-        derivable = [] if stalled else [(key, item) for key, item in mine if depths[key] < config.assignments.max_depth]
+        dropped = set(store.data.get("dropped_parents", []))  # the desk ended derivation from them
+        derivable = [] if stalled else [(key, item) for key, item in mine
+                                        if depths[key] < config.assignments.max_depth and key not in dropped]
         building = any(item["kind"] == "build" for item in live)
         mine_all = sorted((item for item in existing.values() if item["direction"] == name and item["kind"] != "adopt"),
                           key=lambda item: item.get("created_at", 0))
@@ -238,6 +240,43 @@ def revisions(store: Store, assignment: str) -> int:
     """Revisions an assignment handed in that were judged (unscored ones are not counted)."""
     return sum(item.get("assignment") == assignment and item.get("status") in ("accepted", "rejected")
                for item in store.submissions().values())
+
+
+def revision_limit(item: dict, config: Config) -> int:
+    """The evaluated revisions an assignment may hand in: the setting, and what the desk granted."""
+    return config.assignments.max_revisions + item.get("granted", 0)
+
+
+NEAR_MISS = 0.8  # partial credit at which a task the solver failed is worth another revision
+
+
+def near_miss(store: Store, assignment: str) -> str | None:
+    """Why the assignment's last judged revision is worth one more, if it is: only the solver
+    failed it, and it came close (partial credit at least NEAR_MISS) or ran out of tool calls,
+    which a shorter task fixes."""
+    mine = sorted((item for item in store.submissions().values()
+                   if item.get("assignment") == assignment and item.get("status") in ("accepted", "rejected")),
+                  key=lambda item: item.get("submitted_at", 0))
+    if not mine:
+        return None
+    last = mine[-1]
+    review = last.get("review") or {}
+    if (not (last.get("check") or {}).get("passed", True) or not (last.get("siblings") or {}).get("passed", True)
+            or (review.get("graded") and not review.get("passed")) or not (last.get("oracle") or {}).get("passed", True)
+            or (last.get("nop") or {}).get("passed")):
+        return None
+    attempts = last.get("attempts") or []
+    credit = max(((attempt.get("rewards") or {}).get("partial_credit") or 0 for attempt in attempts), default=0)
+    if credit >= NEAR_MISS:
+        return f"the solver came close (partial credit {credit:.2f})"
+    if any(attempt.get("stop_reason") == "tool_budget" for attempt in attempts):
+        return "the solver ran out of tool calls"
+    return None
+
+
+def decision_path(store: Store, assignment: str) -> Path:
+    """Where `trajevo end` leaves the desk's decision to end an assignment, for the supervisor."""
+    return store.root / "private/decisions" / f"{assignment}.json"
 
 
 def reserve_revision(store: Store, assignment: str, key: str, limit: int) -> None:

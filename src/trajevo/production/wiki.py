@@ -361,8 +361,12 @@ def reason_of(item: dict) -> str:
 
 def original_text_guard(project: Path, config: Config | LeakageConfig) -> Callable[[str], None]:
     """Refuses wiki text that copies an original task of any run in the project, so the wiki can be
-    read by later analyses and the desk without carrying source questions further."""
+    read by later analyses and the desk without carrying source questions further. Runs share their
+    texts (a fork, the library's copy), so each text is indexed once; the index is kept on disk until
+    a corpus changes, and each verdict once per process."""
+    import hashlib
     from trajevo.evaluation.leakage import LeakageIndex
+    from trajevo.production.references import _cached, _publish
     cfg = config.leakage if isinstance(config, Config) else config
     files = []
     # Every run's originals, archived runs' too, and those the library keeps of runs since removed.
@@ -371,16 +375,31 @@ def original_text_guard(project: Path, config: Config | LeakageConfig) -> Callab
     for name, texts in corpora:
         if texts.is_dir():
             files += [(f"{name}/{p.relative_to(texts).as_posix()}", p) for p in sorted(texts.rglob("*.txt"))]
-    key = (str(project.resolve()), cfg.ngram, tuple((name, p.stat().st_size, p.stat().st_mtime_ns) for name, p in files))
-    index = _INDEXES.get(key)
-    if index is None:
-        index = LeakageIndex.build([(name, p.read_text(encoding="utf-8", errors="replace")) for name, p in files], cfg.ngram)
+    stamp = repr((cfg.ngram, [(name, p.stat().st_size, p.stat().st_mtime_ns) for name, p in files]))
+    key = (str(project.resolve()), stamp)
+    found = _INDEXES.get(key)
+    if found is None:
+        cache = project / ".trajevo/wiki" / f".originals-{hashlib.sha256(stamp.encode()).hexdigest()[:16]}.pickle"
+        index = _cached(cache)
+        if index is None:
+            unique: dict[str, str] = {}
+            for name, path in files:
+                unique.setdefault(path.read_text(encoding="utf-8", errors="replace"), name)  # one copy of each text
+            index = LeakageIndex.build([(name, text) for text, name in unique.items()], cfg.ngram)
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            for stale in cache.parent.glob(".originals-*.pickle"):
+                stale.unlink(missing_ok=True)
+            _publish(cache, index)
         _INDEXES.clear()  # only the current corpus is worth keeping
-        _INDEXES[key] = index
+        found = _INDEXES[key] = (index, {})
+    index, verdicts = found
 
     def guard(text: str) -> None:
-        score, name = index.closest(text)
-        if index.copied_span(text) or score > cfg.max_containment:
-            raise WikiError(f"the text copies original task material ({name or 'a reference text'}); "
+        if text not in verdicts:
+            score, name = index.closest(text)
+            copied = index.copied_span(text) or score > cfg.max_containment
+            verdicts[text] = (name or "a reference text") if copied else None
+        if verdicts[text] is not None:
+            raise WikiError(f"the text copies original task material ({verdicts[text]}); "
                             "describe the finding in your own abstract terms")
     return guard

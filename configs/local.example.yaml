@@ -24,7 +24,7 @@ sessions:                       # producer sessions: Claude Code / Codex run as 
 desk:
   home: ~/.trajevo/desk          # desk directory written by `trajevo setup`; must be outside any git repository
   title: trajevo-desk            # its project name in Paseo
-  review_minutes: 15            # between the run reports a producing run sends the desk
+  review_minutes: 30            # between the run reports a producing run sends the desk
 harbor:
   version: 0.25.0
   concurrency: 2                # Harbor jobs at once in a run, at first
@@ -46,6 +46,8 @@ harness:                        # the self-built tool-calling harness; a task ma
   reasoning_off: {}             # and when it is off; the simulated user always uses these
 assignments:                    # one fresh session per assignment, one task each
   max_revisions: 3              # evaluated revisions an assignment may hand in; unscored ones do not count
+  extra_revisions: 2            # when they are used up, how many more the desk may grant in all
+  decide_minutes: 20            # then the desk's time to decide; without it a near miss gets one more, the rest end
   remind_minutes: 60            # nothing handed in by then: it is told to submit what it has
   backstop_minutes: 180         # a hard stop for a session that never ends, not a pace
   grace_minutes: 10             # after the backstop warning, to hand in what it has

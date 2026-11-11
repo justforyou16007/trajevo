@@ -1,6 +1,6 @@
 # 目录与恢复
 
-总控在 Paseo 的 `trajevo-desk` 项目里，`trajevo` 打开它。总控自身（角色、技能、网关状态）在 `desk.home`，不在项目里，也不在任何 git 仓库里。运行在项目的 `runs/<运行>/`，结构见根 README。`trajevo web` 只读展示它们。
+总控在 Paseo 的 `trajevo-desk` 项目里，`trajevo` 打开它。总控自身（角色、技能、网关状态）在 `desk.home`，不在项目里，也不在任何 git 仓库里。运行在项目的 `runs/<run>/`，结构见根 README。`trajevo web` 只读展示它们。
 
 ## 代码目录
 
@@ -23,19 +23,19 @@
 
 ## 继续、重开与分叉
 
-- `trajevo start <运行>` 启动或继续。会话进程（Claude Code 和它的转发进程，或 Codex 的一轮）不随监督进程退出；继续时监督进程按进程号接管，把停下的时间补回硬上限，再按负载补位。
-- `trajevo fork <运行> <新运行>`：复用请求、原题库和方向，换配置重新生产。
+- `trajevo start <run>` 启动或继续。会话进程（Claude Code 和它的转发进程，或 Codex 的一轮）不随监督进程退出；继续时监督进程按进程号接管，把停下的时间补回硬上限，再按负载补位。
+- `trajevo fork <run> <new>`：复用请求、原题库和方向，换配置重新生产。
 - 配置身份检查允许改并发、时长、预算这类限额；模型、endpoint、导出设置变化需要 fork。
 - `run.json` 带格式版本；其他版本创建的运行不能继续，移到 `runs/_archive/`，已有产物仍保留：wiki 和查重照样读它们，`trajevo library add` 把它们加进项目库（标为 outdated），作为新运行的起点。
-- `trajevo archive <运行>`：生产中只处理已结束的派单，运行结束后处理整个运行。出题会话的模型记录逐行改写成增量形式、会话事件流 gzip 压缩，删掉会话 home 和会话的环境文件（含网关令牌）（整份归档时还有自测临时文件和已结束的作业记录）；导出要用的输入、测评证据、账本和 solver 记录原样保留。归档后继续运行，会话会重新开始。
+- `trajevo archive <run>`：生产中只处理已结束的派单，运行结束后处理整个运行。出题会话的模型记录逐行改写成增量形式、会话事件流 gzip 压缩，删掉会话 home 和会话的环境文件（含网关令牌）（整份归档时还有自测临时文件和已结束的作业记录）；导出要用的输入、测评证据、账本和 solver 记录原样保留。归档后继续运行，会话会重新开始。
 - 运行完成时，还在跑的派单结束为已取消（不再等待继续）；停止或中断时它们记下停止时间，继续时补回。
 
 ## 消息往来
 
-- `threads/<派单>.jsonl` 只追加地记录宿主和总控发给出题会话的消息（brief、user、nudge、reminder、deadline、done、resume）及送达状态。待发消息合并、脱敏后写成一个文件：首次用它启动会话；之后，Claude Code 会话随时收到（转发进程写进它的标准输入，它在下一步读到），Codex 会话在一轮结束后作为下一轮（`exec resume`）发出。会话进程崩溃后，下一条消息用 `--resume` 重新起同一会话。结果不确定的投递按已送达处理，不重发。
+- `threads/<assignment>.jsonl` 只追加地记录宿主和总控发给出题会话的消息（brief、user、nudge、reminder、deadline、done、resume）及送达状态。待发消息合并、脱敏后写成一个文件：首次用它启动会话；之后，Claude Code 会话随时收到（转发进程写进它的标准输入，它在下一步读到），Codex 会话在一轮结束后作为下一轮（`exec resume`）发出。会话进程崩溃后，下一条消息用 `--resume` 重新起同一会话。结果不确定的投递按已送达处理，不重发。
 - 测评报告不走线程：`trajevo submit` 同步打印报告，完整 JSON 和 solver 转写在 `evaluations/<revision>/`。
-- 会话空闲、没有待发消息、没有在测评的提交、也没声明 done/blocked 时才提醒，连续次数受 `budget.author_nudges` 限制，新的提交会清零；提醒用完仍空闲，派单就结束为未完成。`trajevo done|blocked` 写 `work/<方向>/<派单>/.trajevo/status.json`；受阻的派单让出名额，总控收到事件，它的回复让同一会话继续，期限顺延。
-- 派单不按时间结束：被评分的版本用满 `assignments.max_revisions` 仍未通过就结束；`remind_minutes` 后还没提交过会收到一次"先交一版"的提醒；到 `backstop_minutes` 硬上限先提醒，宽限 `grace_minutes` 后结束。已交出去的测评在独立进程里继续，结果仍算这个派单的。
+- 会话空闲、没有待发消息、没有在测评的提交、也没声明 done/blocked 时才提醒，连续次数受 `budget.author_nudges` 限制，新的提交会清零；提醒用完仍空闲，派单就结束为未完成。`trajevo done|blocked` 写 `work/<direction>/<assignment>/.trajevo/status.json`；受阻的派单让出名额，总控收到事件，它的回复让同一会话继续，期限顺延。
+- 派单不按时间结束：被评分的版本用满 `assignments.max_revisions` 仍未通过时，会话进程停下、派单让出名额等总控决定（运行概况里列出它的最后结论和默认处理）：`trajevo tell <run> <assignment>` 让同一个会话（`--resume`）再交一版，`trajevo end <run> <assignment> --reason ... [--drop-parent]` 结束它（并不再从它的父题派生）；一共最多追加 `extra_revisions` 版；`decide_minutes` 内没有决定时，差一点就过的（只是 solver 没过，部分分不低于 0.8 或工具调用用完）再给一版，其余结束；`remind_minutes` 后还没提交过会收到一次"先交一版"的提醒；到 `backstop_minutes` 硬上限先提醒，宽限 `grace_minutes` 后结束。已交出去的测评在独立进程里继续，结果仍算这个派单的。
 - 一轮因模型服务错误或进程中断而结束时，监督进程请会话继续；连续 3 次后停止续接，派单结束为未完成，由新的派单接替。
 
 ## 停止

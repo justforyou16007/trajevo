@@ -9,7 +9,7 @@ import time
 
 from trajevo.core.config import Config
 from trajevo.core.fsutil import read_json
-from trajevo.core.process import host_memory_gb
+from trajevo.core.process import host_commit_gb, host_memory_gb
 from trajevo.core.state import Store
 
 
@@ -40,15 +40,70 @@ def demand(store: Store, config: Config, most: int = 50) -> int:
     return max(0, len(planner.plan_next(store, config, free=free + most)) - free)
 
 
-def model_errors(store: Store) -> dict[str, int]:
+def model_calls(store: Store) -> dict[str, dict[str, int]]:
+    """Model calls and failed calls so far per role (a token count the upstream does not offer is
+    no failure)."""
     path = store.root / "reports/usage.json"
     try:
-        return {role: row.get("errors", 0) for role, row in read_json(path)["roles"].items()} if path.is_file() else {}
+        return ({role: {"calls": row.get("calls", 0), "errors": row.get("errors", 0)} for role, row in read_json(path)["roles"].items()}
+                if path.is_file() else {})
     except (OSError, ValueError, KeyError):
         return {}
 
 
-def report(store: Store, config: Config, since: float, errors_before: dict[str, int]) -> str:
+def _tree(pid: int, created: float | None = None):
+    """A process and its descendants, or nothing when it is gone (or is another process now)."""
+    import psutil
+    try:
+        process = psutil.Process(pid)
+        if created and abs(process.create_time() - created) > 2:
+            return []
+        return [process, *process.children(recursive=True)]
+    except psutil.Error:
+        return []
+
+
+def machine_facts(store: Store) -> list[str]:
+    """What the host is doing, measured: what the producer sessions hold in memory, the CPU, and
+    which other programs hold the most memory. The desk sets the load from them."""
+    import psutil
+    facts = []
+    sessions, seen = [], set()
+    for name, item in store.assignments().items():
+        process = (store.data["actors"].get(name) or {}).get("process") or {}
+        if item["status"] in ("running", "new") and process.get("pid"):
+            tree = [p for p in _tree(process["pid"], process.get("created")) if p.pid not in seen]
+            seen.update(p.pid for p in tree)
+            if tree:
+                sessions.append(tree)
+
+    def held(processes) -> tuple[float, float]:
+        rss = private = 0
+        for process in processes:
+            try:
+                info = process.memory_info()
+            except psutil.Error:
+                continue
+            rss += info.rss
+            private += getattr(info, "private", 0) or getattr(info, "vms", 0)
+        return rss / 2**30, private / 2**30
+    if sessions:
+        totals = [held(tree) for tree in sessions]
+        rss, private = sum(t[0] for t in totals), sum(t[1] for t in totals)
+        facts.append(f"{len(sessions)} producer sessions hold {rss:.1f} GB of RAM and commit {private:.1f} GB "
+                     f"(about {rss / len(sessions) * 1024:.0f} MB and {private / len(sessions) * 1024:.0f} MB each)")
+    facts.append(f"CPU {psutil.cpu_percent(interval=0.5):.0f}%")
+    by_name: Counter = Counter()
+    for process in psutil.process_iter(["name", "memory_info"]):
+        if process.pid in seen or not process.info.get("memory_info"):
+            continue
+        by_name[(process.info.get("name") or "?").removesuffix(".exe")] += process.info["memory_info"].rss
+    top = ", ".join(f"{name} {size / 2**30:.1f} GB" for name, size in by_name.most_common(4))
+    facts.append(f"largest other programs by RAM: {top}")
+    return facts
+
+
+def report(store: Store, config: Config, since: float, calls_before: dict[str, dict]) -> str:
     from trajevo.core.slots import busy
     from trajevo.production import assignments as planner
     minutes = max(1, round((time.time() - since) / 60))
@@ -60,6 +115,11 @@ def report(store: Store, config: Config, since: float, errors_before: dict[str, 
     lines = [f"Run report for `{store.root.name}`, the last {minutes} minutes: {total}/{target} accepted tasks, "
              f"{sum(accepted.values())} accepted and {sum(rejected.values())} rejected in the interval"
              + (f" (about {rate:.1f} an hour; at that pace about {(target - total) / rate:.0f} hours to the target)." if rate else ".")]
+    launched = store.root / "private/launch.json"
+    started = read_json(launched).get("started_at", 0) if launched.is_file() else 0
+    if started > since + 60:  # the interval spans a stop: what was measured covers only the time since
+        lines.append(f"The run was not producing for part of it: its supervisor started again "
+                     f"{max(1, round((time.time() - started) / 60))} minutes ago.")
     live = Counter((item["direction"], item["kind"]) for item in store.assignments().values() if item["status"] in planner.LIVE)
     paused, saturated = store.data.get("paused") or {}, store.data.get("saturated") or {}
     for direction in store.directions():
@@ -75,6 +135,21 @@ def report(store: Store, config: Config, since: float, errors_before: dict[str, 
         if name in paused:
             parts.append(f"PAUSED: {paused[name].get('reason', '')}")
         lines.append(f"- {name}: " + "; ".join(parts))
+    waiting = [(name, item) for name, item in store.assignments().items() if item.get("deciding")]
+    if waiting:
+        lines.append("Waiting for your decision (their revisions are used; their places are free meanwhile). "
+                     f"`trajevo tell {store.root.name} <assignment> \"...\"` lets the same session hand in one more, with your "
+                     f"advice; `trajevo end {store.root.name} <assignment> --reason \"...\"` ends it (`--drop-parent`: derive "
+                     "no more from its parent). Without a word, each gets its default:")
+        for name, item in waiting:
+            left = max(0, round((item["deciding"]["since"] + config.assignments.decide_minutes * 60 - time.time()) / 60))
+            last = max((sub for sub in store.submissions().values() if sub.get("assignment") == name),
+                       key=lambda sub: sub.get("submitted_at", 0), default={})
+            from trajevo.production.wiki import reason_of
+            lines.append(f"- {name} ({item['kind']}{', from ' + item['parent_task'] if item.get('parent_task') else ''}): "
+                         f"last revision {last.get('task', '?')} {reason_of(last) if last else ''}"
+                         + (f"; {item['deciding']['near_miss']}" if item["deciding"].get("near_miss") else "")
+                         + f"; default {item['deciding']['default']} in {left} min")
     load = store.load(config)
     try:
         wanting = demand(store, config)
@@ -85,16 +160,26 @@ def report(store: Store, config: Config, since: float, errors_before: dict[str, 
                     "the load is what limits the pace." if wanting else "every assignment that can start has a place."))
     machine = []
     if memory := host_memory_gb():
-        machine.append(f"host memory {memory[0]} GB free of {memory[1]} GB (a producer session takes about 0.1-0.3 GB)")
+        machine.append(f"host memory {memory[0]} GB free of {memory[1]} GB")
+    if commit := host_commit_gb():
+        machine.append(f"commit room {commit[0]} GB of {commit[1]} GB (past the limit new processes fail, whatever RAM is free)")
+    try:
+        machine += machine_facts(store)
+    except Exception as exc:  # the report goes out without them
+        machine.append(f"(processes could not be measured: {type(exc).__name__})")
     slots = store.root / "private/slots"
     machine.append(f"trials {busy(slots, 'trial', load['trials'])}/{load['trials']}, Harbor jobs {busy(slots, 'harbor', load['harbor'])}/{load['harbor']}")
     unscored = sum(item.get("status") == "unscored" and item.get("finished_at", 0) >= since for item in store.submissions().values())
-    errors = {role: count - errors_before.get(role, 0) for role, count in model_errors(store).items()
-              if count > errors_before.get(role, 0)}
     if unscored:
         machine.append(f"{unscored} submissions unscored")
-    if errors:
-        machine.append("model call errors " + ", ".join(f"{role} {count}" for role, count in sorted(errors.items())))
+    interval = []
+    for role, now_ in sorted(model_calls(store).items()):
+        before = calls_before.get(role, {})
+        before = before if isinstance(before, dict) else {"errors": before}  # a report state of before 2.8
+        calls, errors = now_["calls"] - before.get("calls", 0), now_["errors"] - before.get("errors", 0)
+        if calls > 0:
+            interval.append(f"{role} {calls - errors}/{calls} ok")
+    machine.append("model calls in the interval: " + (", ".join(interval) if interval else "none"))
     lines.append("Machine: " + "; ".join(machine) + ".")
     lines.append("Steer from this: raise the load (`trajevo load`) while places are short and the machine and the model "
                  "service keep up, lower it when memory runs short or calls fail; guide or drop a direction that does not "

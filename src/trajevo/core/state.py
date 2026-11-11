@@ -39,8 +39,8 @@ def run_dirs(project: Path) -> list[Path]:
 ADJUSTABLE = {"paseo": ("max_runs",), "sessions": ("max_running", "poll_s"), "harbor": ("timeout_s", "concurrency"),
               "harness": ("timeout_s", "concurrency"),
               "budget": ("seconds", "evaluations", "author_nudges", "infrastructure_retries", "unfinished_assignments"),
-              "assignments": ("max_revisions", "remind_minutes", "backstop_minutes", "grace_minutes", "max_depth",
-                              "saturation", "over_share"),
+              "assignments": ("max_revisions", "extra_revisions", "decide_minutes", "remind_minutes", "backstop_minutes",
+                              "grace_minutes", "max_depth", "saturation", "over_share"),
               "export": ("pairs",)}  # retired: runs recorded with it continue without it
 
 

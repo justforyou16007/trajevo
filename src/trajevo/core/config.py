@@ -119,6 +119,11 @@ class AssignmentSettings(Settings):
     A build assignment builds or extends its direction's environment and makes a parent task; a
     derive assignment works offline on a copy of an accepted task (its parent)."""
     max_revisions: int = Field(default=3, ge=1)  # evaluated revisions an assignment may hand in; unscored ones are free
+    # When they are used up the desk decides (`trajevo tell` goes on with one more, `trajevo end`
+    # ends it); it may grant this many more in all. Without a word from the desk within
+    # `decide_minutes`, a near miss gets one more and anything else ends.
+    extra_revisions: int = Field(default=2, ge=0)
+    decide_minutes: float = Field(default=20, gt=0)
     remind_minutes: float = Field(default=60, gt=0)  # with nothing handed in by then, it is told to submit what it has
     backstop_minutes: float = Field(default=180, gt=0)  # a hard stop for a session that never ends, not a pace
     grace_minutes: float = Field(default=10, ge=0)  # after the backstop warning, to hand in what it has
@@ -135,7 +140,7 @@ class DeskSettings(Settings):
     conversation is a TrajEvo desk agent."""
     home: str = "~/.trajevo/desk"
     title: str = "trajevo-desk"
-    review_minutes: float = Field(default=15, gt=0)  # between the run reports a producing run sends the desk
+    review_minutes: float = Field(default=30, gt=0)  # between the run reports a producing run sends the desk
 
     def path(self) -> Path:
         return Path(self.home).expanduser().resolve()

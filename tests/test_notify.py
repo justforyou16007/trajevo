@@ -85,11 +85,18 @@ async def test_a_producing_run_sends_its_desk_a_report_every_interval(tmp_path, 
                                     "attempts": [{"graded": True, "passed": False}]})
     assert [kind for kind, _ in notifier.scan()] == []  # not due yet
     report = read_json(store.root / "private/desk-report.json")
-    write_json(store.root / "private/desk-report.json", {**report, "at": report["at"] - 16 * 60})
+    write_json(store.root / "private/desk-report.json", {**report, "at": report["at"] - 31 * 60})
     (kind, text), = notifier.scan()
     assert kind == "report" and "1/5 accepted tasks" in text and "- s1: 1/5 (cap 10); +1 -1; rejected for solver failed" in text
     assert "Places:" in text and "Machine:" in text and "trajevo load" in text
     assert "3 more assignments would start with more places" in text  # 4 tasks left, one place under the load
+    assert "CPU" in text and "largest other programs by RAM" in text and "model calls in the interval: none" in text
+    write_json(store.root / "reports/usage.json", {"roles": {"producer": {"calls": 40, "errors": 4}}})
+    report = read_json(store.root / "private/desk-report.json")
+    write_json(store.root / "private/desk-report.json", {**report, "at": report["at"] - 31 * 60,
+                                                          "calls": {"producer": {"calls": 10, "errors": 1}}})
+    (kind, text), = notifier.scan()
+    assert "model calls in the interval: producer 27/30 ok" in text
 
 
 async def test_notices_reach_the_conversation_only_when_it_can_take_them(tmp_path, config):

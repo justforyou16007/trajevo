@@ -1,5 +1,24 @@
 # Changelog
 
+## [2.8.0] - 2026-11-11
+Compatible with 2.2–2.7 runs (same run format); no image changes. A new dependency, `psutil`: reinstall (`uv tool install .`, or `uv sync`).
+### Features
+- **The desk decides when revisions are used up.** An assignment whose `assignments.max_revisions` revisions were all refused no longer ends at once: its session's process stops (it resumes with `--resume` if it goes on), its place goes to other work, and the run report lists it under "Waiting for your decision" with its last verdict and its default. `trajevo tell <run> <assignment> "…"` gives the same session one revision more with the desk's advice; `trajevo end <run> <assignment> --reason "…" [--drop-parent]` ends it (and derivation from its parent). The desk may grant `assignments.extra_revisions` (2) in all. Without a decision within `assignments.decide_minutes` (20), a near miss (only the solver failed, with partial credit of at least 0.8 or out of tool calls) gets one more and the rest end as before.
+- **The run report measures the machine** for the desk to set the load from: free memory and, on Windows, commit room (past the commit limit new processes fail whatever RAM is free), what the producer sessions hold in RAM and commit (in all and each), the CPU, the programs holding the most memory, and each role's model calls that succeeded in the interval. It says when the supervisor started again within the interval. `trajevo status` adds the commit room. The report comes every 30 minutes by default (`desk.review_minutes`, was 15).
+- **The load is the desk's.** The desk skill: work out from the measured numbers how many more sessions fit, change the load in steps and check the next report; a figure someone mentions is an input, not a setting; keep the trials in step with the producers.
+- `trajevo wiki show` indexes each original text once (runs and the library share them), keeps the index on disk until a corpus changes and checks each text once per command: 59 s to 17 s with three runs and the library.
+- Chinese docs keep the code's names for its concepts (`<run>`, `<direction>`, `<assignment>`), naming each in English where it is first introduced.
+### Fixes
+- A session whose turns failed several times in a row (the model service or its process, not the producer) now ends its assignment as cancelled: it no longer counts towards pausing or saturating its direction. A model outage in the second 200-task run ended 59 assignments as unfinished and paused or saturated every direction.
+- The harness-task skill says `trajevo_verify` is on the verifier's path when the host runs it; a producer searched the disk for it.
+### Design Rationale
+- In the 200-task run, 39 of 213 derive assignments ended after three refused revisions, about a fifth of the derive time; 38 had worked on one task throughout, 10 had last reached partial credit of 0.8 or more and 7 had run out of tool calls, and 18 of their parents were later derived again from scratch. A fourth revision for everyone costs about as much as a new assignment; one for a near miss, decided by the desk with the run in view, saves the session's context and work.
+- The desk decides through the run report, not an event per assignment, so it is not woken 40 times a run; a default keeps the run going when it does not answer.
+- The report gives measurements, not a number of sessions to run: the desk weighs them with what it knows of the run, as an operator would. A fixed estimate per session (0.1–0.3 GB) was dropped: measured, a session holds about 0.15–0.2 GB of RAM and commits about 0.4 GB.
+- A model outage is not the producer's failure, so it should not change which directions get places; the desk lowers the load when calls fail.
+### Notes & Caveats
+- A run continued under 2.8 applies the new rule to assignments that use their revisions from then on.
+
 ## [2.7.0] - 2026-11-10
 Compatible with 2.2–2.6 runs (same run format); no image changes.
 ### Features

@@ -114,6 +114,9 @@ untouched = ledger["entries"]["EX-8"]["status"] == "OPEN"     # a boundary: this
 finish(cleared and untouched, f"cleared={cleared} untouched={untouched}")
 ```
 
+`trajevo_verify` is on the verifier's path whenever the host runs it (`trajevo check` and
+evaluation); there is nothing to find or copy.
+
 Grade the state first: what the agent did is in the exported records, and wording varies where
 state does not. Check what it told the user only when the task is about telling: `replies()` is
 everything it said in a conversation (`answer()` only its last message, often a goodbye), and

@@ -65,7 +65,7 @@ flowchart TD
     E -->|accepted| P[(Direction's pool)]
     P -->|parents| V
     P --> X[Export<br/>sft.jsonl · trajectories.jsonl · manifest.json]
-    S -->|run report every 15 min · events| D
+    S -->|run report every 30 min · events| D
     D -->|load / plan / tell| S
     X -->|when the run ends| W
 ```
@@ -87,7 +87,9 @@ Say what data you want, from which material, and how much. The desk then works o
    library: a `world` of an earlier run and `seeds`, accepted tasks of earlier runs as parents.
 3. **Produces**: `trajevo start` starts the supervisor, which hands out assignments: each is a
    fresh session (Claude Code or Codex run as CLI processes on the host, without Paseo, followed on
-   `trajevo web`) that makes one task with up to three evaluated revisions, as many at once as the load
+   `trajevo web`) that makes one task with up to three evaluated revisions (when they are used up the session waits,
+    its place free, and the desk grants the same session one more or ends it; without a word a near
+    miss goes on once and the rest end), as many at once as the load
    allows; messages from the desk and the host reach a Claude Code session while it works.
    - A **build** assignment reads the material like the desk and may collect more; it builds or
      extends the direction's world (the harness environment, or a Harbor base image with its
@@ -117,10 +119,12 @@ Say what data you want, from which material, and how much. The desk then works o
    closest originals), then the reference, doing nothing and the solver run. The report, with the
    solver's full transcript, goes straight back to the producer, which revises or raises the
    difficulty.
-5. **Steers**: every 15 minutes of production (`desk.review_minutes`) the run sends the desk a
+5. **Steers**: every 30 minutes of production (`desk.review_minutes`) the run sends the desk a
    report: each direction's accepted and rejected tasks in the interval and why, saturated or
-   paused directions, how many assignments wait for a place, the host's memory, the trials,
-   unscored submissions and model errors. New parent tasks, saturated and paused directions, seeds
+   paused directions, how many assignments wait for a place, those waiting for its decision; and
+   the machine as measured: free memory and commit room, what the producer sessions hold, the CPU,
+   the programs holding the most memory, the trials, each role's model calls that succeeded and
+   unscored submissions. New parent tasks, saturated and paused directions, seeds
    that could not come in, blocked assignments and the run's end come as events of their own. The
    desk sets the load from it (`trajevo load`: its job), moves shares or adds and drops directions
    (`trajevo plan`), and guides a direction or answers an assignment (`trajevo tell`).
@@ -153,7 +157,8 @@ trajevo plan <run> plan.json                 # {"target", "directions": [{"id", 
 trajevo start <run>                          # start or continue
 trajevo status [<run>]                       # target, directions, saturation, tool coverage, places wanted, sessions, verdicts, machine, usage
 trajevo events                               # this conversation's unread events
-trajevo tell <run> <direction|assignment> "<message>"   # wakes a stopped run
+trajevo tell <run> <direction|assignment> "<message>"   # wakes a stopped run; to one waiting for a decision: one revision more
+trajevo end <run> <assignment> --reason "<why>" [--drop-parent]   # end an assignment (and derivation from its parent)
 trajevo load <run> --producers N --trials N --harbor N
 trajevo submit tasks/<name>                  # producer: evaluates and prints the full report
 trajevo check tasks/<name>                   # unscored try (both tracks); --environment environment runs its selftests
