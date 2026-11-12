@@ -121,6 +121,32 @@ def test_failed_call_retry_joins_by_prefix(tmp_path: Path) -> None:
     assert len(segments) == 1 and segments[0].n_calls == 3 and segments[0].messages[-1]["content"] == "fin"
 
 
+def test_a_conversation_abandoned_after_failed_calls_is_not_the_trial(tmp_path: Path) -> None:
+    a1, a2 = call("sh", {"cmd": "x"}), say("fin")
+    log = write_log(tmp_path / "g.jsonl", [
+        ([SYS, user("task")], a1, True),
+        ([SYS, user("task"), a1, tool("out")], None, True),  # the service went down; the trial was unscored
+        ([SYS, user("task"), a1, tool("out")], None, True),
+        ([SYS, user("task")], a1, True),  # the trial bought again, in the same recording
+        ([SYS, user("task"), a1, tool("out")], a2, True),
+    ])
+    segments = build_segments(log, MARKERS)
+    assert [s.kind for s in segments] == [AUX, MAIN] and segments[1].messages[-1] == a2
+    first_try, second_try = say("Who am I speaking to?"), say("Hello, may I have your name?")
+    log = write_log(tmp_path / "h.jsonl", [
+        ([SYS, user("hello")], first_try, True),  # the next call failed upstream (400): the trial was unscored
+        ([SYS, user("hello")], second_try, True),  # and bought again from the start
+        ([SYS, user("hello"), second_try, user("Dana Reyes")], a2, True),
+    ])
+    assert [s.kind for s in build_segments(log, MARKERS)] == [MAIN]  # a retry of the same request joins
+    log = write_log(tmp_path / "i.jsonl", [
+        ([SYS, user("hello")], first_try, True),  # the next call failed upstream: the trial was unscored
+        ([SYS, user("good morning")], second_try, True),  # bought again; a simulated user opens differently
+        ([SYS, user("good morning"), second_try, user("Dana Reyes")], a2, True),
+    ])
+    assert [s.kind for s in build_segments(log, MARKERS, one_conversation=True)] == [AUX, MAIN]
+
+
 def test_signature_and_missing_log(tmp_path: Path) -> None:
     assert signature(None) is None and signature(say("  ")) is None
     assert signature(say("a  b")) == signature(say("a b"))

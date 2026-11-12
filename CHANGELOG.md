@@ -1,5 +1,10 @@
 # Changelog
 
+## [2.8.3] - 2026-11-12
+Compatible with 2.2–2.8 runs; no image changes. Export the runs again (and merge them again) to apply it to what they already hold.
+### Fixes
+- **A harness trial bought again after a service failure exported two records.** The rerun was recorded in the same log as the run that failed, so the failed run's opening calls became the trajectory's main segment and the real conversation was taken for a subagent. The second 200-task run exported 210 SFT records for 200 trajectories: 6 trajectories carried an abandoned opening of 1–6 calls. Now a rerun of a solver trial starts a recording of its own (the failed one stays beside it as `<job>.abandoned-<ns>.jsonl`, still counted in usage); on the harness track, which has one conversation per trial, only the last conversation in a recording is the trial; and on both tracks a conversation that ended in failed calls and was followed by another is not trained on. Re-exported: 200 records for 200 trajectories in each run, 400 in the merged export.
+
 ## [2.8.2] - 2026-11-12
 Compatible with 2.2–2.8 runs; no image changes.
 ### Changes

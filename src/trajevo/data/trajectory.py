@@ -466,8 +466,12 @@ def _confirmed_standalone(chains: list[_Chain], index: int, markers: list[str]) 
 
 
 def build_segments(logs: LogPaths, compaction_markers: list[str],
-                   unparsed: re.Pattern[str] | None = DEFAULT_UNPARSED) -> list[Segment]:
+                   unparsed: re.Pattern[str] | None = DEFAULT_UNPARSED, one_conversation: bool = False) -> list[Segment]:
+    """The recording's segments. With `one_conversation` (a harness trial: one agent conversation,
+    no compaction or subagents), only the last conversation is the trial; earlier ones were runs of it
+    abandoned when a service failed."""
     chains = build_chains(load_calls(logs), compaction_markers)
+    agent_chains = [index for index, chain in enumerate(chains) if chain.calls[0].kind != "sim" and _final_call(chain)]
     segments: list[Segment] = []
     summaries: list[str] = []
     seen_main = False
@@ -488,7 +492,13 @@ def build_segments(logs: LogPaths, compaction_markers: list[str],
         standalone = _confirmed_standalone(chains, position, compaction_markers)
         ends_in_compaction = standalone or (_has_history(last) and is_compaction_call(last, compaction_markers))
         has_tools = any(c.tools for c in chain.calls)
-        if standalone:
+        # A conversation that ended in failed calls and was followed by another was abandoned (a trial
+        # bought again after a model outage, recorded in the same log): what follows is the trial.
+        later = [index for index in agent_chains if index > position]
+        abandoned = bool(later) and (last.response is None or one_conversation)
+        if abandoned:
+            kind = AUX
+        elif standalone:
             kind = COMPACTION
         elif _contains_summary(first, summaries):
             kind = CONTINUATION

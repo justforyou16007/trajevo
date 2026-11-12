@@ -176,6 +176,12 @@ class Trials:
             if (self.store.root / "private/stop").exists():
                 raise ConfigError("production stop requested; no new trial started")
             spec, keys = self.spec(job, task, mode, environment, settings)
+            if mode in ("tool_calling", "conversation"):
+                # A run bought again (the last one failed on a service) gets a recording of its own;
+                # the failed one is kept beside it, still counted in usage.
+                recording = self.store.root / "private/records" / f"{job}.jsonl"
+                if recording.is_file():
+                    recording.rename(recording.with_name(f"{job}.abandoned-{time.time_ns()}.jsonl"))
             write_json(root / f"{name}.spec.json", spec)  # for inspection; the keys are not in it
             try:
                 result, log = await self._run(label, spec, keys, environment_dir, task, directory / "out")

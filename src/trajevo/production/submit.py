@@ -248,9 +248,9 @@ class Submission:
                 log = Path(attempt.get("log", ""))
                 loaded = load(log) if attempt.get("graded") and log.is_file() else None  # read once for both
                 if attempt.get("graded") and attempt.get("passed"):
-                    segments, problems = trajectory(attempt, self.config, list(run_secrets(self.store.root, self.config)), loaded)
+                    segments, problems = trajectory(attempt, self.config, list(run_secrets(self.store.root, self.config)), loaded, track)
                     attempt["trajectory_problems"] = problems or ([] if segments else ["no trainable context"])
-                attempt.update(self.transcript(key, index_, attempt, loaded))
+                attempt.update(self.transcript(key, index_, attempt, loaded, track))
                 attempts.append(attempt)
         result["attempts"] = attempts
         stages += attempts
@@ -280,13 +280,14 @@ class Submission:
         with FileLock(str(self.store.root / "private/gateway.lock"), timeout=300):
             await self.deployment.gateway()
 
-    def transcript(self, key: str, index: int, attempt: dict, loaded=None) -> dict:
+    def transcript(self, key: str, index: int, attempt: dict, loaded=None, track: str = "harbor") -> dict:
         """The solver's conversation as text next to its evidence, for the producer to read."""
         log = Path(attempt.get("log", ""))
         if not attempt.get("graded") or not log.is_file():
             return {}
         try:
-            segments = build_segments(loaded if loaded is not None else log, self.config.export.compaction_markers)
+            segments = build_segments(loaded if loaded is not None else log, self.config.export.compaction_markers,
+                                      one_conversation=track == "harness")
             text = self.redact(render_transcript(segments))
         except Exception as exc:  # a malformed recording must not hide the verdict
             return {"transcript_error": self.redact(f"{type(exc).__name__}: {exc}")[-500:]}

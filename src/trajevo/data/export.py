@@ -101,7 +101,8 @@ def tokenizer(path: str):
     return Tokenizer.from_file(path)
 
 
-def trajectory(attempt: dict, config: Config, secrets: list[str], loaded: Loaded | None = None) -> tuple[list[dict], list[str]]:
+def trajectory(attempt: dict, config: Config, secrets: list[str], loaded: Loaded | None = None,
+               track: str = "harbor") -> tuple[list[dict], list[str]]:
     """The trainable segments of a solver attempt and why it may not be trained on; `loaded` is
     its recording when the caller has read it already."""
     log = Path(attempt.get("log", ""))
@@ -116,7 +117,7 @@ def trajectory(attempt: dict, config: Config, secrets: list[str], loaded: Loaded
     if stats["unsupported_protocols"] or any(e.get("missing_response_history") or e.get("missing_request_base")
                                              for e in loaded):
         return [], ["unsupported or missing model context"]
-    segments = build_segments(loaded, config.export.compaction_markers)
+    segments = build_segments(loaded, config.export.compaction_markers, one_conversation=track == "harness")
     problems = rollout_issues(segments)
     retained = [asdict(s) for s in segments if s.kind in TRAINABLE_KINDS]
     for segment in retained:
@@ -162,7 +163,7 @@ def collect(store: Store, config: Config) -> tuple[list[dict], list[dict], Count
             if name not in good:
                 rejected["trial verdict not in the ledger"] += 1
                 continue
-            segments, issues = trajectory(attempt, config, secrets)
+            segments, issues = trajectory(attempt, config, secrets, track=item["track"])
             if issues or not segments:
                 rejected.update(issues or ["no trainable segments"])
                 continue
