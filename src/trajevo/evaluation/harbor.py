@@ -22,7 +22,15 @@ from trajevo.core.process import host_env, process_alive, run
 from trajevo.core.state import Store
 
 # The Claude Code and Codex versions baked into the runtime image; Harbor must not install others.
-HARNESS_VERSIONS = {"claude-code": "2.1.201", "codex": "0.164.0"}
+# Read from the image's Dockerfile, the one place they are set.
+def _harness_versions() -> dict[str, str]:
+    from trajevo.agents.deployment import ASSETS
+    text = (ASSETS / "images/runtime.Dockerfile").read_text(encoding="utf-8")
+    found = dict(re.findall(r"^ARG (CLAUDE_CODE|CODEX)_VERSION=(\S+)", text, re.M))
+    return {"claude-code": found["CLAUDE_CODE"], "codex": found["CODEX"]}
+
+
+HARNESS_VERSIONS = _harness_versions()
 AGENT_FAILURES = {"AgentTimeoutError", "AgentSafetyRefusalError", "NonZeroAgentExitCodeError"}
 JUDGE_ERROR = ("reward-details.json reports an error: `error`/`errors` keys mean the grader itself failed; "
                "record why an output is wrong or missing under another key, e.g. `reason`")

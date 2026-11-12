@@ -70,13 +70,21 @@ claims, so change course if one is too close.
 
 ## 3. Change the copy
 
-Keep the directory name. The world stays as it is:
+Keep the directory name. Everything in your task's directory is yours to change; the world it runs
+on is not.
 
-- **Harness**: your task runs on the parent's environment as it was; changes to `environment/` have
-  no effect. Vary the task: its `seed/` data, `instruction.md` or `persona.md`, `solution.json` and
-  `tests/verify.py`.
-- **Harbor**: keep the `FROM` line of the Dockerfile; add what your task needs in its own
-  `environment/`, and change the instruction, solution and tests.
+- **Harness**
+  - Yours to change: `instruction.md` or `persona.md`, the task's own `system.md` (add one to
+    replace the environment's system prompt for this task), `task.json` (mode, the tools it offers,
+    call and turn limits, reasoning, skills), `seed/`, `solution.json` and `tests/verify.py`.
+  - Not yours: the environment. Your task runs on the parent's environment as it was frozen: its
+    servers and tools, `seed.py`, `export.py`, the shared `system.md`, `provided/` and selftests.
+    The copy in your workspace's `environment/` is for reading and trying things; changing it has no
+    effect.
+- **Harbor**
+  - Yours to change: `instruction.md`, `task.toml`, `solution/`, `tests/` and the task's own
+    `environment/` (files to copy in, steps added to its Dockerfile, its compose services).
+  - Not yours: the direction's base image. Keep the Dockerfile's `FROM` line as it is.
 
 Every fact the checks require must follow from the request, the tools and their data. If the world
 lacks something a good task needs, say so with `trajevo note`; a build assignment can add it.

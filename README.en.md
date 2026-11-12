@@ -18,6 +18,9 @@ There are two tracks, chosen by what the data should teach:
   configured harness (Claude Code, Codex, ...); Harbor runs each task's containers, reference, nop
   and verifier.
 
+The whole flow, how each track works and what every step leaves behind are in
+[docs/workflow.md](docs/workflow.md) (Chinese); the architecture in [docs/architecture.md](docs/architecture.md).
+
 ## Install and configure
 
 Python 3.11+, uv, a Linux Docker engine (Docker Desktop on Windows), and Paseo CLI and Claude Code

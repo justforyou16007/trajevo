@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 import secrets
 import socket
@@ -43,13 +44,27 @@ async def inspect(name: str) -> dict | None:
         return None
 
 
+def build_proxy() -> list[str]:
+    """The proxy the host is told to use (HTTP(S)_PROXY), passed to image builds: package registries
+    can be slow or unreachable without it. A proxy on the host's loopback is reached from a build
+    through host.docker.internal. Build arguments of this name are not kept in the image."""
+    args = []
+    for name in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"):
+        if value := os.environ.get(name):
+            value = value.replace("127.0.0.1", "host.docker.internal").replace("localhost", "host.docker.internal")
+            args += ["--build-arg", f"{name}={value}"]
+    return args
+
+
 async def setup(config: Config) -> dict:
     from trajevo.agents.host import setup_host
     host = await setup_host(config)
     images = [("runtime", RUNTIME_IMAGE), ("gateway", GATEWAY_IMAGE)]
     for kind, tag in images:
         print(f"Building {tag}", flush=True)
-        await run(["docker", "build", "-f", str(ASSETS / f"images/{kind}.Dockerfile"), "-t", tag, str(PACKAGE)], timeout=1800)
+        # A first build downloads about a gigabyte of packages; a slow registry may take an hour.
+        await run(["docker", "build", *build_proxy(), "-f", str(ASSETS / f"images/{kind}.Dockerfile"), "-t", tag, str(PACKAGE)],
+                  timeout=3 * 3600)
     return {"host_paseo": host, **{kind: {"tag": tag, "id": (await inspect(tag))["Id"]} for kind, tag in images}}
 
 

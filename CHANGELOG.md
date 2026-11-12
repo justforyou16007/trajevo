@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.8.1] - 2026-11-12
+The runtime image changes: run `trajevo setup` after upgrading.
+### Changes
+- Claude Code 2.1.322 and Codex 0.167.1 in the runtime image (were 2.1.201 and 0.164.0), still pinned. The versions Harbor installs for its solver are now read from the image's Dockerfile (`evaluation/harbor.py` kept its own copy, which would have left Harbor installing the old version).
+- The rewardkit verifier's Python packages are pinned (`resources/images/runtime-requirements.txt`), to the versions the image held: resolved anew at each build they drift (a build now would take openai 3.x instead of 2.x and a newer litellm), and on a slow index pip backtracked into old releases until it gave up.
+- Claude Code's platform package (about 340 MB) is installed by name, so a failed download fails the build instead of leaving an image without its binary; npm retries slow downloads.
+- `trajevo setup` passes the host's `HTTP(S)_PROXY` to image builds (a proxy on the host's loopback through `host.docker.internal`) and allows a build three hours.
+- The `order-audit` example says its input must stay unchanged, as its verifier checks.
+- The derive skill lists what a derived task may change and what it may not, on both tracks: everything in the task's directory (on the harness track including its own `system.md` and `task.json`) but not the world it runs on.
+- `docs/workflow.md`: the whole flow from request to training data, how each track builds its world, writes its tasks and runs its trials, and what every step leaves behind; the READMEs and `docs/architecture.md` point to it.
+### Notes & Caveats
+- Checked with a Harbor submission of `order-audit`: the solver ran Claude Code 2.1.322 and the task was accepted. The Codex solver was not exercised.
+- Harness trials do not use these CLIs; runs already producing are unaffected.
+
 ## [2.8.0] - 2026-11-11
 Compatible with 2.2–2.7 runs (same run format); no image changes. A new dependency, `psutil`: reinstall (`uv tool install .`, or `uv sync`).
 ### Features

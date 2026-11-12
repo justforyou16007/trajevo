@@ -37,5 +37,7 @@ Requirements:
   keys above.
 - `total_amount_cents` must be a JSON number, not a string.
 - If no order matches, write an empty `order_ids` array and a total of `0`.
-- Use whatever implementation you prefer; the task is graded solely on the
-  contents of `/app/result.json`.
+- Leave `/app/orders.csv` unchanged: it is the source of record, and a modified
+  backlog fails the task.
+- Use whatever implementation you prefer; apart from that, the task is graded on
+  the contents of `/app/result.json`.
