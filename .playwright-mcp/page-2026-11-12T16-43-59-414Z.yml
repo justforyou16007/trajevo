@@ -1,0 +1,777 @@
+- generic [ref=e1]:
+  - complementary [ref=e2]:
+    - link "TrajEvo 首页" [ref=e3] [cursor=pointer]:
+      - /url: /
+      - generic [ref=e4]:
+        - text: T
+        - generic [ref=e5]: ↗
+      - generic [ref=e6]:
+        - text: TrajEvo
+        - generic [ref=e7]: 轨迹工作台
+    - generic [ref=e8]: 生产记录
+    - textbox "搜索生产记录" [ref=e9]:
+      - /placeholder: 搜索名称或需求…
+    - navigation "生产记录" [ref=e10]:
+      - button "automationbench-discovery-100 正在生产 11/12" [ref=e146] [cursor=pointer]:
+        - strong [ref=e147]: automationbench-discovery-100
+        - generic [ref=e148]:
+          - generic [ref=e150]: 正在生产
+          - generic [ref=e151]: 11/12
+      - button "automationbench-tau2-banking-batch2 已完成 11/10" [ref=e152] [cursor=pointer]:
+        - strong [ref=e153]: automationbench-tau2-banking-batch2
+        - generic [ref=e154]:
+          - generic [ref=e156]: 已完成
+          - generic [ref=e157]: 11/10
+      - button "automationbench-tau2-banking-200 已完成 11/08" [ref=e158] [cursor=pointer]:
+        - strong [ref=e159]: automationbench-tau2-banking-200
+        - generic [ref=e160]:
+          - generic [ref=e162]: 已完成
+          - generic [ref=e163]: 11/08
+      - button "tau2-banking-knowledge-10 已完成 11/08" [ref=e164] [cursor=pointer]:
+        - strong [ref=e165]: tau2-banking-knowledge-10
+        - generic [ref=e166]:
+          - generic [ref=e168]: 已完成
+          - generic [ref=e169]: 11/08
+    - generic [ref=e11]:
+      - text: 本地运行
+      - generic [ref=e13]: 已连接
+      - paragraph [ref=e52]: D:\lessons\trajevo
+  - main [ref=e14]:
+    - generic [ref=e15]:
+      - generic [ref=e16]: WORKSPACE从场景到训练数据
+      - generic [ref=e17]: ● Local
+    - generic [ref=e53]:
+      - generic [ref=e55]:
+        - generic [ref=e56]:
+          - generic [ref=e57]: PRODUCTION RUN
+          - generic [ref=e58]: 正在生产
+        - heading "automationbench-discovery-100" [level=1] [ref=e59]
+        - button "D:\\lessons\\trajevo\\runs\\automationbench-discovery-100 ⧉" [ref=e60] [cursor=pointer]
+      - generic [ref=e61]:
+        - article [ref=e62]:
+          - text: 通过的题目
+          - strong [ref=e63]: 72 / 100
+        - article [ref=e66]:
+          - text: 合格轨迹
+          - strong [ref=e67]: "72"
+          - generic [ref=e68]: SFT 条目 72
+        - article [ref=e69]:
+          - text: 在跑的派单
+          - strong [ref=e70]: "12"
+          - generic [ref=e71]: 负载 11 个会话 · 4 个试次
+        - article [ref=e72]:
+          - text: 运行耗时
+          - strong [ref=e73]: 14h 6m
+          - generic [ref=e74]: 平均每小时 5.1 道 · 近 2 小时 7.5 道/时
+          - generic [ref=e75]: 按近期速度还需约 3h 44m（剩 28 道）
+      - tablist "运行详情" [ref=e76]:
+        - tab "总览" [ref=e77] [cursor=pointer]
+        - tab "题目与会话 72" [active] [selected] [ref=e78] [cursor=pointer]
+        - tab "产物与文件" [ref=e79] [cursor=pointer]
+        - tab "运行日志" [ref=e80] [cursor=pointer]
+      - generic [ref=e171]:
+        - generic [ref=e172]:
+          - generic [ref=e173]:
+            - heading "题目" [level=2] [ref=e174]
+            - generic [ref=e175]:
+              - checkbox "只看通过的" [ref=e176]
+              - text: 只看通过的
+          - paragraph [ref=e177]: 派生题挂在它的父题下面；✓ 通过 · ⟳ 进行中 · … 等测评 · ⏸ 等总控 · ✗ 未通过 · — 已取消
+          - generic [ref=e178]:
+            - group [ref=e179]:
+              - generic "sales-catalog-discovery 8/12" [ref=e180] [cursor=pointer]:
+                - strong [ref=e181]: sales-catalog-discovery
+                - generic [ref=e182]: 8/12
+              - list [ref=e183]:
+                - listitem [ref=e184]:
+                  - button "✗ 父题 northwind-scoping-intake a001 · 4 版 · 50 次调用" [ref=e185] [cursor=pointer]:
+                    - generic [ref=e186]: ✗
+                    - generic [ref=e187]: 父题
+                    - generic [ref=e188]: northwind-scoping-intake
+                    - generic [ref=e189]: a001 · 4 版 · 50 次调用
+                - listitem [ref=e190]:
+                  - button "✗ 父题 kestrel-pricing-reply a002 · 3 版 · 39 次调用" [ref=e191] [cursor=pointer]:
+                    - generic [ref=e192]: ✗
+                    - generic [ref=e193]: 父题
+                    - generic [ref=e194]: kestrel-pricing-reply
+                    - generic [ref=e195]: a002 · 3 版 · 39 次调用
+                - listitem [ref=e196]:
+                  - button "✓ 父题 kestrel-team-band-reply a003 · 2 版 · 47 次调用" [ref=e197] [cursor=pointer]:
+                    - generic [ref=e198]: ✓
+                    - generic [ref=e199]: 父题
+                    - generic [ref=e200]: kestrel-team-band-reply
+                    - generic [ref=e201]: a003 · 2 版 · 47 次调用
+                  - list [ref=e202]:
+                    - listitem [ref=e203]:
+                      - button "✓ 派生 kestrel-team-band-reply-a004 a004 · 2 版 · 41 次调用" [ref=e204] [cursor=pointer]:
+                        - generic [ref=e205]: ✓
+                        - generic [ref=e206]: 派生
+                        - generic [ref=e207]: kestrel-team-band-reply-a004
+                        - generic [ref=e208]: a004 · 2 版 · 41 次调用
+                      - list [ref=e209]:
+                        - listitem [ref=e210]:
+                          - button "⟳ 派生 kestrel-team-band-reply-a011 a011 · 5 版 · 剩 93 分" [ref=e211] [cursor=pointer]:
+                            - generic [ref=e212]: ⟳
+                            - generic [ref=e213]: 派生
+                            - generic [ref=e214]: kestrel-team-band-reply-a011
+                            - generic [ref=e215]: a011 · 5 版 · 剩 93 分
+                    - listitem [ref=e216]:
+                      - button "✓ 派生 kestrel-team-band-reply-a006 a006 · 1 版 · 37 次调用" [ref=e217] [cursor=pointer]:
+                        - generic [ref=e218]: ✓
+                        - generic [ref=e219]: 派生
+                        - generic [ref=e220]: kestrel-team-band-reply-a006
+                        - generic [ref=e221]: a006 · 1 版 · 37 次调用
+                    - listitem [ref=e222]:
+                      - button "✓ 派生 kestrel-team-band-reply-a007 a007 · 3 版 · 43 次调用" [ref=e223] [cursor=pointer]:
+                        - generic [ref=e224]: ✓
+                        - generic [ref=e225]: 派生
+                        - generic [ref=e226]: kestrel-team-band-reply-a007
+                        - generic [ref=e227]: a007 · 3 版 · 43 次调用
+                - listitem [ref=e228]:
+                  - button "✓ 父题 lumen-order-form-close a005 · 1 版 · 38 次调用" [ref=e229] [cursor=pointer]:
+                    - generic [ref=e230]: ✓
+                    - generic [ref=e231]: 父题
+                    - generic [ref=e232]: lumen-order-form-close
+                    - generic [ref=e233]: a005 · 1 版 · 38 次调用
+                  - list [ref=e234]:
+                    - listitem [ref=e235]:
+                      - button "✓ 派生 lumen-order-form-close-a008 a008 · 1 版 · 34 次调用" [ref=e236] [cursor=pointer]:
+                        - generic [ref=e237]: ✓
+                        - generic [ref=e238]: 派生
+                        - generic [ref=e239]: lumen-order-form-close-a008
+                        - generic [ref=e240]: a008 · 1 版 · 34 次调用
+                      - list [ref=e241]:
+                        - listitem [ref=e242]:
+                          - button "✓ 派生 lumen-order-form-close-a009 a009 · 1 版 · 37 次调用" [ref=e243] [cursor=pointer]:
+                            - generic [ref=e244]: ✓
+                            - generic [ref=e245]: 派生
+                            - generic [ref=e246]: lumen-order-form-close-a009
+                            - generic [ref=e247]: a009 · 1 版 · 37 次调用
+                          - list [ref=e248]:
+                            - listitem [ref=e249]:
+                              - button "✓ 派生 lumen-order-form-close-a010 a010 · 1 版 · 45 次调用" [ref=e250] [cursor=pointer]:
+                                - generic [ref=e251]: ✓
+                                - generic [ref=e252]: 派生
+                                - generic [ref=e253]: lumen-order-form-close-a010
+                                - generic [ref=e254]: a010 · 1 版 · 45 次调用
+                    - listitem [ref=e255]:
+                      - button "⟳ 派生 lumen-order-form-close-a012 a012 · 1 版 · 剩 160 分" [ref=e256] [cursor=pointer]:
+                        - generic [ref=e257]: ⟳
+                        - generic [ref=e258]: 派生
+                        - generic [ref=e259]: lumen-order-form-close-a012
+                        - generic [ref=e260]: a012 · 1 版 · 剩 160 分
+            - group [ref=e261]:
+              - generic "marketing-api-discovery 13/21" [ref=e262] [cursor=pointer]:
+                - strong [ref=e263]: marketing-api-discovery
+                - generic [ref=e264]: 13/21
+              - list [ref=e265]:
+                - listitem [ref=e266]:
+                  - button "✓ 父题 granola-retarget-audience-refresh a001 · 3 版 · 32 次调用" [ref=e267] [cursor=pointer]:
+                    - generic [ref=e268]: ✓
+                    - generic [ref=e269]: 父题
+                    - generic [ref=e270]: granola-retarget-audience-refresh
+                    - generic [ref=e271]: a001 · 3 版 · 32 次调用
+                  - list [ref=e272]:
+                    - listitem [ref=e273]:
+                      - button "✓ 派生 granola-retarget-audience-refresh-a002 a002 · 1 版 · 31 次调用" [ref=e274] [cursor=pointer]:
+                        - generic [ref=e275]: ✓
+                        - generic [ref=e276]: 派生
+                        - generic [ref=e277]: granola-retarget-audience-refresh-a002
+                        - generic [ref=e278]: a002 · 1 版 · 31 次调用
+                      - list [ref=e279]:
+                        - listitem [ref=e280]:
+                          - button "✓ 派生 granola-retarget-audience-refresh-a005 a005 · 1 版 · 28 次调用" [ref=e281] [cursor=pointer]:
+                            - generic [ref=e282]: ✓
+                            - generic [ref=e283]: 派生
+                            - generic [ref=e284]: granola-retarget-audience-refresh-a005
+                            - generic [ref=e285]: a005 · 1 版 · 28 次调用
+                          - list [ref=e286]:
+                            - listitem [ref=e287]:
+                              - button "⟳ 派生 granola-retarget-audience-refresh-a016 a016 · 2 版 · 42 次调用 · 剩 139 分" [ref=e288] [cursor=pointer]:
+                                - generic [ref=e289]: ⟳
+                                - generic [ref=e290]: 派生
+                                - generic [ref=e291]: granola-retarget-audience-refresh-a016
+                                - generic [ref=e292]: a016 · 2 版 · 42 次调用 · 剩 139 分
+                    - listitem [ref=e293]:
+                      - button "✓ 派生 granola-retarget-audience-refresh-a003 a003 · 1 版 · 41 次调用" [ref=e294] [cursor=pointer]:
+                        - generic [ref=e295]: ✓
+                        - generic [ref=e296]: 派生
+                        - generic [ref=e297]: granola-retarget-audience-refresh-a003
+                        - generic [ref=e298]: a003 · 1 版 · 41 次调用
+                      - list [ref=e299]:
+                        - listitem [ref=e300]:
+                          - button "✓ 派生 granola-retarget-audience-refresh-a006 a006 · 1 版 · 39 次调用" [ref=e301] [cursor=pointer]:
+                            - generic [ref=e302]: ✓
+                            - generic [ref=e303]: 派生
+                            - generic [ref=e304]: granola-retarget-audience-refresh-a006
+                            - generic [ref=e305]: a006 · 1 版 · 39 次调用
+                - listitem [ref=e306]:
+                  - button "✓ 父题 q2-paid-media-spend-review a004 · 1 版 · 36 次调用" [ref=e307] [cursor=pointer]:
+                    - generic [ref=e308]: ✓
+                    - generic [ref=e309]: 父题
+                    - generic [ref=e310]: q2-paid-media-spend-review
+                    - generic [ref=e311]: a004 · 1 版 · 36 次调用
+                  - list [ref=e312]:
+                    - listitem [ref=e313]:
+                      - button "✓ 派生 q2-paid-media-spend-review-a008 a008 · 3 版 · 49 次调用" [ref=e314] [cursor=pointer]:
+                        - generic [ref=e315]: ✓
+                        - generic [ref=e316]: 派生
+                        - generic [ref=e317]: q2-paid-media-spend-review-a008
+                        - generic [ref=e318]: a008 · 3 版 · 49 次调用
+                      - list [ref=e319]:
+                        - listitem [ref=e320]:
+                          - button "✓ 派生 q2-paid-media-spend-review-a010 a010 · 3 版 · 39 次调用" [ref=e321] [cursor=pointer]:
+                            - generic [ref=e322]: ✓
+                            - generic [ref=e323]: 派生
+                            - generic [ref=e324]: q2-paid-media-spend-review-a010
+                            - generic [ref=e325]: a010 · 3 版 · 39 次调用
+                          - list [ref=e326]:
+                            - listitem [ref=e327]:
+                              - button "✗ 派生 q2-paid-media-spend-review-a013 a013 · 1 版" [ref=e328] [cursor=pointer]:
+                                - generic [ref=e329]: ✗
+                                - generic [ref=e330]: 派生
+                                - generic [ref=e331]: q2-paid-media-spend-review-a013
+                                - generic [ref=e332]: a013 · 1 版
+                        - listitem [ref=e333]:
+                          - button "⟳ 派生 从 q2-paid-media-spend-review-a008 派生中… a018 · 剩 162 分" [ref=e334] [cursor=pointer]:
+                            - generic [ref=e335]: ⟳
+                            - generic [ref=e336]: 派生
+                            - generic [ref=e337]: 从 q2-paid-media-spend-review-a008 派生中…
+                            - generic [ref=e338]: a018 · 剩 162 分
+                    - listitem [ref=e339]:
+                      - button "⏸ 派生 q2-paid-media-spend-review-a015 a015 · 3 版 · 27 次调用 · 剩 79 分" [ref=e340] [cursor=pointer]:
+                        - generic [ref=e341]: ⏸
+                        - generic [ref=e342]: 派生
+                        - generic [ref=e343]: q2-paid-media-spend-review-a015
+                        - generic [ref=e344]: a015 · 3 版 · 27 次调用 · 剩 79 分
+                - listitem [ref=e345]:
+                  - button "✓ 父题 press-request-mendip-table a007 · 2 版 · 34 次调用" [ref=e346] [cursor=pointer]:
+                    - generic [ref=e347]: ✓
+                    - generic [ref=e348]: 父题
+                    - generic [ref=e349]: press-request-mendip-table
+                    - generic [ref=e350]: a007 · 2 版 · 34 次调用
+                  - list [ref=e351]:
+                    - listitem [ref=e352]:
+                      - button "✓ 派生 press-request-mendip-table-a009 a009 · 3 版 · 26 次调用" [ref=e353] [cursor=pointer]:
+                        - generic [ref=e354]: ✓
+                        - generic [ref=e355]: 派生
+                        - generic [ref=e356]: press-request-mendip-table-a009
+                        - generic [ref=e357]: a009 · 3 版 · 26 次调用
+                      - list [ref=e358]:
+                        - listitem [ref=e359]:
+                          - button "✓ 派生 press-request-mendip-table-a012 a012 · 1 版 · 20 次调用" [ref=e360] [cursor=pointer]:
+                            - generic [ref=e361]: ✓
+                            - generic [ref=e362]: 派生
+                            - generic [ref=e363]: press-request-mendip-table-a012
+                            - generic [ref=e364]: a012 · 1 版 · 20 次调用
+                          - list [ref=e365]:
+                            - listitem [ref=e366]:
+                              - button "✓ 派生 press-request-mendip-table-a017 a017 · 1 版 · 29 次调用" [ref=e367] [cursor=pointer]:
+                                - generic [ref=e368]: ✓
+                                - generic [ref=e369]: 派生
+                                - generic [ref=e370]: press-request-mendip-table-a017
+                                - generic [ref=e371]: a017 · 1 版 · 29 次调用
+                    - listitem [ref=e372]:
+                      - button "✓ 派生 press-request-mendip-table-a011 a011 · 2 版 · 33 次调用" [ref=e373] [cursor=pointer]:
+                        - generic [ref=e374]: ✓
+                        - generic [ref=e375]: 派生
+                        - generic [ref=e376]: press-request-mendip-table-a011
+                        - generic [ref=e377]: a011 · 2 版 · 33 次调用
+                      - list [ref=e378]:
+                        - listitem [ref=e379]:
+                          - button "✗ 派生 press-request-mendip-table-a014 a014 · 3 版 · 28 次调用" [ref=e380] [cursor=pointer]:
+                            - generic [ref=e381]: ✗
+                            - generic [ref=e382]: 派生
+                            - generic [ref=e383]: press-request-mendip-table-a014
+                            - generic [ref=e384]: a014 · 3 版 · 28 次调用
+            - group [ref=e385]:
+              - generic "finance-api-discovery 17/23" [ref=e386] [cursor=pointer]:
+                - strong [ref=e387]: finance-api-discovery
+                - generic [ref=e388]: 17/23
+              - list [ref=e389]:
+                - listitem [ref=e390]:
+                  - button "✓ 父题 finance-api-discovery-payment-run-cash-ceiling-a001 a001 · 3 版 · 50 次调用" [ref=e391] [cursor=pointer]:
+                    - generic [ref=e392]: ✓
+                    - generic [ref=e393]: 父题
+                    - generic [ref=e394]: finance-api-discovery-payment-run-cash-ceiling-a001
+                    - generic [ref=e395]: a001 · 3 版 · 50 次调用
+                  - list [ref=e396]:
+                    - listitem [ref=e397]:
+                      - button "✓ 派生 finance-api-discovery-payment-run-cash-ceiling-a002 a002 · 1 版 · 41 次调用" [ref=e398] [cursor=pointer]:
+                        - generic [ref=e399]: ✓
+                        - generic [ref=e400]: 派生
+                        - generic [ref=e401]: finance-api-discovery-payment-run-cash-ceiling-a002
+                        - generic [ref=e402]: a002 · 1 版 · 41 次调用
+                      - list [ref=e403]:
+                        - listitem [ref=e404]:
+                          - button "✓ 派生 finance-api-discovery-payment-run-cash-ceiling-a005 a005 · 1 版 · 16 次调用" [ref=e405] [cursor=pointer]:
+                            - generic [ref=e406]: ✓
+                            - generic [ref=e407]: 派生
+                            - generic [ref=e408]: finance-api-discovery-payment-run-cash-ceiling-a005
+                            - generic [ref=e409]: a005 · 1 版 · 16 次调用
+                          - list [ref=e410]:
+                            - listitem [ref=e411]:
+                              - button "✓ 派生 finance-api-discovery-payment-run-cash-ceiling-a016 a016 · 1 版 · 22 次调用" [ref=e412] [cursor=pointer]:
+                                - generic [ref=e413]: ✓
+                                - generic [ref=e414]: 派生
+                                - generic [ref=e415]: finance-api-discovery-payment-run-cash-ceiling-a016
+                                - generic [ref=e416]: a016 · 1 版 · 22 次调用
+                    - listitem [ref=e417]:
+                      - button "✓ 派生 finance-api-discovery-payment-run-cash-ceiling-a003 a003 · 3 版 · 38 次调用" [ref=e418] [cursor=pointer]:
+                        - generic [ref=e419]: ✓
+                        - generic [ref=e420]: 派生
+                        - generic [ref=e421]: finance-api-discovery-payment-run-cash-ceiling-a003
+                        - generic [ref=e422]: a003 · 3 版 · 38 次调用
+                      - list [ref=e423]:
+                        - listitem [ref=e424]:
+                          - button "✓ 派生 finance-api-discovery-payment-run-cash-ceiling-a006 a006 · 1 版 · 28 次调用" [ref=e425] [cursor=pointer]:
+                            - generic [ref=e426]: ✓
+                            - generic [ref=e427]: 派生
+                            - generic [ref=e428]: finance-api-discovery-payment-run-cash-ceiling-a006
+                            - generic [ref=e429]: a006 · 1 版 · 28 次调用
+                          - list [ref=e430]:
+                            - listitem [ref=e431]:
+                              - button "⟳ 派生 从 finance-api-discovery-payment-run-cash-ceiling-a006 派生中… a020 · 剩 162 分" [ref=e432] [cursor=pointer]:
+                                - generic [ref=e433]: ⟳
+                                - generic [ref=e434]: 派生
+                                - generic [ref=e435]: 从 finance-api-discovery-payment-run-cash-ceiling-a006 派生中…
+                                - generic [ref=e436]: a020 · 剩 162 分
+                - listitem [ref=e437]:
+                  - button "✓ 父题 september-accrual-close a004 · 1 版 · 27 次调用" [ref=e438] [cursor=pointer]:
+                    - generic [ref=e439]: ✓
+                    - generic [ref=e440]: 父题
+                    - generic [ref=e441]: september-accrual-close
+                    - generic [ref=e442]: a004 · 1 版 · 27 次调用
+                  - list [ref=e443]:
+                    - listitem [ref=e444]:
+                      - button "✓ 派生 september-accrual-close-a008 a008 · 1 版 · 19 次调用" [ref=e445] [cursor=pointer]:
+                        - generic [ref=e446]: ✓
+                        - generic [ref=e447]: 派生
+                        - generic [ref=e448]: september-accrual-close-a008
+                        - generic [ref=e449]: a008 · 1 版 · 19 次调用
+                      - list [ref=e450]:
+                        - listitem [ref=e451]:
+                          - button "✓ 派生 september-accrual-close-a010 a010 · 1 版 · 21 次调用" [ref=e452] [cursor=pointer]:
+                            - generic [ref=e453]: ✓
+                            - generic [ref=e454]: 派生
+                            - generic [ref=e455]: september-accrual-close-a010
+                            - generic [ref=e456]: a010 · 1 版 · 21 次调用
+                          - list [ref=e457]:
+                            - listitem [ref=e458]:
+                              - button "✗ 派生 september-accrual-close-a012 a012 · 2 版 · 39 次调用" [ref=e459] [cursor=pointer]:
+                                - generic [ref=e460]: ✗
+                                - generic [ref=e461]: 派生
+                                - generic [ref=e462]: september-accrual-close-a012
+                                - generic [ref=e463]: a012 · 2 版 · 39 次调用
+                        - listitem [ref=e464]:
+                          - button "✓ 派生 september-accrual-close-a017 a017 · 2 版 · 24 次调用" [ref=e465] [cursor=pointer]:
+                            - generic [ref=e466]: ✓
+                            - generic [ref=e467]: 派生
+                            - generic [ref=e468]: september-accrual-close-a017
+                            - generic [ref=e469]: a017 · 2 版 · 24 次调用
+                    - listitem [ref=e470]:
+                      - button "✓ 派生 september-accrual-close-a014 a014 · 3 版 · 37 次调用" [ref=e471] [cursor=pointer]:
+                        - generic [ref=e472]: ✓
+                        - generic [ref=e473]: 派生
+                        - generic [ref=e474]: september-accrual-close-a014
+                        - generic [ref=e475]: a014 · 3 版 · 37 次调用
+                      - list [ref=e476]:
+                        - listitem [ref=e477]:
+                          - button "⟳ 派生 从 september-accrual-close-a014 派生中… a019 · 剩 159 分" [ref=e478] [cursor=pointer]:
+                            - generic [ref=e479]: ⟳
+                            - generic [ref=e480]: 派生
+                            - generic [ref=e481]: 从 september-accrual-close-a014 派生中…
+                            - generic [ref=e482]: a019 · 剩 159 分
+                - listitem [ref=e483]:
+                  - button "✓ 父题 stonebridge-billing-credit a007 · 1 版 · 25 次调用" [ref=e484] [cursor=pointer]:
+                    - generic [ref=e485]: ✓
+                    - generic [ref=e486]: 父题
+                    - generic [ref=e487]: stonebridge-billing-credit
+                    - generic [ref=e488]: a007 · 1 版 · 25 次调用
+                  - list [ref=e489]:
+                    - listitem [ref=e490]:
+                      - button "✓ 派生 stonebridge-billing-credit-a009 a009 · 2 版 · 24 次调用" [ref=e491] [cursor=pointer]:
+                        - generic [ref=e492]: ✓
+                        - generic [ref=e493]: 派生
+                        - generic [ref=e494]: stonebridge-billing-credit-a009
+                        - generic [ref=e495]: a009 · 2 版 · 24 次调用
+                      - list [ref=e496]:
+                        - listitem [ref=e497]:
+                          - button "✓ 派生 stonebridge-billing-credit-a011 a011 · 1 版 · 38 次调用" [ref=e498] [cursor=pointer]:
+                            - generic [ref=e499]: ✓
+                            - generic [ref=e500]: 派生
+                            - generic [ref=e501]: stonebridge-billing-credit-a011
+                            - generic [ref=e502]: a011 · 1 版 · 38 次调用
+                          - list [ref=e503]:
+                            - listitem [ref=e504]:
+                              - button "✓ 派生 stonebridge-billing-credit-a013 a013 · 1 版 · 41 次调用" [ref=e505] [cursor=pointer]:
+                                - generic [ref=e506]: ✓
+                                - generic [ref=e507]: 派生
+                                - generic [ref=e508]: stonebridge-billing-credit-a013
+                                - generic [ref=e509]: a013 · 1 版 · 41 次调用
+                    - listitem [ref=e510]:
+                      - button "✓ 派生 stonebridge-billing-credit-a015 a015 · 2 版 · 24 次调用" [ref=e511] [cursor=pointer]:
+                        - generic [ref=e512]: ✓
+                        - generic [ref=e513]: 派生
+                        - generic [ref=e514]: stonebridge-billing-credit-a015
+                        - generic [ref=e515]: a015 · 2 版 · 24 次调用
+                      - list [ref=e516]:
+                        - listitem [ref=e517]:
+                          - button "✓ 派生 stonebridge-billing-credit-a018 a018 · 1 版 · 25 次调用" [ref=e518] [cursor=pointer]:
+                            - generic [ref=e519]: ✓
+                            - generic [ref=e520]: 派生
+                            - generic [ref=e521]: stonebridge-billing-credit-a018
+                            - generic [ref=e522]: a018 · 1 版 · 25 次调用
+            - group [ref=e523]:
+              - generic "hr-catalog-discovery 9/9" [ref=e524] [cursor=pointer]:
+                - strong [ref=e525]: hr-catalog-discovery
+                - generic [ref=e526]: 9/9
+              - list [ref=e527]:
+                - listitem [ref=e528]:
+                  - button "✓ 父题 job-family-move-ruth-calloway a001 · 4 版 · 45 次调用" [ref=e529] [cursor=pointer]:
+                    - generic [ref=e530]: ✓
+                    - generic [ref=e531]: 父题
+                    - generic [ref=e532]: job-family-move-ruth-calloway
+                    - generic [ref=e533]: a001 · 4 版 · 45 次调用
+                  - list [ref=e534]:
+                    - listitem [ref=e535]:
+                      - button "✗ 派生 job-family-move-ruth-calloway-a002 a002 · 4 版 · 31 次调用" [ref=e536] [cursor=pointer]:
+                        - generic [ref=e537]: ✗
+                        - generic [ref=e538]: 派生
+                        - generic [ref=e539]: job-family-move-ruth-calloway-a002
+                        - generic [ref=e540]: a002 · 4 版 · 31 次调用
+                    - listitem [ref=e541]:
+                      - button "✓ 派生 job-family-move-ruth-calloway-a004 a004 · 2 版 · 42 次调用" [ref=e542] [cursor=pointer]:
+                        - generic [ref=e543]: ✓
+                        - generic [ref=e544]: 派生
+                        - generic [ref=e545]: job-family-move-ruth-calloway-a004
+                        - generic [ref=e546]: a004 · 2 版 · 42 次调用
+                      - list [ref=e547]:
+                        - listitem [ref=e548]:
+                          - button "✗ 派生 job-family-move-ruth-calloway-a007 a007 · 3 版" [ref=e549] [cursor=pointer]:
+                            - generic [ref=e550]: ✗
+                            - generic [ref=e551]: 派生
+                            - generic [ref=e552]: job-family-move-ruth-calloway-a007
+                            - generic [ref=e553]: a007 · 3 版
+                        - listitem [ref=e554]:
+                          - button "✓ 派生 job-family-move-ruth-calloway-a010 a010 · 3 版 · 23 次调用" [ref=e555] [cursor=pointer]:
+                            - generic [ref=e556]: ✓
+                            - generic [ref=e557]: 派生
+                            - generic [ref=e558]: job-family-move-ruth-calloway-a010
+                            - generic [ref=e559]: a010 · 3 版 · 23 次调用
+                          - list [ref=e560]:
+                            - listitem [ref=e561]:
+                              - button "✗ 派生 job-family-move-ruth-calloway-a014 a014 · 3 版 · 34 次调用" [ref=e562] [cursor=pointer]:
+                                - generic [ref=e563]: ✗
+                                - generic [ref=e564]: 派生
+                                - generic [ref=e565]: job-family-move-ruth-calloway-a014
+                                - generic [ref=e566]: a014 · 3 版 · 34 次调用
+                            - listitem [ref=e567]:
+                              - button "✗ 派生 job-family-move-ruth-calloway-a015 a015 · 2 版 · 40 次调用" [ref=e568] [cursor=pointer]:
+                                - generic [ref=e569]: ✗
+                                - generic [ref=e570]: 派生
+                                - generic [ref=e571]: job-family-move-ruth-calloway-a015
+                                - generic [ref=e572]: a015 · 2 版 · 40 次调用
+                        - listitem [ref=e573]:
+                          - button "✗ 派生 job-family-move-ruth-calloway-a016 a016 · 2 版" [ref=e574] [cursor=pointer]:
+                            - generic [ref=e575]: ✗
+                            - generic [ref=e576]: 派生
+                            - generic [ref=e577]: job-family-move-ruth-calloway-a016
+                            - generic [ref=e578]: a016 · 2 版
+                    - listitem [ref=e579]:
+                      - button "✓ 派生 job-family-move-ruth-calloway-a005 a005 · 1 版 · 38 次调用" [ref=e580] [cursor=pointer]:
+                        - generic [ref=e581]: ✓
+                        - generic [ref=e582]: 派生
+                        - generic [ref=e583]: job-family-move-ruth-calloway-a005
+                        - generic [ref=e584]: a005 · 1 版 · 38 次调用
+                      - list [ref=e585]:
+                        - listitem [ref=e586]:
+                          - button "✗ 派生 job-family-move-ruth-calloway-a006 a006 · 3 版" [ref=e587] [cursor=pointer]:
+                            - generic [ref=e588]: ✗
+                            - generic [ref=e589]: 派生
+                            - generic [ref=e590]: job-family-move-ruth-calloway-a006
+                            - generic [ref=e591]: a006 · 3 版
+                        - listitem [ref=e592]:
+                          - button "✓ 派生 job-family-move-ruth-calloway-a009 a009 · 1 版 · 42 次调用" [ref=e593] [cursor=pointer]:
+                            - generic [ref=e594]: ✓
+                            - generic [ref=e595]: 派生
+                            - generic [ref=e596]: job-family-move-ruth-calloway-a009
+                            - generic [ref=e597]: a009 · 1 版 · 42 次调用
+                          - list [ref=e598]:
+                            - listitem [ref=e599]:
+                              - button "✓ 派生 job-family-move-ruth-calloway-a012 a012 · 1 版 · 36 次调用" [ref=e600] [cursor=pointer]:
+                                - generic [ref=e601]: ✓
+                                - generic [ref=e602]: 派生
+                                - generic [ref=e603]: job-family-move-ruth-calloway-a012
+                                - generic [ref=e604]: a012 · 1 版 · 36 次调用
+                            - listitem [ref=e605]:
+                              - button "✓ 派生 job-family-move-ruth-calloway-a013 a013 · 3 版 · 37 次调用" [ref=e606] [cursor=pointer]:
+                                - generic [ref=e607]: ✓
+                                - generic [ref=e608]: 派生
+                                - generic [ref=e609]: job-family-move-ruth-calloway-a013
+                                - generic [ref=e610]: a013 · 3 版 · 37 次调用
+                            - listitem [ref=e611]:
+                              - button "✓ 派生 job-family-move-ruth-calloway-a018 a018 · 1 版 · 25 次调用" [ref=e612] [cursor=pointer]:
+                                - generic [ref=e613]: ✓
+                                - generic [ref=e614]: 派生
+                                - generic [ref=e615]: job-family-move-ruth-calloway-a018
+                                - generic [ref=e616]: a018 · 1 版 · 25 次调用
+                        - listitem [ref=e617]:
+                          - button "✗ 派生 job-family-move-ruth-calloway-a011 a011 · 5 版 · 41 次调用" [ref=e618] [cursor=pointer]:
+                            - generic [ref=e619]: ✗
+                            - generic [ref=e620]: 派生
+                            - generic [ref=e621]: job-family-move-ruth-calloway-a011
+                            - generic [ref=e622]: a011 · 5 版 · 41 次调用
+                - listitem [ref=e623]:
+                  - button "✗ 父题 medical-leave-return-lena-fischer a003 · 3 版 · 39 次调用" [ref=e624] [cursor=pointer]:
+                    - generic [ref=e625]: ✗
+                    - generic [ref=e626]: 父题
+                    - generic [ref=e627]: medical-leave-return-lena-fischer
+                    - generic [ref=e628]: a003 · 3 版 · 39 次调用
+                - listitem [ref=e629]:
+                  - button "✗ 父题 performance-review-closeout-marcus-bell a008 · 5 版 · 35 次调用" [ref=e630] [cursor=pointer]:
+                    - generic [ref=e631]: ✗
+                    - generic [ref=e632]: 父题
+                    - generic [ref=e633]: performance-review-closeout-marcus-bell
+                    - generic [ref=e634]: a008 · 5 版 · 35 次调用
+                - listitem [ref=e635]:
+                  - button "✓ 父题 probation-confirmation-marta-kowalski a017 · 1 版 · 44 次调用" [ref=e636] [cursor=pointer]:
+                    - generic [ref=e637]: ✓
+                    - generic [ref=e638]: 父题
+                    - generic [ref=e639]: probation-confirmation-marta-kowalski
+                    - generic [ref=e640]: a017 · 1 版 · 44 次调用
+            - group [ref=e641]:
+              - generic "support-catalog-discovery 12/15" [ref=e642] [cursor=pointer]:
+                - strong [ref=e643]: support-catalog-discovery
+                - generic [ref=e644]: 12/15
+              - list [ref=e645]:
+                - listitem [ref=e646]:
+                  - button "✓ 父题 support-catalog-discovery-delivery-recovery-a001 a001 · 1 版 · 49 次调用" [ref=e647] [cursor=pointer]:
+                    - generic [ref=e648]: ✓
+                    - generic [ref=e649]: 父题
+                    - generic [ref=e650]: support-catalog-discovery-delivery-recovery-a001
+                    - generic [ref=e651]: a001 · 1 版 · 49 次调用
+                  - list [ref=e652]:
+                    - listitem [ref=e653]:
+                      - button "✓ 派生 support-catalog-discovery-delivery-recovery-a002 a002 · 3 版 · 37 次调用" [ref=e654] [cursor=pointer]:
+                        - generic [ref=e655]: ✓
+                        - generic [ref=e656]: 派生
+                        - generic [ref=e657]: support-catalog-discovery-delivery-recovery-a002
+                        - generic [ref=e658]: a002 · 3 版 · 37 次调用
+                      - list [ref=e659]:
+                        - listitem [ref=e660]:
+                          - button "✓ 派生 support-catalog-discovery-delivery-recovery-a004 a004 · 1 版 · 36 次调用" [ref=e661] [cursor=pointer]:
+                            - generic [ref=e662]: ✓
+                            - generic [ref=e663]: 派生
+                            - generic [ref=e664]: support-catalog-discovery-delivery-recovery-a004
+                            - generic [ref=e665]: a004 · 1 版 · 36 次调用
+                          - list [ref=e666]:
+                            - listitem [ref=e667]:
+                              - button "✗ 派生 support-catalog-discovery-delivery-recovery-a005 a005 · 3 版 · 44 次调用" [ref=e668] [cursor=pointer]:
+                                - generic [ref=e669]: ✗
+                                - generic [ref=e670]: 派生
+                                - generic [ref=e671]: support-catalog-discovery-delivery-recovery-a005
+                                - generic [ref=e672]: a005 · 3 版 · 44 次调用
+                    - listitem [ref=e673]:
+                      - button "✓ 派生 support-catalog-discovery-delivery-recovery-a006 a006 · 2 版 · 42 次调用" [ref=e674] [cursor=pointer]:
+                        - generic [ref=e675]: ✓
+                        - generic [ref=e676]: 派生
+                        - generic [ref=e677]: support-catalog-discovery-delivery-recovery-a006
+                        - generic [ref=e678]: a006 · 2 版 · 42 次调用
+                - listitem [ref=e679]:
+                  - button "✓ 父题 support-catalog-discovery-legacy-desk-cutover-a003 a003 · 2 版 · 39 次调用" [ref=e680] [cursor=pointer]:
+                    - generic [ref=e681]: ✓
+                    - generic [ref=e682]: 父题
+                    - generic [ref=e683]: support-catalog-discovery-legacy-desk-cutover-a003
+                    - generic [ref=e684]: a003 · 2 版 · 39 次调用
+                  - list [ref=e685]:
+                    - listitem [ref=e686]:
+                      - button "✓ 派生 support-catalog-discovery-legacy-desk-cutover-a008 a008 · 4 版 · 38 次调用" [ref=e687] [cursor=pointer]:
+                        - generic [ref=e688]: ✓
+                        - generic [ref=e689]: 派生
+                        - generic [ref=e690]: support-catalog-discovery-legacy-desk-cutover-a008
+                        - generic [ref=e691]: a008 · 4 版 · 38 次调用
+                      - list [ref=e692]:
+                        - listitem [ref=e693]:
+                          - button "✓ 派生 support-catalog-discovery-legacy-desk-cutover-a013 a013 · 1 版 · 36 次调用" [ref=e694] [cursor=pointer]:
+                            - generic [ref=e695]: ✓
+                            - generic [ref=e696]: 派生
+                            - generic [ref=e697]: support-catalog-discovery-legacy-desk-cutover-a013
+                            - generic [ref=e698]: a013 · 1 版 · 36 次调用
+                    - listitem [ref=e699]:
+                      - button "✓ 派生 support-catalog-discovery-legacy-desk-cutover-a010 a010 · 2 版 · 32 次调用" [ref=e700] [cursor=pointer]:
+                        - generic [ref=e701]: ✓
+                        - generic [ref=e702]: 派生
+                        - generic [ref=e703]: support-catalog-discovery-legacy-desk-cutover-a010
+                        - generic [ref=e704]: a010 · 2 版 · 32 次调用
+                      - list [ref=e705]:
+                        - listitem [ref=e706]:
+                          - button "⟳ 派生 support-catalog-discovery-legacy-desk-cutover-a014 a014 · 1 版 · 剩 165 分" [ref=e707] [cursor=pointer]:
+                            - generic [ref=e708]: ⟳
+                            - generic [ref=e709]: 派生
+                            - generic [ref=e710]: support-catalog-discovery-legacy-desk-cutover-a014
+                            - generic [ref=e711]: a014 · 1 版 · 剩 165 分
+                - listitem [ref=e712]:
+                  - button "✓ 父题 support-catalog-discovery-exchange-queue-a007 a007 · 1 版 · 50 次调用" [ref=e713] [cursor=pointer]:
+                    - generic [ref=e714]: ✓
+                    - generic [ref=e715]: 父题
+                    - generic [ref=e716]: support-catalog-discovery-exchange-queue-a007
+                    - generic [ref=e717]: a007 · 1 版 · 50 次调用
+                  - list [ref=e718]:
+                    - listitem [ref=e719]:
+                      - button "✓ 派生 support-catalog-discovery-exchange-queue-a009 a009 · 1 版 · 46 次调用" [ref=e720] [cursor=pointer]:
+                        - generic [ref=e721]: ✓
+                        - generic [ref=e722]: 派生
+                        - generic [ref=e723]: support-catalog-discovery-exchange-queue-a009
+                        - generic [ref=e724]: a009 · 1 版 · 46 次调用
+                      - list [ref=e725]:
+                        - listitem [ref=e726]:
+                          - button "✓ 派生 support-catalog-discovery-exchange-queue-a012 a012 · 2 版 · 32 次调用" [ref=e727] [cursor=pointer]:
+                            - generic [ref=e728]: ✓
+                            - generic [ref=e729]: 派生
+                            - generic [ref=e730]: support-catalog-discovery-exchange-queue-a012
+                            - generic [ref=e731]: a012 · 2 版 · 32 次调用
+                    - listitem [ref=e732]:
+                      - button "✓ 派生 support-catalog-discovery-exchange-queue-a011 a011 · 3 版 · 34 次调用" [ref=e733] [cursor=pointer]:
+                        - generic [ref=e734]: ✓
+                        - generic [ref=e735]: 派生
+                        - generic [ref=e736]: support-catalog-discovery-exchange-queue-a011
+                        - generic [ref=e737]: a011 · 3 版 · 34 次调用
+            - group [ref=e738]:
+              - generic "operations-api-discovery 13/20" [ref=e739] [cursor=pointer]:
+                - strong [ref=e740]: operations-api-discovery
+                - generic [ref=e741]: 13/20
+              - list [ref=e742]:
+                - listitem [ref=e743]:
+                  - button "✓ 父题 airetech-invoice-query-before-run a001 · 1 版 · 39 次调用" [ref=e744] [cursor=pointer]:
+                    - generic [ref=e745]: ✓
+                    - generic [ref=e746]: 父题
+                    - generic [ref=e747]: airetech-invoice-query-before-run
+                    - generic [ref=e748]: a001 · 1 版 · 39 次调用
+                  - list [ref=e749]:
+                    - listitem [ref=e750]:
+                      - button "✓ 派生 airetech-invoice-query-before-run-a002 a002 · 1 版 · 43 次调用" [ref=e751] [cursor=pointer]:
+                        - generic [ref=e752]: ✓
+                        - generic [ref=e753]: 派生
+                        - generic [ref=e754]: airetech-invoice-query-before-run-a002
+                        - generic [ref=e755]: a002 · 1 版 · 43 次调用
+                      - list [ref=e756]:
+                        - listitem [ref=e757]:
+                          - button "✓ 派生 airetech-invoice-query-before-run-a004 a004 · 1 版 · 35 次调用" [ref=e758] [cursor=pointer]:
+                            - generic [ref=e759]: ✓
+                            - generic [ref=e760]: 派生
+                            - generic [ref=e761]: airetech-invoice-query-before-run-a004
+                            - generic [ref=e762]: a004 · 1 版 · 35 次调用
+                          - list [ref=e763]:
+                            - listitem [ref=e764]:
+                              - button "✗ 派生 从 airetech-invoice-query-before-run-a004 派生中… a011" [ref=e765] [cursor=pointer]:
+                                - generic [ref=e766]: ✗
+                                - generic [ref=e767]: 派生
+                                - generic [ref=e768]: 从 airetech-invoice-query-before-run-a004 派生中…
+                                - generic [ref=e769]: a011
+                    - listitem [ref=e770]:
+                      - button "✓ 派生 airetech-invoice-query-before-run-a013 a013 · 2 版 · 46 次调用" [ref=e771] [cursor=pointer]:
+                        - generic [ref=e772]: ✓
+                        - generic [ref=e773]: 派生
+                        - generic [ref=e774]: airetech-invoice-query-before-run-a013
+                        - generic [ref=e775]: a013 · 2 版 · 46 次调用
+                      - list [ref=e776]:
+                        - listitem [ref=e777]:
+                          - button "✓ 派生 airetech-invoice-query-before-run-a016 a016 · 1 版 · 44 次调用" [ref=e778] [cursor=pointer]:
+                            - generic [ref=e779]: ✓
+                            - generic [ref=e780]: 派生
+                            - generic [ref=e781]: airetech-invoice-query-before-run-a016
+                            - generic [ref=e782]: a016 · 1 版 · 44 次调用
+                - listitem [ref=e783]:
+                  - button "✓ 父题 dock-leveller-approval-and-inverter-route a003 · 1 版 · 32 次调用" [ref=e784] [cursor=pointer]:
+                    - generic [ref=e785]: ✓
+                    - generic [ref=e786]: 父题
+                    - generic [ref=e787]: dock-leveller-approval-and-inverter-route
+                    - generic [ref=e788]: a003 · 1 版 · 32 次调用
+                  - list [ref=e789]:
+                    - listitem [ref=e790]:
+                      - button "✓ 派生 dock-leveller-approval-and-inverter-route-a006 a006 · 2 版 · 20 次调用" [ref=e791] [cursor=pointer]:
+                        - generic [ref=e792]: ✓
+                        - generic [ref=e793]: 派生
+                        - generic [ref=e794]: dock-leveller-approval-and-inverter-route-a006
+                        - generic [ref=e795]: a006 · 2 版 · 20 次调用
+                      - list [ref=e796]:
+                        - listitem [ref=e797]:
+                          - button "✓ 派生 dock-leveller-approval-and-inverter-route-a007 a007 · 2 版 · 24 次调用" [ref=e798] [cursor=pointer]:
+                            - generic [ref=e799]: ✓
+                            - generic [ref=e800]: 派生
+                            - generic [ref=e801]: dock-leveller-approval-and-inverter-route-a007
+                            - generic [ref=e802]: a007 · 2 版 · 24 次调用
+                          - list [ref=e803]:
+                            - listitem [ref=e804]:
+                              - button "✗ 派生 从 dock-leveller-approval-and-inverter-route-a007 派生中… a012" [ref=e805] [cursor=pointer]:
+                                - generic [ref=e806]: ✗
+                                - generic [ref=e807]: 派生
+                                - generic [ref=e808]: 从 dock-leveller-approval-and-inverter-route-a007 派生中…
+                                - generic [ref=e809]: a012
+                        - listitem [ref=e810]:
+                          - button "⟳ 派生 dock-leveller-approval-and-inverter-route-a017 a017 · 2 版 · 49 次调用 · 剩 138 分" [ref=e811] [cursor=pointer]:
+                            - generic [ref=e812]: ⟳
+                            - generic [ref=e813]: 派生
+                            - generic [ref=e814]: dock-leveller-approval-and-inverter-route-a017
+                            - generic [ref=e815]: a017 · 2 版 · 49 次调用 · 剩 138 分
+                    - listitem [ref=e816]:
+                      - button "✓ 派生 dock-leveller-approval-and-inverter-route-a015 a015 · 1 版 · 37 次调用" [ref=e817] [cursor=pointer]:
+                        - generic [ref=e818]: ✓
+                        - generic [ref=e819]: 派生
+                        - generic [ref=e820]: dock-leveller-approval-and-inverter-route-a015
+                        - generic [ref=e821]: a015 · 1 版 · 37 次调用
+                      - list [ref=e822]:
+                        - listitem [ref=e823]:
+                          - button "⟳ 派生 从 dock-leveller-approval-and-inverter-route-a015 派生中… a019 · 剩 160 分" [ref=e824] [cursor=pointer]:
+                            - generic [ref=e825]: ⟳
+                            - generic [ref=e826]: 派生
+                            - generic [ref=e827]: 从 dock-leveller-approval-and-inverter-route-a015 派生中…
+                            - generic [ref=e828]: a019 · 剩 160 分
+                - listitem [ref=e829]:
+                  - button "✓ 父题 line2-lev-failure-hood-out-of-service a005 · 3 版 · 50 次调用" [ref=e830] [cursor=pointer]:
+                    - generic [ref=e831]: ✓
+                    - generic [ref=e832]: 父题
+                    - generic [ref=e833]: line2-lev-failure-hood-out-of-service
+                    - generic [ref=e834]: a005 · 3 版 · 50 次调用
+                  - list [ref=e835]:
+                    - listitem [ref=e836]:
+                      - button "✓ 派生 line2-lev-failure-hood-out-of-service-a008 a008 · 2 版 · 39 次调用" [ref=e837] [cursor=pointer]:
+                        - generic [ref=e838]: ✓
+                        - generic [ref=e839]: 派生
+                        - generic [ref=e840]: line2-lev-failure-hood-out-of-service-a008
+                        - generic [ref=e841]: a008 · 2 版 · 39 次调用
+                      - list [ref=e842]:
+                        - listitem [ref=e843]:
+                          - button "✗ 派生 从 line2-lev-failure-hood-out-of-service-a008 派生中… a010" [ref=e844] [cursor=pointer]:
+                            - generic [ref=e845]: ✗
+                            - generic [ref=e846]: 派生
+                            - generic [ref=e847]: 从 line2-lev-failure-hood-out-of-service-a008 派生中…
+                            - generic [ref=e848]: a010
+                        - listitem [ref=e849]:
+                          - button "⟳ 派生 line2-lev-failure-hood-out-of-service-a018 a018 · 2 版 · 49 次调用 · 剩 142 分" [ref=e850] [cursor=pointer]:
+                            - generic [ref=e851]: ⟳
+                            - generic [ref=e852]: 派生
+                            - generic [ref=e853]: line2-lev-failure-hood-out-of-service-a018
+                            - generic [ref=e854]: a018 · 2 版 · 49 次调用 · 剩 142 分
+                    - listitem [ref=e855]:
+                      - button "✓ 派生 line2-lev-failure-hood-out-of-service-a009 a009 · 3 版 · 28 次调用" [ref=e856] [cursor=pointer]:
+                        - generic [ref=e857]: ✓
+                        - generic [ref=e858]: 派生
+                        - generic [ref=e859]: line2-lev-failure-hood-out-of-service-a009
+                        - generic [ref=e860]: a009 · 3 版 · 28 次调用
+                      - list [ref=e861]:
+                        - listitem [ref=e862]:
+                          - button "✓ 派生 line2-lev-failure-hood-out-of-service-a014 a014 · 3 版 · 16 次调用" [ref=e863] [cursor=pointer]:
+                            - generic [ref=e864]: ✓
+                            - generic [ref=e865]: 派生
+                            - generic [ref=e866]: line2-lev-failure-hood-out-of-service-a014
+                            - generic [ref=e867]: a014 · 3 版 · 16 次调用
+                          - list [ref=e868]:
+                            - listitem [ref=e869]:
+                              - button "⟳ 派生 从 line2-lev-failure-hood-out-of-service-a014 派生中… a020 · 剩 166 分" [ref=e870] [cursor=pointer]:
+                                - generic [ref=e871]: ⟳
+                                - generic [ref=e872]: 派生
+                                - generic [ref=e873]: 从 line2-lev-failure-hood-out-of-service-a014 派生中…
+                                - generic [ref=e874]: a020 · 剩 166 分
+        - paragraph [ref=e876]: 在左边选一道题，查看它的提交、出题会话和消息往来。

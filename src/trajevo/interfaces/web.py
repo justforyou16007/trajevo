@@ -103,7 +103,24 @@ def production(store: Store) -> dict:
             "live": {kind: sum(node["kind"] == kind and node["status"] in planner.LIVE for node in mine) for kind in ("build", "derive", "adopt")},
             "saturated": ((store.data.get("saturated") or {}).get(direction["id"]) or {}).get("reason"),
             "paused": ((store.data.get("paused") or {}).get(direction["id"]) or {}).get("reason")})
-    return {"directions": directions, "nodes": sorted(nodes, key=lambda node: node["created_at"])}
+    finished = [item.get("finished_at") or 0 for items in members.values() for _, item in planner.made(store, items)]
+    return {"directions": directions, "nodes": sorted(nodes, key=lambda node: node["created_at"]),
+            "pace": pace(finished, runs.elapsed(store), store.target(), runs.active(store))}
+
+
+PACE_WINDOW_S = 2 * 3600
+
+
+def pace(finished: list[float], elapsed_s: float, target: int, active: bool, now: float | None = None) -> dict:
+    """How fast tasks are accepted lately (the last two hours, or the run so far when it is younger)
+    and, while the run produces, how long the rest of the target takes at that pace."""
+    now = time.time() if now is None else now
+    window = min(PACE_WINDOW_S, elapsed_s) if elapsed_s else PACE_WINDOW_S
+    recent = sum(now - window <= at <= now for at in finished)
+    per_hour = recent / (window / 3600) if window else 0.0
+    left = max(0, (target or 0) - len(finished))
+    return {"window_h": round(window / 3600, 1), "recent": recent, "per_hour": round(per_hour, 1),
+            "left": left, "eta_s": round(left / per_hour * 3600) if active and left and per_hour else None}
 
 
 DASHBOARD = web.AppKey("dashboard", Dashboard)

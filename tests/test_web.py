@@ -156,3 +156,14 @@ async def test_a_session_timeline_is_authenticated_and_redacted(dashboard, monke
     assert (await client.get(f'/api/runs/{store.data["id"]}/actors/nobody/timeline')).status == 404
     client.session.cookie_jar.clear()
     assert (await client.get(base + '/timeline')).status == 403
+
+
+def test_the_recent_pace_and_the_time_left():
+    from trajevo.interfaces.web import pace
+    now = 100_000.0
+    finished = [now - 9 * 3600, now - 5 * 3600, now - 1800, now - 600, now - 60]  # three in the last two hours
+    result = pace(finished, 10 * 3600, 20, True, now)
+    assert result["recent"] == 3 and result["per_hour"] == 1.5 and result["left"] == 15 and result["eta_s"] == 36000
+    assert pace(finished, 3600, 20, True, now)["window_h"] == 1.0  # a young run: its whole time so far
+    assert pace(finished, 10 * 3600, 20, False, now)["eta_s"] is None  # not producing: no estimate
+    assert pace([now - 5 * 3600], 10 * 3600, 20, True, now)["eta_s"] is None  # nothing lately: no estimate

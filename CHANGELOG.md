@@ -4,6 +4,9 @@
 The gateway image changes: run `trajevo setup` after upgrading (a producing run's gateway takes it when recreated).
 ### Fixes
 - **The gateway sends a request again when its pooled upstream connection was already closed.** aiohttp reuses kept-alive connections; one the upstream had closed failed while the request was being written (`ClientConnectionResetError: Cannot write to closing transport`), before anything reached the upstream, and the gateway answered 502. In the third run that was 56 of 81 failed producer calls in an hour, about a quarter of all producer calls; each cost the session a retry with backoff. It now sends on a new connection, up to `STALE_RETRIES` (2) times; nothing is bought twice. After the run's gateway was recreated, 1 of 140 producer calls failed in the next seven minutes.
+### Changes
+- The progress page's overview shows, beside the average pace, the pace of the last two hours and, while the run produces, the time the rest of the target takes at it. The task list on "tasks and sessions" fills the window's height and stays in view while the session beside it scrolls.
+- `docs/workflow.md` gains a section of rules (assignment states, saturation and pausing, parent choice, how a verdict is put together, both copy checks, budgets, credentials, retries, Harbor recovery, how a run ends, merging, archiving, the export format), checked against the code after a fresh reader who saw only the docs answered questions about the system's behaviour; statements the docs had wrong are corrected.
 
 ## [2.8.3] - 2026-11-12
 Compatible with 2.2–2.8 runs; no image changes. Export the runs again (and merge them again) to apply it to what they already hold.

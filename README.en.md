@@ -143,7 +143,8 @@ verdicts and never touch other Docker containers or Paseo sessions; verdicts are
 against a hash-chained ledger (below).
 
 `trajevo web` opens a read-only progress page (http://127.0.0.1:8787 by default):
-- **Overview**: accepted tasks against the target, trajectories, assignments at work against the load;
+- **Overview**: accepted tasks against the target, trajectories, assignments at work against the load,
+  the time so far with the average pace, the pace of the last two hours and the time left at it;
   each direction's share, cap, parents, live work, rejections and whether it is saturated or paused;
   the latest run report.
 - **Tasks and sessions**: each direction's tasks as a tree, a derived task under its parent, optionally

@@ -57,7 +57,10 @@ function renderDetail(run) {
   const live=run.nodes.filter(n=>['new','running','blocked','evaluating'].includes(n.status)).length;
   $('stat-live').textContent=live; $('stat-load').textContent=run.load?`负载 ${run.load.producers} 个会话 · ${run.load.trials} 个试次`:'负载 —';
   $('stat-time').textContent=duration(run.elapsed_s);
-  $('stat-rate').textContent=run.elapsed_s&&accepted?`平均每小时 ${(accepted/(run.elapsed_s/3600)).toFixed(1)} 道`:'　';
+  const average=run.elapsed_s&&accepted?`平均每小时 ${(accepted/(run.elapsed_s/3600)).toFixed(1)} 道`:'', pace=run.pace||{};
+  const recent=pace.recent!==undefined&&run.active?`近 ${pace.window_h} 小时 ${pace.per_hour} 道/时`:'';
+  $('stat-rate').textContent=[average,recent].filter(Boolean).join(' · ')||'　';
+  $('stat-eta').textContent=run.active&&pace.left?(pace.eta_s?`按近期速度还需约 ${duration(pace.eta_s)}（剩 ${pace.left} 道）`:`剩 ${pace.left} 道，近期没有通过的题`):'　';
   renderDirections(run);
   $('report').textContent=run.report?run.report.text:'生产中每隔一段时间推给总控一份运行概况，最新一份会显示在这里。';
   $('report-time').textContent=run.report?new Date(run.report.ts*1000).toLocaleString('zh-CN'):'';
