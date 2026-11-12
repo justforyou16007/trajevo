@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.8.2] - 2026-11-12
+Compatible with 2.2–2.8 runs; no image changes.
+### Changes
+- **Skills say how, briefs say what.** What 2.7.0 wrote into the skills from one evaluation (a share of tasks whose right outcome is not doing what was asked, tasks offering most of a world's tools, tool use written only in documents, a derive list of those) is taken out: every later run, whatever its request, would have leaned that way. The harness-task skill keeps the general craft (a catalogue of operations, errors an agent can act on, rules in the data, an outcome that follows from the rules). The desk skill says what a run should train more of goes into its briefs and `trajevo tell`, that an evaluation's failures are named there as abilities, never as one benchmark's interface, and that the desk passes on what the evaluation shows and the material does not, since builders read only the material. The derive skill sends a session to its brief and guidance first.
+### Design Rationale
+- The second run's briefs carried those asks anyway; the third need not inherit them from the skills.
+
 ## [2.8.1] - 2026-11-12
 The runtime image changes: run `trajevo setup` after upgrading.
 ### Changes

@@ -59,13 +59,13 @@ own words to `runs/<run>/references/analysis.md` as it grows; the library keeps 
      compaction of a long context, so its tasks fit one conversation. Work that needs a terminal,
      files, real software or a long horizon is the Harbor track. For a harness direction, name the
      tool-use skills it trains in the brief.
-   - **Ask for what the reference's agents get wrong, not only what they do.** Besides the
-     reference's work, a direction's tasks should also cover: requests whose right outcome is not
-     doing them as asked (not allowed, not possible, someone else's to decide, possible only in
-     part), calls that fail on the way and are recovered from, and finding the right tool among
-     many or learning a tool's use from the world's documents. When an evaluation of a model on
-     this kind of work is at hand, read where it failed and turn that into such general asks, never
-     into one benchmark's interface or wording.
+   - **What to ask for is this request's, and it goes in the briefs.** The skills the builders
+     read say how to make good worlds and tasks in general; what this run should train more of
+     comes from you, through the briefs and `trajevo tell`. When the operator gives an evaluation
+     of a model, read where it failed and name in the briefs the abilities it lacked, in terms of
+     the work, never one benchmark's interface, tool names or wording. Say also what the reference
+     material does not show but the evaluation does (an interface, a way of reaching the tools):
+     builders read the material, not the evaluation.
    - **A later run on the same material** adds what the earlier runs lack: compare their accepted
      tasks (the library's) with the reference for kinds of work and outcomes nobody covered, start
      directions from the library's worlds, and plan the new run's shares on those gaps. Tasks that
