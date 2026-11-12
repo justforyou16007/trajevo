@@ -1,3 +1,3 @@
 """TrajEvo: turns requests into verified agent trajectories."""
 
-__version__ = "2.8.3"
+__version__ = "2.8.4"

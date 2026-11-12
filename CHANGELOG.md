@@ -1,5 +1,10 @@
 # Changelog
 
+## [2.8.4] - 2026-11-13
+The gateway image changes: run `trajevo setup` after upgrading (a producing run's gateway takes it when recreated).
+### Fixes
+- **The gateway sends a request again when its pooled upstream connection was already closed.** aiohttp reuses kept-alive connections; one the upstream had closed failed while the request was being written (`ClientConnectionResetError: Cannot write to closing transport`), before anything reached the upstream, and the gateway answered 502. In the third run that was 56 of 81 failed producer calls in an hour, about a quarter of all producer calls; each cost the session a retry with backoff. It now sends on a new connection, up to `STALE_RETRIES` (2) times; nothing is bought twice. After the run's gateway was recreated, 1 of 140 producer calls failed in the next seven minutes.
+
 ## [2.8.3] - 2026-11-12
 Compatible with 2.2–2.8 runs; no image changes. Export the runs again (and merge them again) to apply it to what they already hold.
 ### Fixes

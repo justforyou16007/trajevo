@@ -357,6 +357,21 @@ async def test_other_refusals_are_not_sent_again(tmp_path: Path, monkeypatch) ->
     assert status == 400 and upstream.calls == 1 and len(records) == 1 and "max_tokens" in records[0]["response"]["raw"]
 
 
+async def test_a_closed_pooled_connection_is_sent_again(tmp_path: Path, monkeypatch) -> None:
+    from aiohttp import ClientConnectionResetError, ClientSession
+    real, failures = ClientSession._request, []
+
+    async def flaky(self, *args, **kwargs):
+        if "/v1/messages" in str(args[1]) and "/r/" not in str(args[1]) and len(failures) < 2:  # the gateway's call, not the test's
+            failures.append(1)
+            raise ClientConnectionResetError("Cannot write to closing transport")
+        return await real(self, *args, **kwargs)
+
+    monkeypatch.setattr(ClientSession, "_request", flaky)
+    status, _, records = await _through(tmp_path, Refusing(0, ""), monkeypatch)
+    assert status == 200 and len(failures) == 2 and [r["status"] for r in records] == [200]
+
+
 async def test_a_silent_upstream_is_cut_off_after_the_first_byte_timeout(tmp_path: Path, monkeypatch) -> None:
     import trajevo.data.gateway as gateway_module
     monkeypatch.setattr(gateway_module, "FIRST_BYTE_TIMEOUT_S", 0.3)

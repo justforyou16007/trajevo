@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from aiohttp import ClientError, ClientSession, ClientTimeout, web
+from aiohttp import ClientConnectionResetError, ClientError, ClientSession, ClientTimeout, web
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from trajevo.data.compact import Recent
@@ -52,6 +52,9 @@ DEFAULT_ALLOWED_PATHS = ("v1/messages", "v1/messages/count_tokens", "v1/chat/com
 # route that drops the thinking a client passes back, while DeepSeek's thinking mode requires it.
 REROUTED_REFUSALS = (re.compile(r"(reasoning_content|content\[\]\.thinking).{0,40}must be passed back"),)
 REFUSAL_RETRIES = 3
+# A pooled connection the upstream already closed fails while the request is written, before
+# anything reaches the upstream: it is sent again on a new connection, nothing is bought twice.
+STALE_RETRIES = 2
 # A streaming model call usually shows its first bytes at once; a relay silent this long has hung.
 # Busy relays queue whole requests before answering, seen taking up to eight minutes and then
 # answering well, so the cut-off is generous: cutting earlier only queues the call again.
@@ -346,8 +349,15 @@ class Gateway:
         for attempt in range(REFUSAL_RETRIES + 1):
             attempted = time.time()
             due = time.monotonic() + first_byte_s if first_byte_s else None
-            upstream = await asyncio.wait_for(self._session.request(
-                request.method, url, data=body, headers=self._upstream_headers(request, endpoint)), first_byte_s)
+            for stale in range(STALE_RETRIES + 1):
+                try:
+                    upstream = await asyncio.wait_for(self._session.request(
+                        request.method, url, data=body, headers=self._upstream_headers(request, endpoint)), first_byte_s)
+                    break
+                except ClientConnectionResetError:
+                    if stale == STALE_RETRIES:
+                        raise
+                    log.info("a pooled upstream connection was closed; sending again (%d/%d)", stale + 1, STALE_RETRIES)
             if upstream.status != 400:
                 return upstream, None, due
             text = await upstream.read()
