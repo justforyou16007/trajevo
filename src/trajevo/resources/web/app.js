@@ -61,12 +61,14 @@ function renderDetail(run) {
   $('stat-started').textContent=run.created_at?`开始于 ${new Date(run.created_at*1000).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})}`:'　';
   const average=run.elapsed_s&&accepted?accepted/(run.elapsed_s/3600):0, pace=run.pace||{};
   if(run.active&&pace.recent!==undefined){
+    $('pace-title').textContent=`近 ${pace.window_h} 小时的速度`;
     $('stat-pace').replaceChildren(document.createTextNode(String(pace.per_hour)),el('small',' 道/时'));
-    $('stat-rate').textContent=`近 ${pace.window_h} 小时 · 全程平均 ${average.toFixed(1)} 道/时`;
-    $('stat-eta').textContent=pace.left?(pace.eta_s?`按近期速度还需约 ${duration(pace.eta_s)}（剩 ${pace.left} 道）`:`剩 ${pace.left} 道，近期没有通过的题`):'已达到目标';
+    $('stat-rate').textContent=`全程平均 ${average.toFixed(1)} 道/时`;
+    $('stat-eta').textContent=pace.left?(pace.eta_s?`照这个速度，剩下 ${pace.left} 道还需约 ${duration(pace.eta_s)}`:`剩 ${pace.left} 道，近 ${pace.window_h} 小时没有通过的题`):'已达到目标';
   } else {
+    $('pace-title').textContent='全程平均速度';
     $('stat-pace').replaceChildren(document.createTextNode(average?average.toFixed(1):'—'),el('small',average?' 道/时':''));
-    $('stat-rate').textContent=average?'全程平均':'　'; $('stat-eta').textContent='　';
+    $('stat-rate').textContent='　'; $('stat-eta').textContent='　';
   }
   renderOutputs(summary);
   renderDirections(run);
