@@ -35,8 +35,8 @@
 - `threads/<assignment>.jsonl` 只追加地记录宿主和总控发给出题会话的消息（brief、user、nudge、reminder、deadline、done、resume）及送达状态。待发消息合并、脱敏后写成一个文件：首次用它启动会话；之后，Claude Code 会话随时收到（转发进程写进它的标准输入，它在下一步读到），Codex 会话在一轮结束后作为下一轮（`exec resume`）发出。会话进程崩溃后，下一条消息用 `--resume` 重新起同一会话。结果不确定的投递按已送达处理，不重发。
 - 测评报告不走线程：`trajevo submit` 同步打印报告，完整 JSON 和 solver 转写在 `evaluations/<revision>/`。
 - 会话空闲、没有待发消息、没有在测评的提交、也没声明 done/blocked 时才提醒，连续次数受 `budget.author_nudges` 限制，新的提交会清零；提醒用完仍空闲，派单就结束为未完成。`trajevo done|blocked` 写 `work/<direction>/<assignment>/.trajevo/status.json`；受阻的派单让出名额，总控收到事件，它的回复让同一会话继续，期限顺延。
-- 派单不按时间结束：被评分的版本用满 `assignments.max_revisions` 仍未通过时，会话进程停下、派单让出名额等总控决定（运行概况里列出它的最后结论和默认处理）：`trajevo tell <run> <assignment>` 让同一个会话（`--resume`）再交一版，`trajevo end <run> <assignment> --reason ... [--drop-parent]` 结束它（并不再从它的父题派生）；一共最多追加 `extra_revisions` 版；`decide_minutes` 内没有决定时，差一点就过的（只是 solver 没过，部分分不低于 0.8 或工具调用用完）再给一版，其余结束；`remind_minutes` 后还没提交过会收到一次"先交一版"的提醒；到 `backstop_minutes` 硬上限先提醒，宽限 `grace_minutes` 后结束。已交出去的测评在独立进程里继续，结果仍算这个派单的。
-- 一轮因模型服务错误或进程中断而结束时，监督进程请会话继续；连续 3 次后停止续接，派单结束为未完成，由新的派单接替。
+- 派单不按时间结束：被评分的版本用满 `assignments.max_revisions` 仍未通过时，会话进程停下、派单让出名额等总控决定（运行概况里列出它的最后结论和默认处理）：`trajevo tell <run> <assignment>` 让同一个会话（`--resume`）再交一版，`trajevo end <run> <assignment> --reason ... [--drop-parent]` 结束它（加 `--drop-parent` 时，以后也不再从它的父题派生；已在跑的、从这道父题派生的其他派单不受影响）；一共最多追加 `extra_revisions` 版；`decide_minutes` 内没有决定时，差一点就过的（只是 solver 没过，部分分不低于 0.8 或工具调用用完）再给一版，其余结束；`remind_minutes` 后还没提交过会收到一次"先交一版"的提醒；到 `backstop_minutes` 硬上限先提醒，宽限 `grace_minutes` 后结束。已交出去的测评在独立进程里继续，结果仍算这个派单的。
+- 一轮因模型服务错误或进程中断而结束时，监督进程请会话继续；连续 3 次后停止续接，派单结束为已取消（cancelled，不计入方向的饱和与暂停），名额由新的派单接替。
 
 ## 停止
 

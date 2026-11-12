@@ -66,13 +66,13 @@
 
 1. **冻结**：题目复制到 `tasks/<revision>/`，自建线连同环境冻结到 `environments/<digest>/`。修订号由内容算出，同样的内容就是同一个修订。之后测评只读冻结的副本。
 2. **格式**：自建线检查 `task.json`、列出环境里的工具、核对 `tools` 设置；Harbor 线跑 `harbor lint`，有发现就拒。格式问题当场报给会话，不计次数。
-3. **查原题**（脚本，硬性）：和原题查重文本比对，抄写、翻译、换数字之类的直接拒。Harbor 题连同它用到的基础镜像上下文一起查。
+3. **查原题**（脚本，硬性）：和原题查重文本比对，照抄的直接拒（规则见第 8 节）。翻译、改写、换名字数字这类变体脚本查不出，由下一步评审的"不是原题变体"判断。Harbor 题连同它用到的基础镜像上下文一起查。
 4. **查已通过的题**：和本运行以及项目库里早先运行已通过的题比对，参考解相同或需求大部分重合就拒。
 5. **评审**：评审模型按 `resources/harness/review.md` 审题，同时能看到最相近的几道原题。拒题项：父题是"判分能从描述推出""检查到位""不是原题变体"，派生题不含最后一项；其余项（负向检查有边界、需要真的做事、参考解是推出来的、材料真实、语言、符合线别）只作反馈。
 6. **参考解（oracle）**：必须通过。
 7. **空操作（nop）**：什么都不做，必须不通过。
 8. **solver**：用配置的模型解题，采样 `attempts` 次（默认 1）。通过的那次还要检查轨迹记录是否完整、能否训练。
-9. **结论**：参考解通过、空操作不通过、至少一次 solver 通过且轨迹干净，就是 **accepted**；否则 **rejected**；服务或容器故障导致某阶段没评出来是 **unscored**，再提交会从断点继续，已经付费的阶段不重买。
+9. **结论**：参考解通过、空操作不通过、至少一次 solver 通过且轨迹干净，就是 **accepted**；否则 **rejected**；服务或容器故障导致某阶段没评出来是 **unscored**，再提交会从断点继续，已经评出结论的阶段不重买（细则见第 8 节）。
 
 每个阶段的结果单独落盘，结论写进哈希链账本 `ledger.jsonl`。导出和 `status` 都会逐条校验，被改过的结论不计入。报告（附 solver 的完整转写）同步打印给会话。
 
@@ -126,13 +126,13 @@ tasks/<name>/
 
 每个运行一个常驻测评容器（运行时镜像 `trajevo-runtime:24.04`），所有试次都在里面，并发由 `trials` 控制：
 
-1. 宿主把冻结的环境和题目的种子打包传进容器，每个试次用为它保留的独立 uid 和目录；规格和模型 key 只经 runner 的标准输入传入，环境自己的进程拿不到。
+1. 宿主把冻结的环境和题目的种子打包传进容器，每个试次用为它保留的独立 uid 和目录；规格和调模型用的网关令牌（按角色和记录 ID 签发，不是上游 key）只经 runner 的标准输入传入，环境自己的进程拿不到。
 2. `runner.py` 先运行 `seed.py`，再按模式执行：
    - `replay`（参考解）：照 `solution.json` 调工具，不用模型；
    - `nop`（空操作）：什么都不做；
    - `tool_calling`：系统提示加需求，agent 调工具直到给出答复；
    - `conversation`：再加一个模拟用户（按 `persona.md` 扮演，有自己一侧的工具），直到用户结束对话。
-3. 结束原因（`stop_reason`）：`answered`、`user_stopped`、`tool_budget`、`turn_budget`、`context_exhausted`、`ended_by_tool`；`model_error` 和 `environment_error` 属于故障，记为未评分。
+3. 结束原因（`stop_reason`）：`answered`、`user_stopped`、`tool_budget`、`turn_budget`、`ended_by_tool` 之后照常验证；`context_exhausted`（对话超出上下文）和 `environment_error`（题目的种子、参考解或工具跑不通）直接判为失败，是出题会话要改的；只有 `model_error`（模型服务故障）记为没评出来。
 4. 运行 `export.py`，把状态和 `result.json`（答复、对用户说的每句话、按顺序的工具调用）写到 `out/`。
 5. solver 跑完后才把 `tests/` 传进去，由另一个 uid 运行验证器，写 `verdict/reward.json`（`task_completed_correctly` 为 0 或 1，可选 `partial_credit`）和 `details.json`。验证器自己出错时记为未评分，不算 solver 失败。
 
@@ -181,8 +181,8 @@ tasks/<name>/
 
 1. Harbor 为这道题构建并启动容器（加上 compose 里声明的服务），运行 agent：参考解跑 `solution/`，空操作什么都不做，solver 用配置的 harness 和模型。solver 的模型调用经过运行的网关，按 `export.max_tokens` 做上下文压缩，所以一次长运行可能拆成多段。
 2. 收集声明的产物，在独立的验证环境里判分：程序检查，或由 judge 模型按 rubric 打分。
-3. 验证器出错（不是 solver 的问题）时，用原生 regrade 只重新评一次已有产物，不重跑 solver。
-4. 中断的作业在再提交时续上；不会在没有明确再提交的情况下重复购买。
+3. 验证器出错（不是 solver 的问题）时，用原生 regrade 对已有产物重新判分，不重跑 solver；同一个修订的同一个阶段（比如 `solver-001`）累计最多重评 `harbor.retries` 次，每次再提交额外允许一次。
+4. 已经有结论的作业永远复用；没结论的作业在提交内的重试或再提交时续上或重跑，重跑会重新购买（见第 8 节）。
 
 运行时镜像里的 Claude Code 和 Codex 版本是固定的，写在 `resources/images/runtime.Dockerfile`，TrajEvo 让 Harbor 安装同一版本。
 
@@ -210,7 +210,7 @@ evaluations/<revision>/
 export/
   sft.jsonl            每行一段：{"messages", "tools", "meta"}，OpenAI 格式，assistant 消息带 reasoning_content
   trajectories.jsonl   每行一条轨迹：{"id", "meta", "segments": [{"index", "kind", "messages", "tools", ...}]}
-  rollouts.jsonl       每次 solver 尝试一行（包括没通过的）：结束原因、调用次数、得分、用时、转写路径
+  rollouts.jsonl       被导出的题（accepted 并计入的修订）的每次 solver 尝试一行，包括其中没通过的：结束原因、调用次数、得分、用时、转写路径
   tasks/<revision>/    记录用到的题目
   environments/<digest>/  自建线题目用到的环境
   bases/               Harbor 题目用到的基础镜像上下文
@@ -227,6 +227,136 @@ export/
 - 达到总目标时运行完成，还在跑的派单记为取消。没有派单能继续时运行结束为 `incomplete`，事件里附原因。
 - 监督进程把这次运行的原题文本、总控的分析、方向规划和结果、各方向的世界和通过的题加入项目库 `.trajevo/library/`，供下一次运行起步；总控给条目写备注，把不该复用的退役（不删除）。
 - `trajevo archive <run>` 压缩运行目录：出题会话的模型记录改写成增量形式，会话事件流 gzip，删掉会话 home 和环境文件；导出要用的输入、测评证据、账本和 solver 记录原样保留。
+
+## 8. 行为细则
+
+前面各节讲流程，这一节把容易问到的规则写全，按主题排列。
+
+### 术语
+
+| 词 | 含义 |
+| --- | --- |
+| 运行（run） | 一次生产：一个需求、它的方向、派单和产出，一个 `runs/<run>/` 目录 |
+| 方向（direction） | 一个业务世界或一类工作，有 brief、份额 `count` 和上限 `cap` |
+| 派单（assignment） | 交给一个出题会话的一份工作，只出一道题；一个派单可以交几个版本 |
+| 修订（revision） | 一次 `trajevo submit` 冻结下来的题目快照，编号由内容算出 |
+| 阶段（stage） | 一次测评里的评审、参考解、空操作、solver 各一步 |
+| 试次（trial）/尝试（attempt） | solver 对一个修订解一次题；`harness.attempts`、`harbor.attempts` 设每个修订几次 |
+| 轨迹（trajectory）/段（segment） | 一次通过的尝试还原出的完整模型上下文；Harbor 线压缩或子 agent 会把它分成几段，自建线只有一段 |
+| 评审模型（`roles.judge`） | 审题的模型，也是自建线 `judge()` 和 Harbor RewardKit rubric 判分用的模型 |
+| 上游 key / 网关令牌 | 上游 key 只在网关里；总控、出题会话、solver、验证端拿到的都是网关令牌，按角色和记录 ID 签发 |
+| 宿主 | 运行 TrajEvo、总控和出题会话的那台机器；测评在它的 Docker 里 |
+| 父题 | 被 derive 选来派生的题。`parents` 数的是本运行 build 派单做出的第 0 代题（不含种子） |
+| commit 余量 | Windows 的内存提交额度（物理内存加页面文件）还剩多少，用完后新进程起不来，与 git 无关 |
+| 账本（`ledger.jsonl`） | 每个评出结论的阶段结果文件和每个提交结论文件，各记一条带哈希的链式记录 |
+
+### 派单的状态
+
+| 状态 | 什么时候 | 占名额 |
+| --- | --- | --- |
+| running | 会话在工作 | 占 |
+| blocked | 会话用 `trajevo blocked` 提了问题，或提交次数用完、等总控决定（运行概况里列为"等你决定"） | 不占 |
+| evaluating | 会话已结束，但它交的版本还在测评 | 不占 |
+| accepted | 它交的题通过了 | — |
+| unfinished | 版本用完且没有再给、到硬上限、会话自己放弃、提醒用完仍空闲、总控 `end` | — |
+| cancelled | 运行达到目标或方向到了上限、会话连续 3 次因模型服务或进程故障结束、启动失败 | — |
+
+- 等决定的派单：总控 `tell` 后同一个会话 `--resume` 接着做，再给一个版本；这个版本也没通过时再次挂起等决定，直到一共追加了 `extra_revisions` 个版本，之后用完就直接结束为 unfinished，不再等。每次挂起都重新计 `decide_minutes`，到时没有决定按默认处理（差一点就过的再给一版，其余 unfinished）。
+- `trajevo end` 只结束这一个派单；加 `--drop-parent` 时，以后不再从它的父题派生，已经在跑的、从这道父题派生的派单不受影响。
+- 硬上限 `backstop_minutes`：到时先提醒，宽限 `grace_minutes` 后结束。它只防会话卡死；正常情况下派单按版本数结束。
+- "差一点就过"的精确条件：看这个派单最后一个被评分的版本，查原题、查已通过的题、评审、参考解都通过且空操作判为不通过（也就是只有 solver 没过），并且满足下面任一条：所有尝试里最高的部分分不低于 0.8；有一次尝试是因为工具调用次数用完而结束。
+
+### 方向的饱和与暂停
+
+- 只数结束为 accepted 或 unfinished 的派单，按结束时间排序；cancelled 不算。
+- **饱和**：最新父题通过之后（或总控最近一次对这个方向发话之后，取较晚的），连续 `assignments.saturation` 个 derive 结束为 unfinished。饱和时不派 derive，派 build 出新父题；新父题通过后重新计数。已经在跑的 derive 继续。
+- **暂停**：总控最近一次对这个方向发话之后，连续 `budget.unfinished_assignments` 个 build 结束为 unfinished。暂停时这个方向不派新派单，已在跑的继续。
+- "对方向发话"指 `trajevo tell <run> <direction>`（写进方向的 `guidance.md`）或 `trajevo plan`（改 `directions.json`）；对单个派单的 `tell` 不算。
+
+### 派生选哪道父题
+
+- 可选的父题：方向里已通过的题（包括通过的种子），派生代数小于 `assignments.max_depth`，且没被 `--drop-parent` 排除。build 和 adopt 出的题是第 0 代，从它派生的是第 1 代，最多到第 3 代（默认）。
+- 排序：先选"家族"（有同一个第 0 代祖先的题）被派生次数最少的，再选这道题本身被派生次数最少的，再选代数小的，最后选最早通过的。派生次数数的是以它为父题的所有派单，不论结局。
+- 同一道题可以同时被几个派单派生，没有单独的上限。
+
+### 预算
+
+- `budget.evaluations`：一个运行最多评出结论的提交数（默认不限）。数的是结论为 accepted 或 rejected 的修订，unscored 不算。到了上限，新的修订开始测评时被拒；已经在测评或再提交续上的修订照常评完。
+- `budget.seconds`：生产时间上限，到了运行结束为 budget_exhausted。
+- 这两项和 `assignments.max_revisions` 是不同层面的限制：后者限制一个派单能交几个被评分的版本。
+
+### 测评的结论怎么合成
+
+- 各阶段按顺序：查原题、查已通过的题、评审、参考解；参考解通过才跑空操作；空操作判为不通过才跑 solver。
+- solver 按配置的次数全部跑完（不会因为第一次通过就停）。只要有一个阶段没评出来（服务或容器故障），结论就是 unscored，即使另一次尝试通过了；再提交时只补没评出来的阶段。
+- 全部评出来以后：参考解通过、空操作不通过、至少一次尝试通过且轨迹能训练，是 accepted；否则 rejected。
+- 一次提交内，没评出来的阶段会退避重试（30 秒起，每次翻倍，共 `budget.infrastructure_retries` 次）。**重试会重新购买这个阶段**：比如 solver 试次中途模型服务故障，重试就是把这个试次从头再跑一遍。已经评出结论（不论通过与否）的阶段永远不重买。
+
+### 原题查重（脚本）
+
+题目里 agent 能看到的文字（需求、人设、系统提示、种子数据和其他文件；Harbor 题还有用到的基础镜像上下文）合在一起，和原题查重文本比对，下面任何一条都拒：
+
+- 某道原题的 8-gram（`leakage.ngram`）有超过 30%（`leakage.max_containment`）出现在题目里；
+- 有一段很长的文字和原题逐字相同；
+- 有文件原样复用了原题的文件；
+- 出现了 `leakage.source_labels` 里配置的基准名字或别名；
+- 有读不出文字、没法检查的二进制文件（`leakage.allow_unchecked_binaries` 关闭时）；
+- 不该给 agent 看的内容（人设、参考解、验证器里的文字）漏进了 agent 能看到的文件。
+
+这一步只能查出照抄。翻译、改写和换名字数字的变体，由评审的"不是原题变体"判（父题默认拒题，派生题不判，因为派生派单看不到原题）。
+
+### 已通过的题查重
+
+- 比对对象：本运行其他已通过的题，和项目库里早先运行通过的题（退役的不算）。同一道题的其他修订不算；adopt 交的种子不和它自己在库里的原版比，但和其他题照常比。
+- 两项判定：参考解相同（自建线比 `solution.json` 的步骤，Harbor 线比 `solution/` 目录的内容哈希），或请求文本（`instruction.md` 加 `persona.md`）与某道题的包含度超过 `leakage.max_sibling_containment`（默认 0.6，按 n-gram 计算，两个方向都算）。
+- 两个修订同时在测评时，可能都先通过查重；先得出 accepted 的那个算数，后一个在定结论前会再查一次，被拒。
+
+### 凭据怎么流
+
+- 上游 key 只写进网关的配置。网关给每个角色、每条记录（每个出题会话、每个试次）签一个令牌，只能写这条记录。
+- 出题会话的环境变量里只有自己的令牌。自建线试次的令牌经 runner 的标准输入传入，runner 起环境的工具进程时去掉 `*_KEY`、`*_TOKEN`、`*_BASE_URL` 变量。Harbor 线的 solver 和验证端由 Harbor 按作业配置拿到各自的令牌。
+- 提交时宿主检查题目和环境的每个文件，含有本运行任何凭据（上游 key 或令牌）的直接拒绝。导出时上下文里出现凭据的轨迹被过滤。
+
+### 模型调用失败时谁重试
+
+由内到外有三层：
+
+1. **网关**只在两种确定没有被上游处理的情况下重发：复用的连接已被上游关闭（请求还没发出去，最多 2 次）；上游明确拒绝、换一条路由就能服务的特定 400（"must be passed back" 一类，最多 3 次）。其他失败（超时、5xx、连不上）原样返回 502，不重发。
+2. **调用方**：自建线的 runner 对 408、409、429、5xx 等重试 4 次（1、2、4、8 秒）；出题会话和 Harbor solver 用的 Claude Code、Codex 按它们自己的规则重试。这些重发是新的上游调用，上游是否对失败的那次计费由上游决定，TrajEvo 不能保证。
+3. **测评**：试次最终失败（`model_error`）记为没评出来，按上面"结论怎么合成"重试或留待再提交。
+
+一个试次重跑时，失败那次的模型记录另存为 `<job>.abandoned-<时间>.jsonl`（仍计入用量），重跑的写进新记录，所以导出的轨迹只含最后完整跑完的那次。自建线一个记录里只认最后一段对话；两条线都不训练"以失败调用结束、后面又开始了新对话"的那一段。
+
+### Harbor 作业的恢复
+
+- 作业目录里已经有结论的，直接复用。
+- 进程中途死掉、目录里还没有试次的，用 `harbor jobs resume` 续上；已经有试次但没跑完的，归档旧目录后重跑。
+- 试次以基础设施错误结束的，在提交内重试和再提交时用 `jobs resume -f <错误类型>` 重跑这个试次。
+- 验证器或判分出错的，用原生 regrade 只重判已有产物：同一个修订的同一个阶段累计最多 `harbor.retries` 次（重评目录 `<stage>-regrade-NNN` 留在证据里，跨重启累计），每次再提交额外允许一次。
+
+### 运行怎么结束
+
+- **completed**：通过的题达到 `target`。还在跑的派单记为 cancelled；它们已经交出去的测评在各自进程里继续，结论照常写进账本。完成时的导出和加入项目库已经做了，这些迟到的结论要等下次导出才会进去：对已完成的运行再执行 `trajevo start`，监督进程会立即判定已完成并重新导出、再加一次项目库。
+- **incomplete**：所有会话都空闲且没有待发消息、没有方向能派新派单（都暂停、饱和而没有 build 可派、到了上限、或在等总控回答）、也没有在测评的提交。等总控决定的派单在 `decide_minutes` 内让运行保持在跑；总控的 `tell` 会唤醒停下的运行。
+- 不论以哪种状态结束（包括 stopped 和中断），监督进程退出前都会导出一次并把运行加入项目库。加入是幂等的：已有的题不重复加，世界的条目更新内容但保留备注和退役状态。
+- **budget_exhausted**：生产时间到了 `budget.seconds`（调高后才能继续）。**stopped**：`trajevo stop`。stopped 和 incomplete 都可以用 `trajevo start` 继续，incomplete 通常要先 `tell` 或 `plan` 给方向新的指引。
+
+### 合并导出
+
+- 至少两个不同的运行；每个运行都必须有完整的导出（`manifest.json` 存在，且每个文件的大小和哈希与它一致），否则拒绝，提示重新导出。不检查各运行的配置或版本是否相同，manifest 里记下了每个来源的版本和配置指纹。
+- 按命令行里运行的顺序处理：后面运行里的题，只要和前面运行保留下来的某道题参考解相同或请求包含度超过阈值，就连同它的所有记录一起剔除，列进 `summary.json` 的 `left_out`。所以排在前面的运行优先保留。
+- 输出目录已存在时整个重写。合并后如果有轨迹 ID 重复，报错。
+
+### 归档后继续
+
+归档删掉会话 home（CLI 自己保存的对话历史在里面）和会话的环境文件，所以继续运行时，没结束的派单无法接上原来的对话；归档前最好让运行先结束或停下。导出、测评证据、账本和 solver 记录不受影响，归档后照样能导出和合并。
+
+### 导出的数据格式
+
+- `sft.jsonl` 每行：`messages`（OpenAI 格式的列表，assistant 消息可能带 `reasoning_content`，取决于上游是否返回）、`tools`（这一段可用的工具定义）、`meta`。
+- `meta`：`task`（修订号，字符串）、`direction`、`track`（`harness` 或 `harbor`）、`environment`（自建线是环境 digest，Harbor 线为 null）、`assignment`、`parent`（派生题的父题修订号，非派生为 null）、`attempt`（第几次尝试，从 0 起）、`model`（solver 模型名）、`tool_calls`、`user_turns`；sft 每行另有 `trajectory_id`、`segment`（段序号）、`kind`（`main`、`continuation`、`compaction`、`subagent`）；合并后另有 `run`。
+- 一条轨迹的几段共享同一个 `trajectory_id`，按 `segment` 排序就是原来的顺序。
+- `tool_calls`、`user_turns` 是整次尝试的数，不是这一段的。
 
 ## 输出总表
 
