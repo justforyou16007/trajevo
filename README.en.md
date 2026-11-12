@@ -19,7 +19,8 @@ There are two tracks, chosen by what the data should teach:
   and verifier.
 
 The whole flow, how each track works and what every step leaves behind are in
-[docs/workflow.md](docs/workflow.md) (Chinese); the architecture in [docs/architecture.md](docs/architecture.md).
+[docs/workflow.md](docs/workflow.md) (Chinese); the architecture in [docs/architecture.md](docs/architecture.md); processes,
+storage formats and algorithms in [docs/internals.md](docs/internals.md).
 
 ## Install and configure
 
@@ -143,14 +144,17 @@ verdicts and never touch other Docker containers or Paseo sessions; verdicts are
 against a hash-chained ledger (below).
 
 `trajevo web` opens a read-only progress page (http://127.0.0.1:8787 by default):
-- **Overview**: accepted tasks against the target, trajectories, assignments at work against the load,
-  the time so far with the average pace, the pace of the last two hours and the time left at it;
+- **Overview**: accepted tasks against the target (with the trajectories exported), assignments at work
+  against the load, the pace (the last two hours, the average, and the time left at the recent pace), the time so far;
   each direction's share, cap, parents, live work, rejections and whether it is saturated or paused;
   the latest run report.
 - **Tasks and sessions**: each direction's tasks as a tree, a derived task under its parent, optionally
   accepted ones only; a task shows each revision's verdict and why it was refused, its session's
   transcript and its messages.
-- **Files** and **Log**: the run's files (never `private/`) and the supervisor's output.
+- **Training data and files**: the exported training data (`sft.jsonl`, `trajectories.jsonl` and more, each
+  explained), and the run's directory to browse, each top-level entry saying what it holds (never `private/`).
+- **Supervisor log**: when each assignment started, what it derives from, when and why it ended,
+  assignments waiting for the desk, and errors of scheduling and export; optionally errors only.
 
 ## Commands
 

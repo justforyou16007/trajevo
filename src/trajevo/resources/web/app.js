@@ -53,14 +53,22 @@ function renderDetail(run) {
   const summary=run.summary||{}, accepted=run.directions.reduce((sum,d)=>sum+d.accepted,0), target=run.target;
   $('stat-tasks').replaceChildren(document.createTextNode(String(accepted)),el('small',` / ${target??'—'}`));
   $('progress').style.width=`${target?Math.min(100,accepted/target*100):0}%`;
-  $('stat-trajectories').textContent=summary.n_trajectories||0; $('stat-sft').textContent=`SFT 条目 ${summary.sft_records||0}`;
+  const exported=summary.n_trajectories||0, waiting=Math.max(0,accepted-exported);
+  $('stat-export').textContent=`已导出 ${exported} 条轨迹 · ${summary.sft_records||0} 条 SFT`+(waiting?`（${waiting} 道等下次导出）`:'');
   const live=run.nodes.filter(n=>['new','running','blocked','evaluating'].includes(n.status)).length;
   $('stat-live').textContent=live; $('stat-load').textContent=run.load?`负载 ${run.load.producers} 个会话 · ${run.load.trials} 个试次`:'负载 —';
   $('stat-time').textContent=duration(run.elapsed_s);
-  const average=run.elapsed_s&&accepted?`平均每小时 ${(accepted/(run.elapsed_s/3600)).toFixed(1)} 道`:'', pace=run.pace||{};
-  const recent=pace.recent!==undefined&&run.active?`近 ${pace.window_h} 小时 ${pace.per_hour} 道/时`:'';
-  $('stat-rate').textContent=[average,recent].filter(Boolean).join(' · ')||'　';
-  $('stat-eta').textContent=run.active&&pace.left?(pace.eta_s?`按近期速度还需约 ${duration(pace.eta_s)}（剩 ${pace.left} 道）`:`剩 ${pace.left} 道，近期没有通过的题`):'　';
+  $('stat-started').textContent=run.created_at?`开始于 ${new Date(run.created_at*1000).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})}`:'　';
+  const average=run.elapsed_s&&accepted?accepted/(run.elapsed_s/3600):0, pace=run.pace||{};
+  if(run.active&&pace.recent!==undefined){
+    $('stat-pace').replaceChildren(document.createTextNode(String(pace.per_hour)),el('small',' 道/时'));
+    $('stat-rate').textContent=`近 ${pace.window_h} 小时 · 全程平均 ${average.toFixed(1)} 道/时`;
+    $('stat-eta').textContent=pace.left?(pace.eta_s?`按近期速度还需约 ${duration(pace.eta_s)}（剩 ${pace.left} 道）`:`剩 ${pace.left} 道，近期没有通过的题`):'已达到目标';
+  } else {
+    $('stat-pace').replaceChildren(document.createTextNode(average?average.toFixed(1):'—'),el('small',average?' 道/时':''));
+    $('stat-rate').textContent=average?'全程平均':'　'; $('stat-eta').textContent='　';
+  }
+  renderOutputs(summary);
   renderDirections(run);
   $('report').textContent=run.report?run.report.text:'生产中每隔一段时间推给总控一份运行概况，最新一份会显示在这里。';
   $('report-time').textContent=run.report?new Date(run.report.ts*1000).toLocaleString('zh-CN'):'';
@@ -177,13 +185,25 @@ async function loadThread() {
 }
 setInterval(()=>{if(state.view==='timeline')loadTimeline();else loadThread();},8000);
 
+// Files: the run's training data first, then its directory with what each top-level entry holds.
+const OUTPUTS=[['export/sft.jsonl','SFT 训练数据','每行一段：messages、tools、meta'],['export/trajectories.jsonl','完整轨迹','每行一条，含它的所有段'],
+  ['export/rollouts.jsonl','solver 尝试','导出的题的每次尝试：结束原因、调用数、得分、用时'],['export/summary.json','导出统计','题数、轨迹数、各方向数量、被过滤的原因'],
+  ['export/manifest.json','导出清单','版本、配置指纹和每个文件的哈希；没有它说明导出还没写完'],['reports/usage.json','模型用量','各角色的调用数、失败数和 token 用量']];
+const ENTRIES={'export':'训练数据和它用到的题目、环境','tasks':'每次提交冻结的题目快照','environments':'冻结的自建线环境','bases':'冻结的 Harbor 基础镜像上下文',
+  'evaluations':'每个修订的测评证据和报告','submissions':'每个修订的结论','work':'各方向的世界、笔记和派单工作区','references':'原题查重文本和总控的分析',
+  'materials':'build 派单收集的材料','components':'可复用组件','threads':'发给出题会话的消息','outbox':'待投递的消息','reports':'模型用量统计',
+  'run.json':'运行状态、派单和会话','directions.json':'方向和份额','target.json':'总目标','load.json':'并发设置','events.jsonl':'推给总控的事件','ledger.jsonl':'结论的哈希链账本'};
+function renderOutputs(summary){
+  const box=$('outputs'); if(!box)return; box.replaceChildren();
+  for(const [path,title,what] of OUTPUTS){const row=el('button',undefined,'output-entry');row.append(el('strong',title),el('code',path),el('span',what,'muted'));row.onclick=async()=>{await loadFiles('export');await loadFiles(path);};box.append(row);}
+}
 async function loadFiles(path='') {
   const id=state.selected; try {
     const data=await api(`/api/runs/${id}/files?${new URLSearchParams({path})}`); if(state.selected!==id)return;
     if(data.entries) {
       state.directory=path; state.file=''; $('breadcrumbs').textContent=path||'运行目录'; $('file-list').replaceChildren();
       if(path){const parent=el('button','↑ 上一级','file-entry');parent.onclick=()=>loadFiles(path.split('/').slice(0,-1).join('/'));$('file-list').append(parent);}
-      for(const item of data.entries){const row=el('button',undefined,'file-entry');row.append(el('i',item.directory?'▱':'·'),el('span',item.name));row.onclick=()=>loadFiles(item.path);$('file-list').append(row);}
+      for(const item of data.entries){const row=el('button',undefined,'file-entry');const label=el('span',undefined,'file-label');label.append(el('span',item.name));const note=!path&&ENTRIES[item.name];if(note)label.append(el('small',note,'muted'));row.append(el('i',item.directory?'▱':'·'),label);row.onclick=()=>loadFiles(item.path);$('file-list').append(row);}
       if(!data.entries.length)$('file-list').append(el('p','目录为空','empty-note'));
     } else {
       state.file=path; $('file-name').textContent=path; $('file-content').textContent=data.content;
@@ -191,7 +211,10 @@ async function loadFiles(path='') {
     }
   }catch(error){if(state.selected===id){$('file-note').textContent=error.message;$('file-content').textContent='';}}
 }
-async function loadConsole(){const id=state.selected;try{const data=await api(`/api/runs/${id}/console`);if(state.selected!==id)return;const box=$('console'),bottom=box.scrollHeight-box.scrollTop-box.clientHeight<45;box.textContent=data.text||'等待进程输出…';if(bottom)box.scrollTop=box.scrollHeight;}catch(error){toast(error.message);}}
+const PROBLEM=/error|exception|traceback|failed|could not|did not|refused|拒绝|失败/i;
+async function loadConsole(){const id=state.selected;try{const data=await api(`/api/runs/${id}/console`);if(state.selected!==id)return;const box=$('console'),bottom=box.scrollHeight-box.scrollTop-box.clientHeight<45;
+  let text=data.text||''; if($('only-problems').checked)text=text.split('\n').filter(line=>PROBLEM.test(line)||line.startsWith('--- start')).join('\n')||'这段时间没有出错或警告。';
+  box.textContent=text||'等待进程输出…';if(bottom)box.scrollTop=box.scrollHeight;}catch(error){toast(error.message);}}
 async function refreshDetail() {
   if(!state.selected)return; const id=state.selected; const run=await api(`/api/runs/${id}`); if(state.selected!==id)return;
   renderDetail(run); const node=state.node&&run.nodes.find(n=>n.id===state.node); if(node&&state.tab==='tasks'){showNode(node);loadSession();}
@@ -202,6 +225,6 @@ $('only-accepted').onchange=()=>{state.treeSignature='';renderTree();};
 document.querySelectorAll('.tab').forEach(button=>button.onclick=()=>showTab(button.dataset.tab));
 document.querySelectorAll('.subtab').forEach(button=>button.onclick=()=>showView(button.dataset.view));
 document.querySelectorAll('[data-file]').forEach(button=>button.onclick=async()=>{showTab('files',false);await loadFiles('');await loadFiles(button.dataset.file);});
-$('files-root').onclick=()=>loadFiles('');$('copy-file').onclick=()=>copy(`${state.detail.out}/${state.file}`);
+$('files-root').onclick=()=>loadFiles('');$('only-problems').onchange=loadConsole;$('copy-file').onclick=()=>copy(`${state.detail.out}/${state.file}`);
 window.addEventListener('hashchange',()=>{const id=location.hash.slice(1);if(id&&id!==state.selected&&state.runs.some(run=>run.id===id))select(id).catch(error=>toast(error.message));else if(!id){state.selected=null;state.detail=null;$('detail').hidden=true;$('empty').hidden=false;renderRuns();}});
 (async()=>{try{await poll();const id=location.hash.slice(1);if(state.runs.some(r=>r.id===id))await select(id);}catch(error){toast(error.message);}setInterval(poll,5000);})();

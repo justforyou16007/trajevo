@@ -152,6 +152,7 @@ class Supervisor:
             item["note"] = note[:300]
         if status in planner.ENDED:
             item["ended_at"] = time.time()
+            print(f"Assignment {name} ended {status}" + (f": {note[:200]}" if note else ""), flush=True)
             # Its session's home (CLI settings, the CLI's own copy of the conversation) only served
             # to resume it; the session's events stay in private/sessions/.
             remove_tree(self.store.root / "private/homes" / name)

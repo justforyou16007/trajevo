@@ -1,6 +1,6 @@
 # 架构
 
-按时间顺序的完整流程、两条线的做法和每一步的输出见 [workflow.md](workflow.md)；这里讲模块分工和每个文件的写入方。
+按时间顺序的完整流程、两条线的做法和每一步的输出见 [workflow.md](workflow.md)；进程、锁、存储格式和算法见 [internals.md](internals.md)；这里讲模块分工和每个文件的写入方。
 
 操作者只和总控（desk）对话，每个 `trajevo-desk` workspace 是一个独立的总控对话，运行在宿主 Paseo 里。出题会话是宿主上的 Claude Code 或 Codex CLI 进程，不经过 Paseo。build 派单和总控一样能读原始材料、能联网；derive 和 adopt 派单离线工作。宿主代码只封装一个边界：提交测评。
 
