@@ -14,3 +14,4 @@ configs/local.yaml
 build/
 dist/
 .claude/
+.playwright-mcp/
