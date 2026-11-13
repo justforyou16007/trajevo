@@ -8,7 +8,7 @@
 
 | 进程 | 由谁启动 | 做什么 |
 | --- | --- | --- |
-| 监督进程 `trajevo supervise` | `trajevo start`（`interfaces/runs.py` 的 `launch`），脱离启动它的终端 | 每 `sessions.poll_s`（3 秒）一轮：处理各派单、起新派单、每 120 秒导出一次；同一进程里的事件循环每 5 秒检查一次要推给总控的事件 |
+| 监督进程 `trajevo supervise` | `trajevo start`（`interfaces/runs.py` 的 `launch`），脱离启动它的终端 | 每 `sessions.poll_s`（3 秒）一轮：处理各派单、起新派单、每 120 秒导出一次（每一轮只读一次全部提交，各派单的检查共用；提交文件按大小和修改时间缓存，只重读变了的）；同一进程里的事件循环每 5 秒检查一次要推给总控的事件 |
 | 出题会话 | 监督进程 | Claude Code：一个转发进程 `agents/relay.py` 加一个常驻的 `claude -p --input-format stream-json`；Codex：每一轮一个 `codex exec --json` |
 | 测评进程 `trajevo evaluate <key>` | 出题会话里的 `trajevo submit` | 测评一个修订，结束后退出 |
 | 网关容器 `trajevo-<run-id>-gateway` | 第一次需要时（`agents/deployment.py` 的 `gateway`） | 转发并记录模型调用 |
@@ -108,7 +108,7 @@ runner（`resources/harness/runner.py`）只用标准库：通过 stdio 和环�
 ```
 第一条的 `prev` 是 64 个 0。记录的对象是评审、参考解、空操作、每次 solver 的结论文件和提交的结论文件。
 
-校验（`ledger.trusted`）：从头检查 `prev` 和 `hash` 是否连得上，链断的地方之后的都不信；再对每个被记录的文件重新算哈希，和记录的不一致或文件不见了，就不信这个文件。文件哈希按（大小、修改时间）缓存，长期运行的进程不必每轮重算上千个文件。导出、`status`、计数都只用通过校验的结论。
+校验（`ledger.trusted`）：从头检查 `prev` 和 `hash` 是否连得上，链断的地方之后的都不信；再对每个被记录的文件重新算哈希，和记录的不一致或文件不见了，就不信这个文件。链的校验结果按账本的（大小、修改时间）缓存，文件哈希按各文件的（大小、修改时间）缓存，长期运行的进程不必每轮重读账本、重算上千个文件。导出、`status`、计数都只用通过校验的结论。
 
 这只能发现改动，挡不住有人把整条链重写一遍。
 

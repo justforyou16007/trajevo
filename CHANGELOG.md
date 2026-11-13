@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.8.6] - 2026-11-13
+Compatible with 2.2–2.8 runs; no image changes.
+### Changes
+- **The supervisor's round reads the run once.** Each round it read every submission file again for each direction's pause and saturation, for each hop of a task's lineage, and for each running assignment's revision count and last submission, and checked the whole ledger again for each direction: on the second 200-task run (395 submissions) about 6 s a round against a 3 s poll. Now `Store.submissions()` keeps each file's text by size and modification time and reads only what changed (each call still returns new objects), `Store.submission()` shares that cache, the ledger's chain is checked again only when the ledger changes, and a round reads the submissions once and passes them to every check. The same round takes 0.1 s once warm. Found by an outside review.
+- `Supervisor.tend()` (about 125 lines) is split into one assignment's round (`tend_one`) and its steps: ended or set to wait for the desk (`settled`), warned (`remind`), not answering (`unanswered`), waiting for the desk (`waiting`), its turn's outcome (`after_turn`). Behaviour is unchanged.
+
 ## [2.8.5] - 2026-11-13
 The gateway image changes: run `trajevo setup` after upgrading.
 ### Fixes

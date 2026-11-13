@@ -9,6 +9,7 @@ evaluate anything: producers do that with `trajevo submit`."""
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 import json
 import sys
 import time
@@ -26,6 +27,17 @@ from trajevo.production import assignments as planner
 from trajevo.production.submit import evaluating
 
 IDLE = {"status": "idle"}
+
+
+@dataclass(frozen=True)
+class Round:
+    """What one round of `tend` reads once and every assignment's checks share."""
+    now: float
+    accepted: set[str]
+    open_ids: set[str]
+    live: set[str]
+    states: dict[str, dict | BaseException]
+    subs: dict[str, dict]
 # What each kind of assignment's session gets: its skills and its role (CLAUDE.md / AGENTS.md).
 SESSIONS = {"build": (BUILD_SKILLS, "builder"), "derive": (DERIVE_SKILLS, "deriver"), "adopt": (ADOPT_SKILLS, "adopter")}
 # Rounds in a row a session may fail to answer (a busy machine) before its assignment is ended.
@@ -208,15 +220,17 @@ class Supervisor:
                     self.settle(name, "unfinished", item.get("note") or "its submission was not accepted")
         paused = self.store.data.setdefault("paused", {})
         saturated = self.store.data.setdefault("saturated", {})
+        members, subs = planner.pool(self.store), self.store.submissions()  # read once for every direction
         for direction in self.store.directions():
             for record, reason in ((paused, planner.paused(self.store, self.config, direction["id"])),
-                                   (saturated, planner.saturated(self.store, self.config, direction["id"]))):
+                                   (saturated, planner.saturated(self.store, self.config, direction["id"],
+                                                                 members.get(direction["id"], []), subs))):
                 if reason and direction["id"] not in record:
                     record[direction["id"]] = {"since": time.time(), "reason": reason}
                 elif not reason:
                     record.pop(direction["id"], None)
         started = 0
-        for item in planner.plan_next(self.store, self.config):
+        for item in planner.plan_next(self.store, self.config, members=members):
             try:
                 await self.launch(item)
                 await self.deliver_now(item["id"])  # it starts working now, not after every launch of the round
@@ -239,13 +253,14 @@ class Supervisor:
         except (RuntimeError, asyncio.TimeoutError) as exc:
             print(f"A message to {name} did not go out ({exc}); it is sent again later.", file=sys.stderr)
 
-    def last_submission(self, name: str) -> tuple[str, dict] | None:
-        mine = [(key, item) for key, item in self.store.submissions().items() if item.get("assignment") == name]
+    def last_submission(self, name: str, subs: dict[str, dict] | None = None) -> tuple[str, dict] | None:
+        mine = [(key, item) for key, item in (self.store.submissions() if subs is None else subs).items()
+                if item.get("assignment") == name]
         return mine[-1] if mine else None
 
-    def nudge_text(self, name: str) -> str:
+    def nudge_text(self, name: str, subs: dict[str, dict] | None = None) -> str:
         left = max(0, round((self.assignments[name]["deadline"] - time.time()) / 60))
-        last = self.last_submission(name)
+        last = self.last_submission(name, subs)
         if last is None:
             state = "nothing is submitted yet"
         else:
@@ -270,132 +285,165 @@ class Supervisor:
         return dict(zip(names, await asyncio.gather(*(one(name) for name in names))))
 
     async def tend(self) -> bool:
-        """Poll every running assignment; returns whether any is working."""
-        alive, now = False, time.time()
+        """Poll every running assignment; returns whether any is working. The run's submissions are
+        read once a round and shared by every assignment's checks."""
         for name, item in list(self.assignments.items()):
             if item.get("ending"):
                 await self.end(name, item["ending"]["status"], item["ending"]["note"])
         _, accepted = self.accepted()
-        open_ids = {item["id"] for item in self.open_directions()}
-        live = self.evaluating()
-        states = await self.poll_all()
+        rnd = Round(now=time.time(), accepted=accepted, open_ids={item["id"] for item in self.open_directions()},
+                    live=self.evaluating(), states=await self.poll_all(), subs=self.store.submissions())
+        alive = False
         for name, item in list(self.assignments.items()):
-            if item["status"] not in ("running", "blocked") or item.get("ending"):
-                continue
-            actor = self.store.data["actors"].setdefault(name, {})
-            self.clients.setdefault(name, LocalSession(self.store, self.config, name))
-            if name in accepted:
-                await self.finish(name, "done", "Your task was accepted: this assignment is complete. Stop now; the session ends.",
-                                  "accepted")
-                continue
-            if item["direction"] not in open_ids:
-                await self.finish(name, "done", "The run has its tasks, or this direction has all it may take or was paused "
-                                  "by the desk. Stop now; the session ends.", "cancelled",
-                                  "the run had its target, or its direction its cap")
-                continue
-            settings = self.config.assignments
-            if decision := self.decision(name):
-                await self.end_by_desk(name, decision)
-                continue
-            limit = planner.revision_limit(item, self.config)
-            if item["status"] == "running" and name not in live and planner.revisions(self.store, name) >= limit:
-                if item.get("granted", 0) >= settings.extra_revisions:
-                    await self.finish(name, "done", f"Your {limit} revisions were evaluated and none was accepted: this "
-                                      "assignment ends. Record with `trajevo note` what the next assignment should know.",
-                                      "unfinished", f"its {limit} revisions were not accepted")
-                else:
-                    await self.hold(name, now)
-                continue
-            # The grace runs from the warning, however late a resumed supervisor gives it.
-            if item["status"] == "running" and item.get("warned_at") and now >= item["warned_at"] + settings.grace_minutes * 60:
-                await self.end(name, "unfinished", "it was still at work at the backstop")
-                continue
-            if item["status"] == "running" and now >= item["deadline"] and not item.get("warned_at"):
-                item["warned_at"] = now
-                self.tell(name, "deadline", "This session has run very long. Submit the task you have now (an evaluation goes "
-                          "on after this session ends) and start nothing new; the session ends in a few minutes.")
-            if (item["status"] == "running" and not item.get("reminded") and self.last_submission(name) is None
-                    and now >= item["started_at"] + settings.remind_minutes * 60):
-                item["reminded"] = True
-                self.tell(name, "reminder", f"{settings.remind_minutes:.0f} minutes in and nothing handed in yet. Get a "
-                          "version through `trajevo check` and submit it now: the report shows what to improve, and you "
-                          f"have {settings.max_revisions} revisions.")
-            state = states.get(name, IDLE)
-            if isinstance(state, BaseException):
-                exc = state
-                actor["slow_rounds"] = actor.get("slow_rounds", 0) + 1
-                if actor["slow_rounds"] >= SLOW_ROUNDS:  # this session is lost, not the producer's doing; others go on
-                    await self.end(name, "cancelled", f"its session stopped answering ({type(exc).__name__}: {exc})")
-                    continue
-                print(f"The session of {name} did not answer ({type(exc).__name__}: {exc}); trying again.", file=sys.stderr)
-                alive = True
-                continue
-            actor.pop("slow_rounds", None)
-            if observe(actor, state) == "running":
-                alive = True
-                if self.clients[name].live and Thread(self.store.root, name).pending():
-                    await self.deliver_now(name)  # it reads it at its next step
-                continue
-            thread = Thread(self.store.root, name)
-            if item.get("deciding") and not thread.pending():
-                if now < item["deciding"]["since"] + settings.decide_minutes * 60:
-                    alive = True  # the run waits for the decision, or for its default
-                    continue
-                if not item["deciding"].get("near_miss"):  # the desk said nothing: the default
-                    await self.end(name, "unfinished", f"its {planner.revision_limit(item, self.config)} revisions were not accepted")
-                    continue
-                self.tell(name, "user", "Your revision came close, so you get one more. Read its report, fix what failed "
-                          "(make the task shorter or clearer rather than adding to it) and submit again.")
-            if item.get("deciding") and thread.pending():  # the desk went on (or the default did): one revision more
-                item.pop("deciding")
-                item["granted"] = item.get("granted", 0) + 1
-            if item["status"] == "blocked":
-                # The desk answered: the same session works on, with its time back, once a place is free.
-                if thread.pending() and planner.working(self.store) < self.store.load(self.config)["producers"]:
-                    (self.store.assignment_dir(name) / ".trajevo/status.json").unlink(missing_ok=True)
-                    actor.pop("declared", None)
-                    item["deadline"] += now - item.pop("blocked_at", now)
-                    item["status"] = "running"
-                    await self.deliver_now(name)
-                    alive = True
-                continue
-            resumed = resume_after_failure(thread, self.store.root, name, actor)
-            if resumed is None and state["status"] == "error":  # the turn's process ended without a result
-                resumed = resume_after_error(thread, actor, state.get("turn"), state.get("last_error"))
-            if resumed is None and state["status"] == "idle":
-                actor.pop("model_errors", None)  # a turn ended well: the count is of failures in a row
-            if resumed == "exhausted":
-                # The model service or the session's process failed, not the producer: it is not
-                # counted against the direction (no pause, no saturation), and its place is offered again.
-                actor["failed"] = "its turns failed several times in a row"
-                await self.end(name, "cancelled", actor["failed"])
-                continue
-            declared = self.declared(name)
-            if declared and thread.pending():  # answered before the declaration was seen: it is spent
-                (self.store.assignment_dir(name) / ".trajevo/status.json").unlink(missing_ok=True)
-                declared = None
-            if declared and not thread.pending():
-                actor["declared"] = declared
-                if declared["status"] == "blocked":
-                    item.update(status="blocked", blocked_at=now)  # its place goes to other work meanwhile
-                else:
-                    await self.end(name, "unfinished", f"it gave up: {declared.get('note', '')}")
-                continue
-            last = self.last_submission(name)
-            if last and last[1].get("submitted_at", 0) > actor.get("nudged_after", 0):
-                actor["nudges"] = 0  # it submitted since the last check-in: it is working
-            if not thread.pending() and name not in live:
-                if actor.get("nudges", 0) >= self.config.budget.author_nudges:
-                    await self.end(name, "unfinished", "it stopped working before its task was accepted")
-                    continue
-                self.tell(name, "nudge", self.nudge_text(name))
-                actor["nudges"] = actor.get("nudges", 0) + 1
-                actor["nudged_after"] = now
-            if thread.pending():
-                await self.deliver_now(name)
-                alive = True
+            if item["status"] in ("running", "blocked") and not item.get("ending"):
+                alive = await self.tend_one(name, item, rnd) or alive
         self.store.save()
         return alive
+
+    async def tend_one(self, name: str, item: dict, rnd: Round) -> bool:
+        """One assignment's round, in order: ended or set to wait for the desk, warned, its session
+        polled, its wait for the desk, its turn's outcome. Returns whether it is working."""
+        actor = self.store.data["actors"].setdefault(name, {})
+        self.clients.setdefault(name, LocalSession(self.store, self.config, name))
+        if await self.settled(name, item, rnd):
+            return False
+        self.remind(name, item, rnd)
+        state = rnd.states.get(name, IDLE)
+        if isinstance(state, BaseException):
+            return await self.unanswered(name, actor, state)
+        actor.pop("slow_rounds", None)
+        if observe(actor, state) == "running":
+            if self.clients[name].live and Thread(self.store.root, name).pending():
+                await self.deliver_now(name)  # it reads it at its next step
+            return True
+        thread = Thread(self.store.root, name)
+        waiting = await self.waiting(name, item, thread, rnd)
+        if waiting is not None:
+            return waiting
+        return await self.after_turn(name, item, actor, thread, state, rnd)
+
+    async def settled(self, name: str, item: dict, rnd: Round) -> bool:
+        """Ends the assignment, or sets it to wait for the desk, when its round calls for it: its task
+        was accepted, its direction closed, the desk ended it, its revisions are used up, or its
+        grace after the backstop is over. Returns whether it did."""
+        settings = self.config.assignments
+        if name in rnd.accepted:
+            await self.finish(name, "done", "Your task was accepted: this assignment is complete. Stop now; the session ends.",
+                              "accepted")
+            return True
+        if item["direction"] not in rnd.open_ids:
+            await self.finish(name, "done", "The run has its tasks, or this direction has all it may take or was paused "
+                              "by the desk. Stop now; the session ends.", "cancelled",
+                              "the run had its target, or its direction its cap")
+            return True
+        if decision := self.decision(name):
+            await self.end_by_desk(name, decision)
+            return True
+        limit = planner.revision_limit(item, self.config)
+        if item["status"] == "running" and name not in rnd.live and planner.revisions(self.store, name, rnd.subs) >= limit:
+            if item.get("granted", 0) >= settings.extra_revisions:
+                await self.finish(name, "done", f"Your {limit} revisions were evaluated and none was accepted: this "
+                                  "assignment ends. Record with `trajevo note` what the next assignment should know.",
+                                  "unfinished", f"its {limit} revisions were not accepted")
+            else:
+                await self.hold(name, rnd.now)
+            return True
+        # The grace runs from the warning, however late a resumed supervisor gives it.
+        if item["status"] == "running" and item.get("warned_at") and rnd.now >= item["warned_at"] + settings.grace_minutes * 60:
+            await self.end(name, "unfinished", "it was still at work at the backstop")
+            return True
+        return False
+
+    def remind(self, name: str, item: dict, rnd: Round) -> None:
+        """The backstop's warning, and the one reminder to hand something in."""
+        settings = self.config.assignments
+        if item["status"] == "running" and rnd.now >= item["deadline"] and not item.get("warned_at"):
+            item["warned_at"] = rnd.now
+            self.tell(name, "deadline", "This session has run very long. Submit the task you have now (an evaluation goes "
+                      "on after this session ends) and start nothing new; the session ends in a few minutes.")
+        if (item["status"] == "running" and not item.get("reminded") and self.last_submission(name, rnd.subs) is None
+                and rnd.now >= item["started_at"] + settings.remind_minutes * 60):
+            item["reminded"] = True
+            self.tell(name, "reminder", f"{settings.remind_minutes:.0f} minutes in and nothing handed in yet. Get a "
+                      "version through `trajevo check` and submit it now: the report shows what to improve, and you "
+                      f"have {settings.max_revisions} revisions.")
+
+    async def unanswered(self, name: str, actor: dict, exc: BaseException) -> bool:
+        """A session that did not answer its poll: tried again, and ended after SLOW_ROUNDS in a row."""
+        actor["slow_rounds"] = actor.get("slow_rounds", 0) + 1
+        if actor["slow_rounds"] >= SLOW_ROUNDS:  # this session is lost, not the producer's doing; others go on
+            await self.end(name, "cancelled", f"its session stopped answering ({type(exc).__name__}: {exc})")
+            return False
+        print(f"The session of {name} did not answer ({type(exc).__name__}: {exc}); trying again.", file=sys.stderr)
+        return True
+
+    async def waiting(self, name: str, item: dict, thread: Thread, rnd: Round) -> bool | None:
+        """An assignment waiting for the desk: for its decision on used-up revisions, or blocked on a
+        question. Returns whether it is working, or None when it is not waiting."""
+        settings = self.config.assignments
+        if item.get("deciding") and not thread.pending():
+            if rnd.now < item["deciding"]["since"] + settings.decide_minutes * 60:
+                return True  # the run waits for the decision, or for its default
+            if not item["deciding"].get("near_miss"):  # the desk said nothing: the default
+                await self.end(name, "unfinished", f"its {planner.revision_limit(item, self.config)} revisions were not accepted")
+                return False
+            self.tell(name, "user", "Your revision came close, so you get one more. Read its report, fix what failed "
+                      "(make the task shorter or clearer rather than adding to it) and submit again.")
+        if item.get("deciding") and thread.pending():  # the desk went on (or the default did): one revision more
+            item.pop("deciding")
+            item["granted"] = item.get("granted", 0) + 1
+        if item["status"] != "blocked":
+            return None
+        # The desk answered: the same session works on, with its time back, once a place is free.
+        if thread.pending() and planner.working(self.store) < self.store.load(self.config)["producers"]:
+            (self.store.assignment_dir(name) / ".trajevo/status.json").unlink(missing_ok=True)
+            self.store.data["actors"][name].pop("declared", None)
+            item["deadline"] += rnd.now - item.pop("blocked_at", rnd.now)
+            item["status"] = "running"
+            await self.deliver_now(name)
+            return True
+        return False
+
+    async def after_turn(self, name: str, item: dict, actor: dict, thread: Thread, state: dict, rnd: Round) -> bool:
+        """An idle session after its turn: resumed after a failure, ended when it gave up or failed
+        again and again, set to wait when it asked the desk, nudged when it went quiet. Returns
+        whether it is working."""
+        resumed = resume_after_failure(thread, self.store.root, name, actor)
+        if resumed is None and state["status"] == "error":  # the turn's process ended without a result
+            resumed = resume_after_error(thread, actor, state.get("turn"), state.get("last_error"))
+        if resumed is None and state["status"] == "idle":
+            actor.pop("model_errors", None)  # a turn ended well: the count is of failures in a row
+        if resumed == "exhausted":
+            # The model service or the session's process failed, not the producer: it is not
+            # counted against the direction (no pause, no saturation), and its place is offered again.
+            actor["failed"] = "its turns failed several times in a row"
+            await self.end(name, "cancelled", actor["failed"])
+            return False
+        declared = self.declared(name)
+        if declared and thread.pending():  # answered before the declaration was seen: it is spent
+            (self.store.assignment_dir(name) / ".trajevo/status.json").unlink(missing_ok=True)
+            declared = None
+        if declared:
+            actor["declared"] = declared
+            if declared["status"] == "blocked":
+                item.update(status="blocked", blocked_at=rnd.now)  # its place goes to other work meanwhile
+            else:
+                await self.end(name, "unfinished", f"it gave up: {declared.get('note', '')}")
+            return False
+        last = self.last_submission(name, rnd.subs)
+        if last and last[1].get("submitted_at", 0) > actor.get("nudged_after", 0):
+            actor["nudges"] = 0  # it submitted since the last check-in: it is working
+        if not thread.pending() and name not in rnd.live:
+            if actor.get("nudges", 0) >= self.config.budget.author_nudges:
+                await self.end(name, "unfinished", "it stopped working before its task was accepted")
+                return False
+            self.tell(name, "nudge", self.nudge_text(name, rnd.subs))
+            actor["nudges"] = actor.get("nudges", 0) + 1
+            actor["nudged_after"] = rnd.now
+        if thread.pending():
+            await self.deliver_now(name)
+            return True
+        return False
 
     def export(self, force: bool = False) -> dict:
         if force or time.monotonic() - self.exported_at > EXPORT_EVERY_S:

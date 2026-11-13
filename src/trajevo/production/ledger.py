@@ -36,9 +36,28 @@ def record(store: Store, key: str, stage: str, path: Path) -> None:
         append_jsonl(ledger, [entry])
 
 
+_VERIFIED: dict[str, tuple[tuple[int, int], dict[str, str], list[str]]] = {}
+
+
 def verify(store: Store) -> tuple[dict[str, str], list[str]]:
-    """The recorded digest of every verdict file whose chain is intact, and what is wrong."""
-    rows, problems, latest, previous = read_jsonl(store.root / "ledger.jsonl"), [], {}, GENESIS
+    """The recorded digest of every verdict file whose chain is intact, and what is wrong. The chain
+    is checked again whenever the ledger's size or modification time changes."""
+    path = store.root / "ledger.jsonl"
+    try:
+        stat = path.stat()
+        stamp = (stat.st_size, stat.st_mtime_ns)
+    except FileNotFoundError:
+        stamp = (0, 0)
+    known = _VERIFIED.get(str(path))
+    if known and known[0] == stamp:
+        return dict(known[1]), list(known[2])
+    latest, problems = _verify(path)
+    _VERIFIED[str(path)] = (stamp, latest, problems)
+    return dict(latest), list(problems)
+
+
+def _verify(path: Path) -> tuple[dict[str, str], list[str]]:
+    rows, problems, latest, previous = read_jsonl(path), [], {}, GENESIS
     for row in rows:
         if row.get("prev") != previous or row.get("hash") != _hash(row):
             problems.append(f"the ledger is broken at entry {row.get('seq')}; verdicts after it are not trusted")
@@ -56,9 +75,12 @@ def trusted(store: Store) -> tuple[set[str], list[str]]:
     good = set()
     for relative, digest in latest.items():
         path = store.root / relative
-        if not path.is_file():
+        try:
+            current = _digest(path)
+        except FileNotFoundError:
             problems.append(f"{relative} is recorded but missing")
-        elif _digest(path) != digest:
+            continue
+        if current != digest:
             problems.append(f"{relative} was changed after the host wrote it")
         else:
             good.add(relative)

@@ -137,3 +137,35 @@ def test_submissions_are_files_listed_oldest_first(tmp_path):
     store.save_submission("a", {"direction": "ops", "task": "t", "status": "accepted", "submitted_at": 2})
     assert list(store.submissions()) == ["b", "a"] and store.evaluated() == 2
     assert read_json(store.root / "submissions/a.json")["status"] == "accepted"
+
+
+def test_submissions_are_read_again_only_when_they_change(tmp_path, monkeypatch):
+    import os
+    store = run_at(tmp_path)
+    store.save_submission("ops-a-1", {"direction": "ops", "task": "a", "status": "evaluating", "submitted_at": 1})
+    store.save_submission("ops-b-1", {"direction": "ops", "task": "b", "status": "rejected", "submitted_at": 2})
+    first = store.submissions()
+    first["ops-a-1"]["status"] = "changed by a caller"  # what a caller does to its copy stays its own
+    opened = []
+    real = open
+    monkeypatch.setattr("builtins.open", lambda path, *a, **k: (opened.append(str(path)), real(path, *a, **k))[1])
+    again = store.submissions()
+    assert again["ops-a-1"]["status"] == "evaluating" and opened == []  # nothing read twice
+    store.save_submission("ops-a-1", {"direction": "ops", "task": "a", "status": "accepted", "submitted_at": 1})
+    assert store.submissions()["ops-a-1"]["status"] == "accepted" and store.submission("ops-a-1")["status"] == "accepted"
+    os.remove(store.root / "submissions" / "ops-b-1.json")
+    assert list(store.submissions()) == ["ops-a-1"] and store.submission("ops-b-1") is None
+
+
+def test_the_ledger_is_checked_again_when_it_or_a_verdict_changes(tmp_path):
+    store = run_at(tmp_path)
+    store.save_submission("ops-a-1", {"direction": "ops", "task": "a", "status": "accepted"})
+    path = store.root / "submissions/ops-a-1.json"
+    ledger.record(store, "ops-a-1", "submission", path)
+    assert ledger.trusted(store) == ({"submissions/ops-a-1.json"}, [])
+    write_json(path, {"direction": "ops", "task": "a", "status": "accepted", "edited": True})
+    good, problems = ledger.trusted(store)
+    assert good == set() and "changed after the host wrote it" in problems[0]
+    rows = (store.root / "ledger.jsonl").read_text(encoding="utf-8").replace('"stage": "submission"', '"stage": "forged"')
+    (store.root / "ledger.jsonl").write_text(rows, encoding="utf-8")
+    assert "the ledger is broken" in ledger.trusted(store)[1][0]

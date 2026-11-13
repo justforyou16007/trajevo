@@ -16,6 +16,7 @@ import secrets
 from typing import Callable
 import time
 import tempfile
+import json
 import os
 
 from filelock import FileLock
@@ -91,6 +92,9 @@ class Store:
         self.root = root.resolve()
         self.path = self.root / "run.json"
         self.data = read_json(self.path)
+        # Each submission file's text by name, with the size and modification time it was read at:
+        # a long-lived process (the supervisor, the progress page) reads only what changed.
+        self._texts: dict[str, tuple[tuple[int, int], str]] = {}
         if self.data.get("schema_version") != SCHEMA and not any_schema:
             raise ConfigError("unsupported run format; create a new run")
 
@@ -219,21 +223,46 @@ class Store:
         (self.root / "submissions").mkdir(exist_ok=True)
         return FileLock(str(self.root / "submissions" / f".{key}.lock"), timeout=-1)
 
+    def _text(self, name: str, path: str, stamp: tuple[int, int]) -> str:
+        known = self._texts.get(name)
+        if known and known[0] == stamp:
+            return known[1]
+        with open(path, encoding="utf-8") as stream:
+            text = stream.read()
+        self._texts[name] = (stamp, text)
+        return text
+
     def submission(self, key: str) -> dict | None:
         path = self.root / "submissions" / f"{key}.json"
-        return read_json(path) if path.is_file() else None
+        try:
+            stat = path.stat()
+            return json.loads(self._text(path.name, str(path), (stat.st_size, stat.st_mtime_ns)))
+        except FileNotFoundError:
+            return None
 
     def save_submission(self, key: str, data: dict) -> None:
         write_json(self.root / "submissions" / f"{key}.json", data)
+        self._texts.pop(f"{key}.json", None)
 
     def submissions(self) -> dict[str, dict]:
-        """Every submission, oldest first."""
-        found = []
-        for path in (self.root / "submissions").glob("*.json"):
+        """Every submission, oldest first. Each call returns new objects: callers may change them."""
+        found, seen = [], set()
+        try:
+            entries = list(os.scandir(self.root / "submissions"))
+        except FileNotFoundError:
+            entries = []
+        for entry in entries:
+            if not entry.name.endswith(".json") or not entry.is_file():
+                continue
+            seen.add(entry.name)
             try:
-                found.append((path.stem, read_json(path)))
+                stat = entry.stat()
+                found.append((entry.name[:-5], json.loads(self._text(entry.name, entry.path, (stat.st_size, stat.st_mtime_ns)))))
             except (OSError, ValueError):
+                self._texts.pop(entry.name, None)
                 continue  # being written; the next read sees it
+        for name in [name for name in self._texts if name not in seen]:
+            del self._texts[name]
         return dict(sorted(found, key=lambda item: (item[1].get("submitted_at", 0), item[0])))
 
     def evaluated(self) -> int:

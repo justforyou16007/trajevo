@@ -64,11 +64,13 @@ def parents_wanted(direction: dict) -> int:
     return direction["parents"] if direction.get("parents") is not None else max(1, round(direction["count"] / 5))
 
 
-def lineage(store: Store, key: str, work: dict[str, dict]) -> tuple[str, int]:
-    """The accepted task a lineage started from, and how many derivations lie between."""
+def lineage(store: Store, key: str, work: dict[str, dict], subs: dict[str, dict] | None = None) -> tuple[str, int]:
+    """The accepted task a lineage started from, and how many derivations lie between (`subs`: the
+    run's submissions, when the caller has read them)."""
     depth = 0
     while True:
-        made_by = work.get((store.submission(key) or {}).get("assignment") or "", {})
+        item = subs.get(key) if subs is not None else store.submission(key)
+        made_by = work.get((item or {}).get("assignment") or "", {})
         if not made_by.get("parent") or depth > 100:
             return key, depth
         key, depth = made_by["parent"], depth + 1
@@ -111,19 +113,21 @@ def paused(store: Store, config: Config, direction: str) -> str | None:
     return f"{len(streak)} build assignments in a row ended without an accepted task ({reasons})"
 
 
-def saturated(store: Store, config: Config, direction: str, members: list[tuple[str, dict]] | None = None) -> str | None:
+def saturated(store: Store, config: Config, direction: str, members: list[tuple[str, dict]] | None = None,
+              subs: dict[str, dict] | None = None) -> str | None:
     """Why a direction's derivations stopped working, if they did: several derive assignments in a
     row ended without an accepted task since its newest parent (or since the desk last spoke about
     it). Its derives then wait and a build assignment makes a new parent."""
     work = store.assignments()
+    subs = store.submissions() if subs is None else subs
     members = pool(store).get(direction, []) if members is None else members
     newest = max((item.get("finished_at", item.get("submitted_at", 0)) for key, item in members
-                  if lineage(store, key, work)[1] == 0), default=0)
+                  if lineage(store, key, work, subs)[1] == 0), default=0)
     streak = failing(store, direction, "derive", max(newest, changed_at(store, direction)))
     if len(streak) < config.assignments.saturation:
         return None
     names = {item["id"] for item in streak}
-    repeats = sum(not (sub.get("siblings") or {}).get("passed", True) for sub in store.submissions().values()
+    repeats = sum(not (sub.get("siblings") or {}).get("passed", True) for sub in subs.values()
                   if sub.get("assignment") in names)
     return (f"{len(streak)} derive assignments in a row ended without an accepted task"
             + (f", {repeats} of their revisions refused for repeating an accepted task" if repeats else ""))
@@ -159,7 +163,8 @@ def seeds_waiting(store: Store, direction: dict) -> list[str]:
     return [seed for seed in waiting if usable(seed)]
 
 
-def plan_next(store: Store, config: Config, now: float | None = None, free: int | None = None) -> list[dict]:
+def plan_next(store: Store, config: Config, now: float | None = None, free: int | None = None,
+              members: dict[str, list[tuple[str, dict]]] | None = None) -> list[dict]:
     """New assignments for the places free under the desk's load (or `free` places), none beyond
     the run's target. Directions below their share come first, least served first; when every
     direction that can go on has its share, the others take what the stalled ones leave, up to
@@ -173,7 +178,8 @@ def plan_next(store: Store, config: Config, now: float | None = None, free: int 
     free = store.load(config)["producers"] - working(store) if free is None else free
     if free <= 0:
         return []
-    members = pool(store)
+    members = pool(store) if members is None else members
+    subs = store.submissions()
     live_all = [item for item in existing.values() if item["status"] in LIVE and item["kind"] != "adopt"]
     left = store.target() - sum(len(made(store, items)) for items in members.values()) - len(live_all)
     open_ = {}
@@ -188,11 +194,11 @@ def plan_next(store: Store, config: Config, now: float | None = None, free: int 
         seeds = seeds_waiting(store, direction)
         if room <= 0 and not seeds:
             continue
-        depths = {key: lineage(store, key, existing)[1] for key, _ in mine}
+        depths = {key: lineage(store, key, existing, subs)[1] for key, _ in mine}
         parents = sum(depths[key] == 0 for key, _ in own)
         adopting = bool(seeds) or any(item["kind"] == "adopt" and item["direction"] == name and item["status"] in LIVE
                                       for item in existing.values())
-        stalled = saturated(store, config, name, mine)
+        stalled = saturated(store, config, name, mine, subs)
         dropped = set(store.data.get("dropped_parents", []))  # the desk ended derivation from them
         derivable = [] if stalled else [(key, item) for key, item in mine
                                         if depths[key] < config.assignments.max_depth and key not in dropped]
@@ -236,10 +242,10 @@ def plan_next(store: Store, config: Config, now: float | None = None, free: int 
     return planned
 
 
-def revisions(store: Store, assignment: str) -> int:
+def revisions(store: Store, assignment: str, subs: dict[str, dict] | None = None) -> int:
     """Revisions an assignment handed in that were judged (unscored ones are not counted)."""
     return sum(item.get("assignment") == assignment and item.get("status") in ("accepted", "rejected")
-               for item in store.submissions().values())
+               for item in (store.submissions() if subs is None else subs).values())
 
 
 def revision_limit(item: dict, config: Config) -> int:
