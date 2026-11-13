@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.8.5] - 2026-11-13
+The gateway image changes: run `trajevo setup` after upgrading.
+### Fixes
+- **A harness trial bought again could not be read back.** Since 2.8.3 the rerun moves the failed run's recording aside before it starts, but the gateway, a long-lived process, kept that log's line count and its recent requests: the rerun's first request (the same system prompt and opening as the failed run's) was stored as a difference from a line of the moved file, so reading the new log found no base for it, and none for any line after. The trial was then refused as "unsupported or missing model context" though the solver had passed. When a log it has written to no longer exists, the gateway now starts it again at line 0 and stores nothing in it against the old one. No run had reached this path yet (no `.abandoned` recording exists). Found by an outside review.
+- `trajevo tell` no longer starts the supervisor of a completed run again (it only exported, added the run to the library and announced its end once more); `trajevo start` still does, for verdicts that came in after completion.
+- The progress page's session endpoint no longer returns `waiting_permission`, left from the Paseo producer sessions of before 2.2.
+
 ## [2.8.4] - 2026-11-13
 The gateway image changes: run `trajevo setup` after upgrading (a producing run's gateway takes it when recreated).
 ### Fixes

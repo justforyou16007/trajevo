@@ -61,6 +61,10 @@ class Recent:
         self.window, self.logs = window, logs
         self._recent: OrderedDict[str, list[tuple[int, dict]]] = OrderedDict()
 
+    def forget(self, log: str) -> None:
+        """Drop what is kept of a log that was moved away: its next request starts a new one."""
+        self._recent.pop(log, None)
+
     def compact(self, log: str, seq: int, request: Any) -> tuple[Any, dict | None]:
         """The request to store for record `seq` of `log`, and its delta (None when stored whole)."""
         if not isinstance(request, dict):

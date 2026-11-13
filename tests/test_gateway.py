@@ -372,6 +372,25 @@ async def test_a_closed_pooled_connection_is_sent_again(tmp_path: Path, monkeypa
     assert status == 200 and len(failures) == 2 and [r["status"] for r in records] == [200]
 
 
+async def test_a_log_moved_away_starts_again_and_reads_back_whole(upstream, tmp_path: Path) -> None:
+    from trajevo.data.trajectory import load
+    url, _ = upstream
+    gateway, gw = await _start(tmp_path, url)
+    try:
+        async with aiohttp.ClientSession() as session:
+            for _ in range(2):
+                async with session.post(f"{gw}/r/job/agent/strong/v1/chat/completions", json=_body(False)) as resp:
+                    await resp.read()
+            (tmp_path / "job.jsonl").rename(tmp_path / "job.abandoned-1.jsonl")  # what a rerun of the trial does
+            async with session.post(f"{gw}/r/job/agent/strong/v1/chat/completions", json=_body(False)) as resp:
+                await resp.read()
+    finally:
+        await gateway.stop()
+    entries = load(tmp_path / "job.jsonl")
+    assert [e["seq"] for e in entries] == [0] and "delta" not in entries[0] and not entries[0].get("missing_request_base")
+    assert entries[0]["request"]["messages"] == _body(False)["messages"]
+
+
 async def test_a_silent_upstream_is_cut_off_after_the_first_byte_timeout(tmp_path: Path, monkeypatch) -> None:
     import trajevo.data.gateway as gateway_module
     monkeypatch.setattr(gateway_module, "FIRST_BYTE_TIMEOUT_S", 0.3)

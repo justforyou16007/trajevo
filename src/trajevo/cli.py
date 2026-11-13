@@ -552,7 +552,7 @@ async def dispatch(args: argparse.Namespace) -> dict | int:
     if args.command == "tell":
         runs.tell(store, args.target, args.message)
         started = False
-        if not runs.active(store) and store.data["status"] not in ("new", "stopped"):
+        if not runs.active(store) and store.data["status"] not in ("new", "stopped", "completed"):
             # The message wakes the run up; its events still go to the conversation that started it.
             runs.launch(store, config_path, owner=store.data.get("desk") or owner(config))
             started = True

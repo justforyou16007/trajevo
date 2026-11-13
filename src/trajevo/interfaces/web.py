@@ -188,7 +188,7 @@ def create_app(cwd: Path) -> web.Application:
                      "body": runs.redact(store, m.get("body") or "")[-4000:]}
                     for m in Thread(store.root, actor_id).history()]
         declared = actor.get("declared")
-        return web.json_response({"messages": messages, "waiting_permission": bool(actor.get("waiting_permission")),
+        return web.json_response({"messages": messages,
                                   "declared": {**declared, "note": runs.redact(store, declared.get("note", ""))} if declared else None})
 
     async def files(request):

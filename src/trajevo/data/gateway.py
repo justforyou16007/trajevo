@@ -287,6 +287,11 @@ class Gateway:
         lock = self._locks.setdefault(run_id, asyncio.Lock())
         path = self.log_path(run_id)
         async with lock:
+            if run_id in self._seq and not path.exists():
+                # The host moved the log away (a trial bought again keeps the failed run beside it):
+                # the new log starts at 0, and nothing in it may be stored against the old one.
+                self._seq.pop(run_id)
+                self._recent.forget(run_id)
             if run_id not in self._seq:
                 self._seq[run_id] = await asyncio.to_thread(_count_lines, path)
             seq = self._seq[run_id]
