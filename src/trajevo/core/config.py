@@ -267,8 +267,6 @@ def load_config(path: str | Path) -> Config:
     """Paths in all user commands resolve against the invocation cwd."""
     try:
         data = yaml.safe_load(Path(path).resolve().read_text(encoding="utf-8-sig"))
-        if isinstance(data, dict) and isinstance(data.get("export"), dict):
-            data["export"].pop("pairs", None)  # retired in 2.3: it never changed the export
         return Config.model_validate(data)
     except yaml.YAMLError as exc:
         raise ConfigError(f"cannot parse YAML configuration: {path}") from exc

@@ -16,5 +16,5 @@ task formats.
   from the reports. Messages from the host and the desk reach you while you work.
 - Share what later assignments should know with `trajevo note "<text>"`.
 - Never read or print credentials or configuration files, never change the run's verdicts or
-  accepted tasks (`tasks/`, `evaluations/`, `submissions/`, `ledger.jsonl`), and use Docker only
+  accepted tasks (the run's `evidence/`), and use Docker only
   through `trajevo`.

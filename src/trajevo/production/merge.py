@@ -18,6 +18,7 @@ import time
 from trajevo import __version__
 from trajevo.core.config import Config, ConfigError
 from trajevo.core.fsutil import copy_tree, read_json, remove_tree, write_json
+from trajevo.core.state import RUN_FORMAT, Layout
 from trajevo.data.export import file_hashes
 from trajevo.evaluation.leakage import LeakageIndex
 
@@ -73,11 +74,11 @@ def merge(project: Path, name: str, run_names: list[str], config: Config) -> dic
     run_root(project, name)  # the same naming rules as a run
     sources, manifests = [], {}
     for run in run_names:
-        root = run_root(project, run)
-        if not (root / "run.json").is_file():
+        layout = Layout(run_root(project, run))
+        if not layout.run_json.is_file():
             raise ConfigError(f"no run named {run}")
-        manifests[run] = complete(root / "export")
-        sources.append((run, root / "export"))
+        manifests[run] = complete(layout.export)
+        sources.append((run, layout.export))
     dropped = repeats(sources, config)
     if out.exists():
         remove_tree(out)  # made from the runs' exports, so made again whole
@@ -131,8 +132,9 @@ def merge(project: Path, name: str, run_names: list[str], config: Config) -> dic
                "left_out": [{"run": run, "task": task, **why} for (run, task), why in sorted(dropped.items())]}
     write_json(out / "summary.json", summary)
     write_json(out / "manifest.json", {
-        "trajevo": __version__, "merged": name, "written_at": time.time(),
+        "trajevo": __version__, "run_format": RUN_FORMAT, "merged": name, "written_at": time.time(),
         "sources": [{"run": run, "run_id": manifests[run].get("run_id"), "trajevo": manifests[run].get("trajevo"),
+                     "run_format": manifests[run].get("run_format"),
                      "config_sha256": manifests[run].get("config_sha256"),
                      "manifest_sha256": hashlib.sha256((export / "manifest.json").read_bytes()).hexdigest()}
                     for run, export in sources],

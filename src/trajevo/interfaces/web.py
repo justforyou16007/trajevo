@@ -43,15 +43,15 @@ class Dashboard:
 
     def describe(self, store: Store, *, detail: bool = False) -> dict:
         data = store.data
-        summary = store.root / "export/summary.json"
+        summary = store.layout.export / "summary.json"
         result = {"id": data["id"], "name": store.root.name, "out": str(store.root),
             "prompt": runs.redact(store, data["prompt"]), "created_at": data["created_at"],
             "status": data["status"], "active": runs.active(store), "target": store.target() or None,
             "elapsed_s": runs.elapsed(store), "summary": read_json(summary) if summary.exists() else None}
         if detail:
             result.update(production(store))
-            result["load"] = read_json(store.root / "load.json") if (store.root / "load.json").is_file() else None
-            reports = [event for event in read_jsonl(store.root / "events.jsonl") if event.get("kind") == "report"]
+            result["load"] = read_json(store.layout.load) if (store.layout.load).is_file() else None
+            reports = [event for event in read_jsonl(store.layout.events) if event.get("kind") == "report"]
             result["report"] = {"ts": reports[-1]["ts"], "text": runs.redact(store, reports[-1]["text"])} if reports else None
         return result
 
@@ -204,7 +204,7 @@ def create_app(cwd: Path) -> web.Application:
         if path.is_dir():
             entries = []
             for item in sorted(path.iterdir(), key=lambda p: (not p.is_dir(), p.name.casefold())):
-                if item.name.startswith(".") or is_link(item) or item == store.root / "private":
+                if item.name.startswith(".") or is_link(item) or item == store.layout.private:
                     continue
                 entries.append({"name": item.name, "path": item.relative_to(store.root).as_posix(),
                     "directory": item.is_dir(), "size": item.stat().st_size if item.is_file() else None})
@@ -219,7 +219,7 @@ def create_app(cwd: Path) -> web.Application:
 
     async def console(request):
         store = dashboard.store(request.match_info["id"])
-        path = store.root / "private/console.log"
+        path = store.layout.supervisor_log
         if not path.exists():
             return web.json_response({"text": "该运行尚无进程日志，可查看产物中的 Harbor 评估日志。"})
         # Redact before truncating so a boundary cannot expose half a key.
@@ -241,7 +241,7 @@ def create_app(cwd: Path) -> web.Application:
             cached = timeline_cache.get(key)
             if cached and time.monotonic() - cached[0] < 3:
                 return web.json_response({"text": cached[1]})
-            text = runs.redact(store, transcript(store.root / "private/sessions" / actor_id))
+            text = runs.redact(store, transcript(store.layout.sessions / actor_id))
             timeline_cache[key] = (time.monotonic(), text[-512 * 1024:])
             return web.json_response({"text": timeline_cache[key][1]})
 

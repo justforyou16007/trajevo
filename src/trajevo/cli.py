@@ -21,7 +21,7 @@ from filelock import Timeout as LockTimeout
 from trajevo import __version__
 from trajevo.core.config import Config, ConfigError, load_config
 from trajevo.core.fsutil import read_json, write_json
-from trajevo.core.state import ARCHIVE, Store
+from trajevo.core.state import Store
 from trajevo.interfaces import runs
 
 PRODUCER_STATUS = ("done", "blocked")
@@ -210,10 +210,7 @@ def library_command(args: argparse.Namespace, project: Path) -> dict:
     if args.action == "show":
         return library.show(args.id)
     if args.action == "add":
-        root = runs.run_root(project, args.run)
-        if not (root / "run.json").is_file() and (project / ARCHIVE / args.run / "run.json").is_file():
-            root = project / ARCHIVE / args.run
-        return library.add(root)
+        return library.add(runs.run_root(project, args.run))
     if args.action == "add-world":
         return library.add_world(args.directory, args.name, args.note)
     if args.action == "note":
@@ -261,9 +258,9 @@ def status_of(store: Store, config: Config, direction: str | None = None) -> dic
                       "minutes_left": round((a.get("deadline", now) - now) / 60), "note": a.get("note")}
                      for a in tasks if a["status"] in ("running", "blocked", "evaluating")],
             "recent": [{"task": sub["task"], "assignment": sub.get("assignment"), "status": sub.get("status"),
-                        "report": f"evaluations/{key}/report.json"} for key, sub in mine[-8:]]})
-    summary = store.root / "export/summary.json"
-    usage = store.root / "reports/usage.json"
+                        "report": f"evidence/evaluations/{key}/report.json"} for key, sub in mine[-8:]]})
+    summary = store.layout.export / "summary.json"
+    usage = store.layout.usage
     from trajevo.interfaces.digest import demand
     return {"run": store.root.name, "status": store.data["status"], "active": runs.active(store),
             "elapsed_min": round(runs.elapsed(store) / 60), "target": store.target(),
@@ -282,8 +279,8 @@ def machine(store: Store, config: Config) -> dict:
     import subprocess
     from trajevo.core.process import host_commit_gb, host_memory_gb
     from trajevo.core.slots import busy
-    result: dict = {"trials_running": busy(store.root / "private/slots", "trial", store.load(config)["trials"]),
-                    "harbor_running": busy(store.root / "private/slots", "harbor", store.load(config)["harbor"])}
+    result: dict = {"trials_running": busy(store.layout.slots, "trial", store.load(config)["trials"]),
+                    "harbor_running": busy(store.layout.slots, "harbor", store.load(config)["harbor"])}
     if memory := host_memory_gb():
         result.update(host_memory_free_gb=memory[0], host_memory_gb=memory[1])
     if commit := host_commit_gb():
@@ -297,7 +294,7 @@ def machine(store: Store, config: Config) -> dict:
                       containers=[line for line in stats.stdout.splitlines() if store.data["id"] in line][:20])
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         result["docker"] = f"unavailable: {exc}"
-    log = store.root / "private/console.log"
+    log = store.layout.supervisor_log
     if log.exists():
         result["recent_errors"] = [line for line in log.read_text(encoding="utf-8", errors="replace").splitlines()[-200:]
                                    if "Error" in line or "did not answer" in line][-5:]
@@ -379,7 +376,7 @@ async def check_harbor(store: Store, config: Config, task: Path, target: Path) -
     await submission.harbor.preflight()
     problems, results = [], {}
     for name in ("oracle", "nop"):
-        async with slot(store.root / "private/slots", "harbor", lambda: store.load(config)["harbor"]):
+        async with slot(store.layout.slots, "harbor", lambda: store.load(config)["harbor"]):
             results[name] = await submission.harbor.job(target.name, target / "task", name, root=target)
     oracle, nop = results["oracle"], results["nop"]
     output = Path(oracle.get("trial") or "") / "verifier/test-stdout.txt"
@@ -408,11 +405,11 @@ async def base_command(project: Path) -> dict:
     source = store.workspace(item["direction"]) / "base"
     if not (source / "Dockerfile").is_file():
         raise ConfigError(f"{source} has no Dockerfile")
-    digest, frozen = freeze(source, store.root / "bases", lambda content: content[:12])
+    digest, frozen = freeze(source, store.layout.bases, lambda content: content[:12])
     tag = f"trajevo-base-{store.data['id']}-{item['direction']}:{digest[:12]}"
     record = frozen.parent / f"{frozen.name}-{item['direction']}.json"
     if not record.exists():
-        log = store.root / "private" / f"base-{digest[:12]}.log"
+        log = store.layout.builds / f"{digest[:12]}-{item['direction']}.log"
         await run(["docker", "build", "-t", tag, "--label", f"trajevo.run={store.data['id']}", str(frozen)], timeout=3600, log=log)
         # Written beside the context, outside the digest: it names the image the context built.
         write_json(record, {"tag": tag, "direction": item["direction"], "digest": digest,
@@ -426,7 +423,7 @@ async def check_command(args: argparse.Namespace, config: Config, project: Path)
     from trajevo.harness.trial import Trials
     store, direction = producer_place(args, project)
     trials = Trials(store, config, Deployment(store, config))
-    target = Path(store.root / "private/checks" / f"{direction}-{time.time_ns()}")
+    target = store.layout.checks / f"{direction}-{time.time_ns()}"
     from trajevo.production.assignments import environment_for
     if args.task is None:
         environment = (args.environment or environment_for(store, assignment(), direction, store.workspace(direction) / "tasks/x")).resolve()

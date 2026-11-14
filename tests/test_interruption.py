@@ -72,22 +72,22 @@ def test_a_reused_pid_is_not_mistaken_for_the_recorded_command():
 
 def background_review(tmp_path, store, seconds):
     """A review an interrupted TrajEvo process left running: it writes its report when done."""
-    report = store.root / "evaluations/key/review/check_report.json"
+    report = store.layout.evaluations / "key/review/check_report.json"
     result = {"results": [{"task_name": "audit", "checks": {"anti_cheating_measures": {"outcome": "pass", "explanation": "ok"}}}]}
     script = tmp_path / "review.py"  # it creates its output directory only when it finishes
     script.write_text(f"import json, os, time\ntime.sleep({seconds})\nos.makedirs({str(report.parent)!r})\n"
                       f"open({str(report)!r}, 'w').write({json.dumps(json.dumps(result))})\n", encoding="utf-8")
     process = subprocess.Popen([sys.executable, str(script)])
-    write_json(store.root / "private/jobs/key-review.pid.json", {"pid": process.pid, "started_at": time.time(), "running": True})
+    write_json(store.layout.jobs / "key-review.pid.json", {"pid": process.pid, "started_at": time.time(), "running": True})
     return process
 
 
 async def test_a_stop_request_blocks_resumed_and_retried_launches_too(tmp_path, monkeypatch):
     store, config = store_at(tmp_path)
     harbor = Harbor(store, config, Deployment(store, config))
-    (store.root / "evaluations/key/oracle").mkdir(parents=True)  # the CLI failed before any trial existed
-    write_json(store.root / "private/jobs/key-oracle.pid.json", {"pid": 0, "running": False})
-    (store.root / "private/stop").touch()
+    (store.layout.evaluations / "key/oracle").mkdir(parents=True)  # the CLI failed before any trial existed
+    write_json(store.layout.jobs / "key-oracle.pid.json", {"pid": 0, "running": False})
+    (store.layout.stop).touch()
     async def native(argv, **kwargs):
         pytest.fail("a requested stop must not buy a resumed job")
     monkeypatch.setattr("trajevo.evaluation.harbor.run", native)
@@ -100,8 +100,8 @@ async def test_regrades_are_bounded_across_restarts(tmp_path, monkeypatch):
     harbor = Harbor(store, config, Deployment(store, config))
     ungraded = {"exception_info": {"exception_type": "VerifierTimeoutError"}}
     for job in ("solver-001", "solver-001-regrade-001"):  # the one allowed regrade already happened
-        write_json(store.root / "evaluations/key" / job / "result.json", {"finished_at": "2026-11-03T00:00:01"})
-        write_json(store.root / "evaluations/key" / job / "audit__Ab12Cd3/result.json", ungraded)
+        write_json(store.layout.evaluations / "key" / job / "result.json", {"finished_at": "2026-11-03T00:00:01"})
+        write_json(store.layout.evaluations / "key" / job / "audit__Ab12Cd3/result.json", ungraded)
     async def native(argv, **kwargs):
         pytest.fail("no second automatic regrade")
     async def drained(*args, **kwargs):
@@ -112,7 +112,7 @@ async def test_regrades_are_bounded_across_restarts(tmp_path, monkeypatch):
 
 
 def interrupted_trial(store, name="solver-001"):
-    trial = store.root / "evaluations/key" / name / "audit__Ab12Cd3"
+    trial = store.layout.evaluations / "key" / name / "audit__Ab12Cd3"
     write_json(trial / "config.json", {})
     dead = subprocess.Popen([sys.executable, "-c", "pass"])
     dead.wait()
@@ -131,7 +131,7 @@ async def test_a_trial_whose_executor_died_is_retried_only_when_the_operator_con
     async def native(argv, **kwargs):
         bought.append(argv)
         assert kwargs["detach"]
-        job = store.root / "evaluations/key/solver-001"
+        job = store.layout.evaluations / "key/solver-001"
         write_json(job / "result.json", {"finished_at": "2026-11-03T00:00:01", "started_at": "2026-11-03T00:00:00"})
         write_json(job / "audit__Zz99Yy8/result.json", {"verifier_result": {"rewards": {"task_completed_correctly": 1}}})
         return ""
@@ -146,8 +146,8 @@ async def test_a_trial_whose_executor_died_is_retried_only_when_the_operator_con
         assert bought == [] and trial.is_dir()
         return
     assert (await harbor.job("key", tmp_path, "solver-001"))["passed"]
-    assert len(bought) == 1 and bought[0][-3:-1] == ["--config", str(store.root / "private/jobs/key-solver-001.json")]
-    (archived,) = (store.root / "private/failed-trials/key-solver-001").iterdir()
+    assert len(bought) == 1 and bought[0][-3:-1] == ["--config", str(store.layout.jobs / "key-solver-001.json")]
+    (archived,) = (store.layout.failed_trials / "key-solver-001").iterdir()
     assert (archived / "audit__Ab12Cd3/config.json").is_file()  # the interrupted evidence is kept
 
 
@@ -181,7 +181,7 @@ async def test_cleanup_keeps_the_gateway_for_background_evaluations_unless_told_
     store, _ = store_at(tmp_path)
     interrupted_trial(store)
     process = subprocess.Popen(sleeper(tmp_path, 60))
-    write_json(store.root / "private/jobs/key-oracle.pid.json", {"pid": process.pid, "started_at": time.time(), "running": True})
+    write_json(store.layout.jobs / "key-oracle.pid.json", {"pid": process.pid, "started_at": time.time(), "running": True})
     docker = Docker(store)
     monkeypatch.setattr("trajevo.agents.deployment.run", docker)
     try:
@@ -190,7 +190,7 @@ async def test_cleanup_keeps_the_gateway_for_background_evaluations_unless_told_
         process.kill()
     run_id = store.data["id"]
     if terminate:
-        assert running == 0 and not read_json(store.root / "private/jobs/key-oracle.pid.json")["running"]
+        assert running == 0 and not read_json(store.layout.jobs / "key-oracle.pid.json")["running"]
         assert docker.removed() == [f"trajevo-{run_id}-eval", f"trajevo-{run_id}-gateway", "audit__ab12cd3__env-main-1",
                                     "audit__ab12cd3__env_default", "audit__ab12cd3__env-main:latest",
                                     f"trajevo-{run_id}"]  # another task's environment stays
@@ -202,7 +202,7 @@ async def test_cleanup_keeps_the_gateway_for_background_evaluations_unless_told_
 async def test_an_evaluation_that_cannot_be_ended_stays_tracked_with_its_gateway(tmp_path, monkeypatch):
     store, _ = store_at(tmp_path)
     process = subprocess.Popen(sleeper(tmp_path, 60))
-    pid_file = store.root / "private/jobs/key-oracle.pid.json"
+    pid_file = store.layout.jobs / "key-oracle.pid.json"
     write_json(pid_file, {"pid": process.pid, "running": True})
     docker = Docker(store)
     async def stubborn(pid, created=None, wait_s=15):
@@ -226,4 +226,4 @@ async def test_the_stop_command_ends_background_work(tmp_path, monkeypatch):
     monkeypatch.setattr("trajevo.agents.deployment.stop", stop)
     result = await runs.stop(store.root)
     assert calls == [True] and result["status"] == "stopped" and Store(store.root).data["status"] == "stopped"
-    assert (store.root / "private/stop").exists()  # submissions in flight buy nothing new
+    assert (store.layout.stop).exists()  # submissions in flight buy nothing new

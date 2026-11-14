@@ -68,7 +68,7 @@ def parse_review(text: str, required: list[str]) -> dict:
 async def review(store: Store, config: Config, deployment: Deployment, key: str, task: Path, track: str,
                  tools: dict | None = None, settings: dict | None = None, required: list[str] | None = None) -> dict:
     """The review of one frozen task, kept: a graded review is never bought again."""
-    saved = store.root / "evaluations" / key / "review.json"
+    saved = store.layout.evaluations / key / "review.json"
     if saved.is_file() and read_json(saved).get("graded"):
         ledger.ensure(store, key, "review", saved)
         return read_json(saved)

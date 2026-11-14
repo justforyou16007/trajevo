@@ -18,5 +18,4 @@ kind of task, collect how to find material, task-texts how to read original task
   from the reports. Messages from the host and the desk reach you while you work.
 - Share what later assignments should know with `trajevo note "<text>"`.
 - Never read or print credentials or configuration files. Reading the run's accepted tasks,
-  reports and transcripts is fine; never change them (`tasks/`, `evaluations/`, `submissions/`,
-  `ledger.jsonl`). Use Docker only through `trajevo`, and never touch other runs.
+  reports and transcripts is fine; never change them (the run's `evidence/`). Use Docker only through `trajevo`, and never touch other runs.

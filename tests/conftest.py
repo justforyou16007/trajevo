@@ -42,13 +42,16 @@ def config(**overrides):
     return Config.model_validate({"endpoints": {"main": {"upstream": "https://example.invalid"}}, **overrides})
 
 
-def run_at(tmp_path, cfg=None, name="run", directions=None, references=None):
-    """A run with directions and declared references, as the desk leaves it before `start`."""
+def run_at(tmp_path, cfg=None, name="run", directions=None, references=None, target=None):
+    """A run with directions, a target (the shares added up) and declared references, as the desk
+    leaves it before `start`."""
     from trajevo.core.fsutil import write_json
     from trajevo.core.state import Store
     store = Store.create(tmp_path / "runs" / name, cfg or config(), "Generate operations tasks", [])
-    write_json(store.root / "directions.json", directions or [{"id": "ops", "title": "Ops", "brief": "Ledger work", "count": 2}])
-    write_json(store.root / "references/scope.json", references or {"status": "not_applicable", "reason": "test"})
+    directions = directions or [{"id": "ops", "title": "Ops", "brief": "Ledger work", "count": 2}]
+    write_json(store.layout.directions, directions)
+    write_json(store.layout.target, {"target": target if target is not None else sum(item["count"] for item in directions)})
+    write_json(store.layout.references / "scope.json", references or {"status": "not_applicable", "reason": "test"})
     return store
 
 

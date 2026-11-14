@@ -414,3 +414,25 @@ async def test_a_silent_upstream_is_cut_off_after_the_first_byte_timeout(tmp_pat
     finally:
         await gateway.stop()
         await runner.cleanup()
+
+
+async def test_each_role_writes_its_recordings_to_its_own_folder(upstream, tmp_path: Path) -> None:
+    url, _ = upstream
+    gateway = Gateway({"producer": EndpointConfig(upstream=url, log_group="sessions"),
+                       "solver": EndpointConfig(upstream=url, log_group="trials"),
+                       "user": EndpointConfig(upstream=url, log_group="trials")}, tmp_path)
+    await gateway.start("127.0.0.1", 0)
+    try:
+        async with aiohttp.ClientSession() as session:
+            base = f"http://127.0.0.1:{gateway.port}/r"
+            for path in ("a001-producer/agent/producer", "job1/agent/solver", "job1/sim/user"):
+                async with session.post(f"{base}/{path}/v1/chat/completions", json=_body(False)) as resp:
+                    assert resp.status == 200
+    finally:
+        await gateway.stop()
+    assert len(read_jsonl(tmp_path / "sessions/a001-producer.jsonl")) == 1
+    trial = read_jsonl(tmp_path / "trials/job1.jsonl")  # the solver and its simulated user, one log
+    assert [(entry["seq"], entry["kind"]) for entry in trial] == [(0, "agent"), (1, "sim")]
+    assert not list(tmp_path.glob("*.jsonl"))
+    with pytest.raises(ValueError):
+        EndpointConfig(upstream=url, log_group="../elsewhere")

@@ -23,8 +23,9 @@ def config(tmp_path):
 
 def owned_run(tmp_path, config, name="orders", agent="agent-a"):
     store = Store.create(tmp_path / "runs" / name, load_config(config), "Audit pending orders")
-    write_json(store.root / "directions.json", [{"id": "s1", "title": "Order audit", "brief": "b", "count": 5}])
-    write_json(store.root / "references/scope.json", {"status": "not_applicable", "reason": "test"})
+    write_json(store.layout.directions, [{"id": "s1", "title": "Order audit", "brief": "b", "count": 5}])
+    write_json(store.layout.target, {"target": 5})
+    write_json(store.layout.references / "scope.json", {"status": "not_applicable", "reason": "test"})
     store.data.update(desk={"agent": agent, "project": "prj_1"})
     store.save()
     return store
@@ -32,7 +33,7 @@ def owned_run(tmp_path, config, name="orders", agent="agent-a"):
 
 def accept(store, number):
     store.save_submission(f"s1-t{number}", {"direction": "s1", "task": f"t{number}", "status": "accepted", "submitted_at": number})
-    ledger.record(store, f"s1-t{number}", "submission", store.root / "submissions" / f"s1-t{number}.json")
+    ledger.record(store, f"s1-t{number}", "submission", store.layout.submissions / f"s1-t{number}.json")
 
 
 class Client:
@@ -56,7 +57,7 @@ def test_run_changes_become_events_once_and_redacted(tmp_path, config):
     accept(store, 5)
     kinds = dict(notifier.scan())
     assert set(kinds) == {"progress", "direction_done"} and "Read a few of the newest trajectories" in kinds["progress"]
-    write_json(store.root / "private/access.json", {"producer": "issued-gateway-token"})
+    write_json(store.layout.access, {"producer": "issued-gateway-token"})
     store.data["assignments"]["s1-a001"] = {"id": "s1-a001", "direction": "s1", "kind": "fresh", "status": "blocked"}
     store.data["actors"]["s1-a001"] = {"declared": {"status": "blocked", "note": "may I print issued-gateway-token?"}}
     store.data["status"] = "incomplete"
@@ -65,11 +66,11 @@ def test_run_changes_become_events_once_and_redacted(tmp_path, config):
     assert "trajevo tell orders s1-a001" in kinds["assignment_blocked"] and "Cause: s1-a001 is blocked" in kinds["run_ended"]
     events = journal(store.root)
     assert [event["seq"] for event in events] == [1, 2, 3, 4] and {(event["run"], event["agent"]) for event in events} == {("orders", "agent-a")}
-    assert "issued-gateway-token" not in (store.root / "events.jsonl").read_text(encoding="utf-8")
+    assert "issued-gateway-token" not in (store.layout.events).read_text(encoding="utf-8")
     again = Notifier(Store(store.root), load_config(config), Client())
     again.store.data["status"] = "producing"  # a later process compares with what the last one saw
     assert [kind for kind, _ in again.scan()] == []
-    assert read_json(store.root / "private/desk-snapshot.json")["status"] == "producing"
+    assert read_json(store.layout.desk_state / "snapshot.json")["status"] == "producing"
 
 
 async def test_a_producing_run_sends_its_desk_a_report_every_interval(tmp_path, config):
@@ -80,20 +81,20 @@ async def test_a_producing_run_sends_its_desk_a_report_every_interval(tmp_path, 
     notifier.scan()  # the baseline
     store.save_submission("s1-t1", {"direction": "s1", "task": "t1", "track": "harness", "status": "accepted", "submitted_at": 1,
                                     "finished_at": time.time()})
-    ledger.record(store, "s1-t1", "submission", store.root / "submissions" / "s1-t1.json")
+    ledger.record(store, "s1-t1", "submission", store.layout.submissions / "s1-t1.json")
     store.save_submission("s1-t2", {"direction": "s1", "task": "t2", "status": "rejected", "finished_at": time.time(),
                                     "attempts": [{"graded": True, "passed": False}]})
     assert [kind for kind, _ in notifier.scan()] == []  # not due yet
-    report = read_json(store.root / "private/desk-report.json")
-    write_json(store.root / "private/desk-report.json", {**report, "at": report["at"] - 31 * 60})
+    report = read_json(store.layout.desk_state / "report.json")
+    write_json(store.layout.desk_state / "report.json", {**report, "at": report["at"] - 31 * 60})
     (kind, text), = notifier.scan()
     assert kind == "report" and "1/5 accepted tasks" in text and "- s1: 1/5 (cap 10); +1 -1; rejected for solver failed" in text
     assert "Places:" in text and "Machine:" in text and "trajevo load" in text
     assert "3 more assignments would start with more places" in text  # 4 tasks left, one place under the load
     assert "CPU" in text and "largest other programs by RAM" in text and "model calls in the interval: none" in text
-    write_json(store.root / "reports/usage.json", {"roles": {"producer": {"calls": 40, "errors": 4}}})
-    report = read_json(store.root / "private/desk-report.json")
-    write_json(store.root / "private/desk-report.json", {**report, "at": report["at"] - 31 * 60,
+    write_json(store.layout.usage, {"roles": {"producer": {"calls": 40, "errors": 4}}})
+    report = read_json(store.layout.desk_state / "report.json")
+    write_json(store.layout.desk_state / "report.json", {**report, "at": report["at"] - 31 * 60,
                                                           "calls": {"producer": {"calls": 10, "errors": 1}}})
     (kind, text), = notifier.scan()
     assert "model calls in the interval: producer 27/30 ok" in text
@@ -101,9 +102,9 @@ async def test_a_producing_run_sends_its_desk_a_report_every_interval(tmp_path, 
 
 async def test_notices_reach_the_conversation_only_when_it_can_take_them(tmp_path, config):
     store = owned_run(tmp_path, config)
-    write_json(store.root / "private/access.json", {"producer": "own-token"})
+    write_json(store.layout.access, {"producer": "own-token"})
     other = owned_run(tmp_path, config, "other")
-    write_json(other.root / "private/access.json", {"producer": "other-run-token"})
+    write_json(other.layout.access, {"producer": "other-run-token"})
     busy = Client("running")
     notifier = Notifier(store, load_config(config), busy)
     notifier.scan()
@@ -133,7 +134,7 @@ async def test_notices_reach_the_conversation_only_when_it_can_take_them(tmp_pat
 async def test_a_finished_run_is_freed_before_it_waits_to_tell_the_desk(tmp_path, config, monkeypatch):
     store = owned_run(tmp_path, config)
     monkeypatch.setenv("TRAJEVO_LAUNCHED_AT", "123.5")
-    write_json(store.root / "private/launch.json", {"pid": os.getpid(), "created": None, "running": True, "launched_at": "123.5",
+    write_json(store.layout.launch, {"pid": os.getpid(), "created": None, "running": True, "launched_at": "123.5",
                                                     "started_at": time.time()})
     assert runs.active(store)
     notifier = Notifier(store, load_config(config), Client("running"))
@@ -147,7 +148,7 @@ async def test_a_finished_run_is_freed_before_it_waits_to_tell_the_desk(tmp_path
     notifier.client = gone
     await notifier.finish(interval=0)  # the conversation is gone: nobody is left to tell
     assert gone.sent == [] and journal(store.root)[-1]["kind"] == "run_ended"
-    write_json(store.root / "private/launch.json", {"pid": os.getpid(), "running": True, "launched_at": "999.0"})
+    write_json(store.layout.launch, {"pid": os.getpid(), "running": True, "launched_at": "999.0"})
     notifier.client = Client("running")
     await notifier.finish(interval=0)  # a later process for the same conversation took over and announces the rest
     assert notifier.unannounced()
@@ -172,7 +173,7 @@ def test_launching_for_a_conversation_records_it(tmp_path, config, monkeypatch):
     runs.launch(store, config, owner={"agent": "agent-new", "project": "prj_1"})
     launched = Store(store.root)
     assert launched.data["desk"] == {"agent": "agent-new", "project": "prj_1"}
-    state = read_json(store.root / "private/launch.json")
+    state = read_json(store.layout.launch)
     argv, env = started[0]
     assert state["running"] and state["launched_at"] == env["TRAJEVO_LAUNCHED_AT"] and argv[-2:] == ["supervise", "orders"]
     assert "PASEO_AGENT_ID" not in env
@@ -204,7 +205,7 @@ async def test_the_supervisor_records_the_last_change_while_it_holds_the_run(tmp
     monkeypatch.setattr(Notifier, "watch", watch)
     monkeypatch.setattr(Notifier, "finish", finish)
     monkeypatch.setattr("trajevo.agents.deployment.stop", release)
-    write_json(store.root / "private/desk-snapshot.json", {"status": "producing", "progress": {}, "counts": {}, "blocked": {}, "failed": {}, "unscored": 0})
+    write_json(store.layout.desk_state / "snapshot.json", {"status": "producing", "progress": {}, "counts": {}, "blocked": {}, "failed": {}, "unscored": 0})
     args = cli.parser().parse_args(["--config", str(config), "--project", str(tmp_path), "supervise", "orders"])
     assert (await cli.dispatch(args))["status"] == "completed"
     assert held == [True, "finish"]  # scanned under the run lock, then freed
@@ -224,5 +225,5 @@ def test_a_process_that_finishes_at_once_still_frees_its_run(tmp_path, config, m
             self.pid = os.getpid()
     monkeypatch.setattr("trajevo.interfaces.runs.subprocess.Popen", Child)
     runs.launch(store, config)
-    state = read_json(store.root / "private/launch.json")
+    state = read_json(store.layout.launch)
     assert state["pid"] == os.getpid() and state["running"] is False and not runs.active(store)

@@ -28,8 +28,8 @@ def configuration(**values):
 def store_at(tmp_path, target=2):
     config = configuration()
     store = Store.create(tmp_path / "out", config, "Audit fresh invoices")
-    write_json(store.root / "directions.json", [{"id": "s1", "title": "Invoice audit", "brief": "Audit fresh invoices", "count": target}])
-    write_json(store.root / "references/scope.json", {"status": "not_applicable", "reason": "pure business request"})
+    write_json(store.layout.directions, [{"id": "s1", "title": "Invoice audit", "brief": "Audit fresh invoices", "count": target}])
+    write_json(store.layout.references / "scope.json", {"status": "not_applicable", "reason": "pure business request"})
     store.data["services"]["gateway"] = {"port": 8100}
     store.save()
     return store, config
@@ -173,7 +173,7 @@ async def test_native_regrade_reuses_saved_solver_artifacts(tmp_path, monkeypatc
 
 def test_usage_report_keeps_provider_counters_and_unknown_price(tmp_path):
     store, _ = store_at(tmp_path)
-    write_jsonl(store.root / "private/records/a.jsonl", [
+    write_jsonl(store.layout.trial_calls / "a.jsonl", [
         {"endpoint": "author", "status": 200, "response": {"usage": {"input_tokens": 11, "output_tokens": 3}}},
         {"endpoint": "author", "status": 502, "response": {"usage": None}},
         {"endpoint": "solver", "status": 200, "response": {"usage": {"input_tokens": 7}}},

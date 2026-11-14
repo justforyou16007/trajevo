@@ -79,7 +79,7 @@ async def host_session(deployment, actor_id: str, role: str, skills: tuple[str, 
     only."""
     store, config = deployment.store, deployment.config
     actor = store.data["actors"].get(actor_id, {})
-    home = store.root / "private/homes" / actor_id
+    home = store.layout.homes / actor_id
     work.mkdir(parents=True, exist_ok=True)
     for folder in (".claude", ".codex"):
         (home / folder).mkdir(parents=True, exist_ok=True)
@@ -97,7 +97,7 @@ async def host_session(deployment, actor_id: str, role: str, skills: tuple[str, 
             f'model = {json.dumps(config.role(role).model)}\nmodel_provider = "trajevo"\n'
             '[model_providers.trajevo]\nname = "TrajEvo gateway"\n'
             f'base_url = {json.dumps(env["OPENAI_BASE_URL"])}\nenv_key = "OPENAI_API_KEY"\nwire_api = "responses"\n', encoding="utf-8")
-    write_json(store.root / "private" / f"{actor_id}-env.json", env)
+    write_json(store.layout.env / f"{actor_id}.json", env)
     actor.update(location="local", role=role, workspace=str(work), home=str(home), title=title, external=True)
     store.data["actors"][actor_id] = actor
     store.save()

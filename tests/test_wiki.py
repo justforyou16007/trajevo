@@ -28,11 +28,11 @@ def run_at(root, config, name, directions, submissions=None, status="incomplete"
     store = Store.create(root / "runs" / name, load_config(config), f"Request for {name}")
     store.data["status"] = status
     store.save()
-    write_json(store.root / "directions.json", directions)
+    write_json(store.layout.directions, directions)
     for key, item in (submissions or {}).items():
         store.save_submission(key, item)
     if declared:
-        write_json(store.root / "references/scope.json", {"status": "not_applicable", "reason": "business request"})
+        write_json(store.layout.references / "scope.json", {"status": "not_applicable", "reason": "business request"})
     return store
 
 
@@ -88,8 +88,8 @@ def test_the_pack_stays_short(project):
 def test_original_task_text_cannot_enter_the_wiki(project):
     root, config = project
     store = run_at(root, config, "r1", [])
-    (store.root / "references/texts").mkdir(parents=True)
-    (store.root / "references/texts/t1.txt").write_text(ORIGINAL, encoding="utf-8")
+    (store.layout.reference_texts).mkdir(parents=True)
+    (store.layout.reference_texts / "t1.txt").write_text(ORIGINAL, encoding="utf-8")
     guard = original_text_guard(root, load_config(config))
     wiki = Wiki(root)
     with pytest.raises(WikiError, match="copies original task material"):
@@ -108,7 +108,7 @@ def test_the_desk_and_producers_record_through_the_command(project):
     assert "source:crm-bench" not in (root / ".trajevo/wiki/query_pack.md").read_text(encoding="utf-8")  # not yet shared
     refused = subprocess.run([*command, "lesson", "x"], capture_output=True, text=True, encoding="utf-8")
     assert refused.returncode == 2 and "needs --statement" in refused.stderr
-    write_json(store.root / "references/scope.json", {"status": "not_applicable", "reason": "business request"})
+    write_json(store.layout.references / "scope.json", {"status": "not_applicable", "reason": "business request"})
     shown = subprocess.run([*command[:-2], "--run", "desk", "show", "source:crm-bench"], capture_output=True, text=True, encoding="utf-8")
     assert shown.returncode == 0 and "# source:crm-bench" in shown.stdout  # published once the run declared its references
 
@@ -124,10 +124,10 @@ def test_drafts_stay_private_and_originals_are_quarantined_after_they_are_declar
     assert "idea:early-copy" in wiki.model(pending_run="r1")[0]
     assert "idea:early-copy" not in wiki.model()[0]
     assert not (wiki.root / "pages/idea/early-copy.md").exists()
-    texts = store.root / "references/texts"
+    texts = store.layout.reference_texts
     texts.mkdir(parents=True)
     (texts / "original.txt").write_text(ORIGINAL, encoding="utf-8")
-    write_json(store.root / "references/scope.json", {"status": "ready", "reason": "source extracted", "sha256": tree_digest(texts)})
+    write_json(store.layout.references / "scope.json", {"status": "ready", "reason": "source extracted", "sha256": tree_digest(texts)})
     wiki.regenerate()
     nodes, edges = wiki.model()
     assert "idea:early-copy" not in nodes and {"idea:own", "source:crm"} <= nodes.keys()
@@ -149,7 +149,7 @@ def test_new_sources_recheck_previously_published_pages_and_run_requests(project
     page = wiki.root / "pages/lesson/late-copy.md"
     assert page.is_file()
     later = run_at(root, config, "later", [], status="new", declared=False)
-    texts = later.root / "references/texts"
+    texts = later.layout.reference_texts
     texts.mkdir(parents=True)
     (texts / "original.txt").write_text(ORIGINAL, encoding="utf-8")  # written by the desk, not declared yet
     wiki.regenerate()

@@ -19,14 +19,14 @@ def test_directions_and_references_live_in_their_own_files(tmp_path):
     with pytest.raises(ConfigError, match="no direction"):
         store.direction("missing")
     # The supervisor's manifest never overwrites what the desk planned meanwhile.
-    plan(store, [{"id": "ops", "brief": "More ledger work", "count": 5}])
+    plan(store, {"directions": [{"id": "ops", "brief": "More ledger work", "count": 5}]})
     store.data["status"] = "producing"
     store.save()
     assert Store(store.root).direction("ops")["count"] == 5
 
 
 def test_directions_are_guidance_checked_for_shape_only():
-    assert validate({"directions": [{"id": "ops", "brief": "Ledger work", "count": 0}]})[0]["title"] == "ops"
+    assert validate([{"id": "ops", "brief": "Ledger work", "count": 0}])[0]["title"] == "ops"
     for wrong, message in (([], "non-empty"), ([{"id": "Ops", "brief": "b", "count": 1}], "lowercase"),
                            ([{"id": "a", "brief": "", "count": 1}], "brief"), ([{"id": "a", "brief": "b", "count": -1}], "count"),
                            ([{"id": "a", "brief": "b", "count": 1, "track": "harbor"}], "unknown direction fields"),
@@ -38,7 +38,7 @@ def test_directions_are_guidance_checked_for_shape_only():
 def test_a_refused_change_of_references_leaves_the_corpus_as_it_was(tmp_path):
     from trajevo.production import references
     store = run_at(tmp_path)
-    texts = store.root / "references/texts"
+    texts = store.layout.reference_texts
     texts.mkdir(parents=True)
     (texts / "a.txt").write_text("The original the submissions were checked against.", encoding="utf-8")
     references.declare(store, config(), texts, "the originals")
@@ -52,24 +52,13 @@ def test_a_refused_change_of_references_leaves_the_corpus_as_it_was(tmp_path):
     references.index(store, config())  # still the declared corpus
 
 
-def test_a_configuration_with_the_retired_pairs_setting_loads_and_its_runs_continue(tmp_path):
-    from trajevo.core.config import load_config
-    path = tmp_path / "local.yaml"
-    path.write_text("endpoints:\n  main:\n    upstream: https://example.invalid\nexport:\n  pairs: false\n", encoding="utf-8")
-    cfg = load_config(path)
-    store = run_at(tmp_path, cfg)
-    store.data["config"]["export"]["pairs"] = False  # as a run of 2.2 recorded it
-    store.data["config_sha256"] = "recorded by 2.2"
-    store.check_config(cfg)
-
-
 def test_the_export_holds_only_what_its_records_use(tmp_path):
     from trajevo.data.export import export_run
     store = run_at(tmp_path)
     for folder in ("tasks/ops-old-1", "environments/0123456789abcdef"):
-        (store.root / "export" / folder).mkdir(parents=True)
+        (store.layout.export / folder).mkdir(parents=True)
     assert export_run(store, config())["n_trajectories"] == 0
-    assert not any((store.root / "export/tasks").iterdir()) and not any((store.root / "export/environments").iterdir())
+    assert not any((store.layout.export / "tasks").iterdir()) and not any((store.layout.export / "environments").iterdir())
 
 
 def test_the_desk_sets_the_load_and_limits_may_change_when_continuing(tmp_path):
@@ -98,17 +87,17 @@ def test_a_snapshot_is_content_addressed_and_never_silently_replaced(tmp_path):
 def test_an_edited_verdict_is_noticed(tmp_path):
     store = run_at(tmp_path)
     for name in ("a", "b"):
-        path = store.root / "submissions" / f"{name}.json"
+        path = store.layout.submissions / f"{name}.json"
         write_json(path, {"status": "accepted"})
         ledger.record(store, name, "submission", path)
     good, problems = ledger.trusted(store)
     assert good == {"submissions/a.json", "submissions/b.json"} and problems == []
-    write_json(store.root / "submissions/a.json", {"status": "accepted", "edited": True})
+    write_json(store.layout.submissions / "a.json", {"status": "accepted", "edited": True})
     good, problems = ledger.trusted(store)
     assert good == {"submissions/b.json"} and "submissions/a.json was changed" in problems[0]
-    rows = [json.loads(line) for line in (store.root / "ledger.jsonl").read_text().splitlines()]
+    rows = [json.loads(line) for line in (store.layout.ledger).read_text().splitlines()]
     rows[1]["sha256"] = "0" * 64  # rewriting a link breaks the chain from there on
-    (store.root / "ledger.jsonl").write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+    (store.layout.ledger).write_text("\n".join(json.dumps(row) for row in rows) + "\n")
     good, problems = ledger.trusted(store)
     assert "submissions/b.json" not in good and any("broken" in problem for problem in problems)
 
@@ -136,7 +125,7 @@ def test_submissions_are_files_listed_oldest_first(tmp_path):
     store.save_submission("b", {"direction": "ops", "task": "t", "status": "rejected", "submitted_at": 1})
     store.save_submission("a", {"direction": "ops", "task": "t", "status": "accepted", "submitted_at": 2})
     assert list(store.submissions()) == ["b", "a"] and store.evaluated() == 2
-    assert read_json(store.root / "submissions/a.json")["status"] == "accepted"
+    assert read_json(store.layout.submissions / "a.json")["status"] == "accepted"
 
 
 def test_submissions_are_read_again_only_when_they_change(tmp_path, monkeypatch):
@@ -153,21 +142,21 @@ def test_submissions_are_read_again_only_when_they_change(tmp_path, monkeypatch)
     assert again["ops-a-1"]["status"] == "evaluating" and opened == []  # nothing read twice
     store.save_submission("ops-a-1", {"direction": "ops", "task": "a", "status": "accepted", "submitted_at": 1})
     assert store.submissions()["ops-a-1"]["status"] == "accepted" and store.submission("ops-a-1")["status"] == "accepted"
-    os.remove(store.root / "submissions" / "ops-b-1.json")
+    os.remove(store.layout.submissions / "ops-b-1.json")
     assert list(store.submissions()) == ["ops-a-1"] and store.submission("ops-b-1") is None
 
 
 def test_the_ledger_is_checked_again_when_it_or_a_verdict_changes(tmp_path):
     store = run_at(tmp_path)
     store.save_submission("ops-a-1", {"direction": "ops", "task": "a", "status": "accepted"})
-    path = store.root / "submissions/ops-a-1.json"
+    path = store.layout.submissions / "ops-a-1.json"
     ledger.record(store, "ops-a-1", "submission", path)
     assert ledger.trusted(store) == ({"submissions/ops-a-1.json"}, [])
     write_json(path, {"direction": "ops", "task": "a", "status": "accepted", "edited": True})
     good, problems = ledger.trusted(store)
     assert good == set() and "changed after the host wrote it" in problems[0]
-    rows = (store.root / "ledger.jsonl").read_text(encoding="utf-8").replace('"stage": "submission"', '"stage": "forged"')
-    (store.root / "ledger.jsonl").write_text(rows, encoding="utf-8")
+    rows = (store.layout.ledger).read_text(encoding="utf-8").replace('"stage": "submission"', '"stage": "forged"')
+    (store.layout.ledger).write_text(rows, encoding="utf-8")
     assert "the ledger is broken" in ledger.trusted(store)[1][0]
 
 
@@ -181,3 +170,28 @@ def test_a_run_continues_under_settings_added_since_it_started(tmp_path):
     store.check_config(cfg)  # the new settings at their defaults change nothing it produces with
     with pytest.raises(ConfigError, match="fork"):
         store.check_config(config(roles={"student": {"model": "target"}}))  # a student it never had does
+
+
+def test_a_run_keeps_each_kind_of_file_in_its_place(tmp_path):
+    from test_assignments import accept
+    from trajevo.agents.threads import Thread
+    from trajevo.data.export import export_run
+    from trajevo.interfaces.runs import tell
+    store = run_at(tmp_path)
+    cfg = config()
+    store.set_load(cfg, producers=2)
+    store.data["assignments"]["ops-a001"] = {"id": "ops-a001", "direction": "ops", "kind": "build", "status": "running"}
+    store.save()
+    key = accept(store, "ops", "audit", assignment="ops-a001")
+    tell(store, "ops", "Prefer month-end work.")
+    Thread(store.root, "ops-a001").queue("nudge", "Hand something in.", 1)
+    export_run(store, cfg)
+    with store.lock():
+        pass
+    assert {path.name for path in store.root.iterdir()} <= {
+        "run.json", "plan", "references", "shared", "work", "evidence", "export", "logs", "private"}
+    assert {path.name for path in store.layout.plan.iterdir()} == {"directions.json", "target.json", "load.json"}
+    assert (store.layout.tasks / key).is_dir() and store.layout.ledger.is_file() and store.layout.usage.is_file()
+    assert (store.layout.threads / "ops-a001.jsonl").is_file() and (store.workspace("ops") / "guidance.md").is_file()
+    entry = json.loads(store.layout.ledger.read_text(encoding="utf-8").splitlines()[0])
+    assert entry["file"] == f"submissions/{key}.json"  # relative to evidence/, where every verdict is

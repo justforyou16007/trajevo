@@ -54,8 +54,7 @@ class EvalContainer:
 
     async def ensure(self) -> None:
         """Start the container if it is not running; several submissions may ask at once."""
-        (self.store.root / "private").mkdir(exist_ok=True)
-        with FileLock(str(self.store.root / "private/eval-container.lock"), timeout=300):
+        with FileLock(str(self.store.layout.lock("eval-container")), timeout=300):
             item = await inspect(self.name)
             if item and item.get("Config", {}).get("Labels", {}).get("trajevo.run") != self.store.data["id"]:
                 raise ContainerError(f"container name collision: {self.name}")

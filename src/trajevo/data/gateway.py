@@ -5,8 +5,8 @@ from, so any execution side must produce logs in this format (needs the ``trajev
 Clients use ``{gateway}/r/{run_id}/{kind}/{endpoint}/{tail}``: ``kind`` is ``agent`` (the
 harness under test) or ``sim`` (the simulated user), ``endpoint`` names an upstream from the
 gateway config and ``tail`` is forwarded to it. Every call is appended to
-``<log_dir>/<run_id>.jsonl`` with the full request, the reassembled response, status and
-latency; upstream errors and client disconnects are logged too, so serving failures can be
+``<log_dir>/<log_group>/<run_id>.jsonl`` (the endpoint's ``log_group``, none by default) with the
+full request, the reassembled response, status and latency; upstream errors and client disconnects are logged too, so serving failures can be
 told apart from agent failures. ``GET /_inflight/{run_id}`` reports requests still running
 (wait for 0 before reading a log).
 
@@ -71,6 +71,7 @@ class EndpointConfig(_Cfg):
     api_key: SecretStr | None = Field(default=None, min_length=1)  # null for unauthenticated endpoints
     auth_header: Literal["both", "x-api-key", "bearer"] = "both"  # how the secret is sent upstream
     access_token: SecretStr | None = None  # per-role gateway capability, never the upstream key
+    log_group: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9-]{0,31}$")  # the folder of log_dir its logs go to
 
 
 class GatewayConfig(_Cfg):
@@ -239,8 +240,9 @@ class Gateway:
         self._session: ClientSession | None = None
         self._runner: web.AppRunner | None = None
 
-    def log_path(self, run_id: str) -> Path:
-        return self._log_dir / f"{run_id}{LOG_SUFFIX}"
+    def log_path(self, run_id: str, endpoint: str | None = None) -> Path:
+        group = self._endpoints[endpoint].log_group if endpoint in self._endpoints else None
+        return (self._log_dir / group if group else self._log_dir) / f"{run_id}{LOG_SUFFIX}"
 
     def app(self) -> web.Application:
         app = web.Application(client_max_size=256 * 1024 * 1024)
@@ -284,22 +286,23 @@ class Gateway:
         return web.json_response({"inflight": self._inflight.get(request.match_info["run_id"], 0)})
 
     async def _append(self, run_id: str, record: dict[str, Any]) -> None:
-        lock = self._locks.setdefault(run_id, asyncio.Lock())
-        path = self.log_path(run_id)
+        path = self.log_path(run_id, record.get("endpoint"))
+        log_key = str(path)  # one log per record and folder
+        lock = self._locks.setdefault(log_key, asyncio.Lock())
         async with lock:
-            if run_id in self._seq and not path.exists():
+            if log_key in self._seq and not path.exists():
                 # The host moved the log away (a trial bought again keeps the failed run beside it):
                 # the new log starts at 0, and nothing in it may be stored against the old one.
-                self._seq.pop(run_id)
-                self._recent.forget(run_id)
-            if run_id not in self._seq:
-                self._seq[run_id] = await asyncio.to_thread(_count_lines, path)
-            seq = self._seq[run_id]
+                self._seq.pop(log_key)
+                self._recent.forget(log_key)
+            if log_key not in self._seq:
+                self._seq[log_key] = await asyncio.to_thread(_count_lines, path)
+            seq = self._seq[log_key]
             if "request" in record:  # kept as its difference from a recent request of the same log
-                stored, delta = self._recent.compact(run_id, seq, record["request"])
+                stored, delta = self._recent.compact(log_key, seq, record["request"])
                 record = {**record, "request": stored, **({"delta": delta} if delta else {})}
             line = json.dumps({"seq": seq, **record}, ensure_ascii=False) + "\n"
-            self._seq[run_id] += 1
+            self._seq[log_key] += 1
             await asyncio.to_thread(_append_line, path, line)
 
     def _upstream_headers(self, request: web.Request, endpoint: EndpointConfig) -> dict[str, str]:

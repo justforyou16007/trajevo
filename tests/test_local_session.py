@@ -21,7 +21,7 @@ def session(tmp_path, mode="ok", offline=False):
     work.mkdir()
     store.data["actors"]["a-a001"] = {"role": "producer", "workspace": str(work), "location": "local", "offline": offline}
     log = tmp_path / "received.jsonl"
-    write_json(store.root / "private/a-a001-env.json", {"FAKE_MODE": mode, "FAKE_ARGV_LOG": str(log),
+    write_json(store.layout.env / "a-a001.json", {"FAKE_MODE": mode, "FAKE_ARGV_LOG": str(log),
                                                         "ANTHROPIC_BASE_URL": "http://127.0.0.1:1/r/a/agent/producer"})
     return store, LocalSession(store, cfg, "a-a001"), log
 
@@ -55,7 +55,7 @@ async def test_a_live_session_answers_messages_in_one_process(tmp_path):
     assert argv[argv.index("--session-id") + 1] == store.data["actors"]["a-a001"]["session"]
     assert "--input-format" in argv and "--disallowedTools" not in argv
     assert first["message"] == "Read the brief." and str(inbox) in second["message"]
-    text = transcript(store.root / "private/sessions/a-a001")
+    text = transcript(store.layout.sessions / "a-a001")
     assert "[tool] Write" in text and "[result] written" in text and text.count("[turn ended] ok") == 2
     await client.stop()
 
@@ -68,7 +68,7 @@ async def test_a_message_reaches_a_session_while_it_works(tmp_path):
     note = tmp_path / "note.md"
     note.write_text("hand something in", encoding="utf-8")
     await client.send(note)  # no waiting for the turn to end
-    sent = store.root / "private/sessions/a-a001/sent"
+    sent = store.layout.sessions / "a-a001/sent"
     for _ in range(50):
         if len(list(sent.glob("*.json"))) == 2:
             break
@@ -102,7 +102,7 @@ async def test_a_failed_answer_reads_as_an_error_and_a_crash_resumes_the_session
     assert state["status"] == "error" and state["turn"].startswith("1.")
     note = tmp_path / "again.md"
     note.write_text("continue", encoding="utf-8")
-    write_json(store.root / "private/a-a001-env.json", {**json.loads((store.root / "private/a-a001-env.json").read_text()), "FAKE_MODE": "ok"})
+    write_json(store.layout.env / "a-a001.json", {**json.loads((store.layout.env / "a-a001.json").read_text()), "FAKE_MODE": "ok"})
     await client.send(note)  # its process ended: a new one resumes the session with this message
     assert (await settle(client))["status"] == "idle"
     resumed = received(log)[-1]["argv"]

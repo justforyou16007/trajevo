@@ -167,7 +167,10 @@ async def test_the_desk_gateway_keeps_one_port_across_restarts(project, monkeypa
 
     def item(argv):
         port = argv[argv.index("-p") + 1].split(":")[1]
+        mounts = [{"Destination": value.split("target=")[1].split(",")[0]}
+                  for flag, value in zip(argv, argv[1:]) if flag == "--mount"]
         return {"Config": {"Labels": {"trajevo.run": store.data["id"]}}, "State": {"Running": True}, "Image": "sha256:gw",
+                "Mounts": mounts,
                 "HostConfig": {"PortBindings": {"8100/tcp": [{"HostIp": "127.0.0.1", "HostPort": port}]}},
                 "NetworkSettings": {"Ports": {"8100/tcp": [{"HostPort": port or "40001"}]}}}
     async def run(argv, **kwargs):
@@ -189,7 +192,7 @@ async def test_the_desk_gateway_keeps_one_port_across_restarts(project, monkeypa
     containers[name] = item(["-p", "127.0.0.1::8100"])
     store.data["services"]["gateway"] = {"port": 36919}
     service = await Deployment(store, config, persistent=True, roles=("desk",)).gateway()
-    assert set(read_json(store.root / "private/gateway-config/gateway.json")["endpoints"]) == {"desk"}  # other roles never restart it
+    assert set(read_json(store.layout.gateway_config / "gateway.json")["endpoints"]) == {"desk"}  # other roles never restart it
     started = next(argv for argv in calls if argv[1] == "run")
     assert ["docker", "rm", "-f", name] in calls and "unless-stopped" in started
     assert "127.0.0.1:36919:8100" in started and service["port"] == 36919  # the port the provider names
@@ -208,3 +211,10 @@ async def test_the_desk_gateway_keeps_one_port_across_restarts(project, monkeypa
     monkeypatch.setattr("trajevo.agents.deployment.inspect", rebuilt)
     service = await Deployment(fresh, config, persistent=True).gateway()
     assert ["docker", "rm", "-f", fresh_name] in calls and service["port"] == kept  # a rebuilt image takes over, same port
+    monkeypatch.setattr("trajevo.agents.deployment.inspect", inspect)
+    containers[fresh_name]["Mounts"] = [{"Destination": "/config"}, {"Destination": "/records"}]  # an earlier layout
+    calls.clear()
+    service = await Deployment(fresh, config, persistent=True).gateway()
+    started = next(argv for argv in calls if argv[1] == "run")
+    assert ["docker", "rm", "-f", fresh_name] in calls and service["port"] == kept
+    assert "type=bind,source=" + str(fresh.layout.trial_calls) + ",target=/records/trials" in started

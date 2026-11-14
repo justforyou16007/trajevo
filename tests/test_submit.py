@@ -39,7 +39,7 @@ class Fake:
 
         async def review(store, cfg, deployment, key, task, track, tools, settings, required=None):
             self.required = required
-            saved = store.root / "evaluations" / key / "review.json"
+            saved = store.layout.evaluations / key / "review.json"
             if saved.is_file():
                 return read_json(saved)
             self.bought.append("review")
@@ -48,7 +48,7 @@ class Fake:
             return result
 
         async def trial(key, name, task, environment_dir, environment, settings, mode, role="solver"):
-            saved = store_root(sub) / "evaluations" / key / f"{name}.json"
+            saved = sub.store.layout.evaluations / key / f"{name}.json"
             if saved.is_file() and read_json(saved).get("graded"):
                 return read_json(saved)
             self.bought.append(name)
@@ -127,11 +127,11 @@ async def test_copies_of_the_originals_are_refused_before_anything_is_bought(tmp
                 "with the entry ID and the amount. Leave other kinds of entries as they are, including refunds and "
                 "chargebacks that are still pending with the card network until the end of the month.")
     store = run_at(tmp_path, references={"status": "ready", "reason": "t", "sha256": ""})
-    texts = store.root / "references/texts"
+    texts = store.layout.reference_texts
     texts.mkdir(parents=True)
     (texts / "original.txt").write_text(original, encoding="utf-8")
     from trajevo.core.state import tree_digest
-    write_json(store.root / "references/scope.json", {"status": "ready", "reason": "t", "sha256": tree_digest(texts)})
+    write_json(store.layout.references / "scope.json", {"status": "ready", "reason": "t", "sha256": tree_digest(texts)})
     work = workspace(store)
     (work / "tasks/clear-duplicates/instruction.md").write_text(original, encoding="utf-8")
     sub = Submission(store, config())
@@ -178,13 +178,13 @@ async def test_a_kept_verdict_is_recorded_if_a_crash_lost_it_and_refused_if_edit
     sub = Submission(store, config())
     Fake(monkeypatch, sub, {"oracle": PASS, "nop": FAIL, "solver-001": PASS})
     report = await sub.submit("ops", work / "tasks/clear-duplicates")
-    (store.root / "ledger.jsonl").unlink()  # as if the process died before recording anything
+    (store.layout.ledger).unlink()  # as if the process died before recording anything
     assert ledger.accepted(store) == {}
     sub2 = Submission(store, config())
     fake2 = Fake(monkeypatch, sub2, {})
     again = await sub2.submit("ops", work / "tasks/clear-duplicates")
     assert again["status"] == "accepted" and len(ledger.accepted(store)) == 1 and fake2.bought == []
-    path = store.root / "submissions" / f"{report['key']}.json"
+    path = store.layout.submissions / f"{report['key']}.json"
     write_json(path, {**read_json(path), "note": "edited"})
     sub3 = Submission(store, config())
     Fake(monkeypatch, sub3, {})
@@ -252,7 +252,7 @@ async def test_a_task_an_earlier_run_accepted_is_not_made_again(tmp_path, monkey
     assert report["status"] == "rejected" and fake.bought == [] and "accepted in run first" in report["text"]
     seed = next(item["id"] for item in Library(tmp_path).items("task"))
     key, meta, _ = await sub2.hand_in("ops", again / "tasks/clear-duplicates")
-    assert submit_module.siblings(second, config(), second.root / "tasks" / key, {**meta, "seed": seed})["passed"]
+    assert submit_module.siblings(second, config(), second.layout.tasks / key, {**meta, "seed": seed})["passed"]
 
 
 async def test_a_task_name_belongs_to_the_assignment_that_first_handed_it_in(tmp_path, monkeypatch):
@@ -285,16 +285,16 @@ async def test_checking_a_harbor_task_runs_reference_and_nop_without_counting(tm
     monkeypatch.setattr("trajevo.evaluation.harbor.Harbor.preflight", nothing)
     monkeypatch.setattr("trajevo.production.submit.Submission.gateway", nothing)
     monkeypatch.setattr("trajevo.evaluation.harbor.validate_task", lambda task_dir, cfg, images=(): None)
-    target = store.root / "private/checks/ops-1"
+    target = store.layout.checks / "ops-1"
     result = await cli.check_harbor(store, config(), task, target)
     assert result["problems"] == [] and [name for name, _ in ran] == ["oracle", "nop"] and all(root == target for _, root in ran)
-    assert (target / "task/instruction.md").is_file() and store.submissions() == {} and not (store.root / "ledger.jsonl").exists()
+    assert (target / "task/instruction.md").is_file() and store.submissions() == {} and not (store.layout.ledger).exists()
 
     async def broken_nop(self, key, task_dir, name, root=None):
         return {"graded": name == "oracle", "passed": name == "oracle", "problem": "docker failed", "trial": str(root / name)}
 
     monkeypatch.setattr("trajevo.evaluation.harbor.Harbor.job", broken_nop)
-    again = await cli.check_harbor(store, config(), task, store.root / "private/checks/ops-2")
+    again = await cli.check_harbor(store, config(), task, store.layout.checks / "ops-2")
     assert again["problems"] == ["doing nothing could not be judged: docker failed"]
 
 
@@ -307,7 +307,7 @@ async def test_two_evaluations_of_one_request_cannot_both_be_accepted(tmp_path, 
     first = await sub.hand_in("ops", work / "tasks/clear-duplicates")
     second = await sub.hand_in("ops", work / "tasks/twin")
     for key, meta, _ in (first, second):  # both pass the duplicate check before either is accepted
-        assert submit_module.siblings(store, config(), store.root / "tasks" / key, meta)["passed"]
+        assert submit_module.siblings(store, config(), store.layout.tasks / key, meta)["passed"]
     assert (await sub.run(*first))["status"] == "accepted"
     late = await sub.run(*second)
     assert late["status"] == "rejected" and "repeats" in late["text"] and len(ledger.accepted(store)) == 1
@@ -574,9 +574,9 @@ def test_an_rl_export_holds_every_counted_task_whatever_became_of_its_solver_tra
     item["student"] = submit_module.student_summary([PASS, FAIL, FAIL, FAIL], RL)
     store.save_submission(key, item)
     from trajevo.production import ledger as ledger_module
-    ledger_module.record(store, key, "submission", store.root / "submissions" / f"{key}.json")
+    ledger_module.record(store, key, "submission", store.layout.submissions / f"{key}.json")
     monkeypatch.setattr(export, "trajectory", lambda *a, **k: ([], ["model recording changed after evaluation"]))
     summary = export.export_run(store, RL)
-    out = store.root / "export"
+    out = store.layout.export
     assert summary["n_trajectories"] == 0 and summary["rl_tasks"] == 1  # no SFT trajectory, still an RL task
     assert (out / "tasks" / key).is_dir() and json.loads((out / "rl_tasks.jsonl").read_text(encoding="utf-8"))["task"] == key

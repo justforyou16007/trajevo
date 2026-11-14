@@ -1,4 +1,4 @@
-"""Producer sessions as plain CLI processes, their event streams in `private/sessions/<actor>/`.
+"""Producer sessions as plain CLI processes, their event streams in `logs/sessions/<actor>/`.
 
 - Claude Code runs **live**: one `claude -p --input-format stream-json` process per session, its
   stdin held by a small relay (`agents/relay.py`) that passes on every message the host drops in the
@@ -57,7 +57,7 @@ class LocalSession:
         """`config` may be None for a session that is only stopped: stopping needs its process alone."""
         self.store, self.config, self.actor_id = store, config, actor_id
         self.actor = store.data["actors"][actor_id]
-        self.dir = store.root / "private/sessions" / actor_id
+        self.dir = store.layout.sessions / actor_id
         self._reconcile()
 
     def _reconcile(self) -> None:
@@ -103,7 +103,7 @@ class LocalSession:
         return argv  # its messages come on stdin, through the relay
 
     def _env(self) -> dict[str, str]:
-        return host_env(read_json(self.store.root / "private" / f"{self.actor_id}-env.json"))
+        return host_env(read_json(self.store.layout.env / f"{self.actor_id}.json"))
 
     def _queue(self, text: str) -> None:
         inbox = self.dir / "inbox"

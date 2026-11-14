@@ -1,15 +1,8 @@
 """A run on disk: its manifest, content-addressed snapshots, submissions, the evaluation ledger and
-the load the desk sets.
-
-    run.json              request, inputs, sessions, assignments, status
-    directions.json       the desk's directions, replaced whenever it plans again; target.json the run's target
-    load.json             producer sessions and evaluation slots at once, changed by `trajevo load`
-    tasks/<key>/          a submitted task, frozen;   environments/<digest>/   a frozen environment
-    submissions/<key>.json  one submission's verdicts;   evaluations/<key>/   its evidence
-    ledger.jsonl          a hash chain over every verdict, so an edited result is noticed
-"""
+the load the desk sets. `Layout` says where each of them is kept."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import hashlib
 from pathlib import Path
 import secrets
@@ -24,16 +17,225 @@ from filelock import FileLock
 from trajevo.core.config import Config, ConfigError
 from trajevo.core.fsutil import DIRECTORY, FILE, copy_tree, read_json, remove_tree, walk_tree, write_json
 
-SCHEMA = 7
-ARCHIVE = "runs/_archive"  # runs of older formats, kept for what they made and learned
+# The layout of a run directory and what its files mean. Raise it when a run made before could no
+# longer be continued as it is; additions that can be missing (with a default) do not raise it.
+RUN_FORMAT = 1
 DEBRIS = ("__pycache__", ".pytest_cache")  # left by running code, never part of a frozen snapshot
 
 
+@dataclass(frozen=True)
+class Layout:
+    """Where a run keeps what, grouped by who may read it:
+
+        run.json     the run's state: format, request, configuration, assignments, sessions
+        plan/        what the desk decides: directions.json, target.json, load.json
+        references/  the original tasks (texts/), their scope.json and the desk's analysis.md
+        shared/      for every assignment to read and add to: collected materials/, reusable components/
+        work/        each direction's world and notes, and each assignment's workspace
+        evidence/    what counting and export rest on, never changed once written: frozen tasks,
+                     environments and base image contexts, submissions, evaluations, the model calls
+                     of trials and reviews, and the ledger over every verdict
+        export/      the training data
+        logs/        what running it left: the supervisor's log, events for the desk, message
+                     threads, session event streams and model calls, job logs, failed trials,
+                     image builds, check output and model usage
+        private/     credentials and process control, never shared: gateway tokens and
+                     configuration, session homes and environments, launch and stop markers,
+                     evaluation slots, undelivered messages, locks
+    """
+    root: Path
+
+    @property
+    def run_json(self) -> Path:
+        return self.root / "run.json"
+
+    # The desk's plan
+    @property
+    def plan(self) -> Path:
+        return self.root / "plan"
+
+    @property
+    def directions(self) -> Path:
+        return self.plan / "directions.json"
+
+    @property
+    def target(self) -> Path:
+        return self.plan / "target.json"
+
+    @property
+    def load(self) -> Path:
+        return self.plan / "load.json"
+
+    # What assignments read
+    @property
+    def references(self) -> Path:
+        return self.root / "references"
+
+    @property
+    def reference_texts(self) -> Path:
+        return self.references / "texts"
+
+    @property
+    def shared(self) -> Path:
+        return self.root / "shared"
+
+    @property
+    def materials(self) -> Path:
+        return self.shared / "materials"
+
+    @property
+    def components(self) -> Path:
+        return self.shared / "components"
+
+    @property
+    def work(self) -> Path:
+        return self.root / "work"
+
+    # Evidence
+    @property
+    def evidence(self) -> Path:
+        return self.root / "evidence"
+
+    @property
+    def tasks(self) -> Path:
+        return self.evidence / "tasks"
+
+    @property
+    def environments(self) -> Path:
+        return self.evidence / "environments"
+
+    @property
+    def bases(self) -> Path:
+        return self.evidence / "bases"
+
+    @property
+    def submissions(self) -> Path:
+        return self.evidence / "submissions"
+
+    @property
+    def evaluations(self) -> Path:
+        return self.evidence / "evaluations"
+
+    @property
+    def trial_calls(self) -> Path:
+        """Model calls of solver, student, simulated user and judge: what trajectories are made of."""
+        return self.evidence / "model-calls"
+
+    @property
+    def ledger(self) -> Path:
+        return self.evidence / "ledger.jsonl"
+
+    @property
+    def export(self) -> Path:
+        return self.root / "export"
+
+    # Logs
+    @property
+    def logs(self) -> Path:
+        return self.root / "logs"
+
+    @property
+    def supervisor_log(self) -> Path:
+        return self.logs / "supervisor.log"
+
+    @property
+    def events(self) -> Path:
+        return self.logs / "events.jsonl"
+
+    @property
+    def threads(self) -> Path:
+        return self.logs / "threads"
+
+    @property
+    def sessions(self) -> Path:
+        return self.logs / "sessions"
+
+    @property
+    def session_calls(self) -> Path:
+        """Model calls of producer sessions (and the desk's): how the tasks were made."""
+        return self.logs / "model-calls"
+
+    @property
+    def job_logs(self) -> Path:
+        return self.logs / "jobs"
+
+    @property
+    def failed_trials(self) -> Path:
+        return self.logs / "failed-trials"
+
+    @property
+    def builds(self) -> Path:
+        return self.logs / "builds"
+
+    @property
+    def checks(self) -> Path:
+        return self.logs / "checks"
+
+    @property
+    def usage(self) -> Path:
+        return self.logs / "usage.json"
+
+    # Private
+    @property
+    def private(self) -> Path:
+        return self.root / "private"
+
+    @property
+    def access(self) -> Path:
+        return self.private / "access.json"
+
+    @property
+    def gateway_config(self) -> Path:
+        return self.private / "gateway"
+
+    @property
+    def homes(self) -> Path:
+        return self.private / "homes"
+
+    @property
+    def env(self) -> Path:
+        return self.private / "env"
+
+    @property
+    def launch(self) -> Path:
+        return self.private / "launch.json"
+
+    @property
+    def stop(self) -> Path:
+        return self.private / "stop"
+
+    @property
+    def slots(self) -> Path:
+        return self.private / "slots"
+
+    @property
+    def jobs(self) -> Path:
+        """Running evaluations and Harbor jobs: their process records and controls."""
+        return self.private / "jobs"
+
+    @property
+    def decisions(self) -> Path:
+        return self.private / "decisions"
+
+    @property
+    def outbox(self) -> Path:
+        return self.private / "outbox"
+
+    @property
+    def desk_state(self) -> Path:
+        return self.private / "desk"
+
+    @property
+    def empty_task(self) -> Path:
+        return self.private / "empty-task"
+
+    def lock(self, name: str) -> Path:
+        return self.private / "locks" / f"{name}.lock"
+
+
 def run_dirs(project: Path) -> list[Path]:
-    """Every run directory of a project, archived ones too: what reads what runs made (the wiki,
-    its source checks) must see them all."""
-    return sorted(path.parent for pattern in ("runs/*/run.json", f"{ARCHIVE}/*/run.json")
-                  for path in project.glob(pattern))
+    """Every run directory of the project."""
+    return sorted(path.parent for path in project.glob("runs/*/run.json"))
 
 
 # Limits that may change when a run continues; nothing they produce depends on them.
@@ -41,8 +243,7 @@ ADJUSTABLE = {"paseo": ("max_runs",), "sessions": ("max_running", "poll_s"), "ha
               "harness": ("timeout_s", "concurrency"),
               "budget": ("seconds", "evaluations", "author_nudges", "infrastructure_retries", "unfinished_assignments"),
               "assignments": ("max_revisions", "extra_revisions", "decide_minutes", "remind_minutes", "backstop_minutes",
-                              "grace_minutes", "max_depth", "saturation", "over_share"),
-              "export": ("pairs",)}  # retired: runs recorded with it continue without it
+                              "grace_minutes", "max_depth", "saturation", "over_share")}
 
 
 def tree_digest(root: Path, skip: tuple[str, ...] = ()) -> str:
@@ -101,17 +302,16 @@ def recorded_with_defaults(recorded: dict) -> dict:
 
 
 class Store:
-    def __init__(self, root: Path, *, any_schema: bool = False):
-        """A run of this format; with `any_schema`, a run of any format, only to read what it made
-        (the wiki and the library), never to continue it."""
+    def __init__(self, root: Path):
         self.root = root.resolve()
-        self.path = self.root / "run.json"
+        self.layout = Layout(self.root)
+        self.path = self.layout.run_json
         self.data = read_json(self.path)
         # Each submission file's text by name, with the size and modification time it was read at:
         # a long-lived process (the supervisor, the progress page) reads only what changed.
         self._texts: dict[str, tuple[tuple[int, int], str]] = {}
-        if self.data.get("schema_version") != SCHEMA and not any_schema:
-            raise ConfigError("unsupported run format; create a new run")
+        if self.data.get("format") != RUN_FORMAT:
+            raise ConfigError(f"{self.root.name} is not a run of this TrajEvo (run format {RUN_FORMAT}); create a new run")
 
     @classmethod
     def create(cls, root: Path, config: Config, prompt: str, inputs: list[str] | None = None) -> Store:
@@ -119,8 +319,8 @@ class Store:
         if root.exists() and any(root.iterdir()):
             raise ConfigError(f"{root} is not empty; a new run needs a new name")
         root.mkdir(parents=True, exist_ok=True)
-        write_json(root / "run.json", {
-            "schema_version": SCHEMA, "id": secrets.token_hex(6), "created_at": time.time(),
+        write_json(Layout(root).run_json, {
+            "format": RUN_FORMAT, "id": secrets.token_hex(6), "created_at": time.time(),
             "prompt": prompt, "inputs": list(inputs or []), "cwd": str(Path.cwd().resolve()),
             "config": config.public(), "config_sha256": config.fingerprint(), "status": "new",
             "elapsed_s": 0, "actors": {}, "assignments": {}, "paused": {}, "services": {},
@@ -136,11 +336,11 @@ class Store:
 
     def lock(self) -> FileLock:
         """Held by the run's supervisor while it works on the run."""
-        return FileLock(str(self.root / ".run.lock"), timeout=0)
+        return FileLock(str(self.layout.lock("run")), timeout=0)
 
     def manifest_lock(self) -> FileLock:
         """Serializes writes of run.json, which the supervisor and short commands both make."""
-        return FileLock(str(self.root / ".manifest.lock"), timeout=30, is_singleton=True)
+        return FileLock(str(self.layout.lock("manifest")), timeout=30, is_singleton=True)
 
     def update(self, **changes) -> None:
         """Change run.json fields from a process that is not the run's supervisor."""
@@ -165,28 +365,28 @@ class Store:
     # Load: what runs at once, set by the desk
 
     def load(self, config: Config) -> dict:
-        path = self.root / "load.json"
+        path = self.layout.load
         current = read_json(path) if path.exists() else {}
         return {"producers": current.get("producers", config.sessions.max_running),
                 "trials": current.get("trials", config.harness.concurrency),
                 "harbor": current.get("harbor", config.harbor.concurrency)}
 
     def set_load(self, config: Config, **values: int | None) -> dict:
-        with FileLock(str(self.root / "load.json.lock"), timeout=10):
+        with FileLock(str(self.layout.lock("load")), timeout=10):
             current = self.load(config)
             for name, value in values.items():
                 if value is not None:
                     if isinstance(value, bool) or not isinstance(value, int) or value < (0 if name == "producers" else 1):
                         raise ConfigError(f"{name} must be a whole number of at least {0 if name == 'producers' else 1}")
                     current[name] = value
-            write_json(self.root / "load.json", current)
+            write_json(self.layout.load, current)
             return current
 
     # Directions and references: their own files, written by the desk's commands while the
     # supervisor, which owns run.json, may be running.
 
     def directions(self) -> list[dict]:
-        path = self.root / "directions.json"
+        path = self.layout.directions
         return read_json(path) if path.is_file() else []
 
     def direction(self, name: str) -> dict:
@@ -196,20 +396,17 @@ class Store:
         raise ConfigError(f"no direction {name} in {self.root.name}")
 
     def target(self) -> int:
-        """How many accepted tasks the run wants in all: the desk's target, or the directions' shares
-        added up."""
-        path = self.root / "target.json"
-        if path.is_file():
-            return int(read_json(path)["target"])
-        return sum(item.get("count") or 0 for item in self.directions())
+        """How many accepted tasks the run wants in all (0 before the desk has planned)."""
+        path = self.layout.target
+        return int(read_json(path)["target"]) if path.is_file() else 0
 
     def references(self) -> dict | None:
-        path = self.root / "references/scope.json"
+        path = self.layout.references / "scope.json"
         return read_json(path) if path.is_file() else None
 
     def workspace(self, direction: str) -> Path:
         """What a direction's assignments share: notes, claims and the desk's guidance."""
-        return self.root / "work" / direction
+        return self.layout.work / direction
 
     def assignments(self) -> dict[str, dict]:
         return self.data.get("assignments", {})
@@ -228,15 +425,14 @@ class Store:
         the environment it runs on)."""
         def key(content: str) -> str:
             return f"{direction}-{name}-{hashlib.sha256((content + extra).encode()).hexdigest()[:16]}"
-        content, frozen = freeze(source, self.root / "tasks", key)
+        _, frozen = freeze(source, self.layout.tasks, key)
         return frozen.name, frozen
 
     def environment(self, source: Path) -> tuple[str, Path]:
-        return freeze(source, self.root / "environments", lambda content: content[:16])
+        return freeze(source, self.layout.environments, lambda content: content[:16])
 
     def submission_lock(self, key: str) -> FileLock:
-        (self.root / "submissions").mkdir(exist_ok=True)
-        return FileLock(str(self.root / "submissions" / f".{key}.lock"), timeout=-1)
+        return FileLock(str(self.layout.lock(f"submission-{key}")), timeout=-1)
 
     def _text(self, name: str, path: str, stamp: tuple[int, int]) -> str:
         known = self._texts.get(name)
@@ -248,7 +444,7 @@ class Store:
         return text
 
     def submission(self, key: str) -> dict | None:
-        path = self.root / "submissions" / f"{key}.json"
+        path = self.layout.submissions / f"{key}.json"
         try:
             stat = path.stat()
             return json.loads(self._text(path.name, str(path), (stat.st_size, stat.st_mtime_ns)))
@@ -256,14 +452,14 @@ class Store:
             return None
 
     def save_submission(self, key: str, data: dict) -> None:
-        write_json(self.root / "submissions" / f"{key}.json", data)
+        write_json(self.layout.submissions / f"{key}.json", data)
         self._texts.pop(f"{key}.json", None)
 
     def submissions(self) -> dict[str, dict]:
         """Every submission, oldest first. Each call returns new objects: callers may change them."""
         found, seen = [], set()
         try:
-            entries = list(os.scandir(self.root / "submissions"))
+            entries = list(os.scandir(self.layout.submissions))
         except FileNotFoundError:
             entries = []
         for entry in entries:

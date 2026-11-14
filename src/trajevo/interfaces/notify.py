@@ -2,7 +2,7 @@
 
 Every run started from a desk records that conversation (`run.json` `desk.agent`). While the run's
 `trajevo start` process holds the run it compares the run's state and appends what changed to
-`runs/<run>/events.jsonl`, each event addressed to that conversation; the journal is the only
+`runs/<run>/logs/events.jsonl`, each event addressed to that conversation; the journal is the only
 record. Whenever the conversation can take a message the process sends it the events it has not
 announced yet (and the desk has not already read with `events`). A notice whose sending failed or
 was cut off is sent again: a repeated notice costs one short desk turn, a lost one could leave an
@@ -25,7 +25,7 @@ from trajevo.core.config import Config
 from trajevo.core.fsutil import append_jsonl, read_json, read_jsonl, write_json, write_text
 from trajevo.core.process import host_env, run
 from trajevo.core.secrets import redact, run_secrets, scrub
-from trajevo.core.state import Store
+from trajevo.core.state import Layout, Store
 
 ENDED = ("completed", "incomplete", "budget_exhausted", "stopped", "interrupted")
 GONE = ("archived", "deleted")
@@ -40,20 +40,19 @@ FINISH_PAUSE_MAX_S = 300  # after a run ends, between tries to tell a conversati
 
 def journal(root: Path, agent: str | None = None) -> list[dict]:
     """The run's events, oldest first; with `agent`, only those addressed to that conversation."""
-    return [event for event in read_jsonl(root / "events.jsonl")
+    return [event for event in read_jsonl(Layout(root).events)
             if isinstance(event.get("seq"), int) and (agent is None or event.get("agent") == agent)]
 
 
 def acknowledged(root: Path, agent: str) -> int:
     """The last event of this run the conversation has read with `events`."""
-    path = root / "private/events-ack.json"
+    path = Layout(root).desk_state / "events-ack.json"
     return read_json(path).get(agent, 0) if path.exists() else 0
 
 
 def acknowledge(root: Path, agent: str, seq: int) -> None:
-    path = root / "private/events-ack.json"
-    path.parent.mkdir(exist_ok=True)
-    with FileLock(str(path) + ".lock", timeout=10):  # several desk conversations may read at once
+    path = Layout(root).desk_state / "events-ack.json"
+    with FileLock(str(Layout(root).lock("events-ack")), timeout=10):  # several desk conversations may read at once
         write_json(path, {**(read_json(path) if path.exists() else {}), agent: seq})
 
 
@@ -93,7 +92,7 @@ def why_ended(store: Store, status: str) -> str:
     causes += [f"{name} is blocked: {(actors.get(name, {}).get('declared') or {}).get('note', '')}"
                for name, item in store.assignments().items() if item["status"] == "blocked"]
     causes += [f"{name}: {actor['failed']}" for name, actor in actors.items() if actor.get("failed")][-3:]
-    log = store.root / "private/console.log"
+    log = store.layout.supervisor_log
     if not causes and log.exists():
         causes = [line for line in log.read_text(encoding="utf-8", errors="replace").splitlines() if "Error" in line][-2:]
     return (" Cause: " + " | ".join(causes)[:1500]) if causes else ""
@@ -103,7 +102,7 @@ def changes(store: Store, before: dict, after: dict) -> list[tuple[str, str]]:
     """Events worth the desk's attention between two snapshots of one run, as (kind, text)."""
     run_name, found = store.root.name, []
     if after["status"] != before.get("status") and after["status"] in ENDED:
-        summary = store.root / "export/summary.json"
+        summary = store.layout.export / "summary.json"
         data = read_json(summary) if summary.exists() else {}
         found.append(("run_ended", f"{run_name}: run ended with status {after['status']} ({data.get('accepted_tasks', 0)}/"
                                    f"{data.get('target_tasks') or '-'} accepted tasks, {data.get('n_trajectories', 0)} trajectories)."
@@ -180,8 +179,8 @@ class Notifier:
     def __init__(self, store: Store, config: Config, client: DeskClient | None = None):
         self.store, self.config, self.agent = store, config, store.data["desk"]["agent"]
         self.client = client or DeskClient(config, self.agent)
-        self.saved = store.root / "private/desk-snapshot.json"
-        self.notified = store.root / "private/desk-notified.json"
+        self.saved = store.layout.desk_state / "snapshot.json"
+        self.notified = store.layout.desk_state / "notified.json"
         self.actor: dict = {}  # delivery state (turn grace) for `observe`
         self.launched = os.environ.get("TRAJEVO_LAUNCHED_AT")  # set by `runs.launch`
 
@@ -195,7 +194,7 @@ class Notifier:
         new = changes(self.store, read_json(self.saved), current) + self.due_report(current)
         if new:
             seq = max((event["seq"] for event in journal(self.store.root)), default=0)
-            append_jsonl(self.store.root / "events.jsonl", [
+            append_jsonl(self.store.layout.events, [
                 {"seq": seq + index + 1, "ts": time.time(), "run": self.store.root.name, "agent": self.agent, "kind": kind, "text": text}
                 for index, (kind, text) in enumerate(new)])
         write_json(self.saved, current)
@@ -204,7 +203,7 @@ class Notifier:
     def due_report(self, current: dict) -> list[tuple[str, str]]:
         """The run report, every `desk.review_minutes` while the run produces."""
         from trajevo.interfaces.digest import model_calls, report
-        path = self.store.root / "private/desk-report.json"
+        path = self.store.layout.desk_state / "report.json"
         state = read_json(path) if path.is_file() else None
         now = time.time()
         if state is None or current["status"] != "producing":
@@ -212,7 +211,7 @@ class Notifier:
             return []
         if now - state["at"] < self.config.desk.review_minutes * 60:
             return []
-        text = report(self.store, self.config, state["at"], state.get("calls") or state.get("errors", {}))
+        text = report(self.store, self.config, state["at"], state["calls"])
         write_json(path, {"at": now, "calls": model_calls(self.store)})
         return [("report", redact(self.store.root, text))]
 
@@ -239,10 +238,10 @@ class Notifier:
             lines = "\n".join(f"- {event['text']}" for event in events)
             body = (f"# TrajEvo: {len(events)} new event(s) for run `{self.store.root.name}`\n\n{lines}\n\n"
                     "Act on them (`trajevo events` lists every event not read yet) and tell the user what matters.\n")
-            path = self.store.root / "outbox" / f"desk-{self.agent}" / f"inbox/{events[-1]['seq']:05}.md"
+            path = self.store.layout.outbox / f"desk-{self.agent}" / f"inbox/{events[-1]['seq']:05}.md"
             write_text(path, scrub(body, self.secrets()))
             await self.client.send(path)
-            with FileLock(str(self.notified) + ".lock", timeout=10):  # an older process may still announce its own
+            with FileLock(str(self.store.layout.lock("desk-notified")), timeout=10):  # an older process may still announce its own
                 write_json(self.notified, {**(read_json(self.notified) if self.notified.exists() else {}), self.agent: events[-1]["seq"]})
             self.actor["turn"] = {"sent_at": time.time(), "seen_running": False}
         return status
@@ -260,10 +259,10 @@ class Notifier:
     def superseded(self) -> bool:
         """Whether a later `trajevo start` for the same conversation took the run over; it announces
         what is left. One started from another conversation announces only its own events."""
-        path = self.store.root / "private/launch.json"
+        path = self.store.layout.launch
         if not (self.launched and path.exists() and read_json(path).get("launched_at") != self.launched):
             return False
-        return (read_json(self.store.root / "run.json").get("desk") or {}).get("agent") == self.agent
+        return (read_json(self.store.layout.run_json).get("desk") or {}).get("agent") == self.agent
 
     async def finish(self, interval: float = PAUSE_S) -> None:
         """After the run was freed: wait until every event is announced, the conversation is gone,

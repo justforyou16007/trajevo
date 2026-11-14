@@ -197,11 +197,11 @@ class Harbor:
 
     def _may_buy(self, what: str) -> None:
         """Every paid launch, first attempts and retries alike, honours a requested stop."""
-        if (self.store.root / "private/stop").exists():
+        if self.store.layout.stop.exists():
             raise RuntimeError(f"production stop requested; no new Harbor {what} started")
 
     def _archive(self, directory: Path, job_id: str) -> None:
-        history = self.store.root / "private/failed-trials" / job_id / str(time.time_ns())
+        history = self.store.layout.failed_trials / job_id / str(time.time_ns())
         history.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(directory, history)
 
@@ -209,7 +209,7 @@ class Harbor:
         """One native Harbor job of `task` (oracle, nop or the solver), its evidence under `root`
         (the revision's evaluations by default)."""
         job_id = f"{key}-{name}"
-        root = root or self.store.root / "evaluations" / key
+        root = root or self.store.layout.evaluations / key
         directory = root / name
         model_env = {}
         agent = {"name": name} if name in ("oracle", "nop") else None
@@ -228,8 +228,9 @@ class Harbor:
                 "REWARDKIT_MODEL": self.config.role("judge").model}},
         }
         model_env["TRAJEVO_JUDGE_KEY"] = judge_env["ANTHROPIC_API_KEY"]
-        control = self.store.root / "private/jobs" / f"{job_id}.json"
+        control = self.store.layout.jobs / f"{job_id}.json"
         write_json(control, payload)
+        logs = self.store.layout.job_logs
         started = time.monotonic()
         pid_file = control.with_suffix(".pid.json")
         paid = {"env": host_env(model_env), "timeout": self.config.harbor.timeout_s, "pid_file": pid_file, "detach": True}
@@ -247,14 +248,14 @@ class Harbor:
                     # Native CLI failed before any trial existed: resume pending work, not a second attempt.
                     self._may_buy("job")
                     await run(self.config.harbor.command + ["jobs", "resume", "-p", str(directory)],
-                              log=control.with_suffix(".resume.log"), **paid)
+                              log=logs / f"{job_id}.resume.log", **paid)
                 elif self.retry_failed:
                     # Its executor died mid-trial (stopped or killed); continuing authorizes buying it again.
                     self._archive(directory, job_id)
         if not directory.exists():
             self._may_buy("job")
             await run(self.config.harbor.command + ["run", "--config", str(control), "--yes"],
-                      log=self.store.root / "private/jobs" / f"{job_id}.log", **paid)
+                      log=logs / f"{job_id}.log", **paid)
         paths = sorted(p.parent for p in directory.glob("*/result.json"))
         if not (directory / "result.json").exists() or len(paths) != 1:
             raise RuntimeError(f"incomplete Harbor job: {directory}; no implicit second paid attempt "
@@ -264,11 +265,11 @@ class Harbor:
         if self.retry_failed and not result["graded"] and kind and not any(x in kind for x in ("Verifier", "Reward")):
             # Explicit operator resume authorizes a new attempt after a definite infrastructure error.
             # Keep the native evidence that Harbor's error filter removes.
-            history = self.store.root / "private/failed-trials" / job_id / str(time.time_ns())
+            history = self.store.layout.failed_trials / job_id / str(time.time_ns())
             shutil.copytree(paths[0], history)
             self._may_buy("job")
             await run(self.config.harbor.command + ["jobs", "resume", "-p", str(directory), "-f", kind],
-                      log=control.with_suffix(".resume.log"), **paid)
+                      log=logs / f"{job_id}.resume.log", **paid)
             paths = sorted(p.parent for p in directory.glob("*/result.json"))
             if len(paths) != 1:
                 raise RuntimeError("native retry did not produce exactly one trial")
@@ -292,7 +293,7 @@ class Harbor:
             write_json(regrade_config, regrade)
             self._may_buy("regrade")
             await run(self.config.harbor.command + ["run", "--config", str(regrade_config), "--yes"],
-                      log=regrade_config.with_suffix(".log"), **{**paid, "pid_file": regrade_config.with_suffix(".pid.json")})
+                      log=logs / regrade_config.with_suffix(".log").name, **{**paid, "pid_file": regrade_config.with_suffix(".pid.json")})
             trials = list((root / regrade_name).glob("*/result.json"))
             if len(trials) != 1:
                 raise RuntimeError("native regrade did not produce one result")
@@ -302,7 +303,7 @@ class Harbor:
             return {**result, "graded": False, "problem": "model recording is still in flight"}
         native = read_json(directory / "result.json")
         elapsed = (datetime.fromisoformat(native["finished_at"]) - datetime.fromisoformat(native["started_at"])).total_seconds() if native.get("finished_at") and native.get("started_at") else time.monotonic() - started
-        result.update(log=str(self.store.root / "private/records" / f"{job_id}.jsonl"),
+        result.update(log=str(self.store.layout.trial_calls / f"{job_id}.jsonl"),
                       elapsed_s=round(elapsed, 3), job=str(directory))
         log = Path(result["log"])
         if log.is_file():

@@ -11,13 +11,13 @@
                              contexts the worlds and tasks use, each kept once
 
 Every item has an `item.json`: its id (`references:…`, `world:…`, `task:…`), the run and direction
-it came from, its track, its `format` (FORMAT for runs made with the current task layout, lower for
-older ones), the TrajEvo version, its status (ready or retired) and the desk's note. The host adds a
-run's items when the run ends (`trajevo library add <run>` for any other run); the desk notes and
-retires them; nothing is deleted. A new run starts from it: the reference texts and the analyses as
-they are, a direction's world (`world` in its direction), accepted tasks as seed parents (`seeds`).
-Adopt assignments bring a seed up to date and hand it in again: it passes the new run's checks in
-full and is a parent to derive from, never counted among the run's tasks."""
+it came from, its track, its `format` (the library format it was made in), the TrajEvo version, its
+status (ready or retired) and the desk's note. The host adds a run's items when the run ends
+(`trajevo library add <run>` for any other run); the desk notes and retires them; nothing is
+deleted. A new run starts from it: the reference texts and the analyses as they are, a direction's
+world (`world` in its direction), accepted tasks as seed parents (`seeds`). Adopt assignments hand a
+seed in again: it passes the new run's checks in full and is a parent to derive from, never counted
+among the run's tasks."""
 from __future__ import annotations
 
 from collections import Counter
@@ -29,34 +29,18 @@ from filelock import FileLock
 from trajevo import __version__
 from trajevo.core.config import ConfigError
 from trajevo.core.fsutil import copy_tree, read_json, write_json
-from trajevo.core.state import SCHEMA, Store
+from trajevo.core.state import Store
 
 LIBRARY = Path(".trajevo/library")
 KINDS = {"references": "references", "world": "worlds", "task": "tasks"}
-# The task and environment layout an item was made with. Raise it when a change of TrajEvo means
-# earlier tasks or environments must be brought up to date, and say what changed.
-FORMAT = 1
-FORMAT_CHANGES = {
-    0: "made before TrajEvo 2.2 (run format 5 or 6): its task and environment layout may differ from what the "
-       "harness-task and harbor-task skills describe now; compare them and bring it up to date",
-}
+# The layout of library items and of the tasks and environments in them. Raise it when items made
+# before can no longer be used as they are; items of another format are refused.
+LIBRARY_FORMAT = 1
 
 
 def project_of(store: Store) -> Path:
-    """The project a run belongs to: runs live in `<project>/runs/` (or `<project>/runs/_archive/`)."""
-    parent = store.root.parent
-    return parent.parent.parent if parent.name == "_archive" else parent.parent
-
-
-def format_of(schema: int) -> int:
-    return FORMAT if schema >= SCHEMA else 0
-
-
-def outdated(item: dict) -> str | None:
-    """What an item made with an older layout needs, or None when it is current."""
-    if item.get("format", 0) >= FORMAT:
-        return None
-    return "; ".join(FORMAT_CHANGES.get(number, f"format {number}") for number in range(item.get("format", 0), FORMAT))
+    """The project a run belongs to: runs live in `<project>/runs/`."""
+    return store.root.parent.parent
 
 
 class Library:
@@ -83,8 +67,12 @@ class Library:
         return read_json(path)
 
     def usable(self, ident: str) -> dict:
-        """An item a run may start from: present, not retired, and with what it needs in the library."""
+        """An item a run may start from: of this library format, not retired, and with what it
+        needs in the library."""
         item = self.item(ident)
+        if item.get("format") != LIBRARY_FORMAT:
+            raise ConfigError(f"{ident} is of library format {item.get('format')}, not {LIBRARY_FORMAT}; "
+                              "this TrajEvo cannot start from it")
         if item.get("status") == "retired":
             raise ConfigError(f"{ident} is retired ({item.get('retired_reason', '')}); choose another item")
         if item["kind"] in ("world", "task") and item["track"] == "harness":
@@ -119,8 +107,6 @@ class Library:
             else:
                 row.update(track=item.get("track"), direction=item.get("direction"), depth=item.get("depth"),
                            solver_tool_calls=item.get("solver_tool_calls"), request=item.get("request"))
-            if problem := outdated(item):
-                row["outdated"] = problem
             for field in ("note", "status"):
                 if item.get(field) and (field != "status" or item[field] != "ready"):
                     row[field] = item[field]
@@ -131,7 +117,7 @@ class Library:
         item = self.item(ident)
         where = self.path(ident)
         files = sorted(path.relative_to(where).as_posix() for path in where.rglob("*") if path.is_file())
-        return {**item, "path": str(where), "files": files[:200], **({"outdated": outdated(item)} if outdated(item) else {})}
+        return {**item, "path": str(where), "files": files[:200]}
 
     # The desk's upkeep
 
@@ -153,9 +139,8 @@ class Library:
 
     def add(self, run: Path) -> dict:
         """Add what a run made: its reference corpus, the worlds its directions ran on and its
-        accepted tasks, each once. A run of an older format is added with its format, so a later
-        run knows it needs bringing up to date."""
-        store = Store(run, any_schema=True)
+        accepted tasks, each once."""
+        store = Store(run)
         with self._lock():
             added: Counter = Counter()
             accepted = accepted_tasks(store)
@@ -166,12 +151,12 @@ class Library:
             return {"run": store.root.name, "added": dict(added), "library": str(self.root)}
 
     def _stamp(self, store: Store, kind: str, ident: str, **fields) -> dict:
-        return {"kind": kind, "id": ident, "run": store.root.name, "format": format_of(store.data.get("schema_version", 0)),
+        return {"kind": kind, "id": ident, "run": store.root.name, "format": LIBRARY_FORMAT,
                 "version": __version__, "status": "ready", "added_at": time.time(), **fields}
 
     def _add_references(self, store: Store, accepted: list[tuple[str, dict]], added: Counter) -> None:
         scope = store.references() or {}
-        texts = store.root / "references/texts"
+        texts = store.layout.reference_texts
         if scope.get("status") != "ready" or not scope.get("sha256") or not texts.is_dir():
             return
         ident = f"references:{scope['sha256'][:16]}"
@@ -184,7 +169,7 @@ class Library:
                                reason=scope.get("reason"), inputs=store.data.get("inputs", []), runs=[])
             added["references"] += 1
         item["runs"] = sorted({*item.get("runs", []), store.root.name})
-        analysis = store.root / "references/analysis.md"
+        analysis = store.layout.references / "analysis.md"
         if analysis.is_file():
             (where / "analyses").mkdir(parents=True, exist_ok=True)
             (where / "analyses" / f"{store.root.name}.md").write_bytes(analysis.read_bytes())
@@ -199,23 +184,23 @@ class Library:
 
     def _environment(self, store: Store, digest: str | None) -> None:
         if digest and not (self.root / "environments" / digest[:16]).exists():
-            source = store.root / "environments" / digest[:16]
+            source = store.layout.environments / digest[:16]
             if source.is_dir():
                 copy_tree(source, self.root / "environments" / digest[:16])
 
     def _base(self, store: Store, record: dict) -> None:
         name = record["digest"][:12]
-        if not (self.root / "bases" / name).exists() and (store.root / "bases" / name).is_dir():
-            copy_tree(store.root / "bases" / name, self.root / "bases" / name)
+        if not (self.root / "bases" / name).exists() and (store.layout.bases / name).is_dir():
+            copy_tree(store.layout.bases / name, self.root / "bases" / name)
 
     def _add_task(self, store: Store, key: str, item: dict, added: Counter) -> None:
         ident = f"task:{key}"
         where = self.path(ident)
-        if (where / "item.json").is_file() or not (store.root / "tasks" / key).is_dir():
+        if (where / "item.json").is_file() or not (store.layout.tasks / key).is_dir():
             return
-        copy_tree(store.root / "tasks" / key, where / "task")
+        copy_tree(store.layout.tasks / key, where / "task")
         for name in ("report.json", "solver-001.md"):
-            evidence = store.root / "evaluations" / key / name
+            evidence = store.layout.evaluations / key / name
             if evidence.is_file():
                 (where / name).write_bytes(evidence.read_bytes())
         self._environment(store, item.get("environment"))
@@ -256,7 +241,7 @@ class Library:
                 fields["environment"] = item.get("environment")
                 self._environment(store, item.get("environment"))
             else:
-                records = run_bases(store, store.root / "tasks" / key) or bases(store, name)[-1:]
+                records = run_bases(store, store.layout.tasks / key) or bases(store, name)[-1:]
                 if not records:
                     continue
                 fields.update(base=records[-1]["digest"], tag=records[-1]["tag"])
@@ -275,9 +260,8 @@ class Library:
                                    if key_ in previous} if previous else {})})
 
     def add_world(self, source: Path, name: str, note: str = "") -> dict:
-        """Add a harness environment made outside a run (an older TrajEvo's environment library, a
-        hand-made one) as `world:<name>`, of the format before 2.2: a build assignment that starts
-        from it brings it up to date."""
+        """Add a harness environment made outside a run (a hand-made one) as `world:<name>`: a
+        build assignment that starts from it checks it against the harness-task skill first."""
         from trajevo.core.state import freeze
         source = source.resolve()
         if not (source / "environment.json").is_file():
@@ -293,7 +277,7 @@ class Library:
                     where.mkdir(parents=True, exist_ok=True)
                     (where / file).write_bytes((source / file).read_bytes())
             write_json(where / "item.json", {
-                "kind": "world", "id": ident, "run": None, "format": 0, "version": __version__, "status": "ready",
+                "kind": "world", "id": ident, "run": None, "format": LIBRARY_FORMAT, "version": __version__, "status": "ready",
                 "added_at": time.time(), "direction": name, "title": name, "track": "harness", "environment": digest,
                 "accepted": 0, "tasks": [], "source": str(source), **({"note": note} if note else {})})
             return {"added": {"worlds": 1}, "id": ident}
@@ -322,22 +306,22 @@ class Library:
         return f"{direction} starts from {ident}"
 
     def bring_base(self, store: Store, digest: str, tag: str, direction: str) -> None:
-        """A library base image context in the run's `bases/`, under its own tag, so its tasks are
+        """A library base image context in the run's evidence, under its own tag, so its tasks are
         built on an approved image (the image itself is built again when missing)."""
         name = digest[:12]
         source = self.root / "bases" / name
         if not source.is_dir():
             raise ConfigError(f"the base image context {name} is missing from the library")
-        if not (store.root / "bases" / name).exists():
-            copy_tree(source, store.root / "bases" / name)
-        record = store.root / "bases" / f"{name}-{direction}.json"
+        if not (store.layout.bases / name).exists():
+            copy_tree(source, store.layout.bases / name)
+        record = store.layout.bases / f"{name}-{direction}.json"
         if not record.exists():
             write_json(record, {"tag": tag, "direction": direction, "digest": digest, "library": True, "built_at": time.time()})
 
     def adopt(self, store: Store, assignment: dict, work: Path) -> str:
         """An adopt assignment's workspace: a copy of its seed task under its own name, the
-        environment it ran on (harness, the assignment's own to bring up to date) or its base image
-        contexts (Harbor), and its earlier report and transcript in `earlier/`."""
+        environment it ran on (harness, the assignment's own to fix if the new run's checks need it)
+        or its base image contexts (Harbor), and its earlier report and transcript in `earlier/`."""
         ident = assignment["seed"]
         item, where = self.item(ident), self.path(ident)
         target = work / "tasks" / item["task"]
@@ -358,13 +342,9 @@ class Library:
 
 
 def accepted_tasks(store: Store) -> list[tuple[str, dict]]:
-    """A run's accepted tasks, oldest first: for a run of the current format, those the ledger
-    counts; for an older one, those its submissions call accepted."""
-    if store.data.get("schema_version") == SCHEMA:
-        from trajevo.production.assignments import pool
-        members = [member for items in pool(store).values() for member in items]
-    else:
-        members = [(key, item) for key, item in store.submissions().items() if item.get("status") == "accepted"]
+    """A run's accepted tasks the ledger counts, oldest first."""
+    from trajevo.production.assignments import pool
+    members = [member for items in pool(store).values() for member in items]
     return sorted(members, key=lambda member: member[1].get("submitted_at", 0))
 
 

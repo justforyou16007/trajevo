@@ -1,6 +1,7 @@
-"""The evaluation ledger: every verdict the host writes is appended to `ledger.jsonl` as a link of a
-hash chain, holding the digest of the file it wrote. Export and status recheck the chain and the
-files, so a verdict edited afterwards, by a person or by an agent on this machine, is not used.
+"""The evaluation ledger: every verdict the host writes is appended to `evidence/ledger.jsonl` as a
+link of a hash chain, holding the digest of the file it wrote (its path relative to `evidence/`).
+Export and status recheck the chain and the files, so a verdict edited afterwards, by a person or by
+an agent on this machine, is not used.
 
 This notices changes; it cannot stop someone who rewrites the whole chain."""
 from __future__ import annotations
@@ -26,12 +27,12 @@ def _hash(entry: dict) -> str:
 
 def record(store: Store, key: str, stage: str, path: Path) -> None:
     """Append the digest of a verdict file the host just wrote."""
-    ledger = store.root / "ledger.jsonl"
-    with FileLock(str(ledger) + ".lock", timeout=60):
+    ledger = store.layout.ledger
+    with FileLock(str(store.layout.lock("ledger")), timeout=60):
         rows = read_jsonl(ledger)
         previous = rows[-1]["hash"] if rows else GENESIS
         entry = {"seq": len(rows) + 1, "ts": time.time(), "key": key, "stage": stage,
-                 "file": path.relative_to(store.root).as_posix(), "sha256": file_digest(path), "prev": previous}
+                 "file": path.relative_to(store.layout.evidence).as_posix(), "sha256": file_digest(path), "prev": previous}
         entry["hash"] = _hash(entry)
         append_jsonl(ledger, [entry])
 
@@ -42,7 +43,7 @@ _VERIFIED: dict[str, tuple[tuple[int, int], dict[str, str], list[str]]] = {}
 def verify(store: Store) -> tuple[dict[str, str], list[str]]:
     """The recorded digest of every verdict file whose chain is intact, and what is wrong. The chain
     is checked again whenever the ledger's size or modification time changes."""
-    path = store.root / "ledger.jsonl"
+    path = store.layout.ledger
     try:
         stat = path.stat()
         stamp = (stat.st_size, stat.st_mtime_ns)
@@ -68,13 +69,13 @@ def _verify(path: Path) -> tuple[dict[str, str], list[str]]:
 
 
 def trusted(store: Store) -> tuple[set[str], list[str]]:
-    """Verdict files (relative paths) that match the ledger, and every mismatch found. A file is
+    """Verdict files (paths relative to `evidence/`) that match the ledger, and every mismatch found. A file is
     hashed again whenever its size or modification time changes; a long-lived process (the
     supervisor, the progress page) does not rehash a thousand unchanged verdicts every round."""
     latest, problems = verify(store)
     good = set()
     for relative, digest in latest.items():
-        path = store.root / relative
+        path = store.layout.evidence / relative
         try:
             current = _digest(path)
         except FileNotFoundError:
@@ -106,7 +107,7 @@ def ensure(store: Store, key: str, stage: str, path: Path) -> None:
     latest, problems = verify(store)
     if problems:
         raise ConfigError(problems[0])
-    relative = path.relative_to(store.root).as_posix()
+    relative = path.relative_to(store.layout.evidence).as_posix()
     if relative not in latest:
         record(store, key, stage, path)
     elif latest[relative] != file_digest(path):

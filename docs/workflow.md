@@ -30,8 +30,8 @@
 | --- | --- |
 | `runs/<run>/run.json` | 需求原文、输入、运行状态、派单和会话的记录（监督进程维护） |
 | `references/texts/`、`scope.json` | 原题查重文本及其哈希；`analysis.md` 是总控的分析 |
-| `directions.json`、`target.json` | 方向和总目标 |
-| `load.json` | 并发：出题会话数 `producers`、自建线试次 `trials`、Harbor 作业 `harbor` |
+| `plan/directions.json`、`plan/target.json` | 方向和总目标 |
+| `plan/load.json` | 并发：出题会话数 `producers`、自建线试次 `trials`、Harbor 作业 `harbor` |
 
 ## 2. 生产：监督进程和派单
 
@@ -43,7 +43,7 @@
 | --- | --- | --- | --- |
 | **build** | 每个方向同一时刻最多一个：父题不够 `parents`、没有可派生的题，或派生饱和时 | 读参考材料，建或扩展方向的世界，写 `summary.md`，出一道父题 | 能 |
 | **derive** | 方向有通过的题就派，和 build 并行；同一道题可以同时被几个派单派生，最多派生 `max_depth` 代 | 复制一道通过的题和它跑过的世界，出一道更难或不同的新题；世界不能改 | 不能 |
-| **adopt** | 方向的每个种子一个，最先派出 | 把项目库里的种子题连同它的环境更新到当前格式，重新完整测评；通过后当父题，不计入题数、不导出 | 不能 |
+| **adopt** | 方向的每个种子一个，最先派出 | 把项目库里的种子题连同它的环境在本运行重新完整测评，只改测评要求改的地方；通过后当父题，不计入题数、不导出 | 不能 |
 
 一个派单最多提交 `max_revisions`（默认 3）个被评分的版本，未评分的不算。用完仍没通过时，派单暂停、让出名额，由总控决定：`trajevo tell` 让同一个会话再交一版，`trajevo end` 结束它（`--drop-parent` 同时不再从它的父题派生）。总控没表态时，差一点就过的（只是 solver 没过，部分分不低于 0.8，或工具调用次数用完）自动再给一版，其余结束。
 
@@ -55,16 +55,17 @@
 | --- | --- |
 | `work/<direction>/` | 方向共用：世界（自建线 `environment/`，Harbor 线 `base/`）、`summary.md`（参考材料的形态摘要，派生派单靠它了解参考材料）、`notes.md`、`claims.md`、`guidance.md`（总控的指导） |
 | `work/<direction>/<assignment>/` | 派单的工作区：`assignment.md`（派单页）、`CLAUDE.md`/`AGENTS.md`（角色）、`tasks/<name>/`；derive 还有世界的副本和 `parent/`（父题的报告和 solver 转写），adopt 有 `earlier/` |
-| `materials/`、`components/` | build 派单收集的材料（`materials/sources.md` 记来源和许可）和可复用组件 |
-| `threads/<assignment>.jsonl` | 宿主和总控发给会话的每条消息及送达状态 |
-| `private/sessions/<assignment>/` | 会话的事件流 |
-| `events.jsonl` | 推给总控的事件；运行概况每 30 分钟一份 |
+| `shared/materials/`、`shared/components/` | build 派单收集的材料（`sources.md` 记来源和许可）和可复用组件 |
+| `logs/threads/<assignment>.jsonl` | 宿主和总控发给会话的每条消息及送达状态 |
+| `logs/sessions/<assignment>/` | 会话的事件流 |
+| `logs/model-calls/` | 出题会话的每次模型调用，增量存储 |
+| `logs/events.jsonl` | 推给总控的事件；运行概况每 30 分钟一份 |
 
 ## 3. 提交测评（两条线共用的流程）
 
 `trajevo submit tasks/<name>` 在前台冻结题目、检查格式，然后在独立的后台进程里测评：会话的命令被打断，测评照常继续；再提交同一道题会接着等结果。各阶段按顺序进行，前一步没过就不买后面的：
 
-1. **冻结**：题目复制到 `tasks/<revision>/`，自建线连同环境冻结到 `environments/<digest>/`。修订号由内容算出，同样的内容就是同一个修订。之后测评只读冻结的副本。
+1. **冻结**：题目复制到 `evidence/tasks/<revision>/`，自建线连同环境冻结到 `evidence/environments/<digest>/`。修订号由内容算出，同样的内容就是同一个修订。之后测评只读冻结的副本。
 2. **格式**：自建线检查 `task.json`、列出环境里的工具、核对 `tools` 设置；Harbor 线跑 `harbor lint`，有发现就拒。格式问题当场报给会话，不计次数。
 3. **查原题**（脚本，硬性）：和原题查重文本比对，照抄的直接拒（规则见第 8 节）。翻译、改写、换名字数字这类变体脚本查不出，由下一步评审的"不是原题变体"判断。Harbor 题连同它用到的基础镜像上下文一起查。
 4. **查已通过的题**：和本运行以及项目库里早先运行已通过的题比对，参考解相同或需求大部分重合就拒。
@@ -75,16 +76,22 @@
 9. **student**（只在配置了 `roles.student` 时；`mode: rl` 必须配置）：题通过后，让目标模型（数据要训练的模型）同样跑 `student.attempts` 次（默认 4），记下通过率。通过率高于 `student.max_pass_rate`（默认 0.5）说明它已经会做这道题：默认这道题仍算通过、可以当父题，但不计入份额、不导出，报告会要求出题会话在同一个题名下改难（改难后通过的修订替换它）。`mode: rl` 时规则换成区间：通过率在 `student.rl_pass_rates`（默认 [0.25, 0.75]）里才计入；太简单的要求改难，从没做对的要求在 solver 仍能通过的前提下改容易。RL 运行只收 Harbor 线的题。
 10. **结论**：参考解通过、空操作不通过、至少一次 solver 通过且轨迹干净，就是 **accepted**；否则 **rejected**；服务或容器故障导致某阶段没评出来是 **unscored**，再提交会从断点继续，已经评出结论的阶段不重买（见第 8 节）。
 
-每个阶段的结果单独落盘；每个评出结论的阶段和每个提交的结论，都在哈希链账本 `ledger.jsonl` 里记一条。导出和 `status` 都会逐条校验，被改过的结论不计入。报告（附 solver 的完整转写）同步打印给会话。
+每个阶段的结果单独落盘；每个评出结论的阶段和每个提交的结论，都在哈希链账本 `evidence/ledger.jsonl` 里记一条。导出和 `status` 都会逐条校验，被改过的结论不计入。报告（附 solver 的完整转写）同步打印给会话。
 
 | 输出 | 内容 |
 | --- | --- |
-| `tasks/<revision>/` | 冻结的题目，不可变 |
+以下都在 `evidence/` 里，写入后不再改，计数和导出只认它们：
+
+| 输出 | 内容 |
+| --- | --- |
+| `tasks/<revision>/` | 冻结的题目 |
 | `environments/<digest>/`、`bases/<digest>/` | 冻结的自建线环境、Harbor 基础镜像构建上下文 |
 | `submissions/<revision>.json` | 这次提交的结论和每个阶段的摘要 |
 | `evaluations/<revision>/` | 证据：`handed.json`（谁交的）、`review.json`、各阶段的结果和产物、`solver-001.md`（转写）、`report.json`（完整报告） |
+| `model-calls/` | 网关记下的评审、solver、student、模拟用户的每次模型调用，增量存储；轨迹从这里还原 |
 | `ledger.jsonl` | 结论哈希链 |
-| `private/records/` | 网关记下的每次模型调用（出题会话、评审、solver、模拟用户），增量存储 |
+
+测评进程自己的输出在 `logs/jobs/evaluate-<revision>.log`，Harbor 作业的日志也在 `logs/jobs/`。
 
 ## 4. 自建 harness 线
 
@@ -142,7 +149,7 @@ tasks/<name>/
 ### 自建线的证据
 
 ```text
-evaluations/<revision>/
+evidence/evaluations/<revision>/
   handed.json  review.json  report.json
   oracle.json  nop.json  solver-001.json   各阶段的结论
   <stage>.spec.json                         发给 runner 的规格（不含 key）
@@ -159,7 +166,7 @@ evaluations/<revision>/
 
 ### 世界：方向的基础镜像
 
-`work/<direction>/base/` 是一个 `FROM trajevo-runtime:24.04` 的 Dockerfile 加上要复制进去的真实材料，由 build 派单编写。`trajevo base build` 把它冻结到 `bases/<digest>/`，并构建成 `trajevo-base-<run-id>-<direction>:<digest>`。本运行的基础镜像自动算作已批准的镜像；缺失时，提交前会从冻结的上下文重新构建。
+`work/<direction>/base/` 是一个 `FROM trajevo-runtime:24.04` 的 Dockerfile 加上要复制进去的真实材料，由 build 派单编写。`trajevo base build` 把它冻结到 `evidence/bases/<digest>/`（构建日志在 `logs/builds/`），并构建成 `trajevo-base-<run-id>-<direction>:<digest>`。本运行的基础镜像自动算作已批准的镜像；缺失时，提交前会从冻结的上下文重新构建。
 
 ### 题目
 
@@ -190,7 +197,7 @@ tasks/<name>/
 ### Harbor 线的证据
 
 ```text
-evaluations/<revision>/
+evidence/evaluations/<revision>/
   handed.json  review.json  report.json
   oracle.json  nop.json  solver-001.json   各阶段的结论摘要
   oracle/  nop/  solver-001/               原生 job 目录：result.json、每个 trial 的子目录（config、日志、产物、验证结果）
@@ -216,7 +223,7 @@ export/
   environments/<digest>/  自建线题目用到的环境
   bases/               Harbor 题目用到的基础镜像上下文
   summary.json         题数和轨迹数、各方向的数量、过滤原因、账本问题
-  manifest.json        TrajEvo 版本、运行和配置指纹、harness 与运行时镜像、每个文件的大小和哈希
+  manifest.json        TrajEvo 版本、运行格式、运行和配置指纹、harness 与运行时镜像、每个文件的大小和哈希
 ```
 
 `meta` 里有：`task`（修订号）、`direction`、`track`、`environment`、`assignment`、`parent`（派生自哪道题）、`attempt`、`model`、`tool_calls`、`user_turns`，sft 记录另有 `trajectory_id`、`segment`、`kind`。
@@ -257,7 +264,7 @@ export/
 - **饱和**：最新父题通过之后（或总控最近一次对这个方向发话之后，取较晚的），连续 `assignments.saturation` 个 derive 结束为 unfinished。饱和时不派 derive，派 build 出新父题；新父题通过后重新计数。已经在跑的 derive 继续。
 - **暂停**：总控最近一次对这个方向发话之后，连续 `budget.unfinished_assignments` 个 build 结束为 unfinished。题已通过、只是因 student 通过率不计入的 build 不算在内：它做出了能派生的父题。暂停时这个方向不派新派单，已在跑的继续。
 - 题已通过但不计入的派单，版本用完时同样等总控决定；总控不表态时默认再给一版，并按 student 的结果要求改难或改容易。
-- "对方向发话"指 `trajevo tell <run> <direction>`（写进方向的 `guidance.md`）或 `trajevo plan`（改 `directions.json`）；对单个派单的 `tell` 不算。
+- "对方向发话"指 `trajevo tell <run> <direction>`（写进方向的 `guidance.md`）或 `trajevo plan`（改 `plan/directions.json`）；对单个派单的 `tell` 不算。
 
 ### 派生的父题选择
 
@@ -352,13 +359,13 @@ export/
 
 | 位置 | 什么时候产生 | 用途 |
 | --- | --- | --- |
-| `references/` | 建运行时 | 查重的依据、总控的分析 |
-| `directions.json`、`target.json`、`load.json` | 规划和调整时 | 调度的输入 |
-| `work/<direction>/` | 生产中 | 方向的世界和共享笔记；派单工作区 |
-| `tasks/`、`environments/`、`bases/` | 每次提交 | 冻结的题目和世界，测评和导出只读它们 |
-| `submissions/`、`evaluations/`、`ledger.jsonl` | 每次测评 | 结论、证据和防篡改账本 |
-| `events.jsonl`、`threads/` | 生产中 | 给总控的事件、给会话的消息 |
-| `private/` | 生产中 | 模型调用记录、会话事件流、key；不要公开分享 |
+| `plan/` | 规划和调整时 | 调度的输入：方向、总目标、并发 |
+| `references/` | 建运行时 | 【参考】查重的依据、总控的分析 |
+| `shared/` | 生产中 | 【参考】build 派单收集的材料和可复用组件 |
+| `work/<direction>/` | 生产中 | 【参考】方向的世界和共享笔记；派单工作区 |
+| `evidence/` | 每次提交和测评 | 【导出依据】冻结的题目和世界、结论、证据、试次的模型调用、防篡改账本；写入后不改 |
 | `export/` | 生产中定期、结束时 | 训练数据 |
+| `logs/` | 生产中 | 【日志】监督进程日志、给总控的事件、给会话的消息、会话事件流、出题会话的模型调用、作业日志、用量 |
+| `private/` | 生产中 | 令牌和网关配置、会话 home、进程记录和锁；不要分享 |
 | `exports/<name>/` | `trajevo merge` | 多个运行合成的数据集 |
 | `.trajevo/library/`、`.trajevo/wiki/` | 运行结束、总控记录时 | 跨运行的积累 |

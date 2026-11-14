@@ -52,13 +52,13 @@ async def test_a_producer_session_gets_gateway_tokens_only_and_a_home_of_its_own
         raise AssertionError("a producer session needs no Paseo")
 
     monkeypatch.setattr("trajevo.agents.host.run", unexpected)
-    work = store.root / "work/ledger/ledger-a001"
+    work = store.layout.work / "ledger/ledger-a001"
     actor = await host_session(Deployment(store, config), "ledger-a001", "producer", ("produce",), "ledger-a001-producer", work,
                                "r · ledger-a001", {"TRAJEVO_DIRECTION": "ledger"})
     assert actor["location"] == "local" and actor["workspace"] == str(work) and "url" not in actor
-    env = read_json(store.root / "private/ledger-a001-env.json")
+    env = read_json(store.layout.env / "ledger-a001.json")
     assert env["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1:12345/r/ledger-a001-producer/agent/producer")
-    home = store.root / "private/homes/ledger-a001"
+    home = store.layout.homes / "ledger-a001"
     assert env["HOME"] == str(home) and env["CLAUDE_CONFIG_DIR"] == str(home / ".claude") and env["TRAJEVO_DIRECTION"] == "ledger"
     assert "upstream-secret" not in str(env)  # the session reaches the model through the gateway only
     assert (work / ".claude/skills/produce/SKILL.md").is_file()

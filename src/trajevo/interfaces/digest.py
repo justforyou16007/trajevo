@@ -43,7 +43,7 @@ def demand(store: Store, config: Config, most: int = 50) -> int:
 def model_calls(store: Store) -> dict[str, dict[str, int]]:
     """Model calls and failed calls so far per role (a token count the upstream does not offer is
     no failure)."""
-    path = store.root / "reports/usage.json"
+    path = store.layout.usage
     try:
         return ({role: {"calls": row.get("calls", 0), "errors": row.get("errors", 0)} for role, row in read_json(path)["roles"].items()}
                 if path.is_file() else {})
@@ -115,7 +115,7 @@ def report(store: Store, config: Config, since: float, calls_before: dict[str, d
     lines = [f"Run report for `{store.root.name}`, the last {minutes} minutes: {total}/{target} accepted tasks, "
              f"{sum(accepted.values())} accepted and {sum(rejected.values())} rejected in the interval"
              + (f" (about {rate:.1f} an hour; at that pace about {(target - total) / rate:.0f} hours to the target)." if rate else ".")]
-    launched = store.root / "private/launch.json"
+    launched = store.layout.launch
     started = read_json(launched).get("started_at", 0) if launched.is_file() else 0
     if started > since + 60:  # the interval spans a stop: what was measured covers only the time since
         lines.append(f"The run was not producing for part of it: its supervisor started again "
@@ -177,7 +177,7 @@ def report(store: Store, config: Config, since: float, calls_before: dict[str, d
         machine += machine_facts(store)
     except Exception as exc:  # the report goes out without them
         machine.append(f"(processes could not be measured: {type(exc).__name__})")
-    slots = store.root / "private/slots"
+    slots = store.layout.slots
     machine.append(f"trials {busy(slots, 'trial', load['trials'])}/{load['trials']}, Harbor jobs {busy(slots, 'harbor', load['harbor'])}/{load['harbor']}")
     unscored = sum(item.get("status") == "unscored" and item.get("finished_at", 0) >= since for item in store.submissions().values())
     if unscored:
@@ -185,7 +185,6 @@ def report(store: Store, config: Config, since: float, calls_before: dict[str, d
     interval = []
     for role, now_ in sorted(model_calls(store).items()):
         before = calls_before.get(role, {})
-        before = before if isinstance(before, dict) else {"errors": before}  # a report state of before 2.8
         calls, errors = now_["calls"] - before.get("calls", 0), now_["errors"] - before.get("errors", 0)
         if calls > 0:
             interval.append(f"{role} {calls - errors}/{calls} ok")

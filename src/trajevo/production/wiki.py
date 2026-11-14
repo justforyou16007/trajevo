@@ -21,7 +21,7 @@ from filelock import FileLock
 from trajevo.core.config import Config, LeakageConfig
 from trajevo.core.fsutil import append_jsonl, read_jsonl, write_text
 from trajevo.core.secrets import redact
-from trajevo.core.state import Store, run_dirs
+from trajevo.core.state import Layout, Store, run_dirs
 
 WIKI = Path(".trajevo/wiki")
 SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
@@ -67,12 +67,11 @@ class Wiki:
     # Facts: the runs themselves
 
     def stores(self) -> list[Store]:
-        """Every run of the project, of whatever format and archived ones too: what an older run
-        learned stays published."""
+        """Every run of the project this TrajEvo can read."""
         found = []
         for root in run_dirs(self.project):
             try:
-                found.append(Store(root, any_schema=True))
+                found.append(Store(root))
             except (OSError, ValueError, KeyError):
                 continue
         return found
@@ -129,11 +128,12 @@ class Wiki:
 
     def _model(self, *, pending_run: str | None = None, check_sources: bool = True) -> tuple[dict[str, dict], list[dict]]:
         stores = self.stores()
-        # A run's analysis is published once its references are declared, whatever its format; what
-        # the desk records outside a run (`--run desk`, the default) is published at once.
-        published = {"desk", *(store.root.name for store in stores
-                               if (store.references() or {}).get("status") in ("ready", "not_applicable"))}
-        events = [event for event in self.records() if event["run"] in published or event["run"] == pending_run]
+        # A run's analysis waits until its references are declared, so it is checked against them;
+        # what the desk records outside a run (`--run desk`, the default) and what runs no longer in
+        # the project recorded are published as they are.
+        waiting = {store.root.name for store in stores
+                   if (store.references() or {}).get("status") not in ("ready", "not_applicable")}
+        events = [event for event in self.records() if event["run"] not in waiting or event["run"] == pending_run]
         guard = original_text_guard(self.project, self.leakage) if check_sources else None
         nodes: dict[str, dict] = {}
         edges: list[dict] = []
@@ -369,8 +369,8 @@ def original_text_guard(project: Path, config: Config | LeakageConfig) -> Callab
     from trajevo.production.references import _cached, _publish
     cfg = config.leakage if isinstance(config, Config) else config
     files = []
-    # Every run's originals, archived runs' too, and those the library keeps of runs since removed.
-    corpora = [(run.name, run / "references/texts") for run in run_dirs(project)]
+    # Every run's originals, and those the library keeps of runs since removed.
+    corpora = [(run.name, Layout(run).reference_texts) for run in run_dirs(project)]
     corpora += [(f"library-{shelf.name}", shelf / "texts") for shelf in sorted((project / ".trajevo/library/references").glob("*"))]
     for name, texts in corpora:
         if texts.is_dir():

@@ -94,5 +94,5 @@ this session. Before you end, `trajevo note` what worked.
 ## Rules of the run
 
 - Never read or print credentials or configuration files (`configs/`). Never change other runs,
-  other assignments' workspaces, `tasks/`, `evaluations/`, `submissions/` or `ledger.jsonl`.
+  other assignments' workspaces, or anything in the run's `evidence/` (frozen tasks, verdicts, the ledger).
 - Use Docker only through `trajevo`.

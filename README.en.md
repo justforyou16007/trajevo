@@ -106,8 +106,8 @@ Say what data you want, from which material, and how much. The desk then works o
      they copy it and the world it ran on, which they may not change, and make a harder or
      different task. On the harness track they name the tool-use skill they add; their page lists
      the tools no accepted task uses yet.
-   - Each seed gets an **adopt** assignment: offline, it brings the seed and its environment up to
-     the current format and hands it in again in full. Accepted, it is a parent to derive from; it
+   - Each seed gets an **adopt** assignment: offline, it hands the seed and its environment in
+     again, evaluated in full, changing only what the evaluation asks for. Accepted, it is a parent to derive from; it
      is neither counted among the run's tasks nor exported.
    - **Places follow what works**: directions below their share first, then those that can take
      more. A direction whose derive assignments keep failing is saturated (its derives wait while a
@@ -152,7 +152,8 @@ against a hash-chained ledger (below).
   accepted ones only; a task shows each revision's verdict and why it was refused, its session's
   transcript and its messages.
 - **Training data and files**: the exported training data (`sft.jsonl`, `trajectories.jsonl` and more, each
-  explained), and the run's directory to browse, each top-level entry saying what it holds (never `private/`).
+  explained), and the run's directory to browse, each folder saying what it holds and what kind it is
+  (reference, evidence, logs; never `private/`).
 - **Supervisor log**: when each assignment started, what it derives from, when and why it ended,
   assignments waiting for the desk, and errors of scheduling and export; optionally errors only.
 
@@ -174,7 +175,7 @@ trajevo claim "<what>" / trajevo note "<lesson>"   # producer: claim a topic / s
 trajevo base build                           # build assignment: the direction's base/ as the run's Harbor base image
 trajevo done "<why>" / trajevo blocked "<question>"
 trajevo stop <run> / trajevo fork <run> <new>
-trajevo archive <run>                        # compress ended assignments' session traffic; the whole run once it has ended
+trajevo archive <run>                        # compress ended assignments' session events, drop their homes; the whole run once ended
 trajevo merge <name> <run> <run> ...         # several runs' exports as one dataset in exports/<name>/, repeats across runs left out
 trajevo wiki show | trajevo wiki lesson <slug> --statement "..."
 trajevo library [list|show <id>|add <run>|add-world <dir> <name>|note <id> "<note>"|retire <id> "<why>"]   # the project library
@@ -196,28 +197,34 @@ Changing models or endpoints needs a `fork`; limits (load, time, budget) can cha
   snapshot again returns the earlier verdict, an unscored stage continues where it stopped, and a
   finished solver run is only verified again. Failing services are retried with backoff; if they
   still fail the report says "unscored" and submitting again continues it.
-- Every verdict is appended to the run's `ledger.jsonl` hash chain; export and `status` recheck it,
+- Every verdict is appended to the run's `evidence/ledger.jsonl` hash chain; export and `status` recheck it,
   and an edited verdict is not counted.
 
 ## Output
 
+A run's directory is grouped by what each part is for (who writes and reads each folder, whether
+export uses it and whether it may be shared: [docs/internals.md](docs/internals.md), section 2):
+
 ```text
 runs/<run>/
-  run.json, directions.json, target.json, load.json, references/ (with the desk's analysis.md)
-  work/<direction>/        the direction's world (environment/ or base/), summary.md, notes.md, claims.md,
-                           guidance.md; one <assignment>/ each: assignment.md, CLAUDE.md, tasks/, and for a
-                           derived one environment/ (a copy) and parent/, for an adopted one environment/
-                           (its own) and earlier/
-  materials/, components/  material build assignments collected (with sources) and reusable pieces
-  bases/<digest>/          frozen Harbor base image build contexts
-  tasks/<revision>/, environments/<digest>/   frozen snapshots
-  submissions/<revision>.json, evaluations/<revision>/   verdicts, evidence, reports, solver transcripts
-  ledger.jsonl, events.jsonl
-  private/                 keys, session homes (removed as each assignment ends), session events, model
-                           records (stored incrementally: each call keeps its new messages): never share
-  export/                  sft.jsonl, trajectories.jsonl, rollouts.jsonl, tasks/, environments/, bases/ (those used),
-                           summary.json, manifest.json (written last: version, configuration hash, harness and
-                           runtime image, size and hash of every file; without it the export is still being written)
+  run.json        the run's state: format, request, configuration, assignments, sessions
+  plan/           the desk's plan: directions.json (directions and shares), target.json, load.json
+  references/     [reference] the original tasks (texts/), scope.json, the desk's analysis.md
+  shared/         [reference] materials/ build assignments collected (with sources.md), reusable components/
+  work/           [reference] <direction>/: its world (environment/ or base/), summary.md, notes.md, claims.md,
+                  guidance.md; <direction>/<assignment>/: assignment.md, CLAUDE.md, tasks/, and for a derived one
+                  environment/ (a copy) and parent/, for an adopted one environment/ (its own) and earlier/
+  evidence/       [evidence, never changed once written] frozen tasks/, environments/, bases/; submissions/;
+                  evaluations/ (each stage, reports, solver transcripts); model-calls/ of solvers, students,
+                  simulated users and judges; ledger.jsonl
+  export/         sft.jsonl, trajectories.jsonl, rollouts.jsonl, tasks/, environments/, bases/ (those used),
+                  summary.json, manifest.json (written last: version, run format, configuration hash, harness and
+                  runtime image, size and hash of every file; without it the export is still being written)
+  logs/           [logs] supervisor.log, events.jsonl (for the desk), threads/, sessions/ (session events),
+                  model-calls/ of producer sessions, jobs/ (evaluation and Harbor job logs), failed-trials/,
+                  builds/, checks/, usage.json
+  private/        gateway tokens and configuration, session homes and environments, process records, slots,
+                  locks: never share
 ```
 
 Each `sft.jsonl` line has `messages` (OpenAI format, assistant messages with `reasoning_content`)
@@ -230,8 +237,12 @@ The project library is `.trajevo/library/` in the project: `references/<sha16>/`
 texts, each run's analysis in `analyses/`, its plan and results in `plans/`),
 `worlds/<run>--<direction>/` (the world's environment or base image, with summary.md and notes.md),
 `tasks/<revision>/` (an accepted task with its report and transcript), `environments/` and
-`bases/`. Each item's `item.json` records the run it came from and its format; an item older than
-the current format is marked outdated, and build or adopt assignments bring it up to date first.
+`bases/`. Each item's `item.json` records the run it came from, the TrajEvo version and its library format;
+an item of another format is not used.
+
+Versions follow the rules at the top of the [CHANGELOG](CHANGELOG.md), from 1.0.0. The run format
+and the library format are numbered on their own; a run of another format cannot be continued
+([docs/internals.md](docs/internals.md), section 14).
 
 ## Development
 

@@ -67,7 +67,7 @@ class Supervisor:
         assignments whose work is done: a task accepted and counted, or a seed handed in again (a
         task the student found easy leaves its assignment at work); counted again when the ledger
         grows."""
-        path = self.store.root / "ledger.jsonl"
+        path = self.store.layout.ledger
         stamp = (path.stat().st_size, path.stat().st_mtime_ns) if path.is_file() else None
         if self.counted[0] != stamp or stamp is None:
             members = planner.pool(self.store)
@@ -150,7 +150,7 @@ class Supervisor:
         """Assignments with a submission a live process is evaluating (or still preparing)."""
         found = set()
         for key in evaluating(self.store):
-            handed = self.store.root / "evaluations" / key / "handed.json"
+            handed = self.store.layout.evaluations / key / "handed.json"
             item = self.store.submission(key) or (read_json(handed) if handed.is_file() else {})
             if item.get("assignment"):
                 found.add(item["assignment"])
@@ -168,8 +168,8 @@ class Supervisor:
             item["ended_at"] = time.time()
             print(f"Assignment {name} ended {status}" + (f": {note[:200]}" if note else ""), flush=True)
             # Its session's home (CLI settings, the CLI's own copy of the conversation) only served
-            # to resume it; the session's events stay in private/sessions/.
-            remove_tree(self.store.root / "private/homes" / name)
+            # to resume it; the session's events stay in logs/sessions/.
+            remove_tree(self.store.layout.homes / name)
 
     async def hold(self, name: str, now: float) -> None:
         """An assignment that used its revisions waits for the desk, its place and its session's
@@ -251,7 +251,7 @@ class Supervisor:
         if actor is None or client is None:
             return
         try:
-            await deliver(Thread(self.store.root, name), client, actor, self.store.root / "outbox" / name, redact=self.redact)
+            await deliver(Thread(self.store.root, name), client, actor, self.store.layout.outbox / name, redact=self.redact)
         except (RuntimeError, asyncio.TimeoutError) as exc:
             print(f"A message to {name} did not go out ({exc}); it is sent again later.", file=sys.stderr)
 
@@ -268,7 +268,7 @@ class Supervisor:
         else:
             key, sub = last
             state = (f"your last submission `{sub['task']}` is {sub.get('status')} "
-                     f"(report: {self.store.root / 'evaluations' / key / 'report.json'})")
+                     f"(report: {self.store.layout.evaluations / key / 'report.json'})")
         return (f"You are idle and your assignment is not done: {state}. {left} minutes are left. Keep going: "
                 "fix it and submit again, or submit your task if you have not. If only the desk can decide, use `blocked`.")
 
@@ -450,7 +450,7 @@ class Supervisor:
         if force or time.monotonic() - self.exported_at > EXPORT_EVERY_S:
             self.exported_at = time.monotonic()
             return export_run(self.store, self.config)
-        path = self.store.root / "export/summary.json"
+        path = self.store.layout.export / "summary.json"
         return read_json(path) if path.is_file() else export_run(self.store, self.config)
 
     def adopt(self) -> None:
@@ -484,7 +484,7 @@ class Supervisor:
             while True:
                 elapsed = before + time.monotonic() - started
                 self.store.data["elapsed_s"] = elapsed
-                if (self.store.root / "private/stop").exists():
+                if (self.store.layout.stop).exists():
                     self.store.data["status"] = "stopped"
                     break
                 if self.config.budget.seconds is not None and elapsed >= self.config.budget.seconds:

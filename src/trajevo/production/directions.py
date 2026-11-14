@@ -28,8 +28,6 @@ def whole(value: object, lowest: int = 0) -> bool:
 def validate(directions: object, library: Library | None = None) -> list[dict]:
     """The directions as they are kept; with the project's `library`, the worlds and seeds they
     name must be usable."""
-    if isinstance(directions, dict) and "directions" in directions:
-        directions = directions["directions"]
     if not isinstance(directions, list) or not directions:
         raise ConfigError('directions are a non-empty list of {"id", "title", "brief", "count"}')
     plan, ids = [], set()
@@ -78,22 +76,23 @@ def validate(directions: object, library: Library | None = None) -> list[dict]:
     return plan
 
 
-def plan(store: Store, directions: object) -> tuple[list[dict], list[str]]:
-    """Set the run's directions, and its target when the plan names one (`{"target": N,
-    "directions": [...]}`); the first plan without one fixes it at the counts' sum, and later shares
-    change how places are spread, not the target. The supervisor follows the new plan at once. A
-    direction left out keeps its tasks but gets no producer. A direction naming a library world gets
-    a copy of it while it has no world of its own."""
-    target = directions.get("target") if isinstance(directions, dict) else None
+def plan(store: Store, content: object) -> tuple[list[dict], list[str]]:
+    """Set the run's directions from `{"target": N, "directions": [...]}`. The first plan fixes the
+    target; a later one may leave it out, and its shares then change how places are spread, not
+    the goal. The supervisor follows the new plan at once. A direction left out keeps its tasks but
+    gets no producer. A direction naming a library world gets a copy of it while it has no world of
+    its own."""
+    if not isinstance(content, dict) or set(content) - {"target", "directions"}:
+        raise ConfigError('a plan is {"target": N, "directions": [...]}')
+    target = content.get("target")
+    if target is None and not store.layout.target.is_file():
+        raise ConfigError("the first plan names the run's target: how many accepted tasks it wants in all")
     if target is not None and not whole(target, 1):
         raise ConfigError("target is how many accepted tasks the run wants in all")
     library = Library(project_of(store))
-    checked = validate(directions, library)  # every world and seed is usable before anything is copied
+    checked = validate(content.get("directions"), library)  # every world and seed is usable before anything is copied
     notes = [library.use_world(store, item["id"], item["world"]) for item in checked if item.get("world")]
-    if target is None and not (store.root / "target.json").is_file():
-        # The target is fixed once planned: changing shares later moves places, not the goal.
-        target = store.target() if store.directions() else sum(item["count"] for item in checked)
     if target is not None:
-        write_json(store.root / "target.json", {"target": target})
-    write_json(store.root / "directions.json", checked)
+        write_json(store.layout.target, {"target": target})
+    write_json(store.layout.directions, checked)
     return checked, notes

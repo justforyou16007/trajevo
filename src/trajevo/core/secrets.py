@@ -5,18 +5,18 @@ from pathlib import Path
 
 from trajevo.core.config import Config
 from trajevo.core.fsutil import read_json
+from trajevo.core.state import Layout
 
 
 def run_secrets(root: Path, config: Config | None = None) -> set[str]:
-    """Upstream keys of `config`, plus every gateway token, issued key and session password the run
-    at `root` (a run or the desk) keeps under private/."""
+    """Upstream keys of `config`, plus every gateway token and issued key the run at `root` (a run
+    or the desk) keeps under private/."""
+    layout = Layout(root)
     values = [e.api_key.get_secret_value() for e in config.endpoints.values() if e.api_key] if config else []
-    for name in ("access.json", "issued.json"):
-        path = root / "private" / name
+    for path in (layout.access, layout.private / "issued.json"):
         if path.is_file():
             values.extend(read_json(path).values())
-    values.extend(read_json(path).get("password") for path in (root / "private").glob("*-connection.json"))
-    gateway = root / "private/gateway-config/gateway.json"
+    gateway = layout.gateway_config / "gateway.json"
     if gateway.is_file():
         values.extend(e.get("api_key") for e in read_json(gateway).get("endpoints", {}).values())
     return {value for value in values if isinstance(value, str) and value}

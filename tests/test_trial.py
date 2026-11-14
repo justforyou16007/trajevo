@@ -83,7 +83,7 @@ async def test_the_reference_passes_and_doing_nothing_fails_in_separate_processe
     assert oracle["graded"] and oracle["passed"] and nop["graded"] and not nop["passed"]
     assert trials.container.calls == ["trial", "verify", "trial", "verify"]
     # The verifier saw the trial's output only: the tests arrive after the run, apart from it.
-    spec = read_json(store.root / "evaluations/k/oracle.spec.json")
+    spec = read_json(store.layout.evaluations / "k/oracle.spec.json")
     assert "keys" not in spec and spec["task"]["solution"]["steps"]
     again = await trials.trial("k", "oracle", task, env_dir, environment(), settings, "replay")
     assert again == oracle and trials.container.calls == ["trial", "verify", "trial", "verify"]  # nothing bought twice

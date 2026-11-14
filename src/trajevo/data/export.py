@@ -57,19 +57,22 @@ def _count(roles: dict[str, dict], entry: dict) -> None:
 
 
 def usage_report(store: Store) -> dict:
-    """Model calls, errors, latency and usage per role. Each recording is counted once until it
-    grows (`reports/.usage-files.json` keeps the counts by file), not read again every export."""
-    cache_path = store.root / "reports/.usage-files.json"
+    """Model calls, errors, latency and usage per role, of producer sessions and trials alike. Each
+    recording is counted once until it grows (`logs/.usage-files.json` keeps the counts by file),
+    not read again every export."""
+    cache_path = store.layout.logs / ".usage-files.json"
     try:
         cache = read_json(cache_path) if cache_path.is_file() else {}
     except (OSError, ValueError):
         cache = {}
     files, roles = {}, {}
-    for path in sorted((store.root / "private/records").glob("*.jsonl")):
+    recordings = [path for folder in (store.layout.session_calls, store.layout.trial_calls) for path in sorted(folder.glob("*.jsonl"))]
+    for path in recordings:
+        name = f"{path.parent.parent.name}/{path.name}"
         stamp = [path.stat().st_size, path.stat().st_mtime_ns]
-        known = cache.get(path.name)
-        files[path.name] = known if known and known["stamp"] == stamp else {"stamp": stamp, "roles": _file_usage(path)}
-        for role, part in files[path.name]["roles"].items():
+        known = cache.get(name)
+        files[name] = known if known and known["stamp"] == stamp else {"stamp": stamp, "roles": _file_usage(path)}
+        for role, part in files[name]["roles"].items():
             row = roles.setdefault(role, {"calls": 0, "errors": 0, "latency_s": 0, "calls_without_usage": 0, "usage": {}})
             for name in ("calls", "errors", "latency_s", "calls_without_usage"):
                 row[name] += part[name]
@@ -78,7 +81,7 @@ def usage_report(store: Store) -> dict:
     write_json(cache_path, files)
     result = {"roles": roles, "elapsed_s": store.data.get("elapsed_s", 0), "cost_usd": None,
               "note": "Usage counters retain provider names; nested/cache counters may overlap. Pricing is not configured."}
-    write_json(store.root / "reports/usage.json", result)
+    write_json(store.layout.usage, result)
     return result
 
 
@@ -184,7 +187,7 @@ def collect(store: Store, config: Config) -> tuple[list[dict], list[dict], Count
 def export_run(store: Store, config: Config) -> dict:
     usage_report(store)
     records, rollouts, rejected, problems = collect(store, config)
-    out = store.root / "export"
+    out = store.layout.export
     out.mkdir(exist_ok=True)
     (out / "manifest.json").unlink(missing_ok=True)  # until it is written again, the export is incomplete
     keys = sorted({r["meta"]["task"] for r in records})
@@ -192,13 +195,13 @@ def export_run(store: Store, config: Config) -> dict:
     for key in sorted({*keys, *rl_keys}):
         destination = out / "tasks" / key
         if not destination.exists():
-            copy_tree(store.root / "tasks" / key, destination)
+            copy_tree(store.layout.tasks / key, destination)
     # A harness task needs the environment it ran on to run again.
     environments = sorted({r["meta"]["environment"][:16] for r in records if r["meta"].get("environment")})
     for name in environments:
         destination = out / "environments" / name
         if not destination.exists():
-            copy_tree(store.root / "environments" / name, destination)
+            copy_tree(store.layout.environments / name, destination)
     # The export holds what its records use and nothing else: a task superseded or filtered since goes.
     for folder, kept in (("tasks", {*keys, *rl_keys}), ("environments", set(environments))):
         for stale in (out / folder).glob("*") if (out / folder).is_dir() else []:
@@ -206,10 +209,10 @@ def export_run(store: Store, config: Config) -> dict:
                 remove_tree(stale)
     # A Harbor task built on one of the run's base images needs the image's build context, and no other.
     from trajevo.production.library import run_bases
-    used = {record["digest"][:12]: record for key in {*keys, *rl_keys} for record in run_bases(store, store.root / "tasks" / key)}
+    used = {record["digest"][:12]: record for key in {*keys, *rl_keys} for record in run_bases(store, store.layout.tasks / key)}
     for name, record in used.items():
         if not (out / "bases" / name).exists():
-            copy_tree(store.root / "bases" / name, out / "bases" / name)
+            copy_tree(store.layout.bases / name, out / "bases" / name)
         write_json(out / "bases" / f"{name}.json", {"tag": record["tag"], "digest": record["digest"]})
     for stale in (out / "bases").glob("*") if (out / "bases").is_dir() else []:
         if stale.name.split(".")[0] not in used:
@@ -289,15 +292,15 @@ def file_hashes(out: Path, known: dict[str, dict] | None = None) -> dict[str, di
 
 
 def write_manifest(store: Store, out: Path) -> None:
-    """`manifest.json`, written last: what made this export (the TrajEvo version, the run and its
-    configuration, the harness that ran the trials) and the size and hash of every file of it. An
-    export without a manifest, or whose files do not match it, is still being written."""
+    """`manifest.json`, written last: what made this export (the TrajEvo version and run format, the
+    run and its configuration, the harness that ran the trials) and the size and hash of every file
+    of it. An export without a manifest, or whose files do not match it, is still being written."""
     from trajevo import __version__
     from trajevo.agents.deployment import ASSETS, RUNTIME_IMAGE
-    from trajevo.core.state import tree_digest
+    from trajevo.core.state import RUN_FORMAT, tree_digest
     files = file_hashes(out)
     write_json(out / "manifest.json", {
-        "trajevo": __version__, "run": store.root.name, "run_id": store.data["id"],
+        "trajevo": __version__, "run_format": RUN_FORMAT, "run": store.root.name, "run_id": store.data["id"],
         "config_sha256": store.data.get("config_sha256"), "written_at": time.time(),
         # The harness installed when exporting; trials of a run that spans upgrades may have used an earlier one.
         "installed_harness_sha256": tree_digest(ASSETS / "harness", ("__pycache__",)), "runtime_image": RUNTIME_IMAGE,

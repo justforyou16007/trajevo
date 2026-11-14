@@ -17,10 +17,9 @@ def test_logs_survive_a_torn_line_and_skip_it(tmp_path):
 def test_run_secrets_cover_every_credential_a_run_holds(tmp_path):
     write_json(tmp_path / "private/access.json", {"solver": "gateway-token"})
     write_json(tmp_path / "private/issued.json", {"solver/job": "issued-key"})
-    write_json(tmp_path / "private/s1-connection.json", {"url": "u", "password": "paseo-password"})
-    write_json(tmp_path / "private/gateway-config/gateway.json", {"endpoints": {"main": {"api_key": "gateway-upstream"}, "none": {}}})
+    write_json(tmp_path / "private/gateway/gateway.json", {"endpoints": {"main": {"api_key": "gateway-upstream"}, "none": {}}})
     config = Config(endpoints={"main": Endpoint(upstream="https://example.invalid", api_key="upstream-key")})
-    assert run_secrets(tmp_path) == {"gateway-token", "issued-key", "paseo-password", "gateway-upstream"}
+    assert run_secrets(tmp_path) == {"gateway-token", "issued-key", "gateway-upstream"}
     assert "upstream-key" in run_secrets(tmp_path, config)
     assert redact(tmp_path, "gateway-token and upstream-key", config) == "[redacted] and [redacted]"
     assert scrub("abc-long abc", {"abc", "abc-long"}) == "[redacted] [redacted]"  # the longer one first

@@ -25,6 +25,10 @@ PACKAGE = Path(__file__).resolve().parents[1]
 ASSETS = PACKAGE / "resources"
 GATEWAY_IMAGE = "trajevo-gateway:1.0.0"
 RUNTIME_IMAGE = "trajevo-runtime:24.04"
+# Where each role's model calls are kept: how producers (and the desk) worked is a log; what
+# solvers, students, simulated users and judges did is evidence that trajectories are made of.
+LOG_GROUPS = {"producer": "sessions", "desk": "sessions"}
+MOUNTS = ("/config", "/records/sessions", "/records/trials")
 # Build assignments read the reference and collect material; derive assignments work offline.
 BUILD_SKILLS = ("produce", "harness-task", "harbor-task", "collect", "task-texts")
 DERIVE_SKILLS = ("derive", "harness-task", "harbor-task")
@@ -74,10 +78,10 @@ class Deployment:
         desk's, which a Paseo provider names); a run's gateway is removed when the run ends. `roles`
         limits the gateway to those roles, so other roles' settings never restart it."""
         self.store, self.config, self.persistent, self.roles = store, config, persistent, roles
-        self.private = store.root / "private"
+        self.private = store.layout.private
         self.private.mkdir(exist_ok=True)
         self.network = f"trajevo-{store.data['id']}"
-        access = self.private / "access.json"
+        access = store.layout.access
         with FileLock(str(access) + ".lock", timeout=30):  # several processes of a run may start at once
             tokens = read_json(access) if access.exists() else {}
             missing = [role for role in [*ROLES, *config.roles] if role not in tokens]
@@ -99,7 +103,7 @@ class Deployment:
             raise ConfigError("Docker engine is unavailable or did not respond within 20s; check Docker before resuming") from exc
         if not await inspect(self.network):
             await run(["docker", "network", "create", "--label", f"trajevo.run={self.store.data['id']}", self.network])
-        directory = self.private / "gateway-config"
+        directory = self.store.layout.gateway_config
         endpoints = {}
         for name, token in self.tokens.items():
             if self.roles and name not in self.roles:
@@ -108,16 +112,21 @@ class Deployment:
             endpoint = self.config.endpoints[role.endpoint]
             endpoints[name] = {"upstream": endpoint.upstream, "model": role.model,
                 "api_key": endpoint.api_key.get_secret_value() if endpoint.api_key else None,
-                "auth_header": endpoint.auth_header, "access_token": token}
+                "auth_header": endpoint.auth_header, "access_token": token, "log_group": LOG_GROUPS.get(name, "trials")}
         body = {"host": "0.0.0.0", "port": 8100, "log_dir": "/records", "endpoints": endpoints}
         path = directory / "gateway.json"
         changed = not path.exists() or read_json(path) != body
         write_json(path, body)
-        records = self.private / "records"
-        records.mkdir(exist_ok=True)
+        sessions, trials = self.store.layout.session_calls, self.store.layout.trial_calls
+        sessions.mkdir(parents=True, exist_ok=True)
+        trials.mkdir(parents=True, exist_ok=True)
         name = f"{self.network}-gateway"
         item = await self.owned(name)
         previous_port = self.store.data["services"].get("gateway", {}).get("port", "")
+        if item and sorted(mount.get("Destination") for mount in item.get("Mounts", [])) != sorted(MOUNTS):
+            # A gateway that writes where this TrajEvo no longer reads: made again, on its port.
+            await run(["docker", "rm", "-f", name])
+            item = None
         if item and self.persistent and not item["HostConfig"]["PortBindings"]["8100/tcp"][0]["HostPort"]:
             # Docker gives a container published on port 0 another port at every restart.
             await run(["docker", "rm", "-f", name])
@@ -140,7 +149,8 @@ class Deployment:
                        "--name", name, "--network", self.network,
                        "--network-alias", "gateway", "--label", f"trajevo.run={self.store.data['id']}",
                        "-p", f"127.0.0.1:{previous_port}:8100", "--mount", f"type=bind,source={directory},target=/config,readonly",
-                       "--mount", f"type=bind,source={records},target=/records", GATEWAY_IMAGE])
+                       "--mount", f"type=bind,source={sessions},target=/records/sessions",
+                       "--mount", f"type=bind,source={trials},target=/records/trials", GATEWAY_IMAGE])
         item = await self.owned(name)
         port = int(item["NetworkSettings"]["Ports"]["8100/tcp"][0]["HostPort"])
         service = {"container": name, "port": port, "image_id": item["Image"]}
@@ -173,7 +183,7 @@ class Deployment:
         kind = "sim" if role_name == "user" else "agent"
         base = f"{root}/r/{run_id}/{kind}/{role_name}"
         token = hmac.new(self.tokens[role_name].encode(), run_id.encode(), hashlib.sha256).hexdigest()
-        issued = self.private / "issued.json"
+        issued = self.store.layout.private / "issued.json"
         with FileLock(str(issued) + ".lock", timeout=30):  # several processes of a run issue keys
             records = read_json(issued) if issued.exists() else {}
             if records.get(f"{role_name}/{run_id}") != token:
@@ -191,8 +201,7 @@ def harbor_projects(store: Store) -> list[str]:
     `<trial>__env` and `<trial>__verifier__...`, lowercased; a trial killed before its own cleanup
     leaves them behind, unlabelled by TrajEvo."""
     names = set()
-    for base, depth in ((store.root / "evaluations", 3), (store.root / "private/failed-trials", 3),
-                        (store.root / "private/failed-trials", 4)):
+    for base, depth in ((store.layout.evaluations, 3), (store.layout.failed_trials, 3), (store.layout.failed_trials, 4)):
         for path in base.glob("/".join(["*"] * depth)) if base.is_dir() else []:
             if path.is_dir() and "__" in path.name:
                 name = re.sub(r"[^a-z0-9_-]", "-", path.name.lower())
@@ -225,7 +234,7 @@ async def stop(store: Store, terminate_evaluations: bool = False) -> int:
             failures.append(f"{type(exc).__name__}: {exc}")
             return None
 
-    evaluations = live_processes(store.root / "private/jobs")
+    evaluations = live_processes(store.layout.jobs)
     if terminate_evaluations:
         survivors = []
         for item in evaluations:

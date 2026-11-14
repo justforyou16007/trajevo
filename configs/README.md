@@ -52,4 +52,4 @@ Windows 的非标准安装可直接配置 `paseo.command: ['C:/Program Files/nod
 
 推理内容：自建线走 OpenAI 格式时，上游返回的 `reasoning_content` 会写进导出的 assistant 消息。Harbor 线的 Claude Code solver 走 Anthropic 格式，有的上游在这个格式下不返回推理。
 
-真实 key 只进入网关；总控、出题会话、solver 和验证端拿到的是按角色和记录 ID 限定的网关令牌。`run.json` 只保存脱敏配置，`private/` 仍包含敏感原始数据。不要发布整个运行目录。
+真实 key 只进入网关；总控、出题会话、solver 和验证端拿到的是按角色和记录 ID 限定的网关令牌。`run.json` 只保存脱敏配置；`private/` 有令牌和网关配置，`references/` 有原题，`evidence/model-calls/` 和 `logs/model-calls/` 有完整的模型上下文。不要发布整个运行目录，分享数据用 `export/`。

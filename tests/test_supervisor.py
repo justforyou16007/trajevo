@@ -80,7 +80,7 @@ async def test_assignments_start_up_to_the_load_each_in_its_own_workspace(tmp_pa
     assert store.data["actors"]["ops-a001"]["env"]["TRAJEVO_ASSIGNMENT"] == "ops-a001"
     assert store.data["actors"]["ops-a001"]["offline"] and "TrajEvo deriver" in (work / "CLAUDE.md").read_text(encoding="utf-8")
     await sup.tend()
-    assert "assignment.md" in next((store.root / "outbox/ops-a001/inbox").glob("*.md")).read_text(encoding="utf-8")
+    assert "assignment.md" in next((store.layout.outbox / "ops-a001/inbox").glob("*.md")).read_text(encoding="utf-8")
     assert await sup.fill() == 0  # both places are taken
 
 

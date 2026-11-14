@@ -21,6 +21,7 @@ import time
 from filelock import FileLock
 
 from trajevo.core.fsutil import append_jsonl, last_jsonl, read_jsonl, write_text
+from trajevo.core.state import Layout
 
 KINDS = ("brief", "user", "nudge", "done", "resume", "deadline", "reminder")
 HEADINGS = {"brief": "Start", "user": "Message from the desk", "nudge": "Host check-in", "done": "Assignment finished",
@@ -46,8 +47,8 @@ def observe(actor: dict, state: dict) -> str:
 
 class Thread:
     def __init__(self, root: Path, actor_id: str):
-        self.path = root / "threads" / f"{actor_id}.jsonl"
-        self.lock = FileLock(str(self.path) + ".lock", timeout=10)
+        self.path = Layout(root).threads / f"{actor_id}.jsonl"
+        self.lock = FileLock(str(Layout(root).lock(f"thread-{actor_id}")), timeout=10)
 
     def _events(self) -> list[dict]:
         return read_jsonl(self.path)
@@ -140,7 +141,7 @@ def log_name(actor_id: str) -> str:
 def failed_call(root: Path, actor_id: str) -> dict | None:
     """The agent's last model call, when it failed. Harnesses retry transient failures themselves,
     so an idle agent whose last call failed was stopped by the error, not done with its turn."""
-    record = last_jsonl(root / "private/records" / f"{log_name(actor_id)}.jsonl",
+    record = last_jsonl(Layout(root).session_calls / f"{log_name(actor_id)}.jsonl",
                         lambda row: row.get("protocol") not in ("probe", "blocked")
                         and not str(row.get("path", "")).endswith("count_tokens"))  # an optional estimate, not a turn
     if record is None or record.get("client_disconnected"):

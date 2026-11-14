@@ -1,6 +1,6 @@
 ---
 name: adopt
-description: Bring a task an earlier TrajEvo run accepted (a seed from the project's library) up to date and hand it in to this run, where it becomes a parent for derive assignments - offline, keeping it the same task.
+description: Hand in a task an earlier TrajEvo run accepted (a seed from the project's library) to this run, where it becomes a parent for derive assignments - offline, keeping it the same task.
 ---
 
 # An adopt assignment: a seed from an earlier run
@@ -9,16 +9,13 @@ Your workspace holds a copy of the seed in `tasks/<name>/`, the world it ran on 
 environment in `environment/`, yours to update and the one it is evaluated on; Harbor: its
 Dockerfile on the base image it was built on, which this run builds again when missing) and in
 `earlier/` the report and solver transcript from the run that accepted it. `assignment.md` says
-which run that was and whether TrajEvo changed the task layout since.
+which run that was.
 
 You work offline: do not read the reference material or the run's `references/`, and do not use
 the network.
 
-## 1. Bring it up to date
+## 1. See that it still runs
 
-- When `assignment.md` says it was made with an older layout, compare the task and its environment
-  with what the harness-task or harbor-task skill describes now and change what differs: file names
-  and places, `task.json` or `task.toml` settings, how the verifier reads the trial's output.
 - Harness: `trajevo check --environment environment` runs the environment's selftests and lists its
   tools as the host sees them. Fix what fails in the environment itself, keeping every tool and
   data format the task uses.
@@ -45,5 +42,5 @@ change, so later seeds of the same world go faster.
 ## Rules of the run
 
 - Never read or print credentials or configuration files (`configs/`). Never change other runs,
-  other assignments' workspaces, `tasks/`, `evaluations/`, `submissions/` or `ledger.jsonl`.
+  other assignments' workspaces, or anything in the run's `evidence/` (frozen tasks, verdicts, the ledger).
 - Use Docker only through `trajevo`.

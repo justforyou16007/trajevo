@@ -26,7 +26,7 @@ from trajevo.agents.host import command, daemon_status
 from trajevo.core.config import Config, ConfigError
 from trajevo.core.fsutil import read_json, write_inside, write_json
 from trajevo.core.process import host_env, run
-from trajevo.core.state import SCHEMA, Store
+from trajevo.core.state import RUN_FORMAT, Store
 
 PROVIDER = "trajevo"
 # What the desk's Claude needs from its gateway environment; never the OpenAI pair or role options.
@@ -87,7 +87,7 @@ def desk_store(config: Config) -> Store:
     root = config.desk.path() / ".trajevo/state"
     if (root / "run.json").exists():
         # The desk's state is only its gateway's: it carries over when the format of runs changes.
-        write_json(root / "run.json", {**read_json(root / "run.json"), "schema_version": SCHEMA})
+        write_json(root / "run.json", {**read_json(root / "run.json"), "format": RUN_FORMAT})
     store = Store(root) if (root / "run.json").exists() else Store.create(root, config, "TrajEvo desk", None)
     # The desk follows the current configuration; runs keep their own.
     store.data.update(config=config.public(), config_sha256=config.fingerprint(), status="desk")

@@ -134,14 +134,14 @@ class Trials:
                 **({"reason": read_json(details).get("reason")} if details.is_file() else {})}
 
     def slot(self):
-        return slot(self.store.root / "private/slots", "trial", lambda: self.store.load(self.config)["trials"])
+        return slot(self.store.layout.slots, "trial", lambda: self.store.load(self.config)["trials"])
 
     async def trial(self, key: str, name: str, task: Path, environment_dir: Path, environment: dict, settings: dict, mode: str,
                     role: str = "solver") -> dict:
         """One trial: run the mode, then verify. `mode` is replay, nop, tool_calling or conversation.
         It holds one of the run's trial slots from the run through its verification."""
         job = f"{key}-{name}"
-        root = self.store.root / "evaluations" / key
+        root = self.store.layout.evaluations / key
         directory, saved = root / name, root / f"{name}.json"
         if saved.is_file() and read_json(saved).get("graded"):
             ledger.ensure(self.store, key, name, saved)
@@ -154,7 +154,7 @@ class Trials:
             base = f"http://127.0.0.1:{self.store.data['services']['gateway']['port']}"
             if not await wait_drained(base, job):
                 attempt.update(graded=False, problem="model recording is still in flight")
-            log = self.store.root / "private/records" / f"{job}.jsonl"
+            log = self.store.layout.trial_calls / f"{job}.jsonl"
             attempt["log"] = str(log)
             if log.is_file():
                 attempt["record_sha256"] = hashlib.sha256(log.read_bytes()).hexdigest()
@@ -174,13 +174,13 @@ class Trials:
             result = read_json(directory / "out/result.json")
         else:
             verified.unlink(missing_ok=True)
-            if (self.store.root / "private/stop").exists():
+            if self.store.layout.stop.exists():
                 raise ConfigError("production stop requested; no new trial started")
             spec, keys = self.spec(job, task, mode, environment, settings, role)
             if mode in ("tool_calling", "conversation"):
                 # A run bought again (the last one failed on a service) gets a recording of its own;
                 # the failed one is kept beside it, still counted in usage.
-                recording = self.store.root / "private/records" / f"{job}.jsonl"
+                recording = self.store.layout.trial_calls / f"{job}.jsonl"
                 if recording.is_file():
                     recording.rename(recording.with_name(f"{job}.abandoned-{time.time_ns()}.jsonl"))
             write_json(root / f"{name}.spec.json", spec)  # for inspection; the keys are not in it
@@ -221,14 +221,14 @@ class Trials:
     async def tools(self, environment_dir: Path, environment: dict) -> dict:
         """The tools an environment offers on each side, as its servers list them; found once per
         environment, whichever submission asks first."""
-        cache = self.store.root / "evaluations" / f"environment-{environment_dir.name}" / "tools.json"
+        cache = self.store.layout.evaluations / f"environment-{environment_dir.name}" / "tools.json"
         if cache.is_file():
             return read_json(cache)
-        async with slot(self.store.root / "private/slots", f"tools-{environment_dir.name}", lambda: 1):
+        async with slot(self.store.layout.slots, f"tools-{environment_dir.name}", lambda: 1):
             if cache.is_file():
                 return read_json(cache)
             spec = {"mode": "tools", "environment": environment, "task": {}, "system_prompt": "", "limits": CHECK_LIMITS}
-            empty = self.store.root / "private/empty-task"
+            empty = self.store.layout.empty_task
             empty.mkdir(parents=True, exist_ok=True)
             async with self.slot():
                 result, log = await self._run(f"{self.store.data['id']}-tools-{secrets.token_hex(4)}", spec, {}, environment_dir,

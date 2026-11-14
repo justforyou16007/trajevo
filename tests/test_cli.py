@@ -33,14 +33,15 @@ def test_a_run_is_created_declared_and_planned(project, tmp_path):
     assert created["run"] == "bench-tasks" and store.data["inputs"] == [str(material.resolve())]
     with pytest.raises(ConfigError, match="does not exist"):
         run(project, "new", "other", "--prompt", "x", "--input", str(tmp_path / "missing"))
-    texts = store.root / "references/texts"
+    texts = store.layout.reference_texts
     texts.mkdir(parents=True)
     (texts / "t1.txt").write_text("An original task about clearing the ledger. " * 10)
     declared = run(project, "references", "bench-tasks", "--texts", str(texts), "--reason", "the bench's tasks")
     assert declared["status"] == "ready" and declared["count"] == 1
     plan = tmp_path / "plan.json"
-    plan.write_text(json.dumps([{"id": "ledger", "brief": "Ledger work", "count": 3}]))
+    plan.write_text(json.dumps({"target": 3, "directions": [{"id": "ledger", "brief": "Ledger work", "count": 3}]}))
     assert run(project, "plan", "bench-tasks", str(plan))["directions"][0]["count"] == 3
+    assert (store.layout.plan / "target.json").is_file() and store.target() == 3
     status = run(project, "status", "bench-tasks")
     assert status["directions"][0]["accepted_tasks"] == 0 and status["load"]["producers"] == 8
     assert run(project, "status")["runs"][0]["run"] == "bench-tasks"
@@ -50,7 +51,7 @@ def test_a_run_is_created_declared_and_planned(project, tmp_path):
 def test_the_reference_corpus_is_frozen_once_submissions_use_it(project, tmp_path):
     run(project, "new", "r", "--prompt", "x")
     store = Store(project / "runs/r")
-    texts = store.root / "references/texts"
+    texts = store.layout.reference_texts
     texts.mkdir(parents=True)
     (texts / "a.txt").write_text("An original task about invoices and refunds. " * 10)
     run(project, "references", "r", "--texts", str(texts), "--reason", "originals")
@@ -86,7 +87,7 @@ def test_another_conversations_run_needs_take_over(project, monkeypatch, tmp_pat
     run(project, "new", "r", "--prompt", "x")
     assert Store(project / "runs/r").data["desk"] == {"agent": "desk-1", "project": "proj"}
     plan = tmp_path / "plan.json"
-    plan.write_text(json.dumps([{"id": "a", "brief": "b", "count": 1}]))
+    plan.write_text(json.dumps({"target": 1, "directions": [{"id": "a", "brief": "b", "count": 1}]}))
     monkeypatch.setenv("PASEO_AGENT_ID", "desk-2")
     with pytest.raises(ConfigError, match="another desk conversation"):
         run(project, "plan", "r", str(plan))
@@ -95,7 +96,7 @@ def test_another_conversations_run_needs_take_over(project, monkeypatch, tmp_pat
 
 def test_a_message_waits_for_the_producer_and_wakes_a_stopped_run(project, monkeypatch, tmp_path):
     run(project, "new", "r", "--prompt", "x")
-    write_json(project / "runs/r/directions.json", [{"id": "a", "title": "a", "brief": "b", "count": 1}])
+    write_json(project / "runs/r/plan/directions.json", [{"id": "a", "title": "a", "brief": "b", "count": 1}])
     launched = []
     monkeypatch.setattr(cli.runs, "launch", lambda store, path, owner=None: launched.append(store.root.name))
     store = Store(project / "runs/r")

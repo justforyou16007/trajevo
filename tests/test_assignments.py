@@ -3,7 +3,10 @@ from accepted tasks, parents spread over families, and when a direction pauses."
 import os
 import time
 
+import pytest
+
 from conftest import config, run_at
+from trajevo.core.config import ConfigError
 from trajevo.core.fsutil import write_json
 from trajevo.production import assignments as planner
 from trajevo.production import ledger
@@ -14,18 +17,18 @@ TWO = [{"id": "a", "title": "A", "brief": "Work on a", "count": 3}, {"id": "b", 
 def accept(store, direction, task, assignment=None, at=1.0, track="harness", instruction=None, seed=None, uncounted=None):
     """An accepted task as `trajevo submit` leaves it: frozen, its environment kept, in the ledger."""
     key = f"{direction}-{task}-{int(at * 1000):016x}"
-    frozen = store.root / "tasks" / key
+    frozen = store.layout.tasks / key
     frozen.mkdir(parents=True)
     (frozen / "instruction.md").write_text(instruction or f"Do the {task} work for {direction}.", encoding="utf-8")
     write_json(frozen / "task.json", {"mode": "tool_calling"})
     digest = f"{abs(hash(key)):064d}"[:64]
-    (store.root / "environments" / digest[:16] / "servers").mkdir(parents=True, exist_ok=True)
-    write_json(store.root / "environments" / digest[:16] / "environment.json", {"servers": []})
+    (store.layout.environments / digest[:16] / "servers").mkdir(parents=True, exist_ok=True)
+    write_json(store.layout.environments / digest[:16] / "environment.json", {"servers": []})
     store.save_submission(key, {"key": key, "direction": direction, "task": task, "track": track, "environment": digest,
                                 "status": "accepted", "submitted_at": at, "assignment": assignment, **({"seed": seed} if seed else {}),
                                 **({"uncounted": uncounted} if uncounted else {}),
                                 "attempts": [{"graded": True, "passed": True, "agent_tool_calls": 7}]})
-    ledger.record(store, key, "submission", store.root / "submissions" / f"{key}.json")
+    ledger.record(store, key, "submission", store.layout.submissions / f"{key}.json")
     return key
 
 
@@ -91,7 +94,7 @@ def test_least_served_directions_get_the_free_places(tmp_path):
 def test_the_pause_counts_outcomes_in_the_order_they_ended(tmp_path):
     store = run_at(tmp_path, directions=[{"id": "a", "title": "A", "brief": "b", "count": 9}])
     cfg = config(budget={"unfinished_assignments": 2})
-    os.utime(store.root / "directions.json", (1, 1))
+    os.utime(store.layout.directions, (1, 1))
     now = time.time()
     for number, (name, status, ended) in enumerate([("a-a001", "unfinished", now - 30), ("a-a002", "unfinished", now - 20),
                                                     ("a-a003", "accepted", now - 10)]):
@@ -109,8 +112,8 @@ def test_a_derive_assignment_starts_from_its_parent_and_works_offline(tmp_path):
     store = run_at(tmp_path, directions=[{"id": "a", "title": "A", "brief": "Ledger work", "count": 3}])
     cfg = config()
     key = accept(store, "a", "clear-dupes-a002", at=1)
-    (store.root / "evaluations" / key).mkdir(parents=True)
-    (store.root / "evaluations" / key / "solver-001.md").write_text("the solver cleared EX-7", encoding="utf-8")
+    (store.layout.evaluations / key).mkdir(parents=True)
+    (store.layout.evaluations / key / "solver-001.md").write_text("the solver cleared EX-7", encoding="utf-8")
     store.set_load(cfg, producers=1)
     store.data["assignments"]["a-a009"] = {"id": "a-a009", "direction": "a", "kind": "build", "status": "unfinished", "created_at": 0}
     (planned,) = planner.plan_next(store, cfg)
@@ -120,12 +123,12 @@ def test_a_derive_assignment_starts_from_its_parent_and_works_offline(tmp_path):
     assert (work / "tasks/clear-dupes-a010/instruction.md").is_file() and (work / "environment/environment.json").is_file()
     assert (work / "parent/solver-001.md").read_text(encoding="utf-8") == "the solver cleared EX-7"
     frozen = planner.environment_for(store, planned["id"], "a", work / "tasks/clear-dupes-a010")
-    assert frozen == store.root / "environments" / store.submission(key)["environment"][:16]  # its world, not the copy
+    assert frozen == store.layout.environments / store.submission(key)["environment"][:16]  # its world, not the copy
     page = planner.render(store, cfg, store.assignments()[planned["id"]], "trajevo")
     assert "You work offline" in page and "Ledger work" in page and "Inputs it names" not in page
     assert store.data["prompt"] not in page  # the request names the reference; a deriver does not need it
     assert "### `instruction.md`" in page and "Do the clear-dupes-a002 work" in page  # the parent's files, on the page
-    write_json(store.root / "evaluations" / f"environment-{store.submission(key)['environment'][:16]}" / "tools.json",
+    write_json(store.layout.evaluations / f"environment-{store.submission(key)['environment'][:16]}" / "tools.json",
                {"agent": [{"name": "ledger_clear", "description": "Clear an entry.",
                            "inputSchema": {"properties": {"entry_id": {"type": "string"}, "note": {"type": "string"}},
                                            "required": ["entry_id"]}}], "user": []})
@@ -136,7 +139,7 @@ def test_a_derive_assignment_starts_from_its_parent_and_works_offline(tmp_path):
 def test_the_summary_reaches_derivers_unless_it_repeats_an_original(tmp_path):
     original = "Refund the duplicate card charge after verifying the member with two factors and log the dispute " * 3
     store = run_at(tmp_path, directions=[{"id": "a", "title": "A", "brief": "b", "count": 3}])
-    texts = store.root / "references/texts"
+    texts = store.layout.reference_texts
     texts.mkdir(parents=True)
     (texts / "t1.txt").write_text(original, encoding="utf-8")
     from trajevo.production import references
@@ -177,8 +180,14 @@ def test_the_first_plan_fixes_the_target_and_later_shares_do_not_move_it(tmp_pat
     from trajevo.production.directions import plan
     store = run_at(tmp_path, directions=[{"id": "a", "title": "A", "brief": "b", "count": 20},
                                          {"id": "b", "title": "B", "brief": "b", "count": 20}])
-    plan(store, [{"id": "a", "brief": "b", "count": 30}, {"id": "b", "brief": "b", "count": 0}])
+    plan(store, {"directions": [{"id": "a", "brief": "b", "count": 30}, {"id": "b", "brief": "b", "count": 0}]})
     assert store.target() == 40  # b dropped: a takes its places, the run still wants 40
+    first = run_at(tmp_path, name="first")
+    first.layout.target.unlink()
+    with pytest.raises(ConfigError, match="first plan names the run's target"):
+        plan(first, {"directions": [{"id": "a", "brief": "b", "count": 3}]})
+    with pytest.raises(ConfigError, match="a plan is"):
+        plan(first, [{"id": "a", "brief": "b", "count": 3}])
     plan(store, {"target": 50, "directions": [{"id": "a", "brief": "b", "count": 30}]})
     assert store.target() == 50
 
@@ -195,7 +204,7 @@ def test_a_saturated_direction_waits_for_a_new_parent_and_others_take_its_places
     store = run_at(tmp_path, directions=[{"id": "a", "title": "A", "brief": "b", "count": 4, "parents": 1},
                                          {"id": "b", "title": "B", "brief": "b", "count": 4, "parents": 1}])
     cfg = config(assignments={"saturation": 2})
-    os.utime(store.root / "directions.json", (1, 1))
+    os.utime(store.layout.directions, (1, 1))
     for direction in ("a", "b"):
         store.data["assignments"][f"{direction}-a001"] = {"id": f"{direction}-a001", "direction": direction, "kind": "build",
                                                           "status": "accepted", "created_at": 1, "ended_at": 2}
@@ -216,7 +225,7 @@ def test_a_saturated_direction_waits_for_a_new_parent_and_others_take_its_places
 def test_the_run_completes_on_its_target_not_on_every_share(tmp_path):
     store = run_at(tmp_path, directions=[{"id": "a", "title": "A", "brief": "b", "count": 1},
                                          {"id": "b", "title": "B", "brief": "b", "count": 1}])
-    write_json(store.root / "target.json", {"target": 2})
+    write_json(store.layout.target, {"target": 2})
     accept(store, "a", "one", at=1)
     accept(store, "a", "two", at=2)
     assert planner.plan_next(store, config()) == []  # a took b's share: the run has its two
@@ -225,7 +234,7 @@ def test_the_run_completes_on_its_target_not_on_every_share(tmp_path):
 def test_notes_reach_derivers_only_when_they_do_not_repeat_an_original(tmp_path):
     original = "Refund the duplicate card charge after verifying the member with two factors and log the dispute " * 3
     store = run_at(tmp_path, directions=[{"id": "a", "title": "A", "brief": "b", "count": 3}])
-    texts = store.root / "references/texts"
+    texts = store.layout.reference_texts
     texts.mkdir(parents=True)
     (texts / "t1.txt").write_text(original, encoding="utf-8")
     from trajevo.production import references
@@ -245,7 +254,7 @@ def test_notes_reach_derivers_only_when_they_do_not_repeat_an_original(tmp_path)
 def test_a_build_that_made_a_parent_the_student_found_easy_does_not_pause_its_direction(tmp_path):
     store = run_at(tmp_path, directions=[{"id": "a", "title": "A", "brief": "b", "count": 9}])
     cfg = config(budget={"unfinished_assignments": 2})
-    os.utime(store.root / "directions.json", (1, 1))
+    os.utime(store.layout.directions, (1, 1))
     now = time.time()
     for number, name in enumerate(("a-a001", "a-a002")):
         store.data["assignments"][name] = {"id": name, "direction": "a", "kind": "build", "status": "unfinished",

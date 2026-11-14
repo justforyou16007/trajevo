@@ -35,7 +35,7 @@
         <article class="panel"><div class="panel-heading"><h2>各方向</h2><span>份额 · 上限 · 父题 · 在跑 · 被拒</span></div><div id="directions" class="directions"></div></article>
         <article class="panel"><div class="panel-heading"><h2>最新运行概况</h2><span id="report-time"></span></div><pre id="report" class="report">生产中每隔一段时间推给总控一份运行概况，最新一份会显示在这里。</pre></article>
         <details class="panel prompt-panel"><summary>本次需求</summary><p id="run-prompt" class="prompt-text"></p></details>
-        <div class="quick-links"><button data-file="directions.json">查看方向 ↗</button><button data-file="export/summary.json">查看导出统计 ↗</button><button data-file="reports/usage.json">查看模型用量 ↗</button></div>
+        <div class="quick-links"><button data-file="plan/directions.json">查看方向 ↗</button><button data-file="export/summary.json">查看导出统计 ↗</button><button data-file="logs/usage.json">查看模型用量 ↗</button></div>
       </section>
       <section id="tasks" class="tab-panel" hidden>
         <div class="task-layout">
@@ -63,7 +63,7 @@
       </section>
       <section id="files" class="tab-panel" hidden>
         <div class="panel outputs"><div class="panel-heading"><h2>训练数据</h2><span>运行中每 2 分钟导出一次</span></div><div id="outputs" class="output-list"></div></div>
-        <div class="file-layout panel"><div class="file-browser"><div class="panel-heading"><h2>运行目录</h2><button id="files-root" class="text-button">根目录</button></div><div id="breadcrumbs" class="breadcrumbs"></div><div id="file-list"></div></div><div class="file-view"><div class="panel-heading"><span id="file-name">选择文件预览</span><button id="copy-file" class="text-button" hidden>复制路径</button></div><p class="muted" id="file-note">左边是运行目录：题目快照、测评证据、训练数据都在这里（不展示 private/）。选一个文件在这里预览。</p><pre id="file-content"></pre></div></div>
+        <div class="file-layout panel"><div class="file-browser"><div class="panel-heading"><h2>运行目录</h2><button id="files-root" class="text-button">根目录</button></div><div id="breadcrumbs" class="breadcrumbs"></div><div id="file-list"></div></div><div class="file-view"><div class="panel-heading"><span id="file-name">选择文件预览</span><button id="copy-file" class="text-button" hidden>复制路径</button></div><p class="muted" id="file-note">左边是运行目录，按用途分开：plan/ 总控的规划，references/、shared/、work/ 可供参考，evidence/ 是导出依据，export/ 训练数据，logs/ 执行日志（不展示 private/）。选一个文件在这里预览。</p><pre id="file-content"></pre></div></div>
       </section>
       <section id="logs" class="tab-panel" hidden><div class="panel-heading log-heading"><h2>监督进程日志</h2><label class="filter"><input type="checkbox" id="only-problems"> 只看出错和警告</label></div><p class="muted log-note">监督进程在后台按轮次调度：这里记录每个派单何时启动、从哪道题派生、何时结束及原因，哪些派单在等总控决定，以及调度、给总控发消息和导出时遇到的错误。出题会话自己的记录在"题目与会话"里，测评的结论在每道题的证据里。自动更新，关闭网页不会停止生产。</p><pre id="console" class="console">等待进程输出…</pre></section>
     </section>

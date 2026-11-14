@@ -15,8 +15,8 @@ assignments turn every accepted task into more tasks, offline.
 Read the brief and as much of the reference the request names as you need: the kind of work the
 downstream agent must get good at, how it interacts, how success is judged. Read the direction's
 `summary.md` and notes first: earlier builders wrote down what they learned. Look in the run's
-`materials/` before collecting anything (collect skill), and add what you collect there with its
-source in `materials/sources.md`.
+`shared/materials/` before collecting anything (collect skill), and add what you collect there with
+its source in `shared/materials/sources.md`.
 
 ## 2. The world
 
@@ -34,11 +34,11 @@ source in `materials/sources.md`.
   confuse, arguments and errors as a real API has them (the harness-task skill says more).
   `assignment.md` shows which tools the accepted tasks use and which none does yet.
 - **A world from the library.** When the direction started from an earlier run's world,
-  `assignment.md` says so: read its summary and notes, run its selftests, and bring it up to date
-  first if it was made by an older TrajEvo.
+  `assignment.md` says so: read its summary and notes and run its selftests first; a world made
+  outside a run (`assignment.md` says so) may need fixing against the harness-task skill.
 - **Keep it working.** Accepted tasks keep the frozen copy they ran on, but derive assignments
   build on the current one: never break a tool or a format earlier tasks use.
-- **Reusable pieces** (an MCP server scaffold, a shared service) go to the run's `components/`.
+- **Reusable pieces** (an MCP server scaffold, a shared service) go to the run's `shared/components/`.
 
 ## 3. summary.md
 
@@ -81,5 +81,5 @@ assignment up.
 ## Rules of the run
 
 - Never read or print credentials or configuration files (`configs/`). Never change other runs,
-  other assignments' workspaces, `tasks/`, `evaluations/`, `submissions/` or `ledger.jsonl`.
+  other assignments' workspaces, or anything in the run's `evidence/` (frozen tasks, verdicts, the ledger).
 - Use Docker only through `trajevo`: do not stop, remove or prune containers or images.

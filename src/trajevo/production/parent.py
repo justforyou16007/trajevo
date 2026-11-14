@@ -77,7 +77,7 @@ def parent_files(task: Path) -> str:
 def tool_list(store: Store, digest: str | None) -> str | None:
     """The tools of a frozen environment as its servers announced them to the host: what the
     agent (and the simulated user) can call, with their arguments. None when not listed yet."""
-    path = store.root / "evaluations" / f"environment-{(digest or '')[:16]}" / "tools.json"
+    path = store.layout.evaluations / f"environment-{(digest or '')[:16]}" / "tools.json"
     if not digest or not path.is_file():
         return None
     try:

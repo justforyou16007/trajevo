@@ -145,7 +145,7 @@ function showNode(node) {
     head.append(el('code',r.key),el('span',(REVISION[r.status]||r.status)+(r.counted?' · 计入':'')+(r.seed?' · 种子':'')+(r.student_pass_rate!=null?` · student ${Math.round(r.student_pass_rate*100)}%`:''),`badge ${r.status==='accepted'?'completed':r.status==='rejected'?'failed':''}`));
     if(r.tool_calls!=null)head.append(el('small',`solver ${r.tool_calls} 次工具调用`,'muted'));
     row.append(head); if(r.why)row.append(el('p',r.why)); if(r.error)row.append(el('p',r.error));
-    const open=el('button','查看证据 ↗','text-button'); open.onclick=async()=>{showTab('files',false);await loadFiles('');await loadFiles(`evaluations/${r.key}/report.json`);}; row.append(open);
+    const open=el('button','查看证据 ↗','text-button'); open.onclick=async()=>{showTab('files',false);await loadFiles('');await loadFiles(`evidence/evaluations/${r.key}/report.json`);}; row.append(open);
     box.append(row);
   }
   if(!node.revisions.length)box.append(el('p','还没有提交。','empty-note'));
@@ -187,14 +187,23 @@ async function loadThread() {
 }
 setInterval(()=>{if(state.view==='timeline')loadTimeline();else loadThread();},8000);
 
-// Files: the run's training data first, then its directory with what each top-level entry holds.
+// Files: the run's training data first, then its directory with what each entry holds.
 const OUTPUTS=[['export/sft.jsonl','SFT 训练数据','每行一段：messages、tools、meta'],['export/trajectories.jsonl','完整轨迹','每行一条，含它的所有段'],
   ['export/rollouts.jsonl','solver 尝试','导出的题的每次尝试：结束原因、调用数、得分、用时'],['export/summary.json','导出统计','题数、轨迹数、各方向数量、被过滤的原因'],
-  ['export/manifest.json','导出清单','版本、配置指纹和每个文件的哈希；没有它说明导出还没写完'],['reports/usage.json','模型用量','各角色的调用数、失败数和 token 用量']];
-const ENTRIES={'export':'训练数据和它用到的题目、环境','tasks':'每次提交冻结的题目快照','environments':'冻结的自建线环境','bases':'冻结的 Harbor 基础镜像上下文',
-  'evaluations':'每个修订的测评证据和报告','submissions':'每个修订的结论','work':'各方向的世界、笔记和派单工作区','references':'原题查重文本和总控的分析',
-  'materials':'build 派单收集的材料','components':'可复用组件','threads':'发给出题会话的消息','outbox':'待投递的消息','reports':'模型用量统计',
-  'run.json':'运行状态、派单和会话','directions.json':'方向和份额','target.json':'总目标','load.json':'并发设置','events.jsonl':'推给总控的事件','ledger.jsonl':'结论的哈希链账本'};
+  ['export/manifest.json','导出清单','版本、配置指纹和每个文件的哈希；没有它说明导出还没写完'],['logs/usage.json','模型用量','各角色的调用数、失败数和 token 用量']];
+const ENTRIES={'run.json':'运行状态、派单和会话',
+  'plan':'总控的规划：方向和份额、总目标、并发','plan/directions.json':'方向和份额','plan/target.json':'总目标','plan/load.json':'并发设置',
+  'references':'【参考】原题文本和总控的分析','shared':'【参考】build 派单收集的材料和可复用组件','shared/materials':'收集的材料和来源','shared/components':'可复用组件',
+  'work':'【参考】各方向的世界、笔记和派单工作区',
+  'evidence':'【导出依据】写入后不再改：冻结的题目和环境、结论、测评证据、试次的模型调用、账本',
+  'evidence/tasks':'每次提交冻结的题目快照','evidence/environments':'冻结的自建线环境','evidence/bases':'冻结的 Harbor 基础镜像上下文',
+  'evidence/submissions':'每个修订的结论','evidence/evaluations':'每个修订的测评证据、报告和 solver 转写',
+  'evidence/model-calls':'solver、student、模拟用户和评审的模型调用（轨迹从这里来）','evidence/ledger.jsonl':'结论的哈希链账本',
+  'export':'训练数据和它用到的题目、环境',
+  'logs':'【日志】执行过程：监督进程日志、事件、消息、会话记录、作业日志、模型用量',
+  'logs/supervisor.log':'监督进程的输出','logs/events.jsonl':'推给总控的事件','logs/threads':'发给出题会话的消息',
+  'logs/sessions':'出题会话的 CLI 事件流','logs/model-calls':'出题会话的模型调用','logs/jobs':'测评进程和 Harbor 作业的日志',
+  'logs/failed-trials':'重买前保留的失败试次','logs/builds':'基础镜像的构建日志','logs/checks':'trajevo check 的输出','logs/usage.json':'模型用量统计'};
 function renderOutputs(summary){
   const box=$('outputs'); if(!box)return; box.replaceChildren();
   for(const [path,title,what] of OUTPUTS){const row=el('button',undefined,'output-entry');row.append(el('strong',title),el('code',path),el('span',what,'muted'));row.onclick=async()=>{await loadFiles('export');await loadFiles(path);};box.append(row);}
@@ -205,7 +214,7 @@ async function loadFiles(path='') {
     if(data.entries) {
       state.directory=path; state.file=''; $('breadcrumbs').textContent=path||'运行目录'; $('file-list').replaceChildren();
       if(path){const parent=el('button','↑ 上一级','file-entry');parent.onclick=()=>loadFiles(path.split('/').slice(0,-1).join('/'));$('file-list').append(parent);}
-      for(const item of data.entries){const row=el('button',undefined,'file-entry');const label=el('span',undefined,'file-label');label.append(el('span',item.name));const note=!path&&ENTRIES[item.name];if(note)label.append(el('small',note,'muted'));row.append(el('i',item.directory?'▱':'·'),label);row.onclick=()=>loadFiles(item.path);$('file-list').append(row);}
+      for(const item of data.entries){const row=el('button',undefined,'file-entry');const label=el('span',undefined,'file-label');label.append(el('span',item.name));const note=ENTRIES[item.path];if(note)label.append(el('small',note,'muted'));row.append(el('i',item.directory?'▱':'·'),label);row.onclick=()=>loadFiles(item.path);$('file-list').append(row);}
       if(!data.entries.length)$('file-list').append(el('p','目录为空','empty-note'));
     } else {
       state.file=path; $('file-name').textContent=path; $('file-content').textContent=data.content;

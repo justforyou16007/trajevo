@@ -1,5 +1,6 @@
-"""2.5: an ended run archived to what is worth keeping, snapshots without bytecode, an export with a
-manifest and only the base contexts it uses, nop not bought after a failed reference, legacy worlds."""
+"""An ended run archived to what is worth keeping, snapshots without bytecode, an export with a
+manifest and only the base contexts it uses, nop not bought after a failed reference, worlds made
+outside a run."""
 import json
 
 from conftest import config, run_at
@@ -7,7 +8,6 @@ from test_assignments import accept
 from trajevo.core.fsutil import read_jsonl, write_json
 from trajevo.core.state import freeze, tree_digest
 from trajevo.data.export import export_run
-from trajevo.data.trajectory import load_entries
 from trajevo.production import ledger
 from trajevo.production.archive import archive
 from trajevo.production.library import Library
@@ -23,63 +23,53 @@ def conversation(turns):
 
 def test_an_ended_run_keeps_its_evidence_and_shrinks_its_session_traffic(tmp_path):
     store = run_at(tmp_path)
-    private = store.root / "private"
-    requests = conversation(30)
-    records = private / "records/ops-a001-producer.jsonl"
+    layout = store.layout
+    requests = conversation(3)
+    records = layout.session_calls / "ops-a001-producer.jsonl"
     records.parent.mkdir(parents=True)
     records.write_text("".join(json.dumps({"seq": n, "ts": n, "request": r, "status": 200}) + "\n"
                                for n, r in enumerate(requests)), encoding="utf-8")
-    solver = private / "records/job-solver.jsonl"
+    solver = layout.trial_calls / "job-solver.jsonl"
+    solver.parent.mkdir(parents=True)
     solver.write_text(json.dumps({"seq": 0, "request": requests[0]}) + "\n", encoding="utf-8")
-    turn = private / "sessions/ops-a001/turn-001.jsonl"
+    turn = layout.sessions / "ops-a001/turn-001.jsonl"
     turn.parent.mkdir(parents=True)
     turn.write_text(json.dumps({"type": "result", "result": "done"}) + "\n", encoding="utf-8")
-    for name in ("homes/ops-a001/.claude", "checks/x"):
-        (private / name).mkdir(parents=True)
-        (private / name / "f").write_text("x" * 1000, encoding="utf-8")
+    for folder in (layout.homes / "ops-a001/.claude", layout.checks / "x"):
+        folder.mkdir(parents=True)
+        (folder / "f").write_text("x" * 1000, encoding="utf-8")
     store.data["assignments"] = {"ops-a001": {"id": "ops-a001", "direction": "ops", "kind": "derive", "status": "running"}}
     store.save()
-    write_json(private / "ops-a001-env.json", {"ANTHROPIC_AUTH_TOKEN": "t"})
-    size = records.stat().st_size
-    assert archive(store, active=True)["assignments"] == 0 and records.stat().st_size == size  # at work: untouched
+    write_json(layout.env / "ops-a001.json", {"ANTHROPIC_AUTH_TOKEN": "t"})
+    assert archive(store, active=True)["assignments"] == 0 and turn.exists()  # at work: untouched
     store.update(status="completed")
-    size = records.stat().st_size
-    solver_bytes = solver.read_bytes()
+    recorded, solver_bytes = records.read_bytes(), solver.read_bytes()
     result = archive(store, active=False)
-    assert records.stat().st_size < size / 5 and [e["request"] for e in load_entries(records)] == requests
-    assert solver.read_bytes() == solver_bytes  # export checks solver recordings against their hashes
-    assert not (private / "homes").exists() and not (private / "checks").exists()
-    assert not (private / "ops-a001-env.json").exists()  # still marked running, but the run has ended
+    assert records.read_bytes() == recorded and solver.read_bytes() == solver_bytes  # recordings are kept as they are
+    assert not layout.homes.exists() and not layout.checks.exists()
+    assert not (layout.env / "ops-a001.json").exists()  # still marked running, but the run has ended
     assert read_jsonl(turn.with_name("turn-001.jsonl.gz"))[0]["result"] == "done" and not turn.exists()
-    assert result["private_mb_after"] <= result["private_mb_before"]
+    assert result["private_and_logs_mb_after"] <= result["private_and_logs_mb_before"]
     from trajevo.agents.local import transcript
     assert "[turn ended] ok" in transcript(turn.parent)  # the progress page still reads it
 
 
 def test_a_producing_run_sheds_what_its_ended_assignments_leave(tmp_path):
-    from trajevo.data.compact import Recent
     store = run_at(tmp_path)
-    private = store.root / "private"
-    requests = conversation(20)
-    recent, lines = Recent(), []
-    for n, request in enumerate(requests[:10]):  # half already stored incrementally by a 2.5 gateway
-        stored, delta = recent.compact("x", n, request)
-        lines.append({"seq": n, "request": stored, **({"delta": delta} if delta else {})})
-    lines += [{"seq": n, "request": request} for n, request in enumerate(requests[10:], 10)]
+    layout = store.layout
     for name in ("ops-a001", "ops-a002"):
-        (private / "records").mkdir(parents=True, exist_ok=True)
-        (private / f"records/{name}-producer.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
-        (private / f"homes/{name}").mkdir(parents=True)
-        write_json(private / f"{name}-env.json", {"ANTHROPIC_AUTH_TOKEN": "t"})
+        (layout.homes / name).mkdir(parents=True)
+        write_json(layout.env / f"{name}.json", {"ANTHROPIC_AUTH_TOKEN": "t"})
+        (layout.sessions / name).mkdir(parents=True)
+        (layout.sessions / name / "turn-001.jsonl").write_text("{}\n", encoding="utf-8")
     store.data["status"] = "producing"
     store.data["assignments"] = {"ops-a001": {"id": "ops-a001", "status": "accepted"}, "ops-a002": {"id": "ops-a002", "status": "running"}}
     store.save()
     result = archive(store, active=True)
     assert result["assignments"] == 1 and not result["whole_run"]
-    assert not (private / "homes/ops-a001").exists() and (private / "homes/ops-a002").exists()
-    assert not (private / "ops-a001-env.json").exists() and (private / "ops-a002-env.json").exists()
-    assert [e["request"] for e in load_entries(private / "records/ops-a001-producer.jsonl")] == requests
-    assert (private / "records/ops-a001-producer.jsonl").stat().st_size < (private / "records/ops-a002-producer.jsonl").stat().st_size
+    assert not (layout.homes / "ops-a001").exists() and (layout.homes / "ops-a002").exists()
+    assert not (layout.env / "ops-a001.json").exists() and (layout.env / "ops-a002.json").exists()
+    assert (layout.sessions / "ops-a001/turn-001.jsonl.gz").is_file() and (layout.sessions / "ops-a002/turn-001.jsonl").is_file()
 
 
 def test_snapshots_leave_out_bytecode_and_stay_valid_when_it_appears(tmp_path):
@@ -97,11 +87,11 @@ def test_snapshots_leave_out_bytecode_and_stay_valid_when_it_appears(tmp_path):
 
 def test_the_export_carries_a_manifest_of_its_files(tmp_path):
     store = run_at(tmp_path)
-    (store.root / "export/bases/oldbase00000").mkdir(parents=True)
+    (store.layout.export / "bases/oldbase00000").mkdir(parents=True)
     export_run(store, config())
-    manifest = json.loads((store.root / "export/manifest.json").read_text(encoding="utf-8"))
+    manifest = json.loads((store.layout.export / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["run"] == "run" and "summary.json" in manifest["files"] and manifest["installed_harness_sha256"]
-    assert not (store.root / "export/bases/oldbase00000").exists()  # no record uses it
+    assert not (store.layout.export / "bases/oldbase00000").exists()  # no record uses it
 
 
 def test_seeds_are_marked_when_handed_in_and_counted_by_the_mark(tmp_path):
@@ -110,21 +100,21 @@ def test_seeds_are_marked_when_handed_in_and_counted_by_the_mark(tmp_path):
     key = accept(store, "ops", "seed", at=1)
     item = store.submission(key)
     store.save_submission(key, {**item, "seed": "task:earlier"})
-    ledger.record(store, key, "submission", store.root / "submissions" / f"{key}.json")
+    ledger.record(store, key, "submission", store.layout.submissions / f"{key}.json")
     assert planner.made(store, planner.pool(store)["ops"]) == []
 
 
-def test_a_legacy_environment_becomes_an_outdated_world(tmp_path):
-    source = tmp_path / ".trajevo/environments/cards@1"
+def test_an_environment_made_outside_a_run_becomes_a_world(tmp_path):
+    source = tmp_path / "hand-made/cards"
     (source / "servers").mkdir(parents=True)
     write_json(source / "environment.json", {"servers": []})
     (source / "README.md").write_text("A card desk.", encoding="utf-8")
     library = Library(tmp_path)
-    assert library.add_world(source, "legacy--cards", "from 1.x")["added"] == {"worlds": 1}
+    assert library.add_world(source, "hand--cards", "made by hand")["added"] == {"worlds": 1}
     (row,) = library.listing()
-    assert row["id"] == "world:legacy--cards" and "before TrajEvo 2.2" in row["outdated"] and row["note"] == "from 1.x"
-    library.usable("world:legacy--cards")
-    assert (library.path("world:legacy--cards") / "README.md").is_file()
+    assert row["id"] == "world:hand--cards" and row["run"] is None and row["note"] == "made by hand"
+    library.usable("world:hand--cards")
+    assert (library.path("world:hand--cards") / "README.md").is_file()
 
 
 async def test_doing_nothing_is_not_bought_when_the_reference_fails(tmp_path, monkeypatch):
@@ -146,7 +136,7 @@ async def test_doing_nothing_is_not_bought_when_the_reference_fails(tmp_path, mo
     monkeypatch.setattr("trajevo.production.submit.check_harness_task", lambda *args: {"passed": True, "reasons": []})
     monkeypatch.setattr("trajevo.production.submit.siblings", lambda *args: {"passed": True})
     monkeypatch.setattr("trajevo.production.submit.references.index", lambda *args: None)
-    task = store.root / "tasks/k"
+    task = store.layout.tasks / "k"
     task.mkdir(parents=True)
     result = await submission.evaluate("k", task, "harness", {"environment_dir": tmp_path, "environment": {},
                                                              "settings": {"mode": "tool_calling"}}, {})

@@ -21,7 +21,7 @@ def declare(store: Store, config: Config, texts: Path | None, reason: str) -> di
     corpus of a run that has submissions never changes."""
     if not reason.strip():
         raise ConfigError("say what the reference material is, or why there is none")
-    destination = store.root / "references/texts"
+    destination = store.layout.reference_texts
     if texts is not None:
         texts = texts.resolve()
         if not texts.is_dir() or not any(texts.rglob("*.txt")):
@@ -38,7 +38,7 @@ def declare(store: Store, config: Config, texts: Path | None, reason: str) -> di
         raise ConfigError("this run already has submissions checked against its references; fork it to change them")
     if texts is not None and texts != destination.resolve():
         copy_tree(texts, destination)
-    write_json(store.root / "references/scope.json", references)
+    write_json(store.layout.references / "scope.json", references)
     return references
 
 
@@ -46,7 +46,7 @@ def _checked(store: Store) -> dict:
     references = store.references()
     if not references:
         raise ConfigError("the run's references are not declared yet: `trajevo references` first")
-    if references["status"] == "ready" and tree_digest(store.root / "references/texts") != references["sha256"]:
+    if references["status"] == "ready" and tree_digest(store.layout.reference_texts) != references["sha256"]:
         raise ConfigError("the reference corpus changed after it was declared; fork the run")
     return references
 
@@ -72,21 +72,21 @@ def index(store: Store, config: Config) -> LeakageIndex:
     references = _checked(store)
     if references["status"] == "not_applicable":
         return LeakageIndex.build([], config.leakage.ngram)
-    cache = store.root / "references" / f".index-{references['sha256'][:16]}-{config.leakage.ngram}.pickle"
+    cache = store.layout.references / f".index-{references['sha256'][:16]}-{config.leakage.ngram}.pickle"
     if (built := _cached(cache)) is not None:
         return built
-    built = LeakageIndex.from_texts_dir(store.root / "references/texts", config.leakage.ngram, config.leakage.min_shared_file_bytes)
+    built = LeakageIndex.from_texts_dir(store.layout.reference_texts, config.leakage.ngram, config.leakage.min_shared_file_bytes)
     _publish(cache, built)
     return built
 
 
 def _vectors(store: Store) -> tuple[dict[str, float], dict[str, dict[str, float]]]:
     references = _checked(store)
-    cache = store.root / "references" / f".tfidf-{references.get('sha256', 'none')[:16]}.pickle"
+    cache = store.layout.references / f".tfidf-{references.get('sha256', 'none')[:16]}.pickle"
     if (cached := _cached(cache)) is not None:
         return cached
-    docs = {path.relative_to(store.root / "references/texts").as_posix(): Counter(tokens(path.read_text(encoding="utf-8", errors="replace")))
-            for path in sorted((store.root / "references/texts").rglob("*.txt"))}
+    docs = {path.relative_to(store.layout.reference_texts).as_posix(): Counter(tokens(path.read_text(encoding="utf-8", errors="replace")))
+            for path in sorted((store.layout.reference_texts).rglob("*.txt"))}
     frequency = Counter(word for counts in docs.values() for word in counts)
     idf = {word: math.log((1 + len(docs)) / (1 + count)) + 1 for word, count in frequency.items()}
     vectors = {}
@@ -108,7 +108,7 @@ def nearest(store: Store, text: str, k: int) -> list[tuple[str, float, str]]:
     norm = math.sqrt(sum(value * value for value in query.values())) or 1
     scores = sorted(((sum(value / norm * vector.get(word, 0) for word, value in query.items()), name)
                      for name, vector in vectors.items()), reverse=True)[:k]
-    root = store.root / "references/texts"
+    root = store.layout.reference_texts
     return [(name, round(score, 3), (root / name).read_text(encoding="utf-8", errors="replace")) for score, name in scores]
 
 

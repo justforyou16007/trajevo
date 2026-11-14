@@ -41,7 +41,7 @@ def runs(project: Path) -> list[Store]:
             try:
                 found.append(Store(path.parent))
             except (OSError, ValueError, KeyError, ConfigError):
-                pass  # older formats and half-written directories are not runs this version can open
+                pass  # half-written directories, and runs of another format, are not runs this version can open
     return found
 
 
@@ -54,7 +54,7 @@ def public_path(store: Store, value: str) -> Path:
     """A path inside the run that may be shown: never private, hidden, linked or outside it."""
     path = store.root / value
     resolved = path.resolve()
-    if not resolved.is_relative_to(store.root) or resolved.is_relative_to(store.root / "private"):
+    if not resolved.is_relative_to(store.root) or resolved.is_relative_to(store.layout.private):
         raise PermissionError("private or external paths are not served")
     if any(is_link(parent) for parent in (path, *path.parents) if parent.is_relative_to(store.root)):
         raise PermissionError("linked paths are not served")
@@ -65,7 +65,7 @@ def public_path(store: Store, value: str) -> Path:
 
 def active(store: Store) -> bool:
     """Whether a supervisor works on this run, including one launched but not yet locked in."""
-    launched = store.root / "private/launch.json"
+    launched = store.layout.launch
     if launched.exists():
         state = read_json(launched)
         # A finished process may still be passing its last events to the desk; the run is free then.
@@ -90,7 +90,7 @@ def launch(store: Store, config_path: Path, owner: dict | None = None) -> None:
     if not store.references():
         raise ConfigError("the run's references are not declared yet: `trajevo references` first")
     try:
-        guard = FileLock(str(store.root / ".launch.lock"), timeout=0)
+        guard = FileLock(str(store.layout.lock("launch")), timeout=0)
         guard.acquire()
     except LockTimeout:
         raise RunBusy("this run is already being started") from None
@@ -106,13 +106,14 @@ def launch(store: Store, config_path: Path, owner: dict | None = None) -> None:
                           "start this run once that one ended")
         if owner:
             store.update(desk=owner)  # events from now on go to this conversation
-        (store.root / "private/stop").unlink(missing_ok=True)
+        store.layout.stop.unlink(missing_ok=True)
         argv = [sys.executable, "-u", "-m", "trajevo.cli", "--config", str(config_path), "--project", str(store.root.parent.parent),
                 "supervise", store.root.name]
         launched_at = str(time.time())
-        log = store.root / "private/console.log"
+        log = store.layout.supervisor_log
         log.parent.mkdir(exist_ok=True)
-        record = store.root / "private/launch.json"
+        record = store.layout.launch
+        record.parent.mkdir(exist_ok=True)
         # Published before the process exists, so even a process that finishes at once finds its own record.
         write_json(record, {"pid": None, "running": True, "launched_at": launched_at, "started_at": time.time(),
                             "elapsed_at_start": store.data.get("elapsed_s", 0)})
@@ -133,13 +134,13 @@ def launch(store: Store, config_path: Path, owner: dict | None = None) -> None:
 
 def launch_lock(store: Store) -> FileLock:
     """Serializes the launcher adding the process id and the process marking itself finished."""
-    return FileLock(str(store.root / "private/launch.json.lock"), timeout=10)
+    return FileLock(str(store.layout.lock("launch-record")), timeout=10)
 
 
 def finish_launch(store: Store) -> None:
     """Called by a launched supervisor when its work on the run is done, before it lingers to pass
     the last events to the desk: the run can be continued right away."""
-    launched = store.root / "private/launch.json"
+    launched = store.layout.launch
     if os.environ.get("TRAJEVO_LAUNCHED_AT") and launched.exists():
         with launch_lock(store):
             state = read_json(launched)
@@ -153,17 +154,17 @@ def fork(source: Store, out: Path, config: Config) -> Store:
     store.data["cwd"] = source.data["cwd"]
     store.data["forked_from"] = {"id": source.data["id"], "out": str(source.root)}
     store.save()
-    if (source.root / "references").is_dir():
-        copy_tree(source.root / "references", store.root / "references", exclude=(".index",))
-    if (source.root / "directions.json").is_file():
-        write_json(store.root / "directions.json", source.directions())
+    if source.layout.references.is_dir():
+        copy_tree(source.layout.references, store.layout.references, exclude=(".index",))
+    if source.layout.directions.is_file():
+        write_json(store.layout.directions, source.directions())
     return store
 
 
 def append_shared(path: Path, line: str) -> None:
     """Append one line to a file several sessions write (notes, claims, guidance)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with FileLock(str(path) + ".lock", timeout=30):
+    with FileLock(str(path.with_name(f".{path.name}.lock")), timeout=30):
         with path.open("a", encoding="utf-8") as stream:
             stream.write(line.rstrip("\n") + "\n")
 
@@ -190,7 +191,7 @@ async def stop(root: Path) -> dict:
     containers and evaluations still running are ended now."""
     from trajevo.agents.deployment import stop as remove
     store = Store(root)
-    marker = store.root / "private/stop"
+    marker = store.layout.stop
     marker.parent.mkdir(exist_ok=True)
     marker.touch()
     try:
@@ -205,7 +206,7 @@ async def stop(root: Path) -> dict:
 
 
 def elapsed(store: Store) -> float:
-    launched = store.root / "private/launch.json"
+    launched = store.layout.launch
     seconds = store.data.get("elapsed_s", 0)
     if launched.exists() and active(store):
         state = read_json(launched)

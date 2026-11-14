@@ -78,7 +78,7 @@ def lineage(store: Store, key: str, work: dict[str, dict], subs: dict[str, dict]
 
 def changed_at(store: Store, direction: str) -> float:
     """When the desk last spoke about this direction: its guidance or the plan."""
-    paths = (store.workspace(direction) / "guidance.md", store.root / "directions.json")
+    paths = (store.workspace(direction) / "guidance.md", store.layout.directions)
     return max((path.stat().st_mtime for path in paths if path.is_file()), default=0)
 
 
@@ -311,7 +311,7 @@ def produced(store: Store, assignment: str) -> bool:
 
 def decision_path(store: Store, assignment: str) -> Path:
     """Where `trajevo end` leaves the desk's decision to end an assignment, for the supervisor."""
-    return store.root / "private/decisions" / f"{assignment}.json"
+    return store.layout.decisions / f"{assignment}.json"
 
 
 def reserve_revision(store: Store, assignment: str, key: str, limit: int) -> None:
@@ -321,9 +321,9 @@ def reserve_revision(store: Store, assignment: str, key: str, limit: int) -> Non
     revision a service failure left unscored, or one handed in long ago that never started, does not."""
     from filelock import FileLock
     from trajevo.core.fsutil import write_json
-    path = store.root / "submissions" / ".revisions" / f"{assignment}.json"
+    path = store.layout.private / "revisions" / f"{assignment}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    with FileLock(str(path) + ".lock", timeout=60):
+    with FileLock(str(store.layout.lock(f"revisions-{assignment}")), timeout=60):
         reserved = read_json(path) if path.is_file() else {}
         now = time.time()
 
@@ -394,7 +394,7 @@ def environment_for(store: Store, assignment: str | None, direction: str, task: 
         digest = (store.submission(item["parent"]) or {}).get("environment")
         if not digest:
             raise ConfigError(f"the parent of {assignment} has no environment")
-        return store.root / "environments" / digest[:16]
+        return store.layout.environments / digest[:16]
     return task.parent.parent / "environment"
 
 
@@ -410,11 +410,11 @@ def prepare(store: Store, assignment: dict) -> Path:
     if assignment["kind"] == "derive":
         target = work / "tasks" / copy_name(assignment)
         if not target.exists():
-            copy_tree(store.root / "tasks" / assignment["parent"], target)
+            copy_tree(store.layout.tasks / assignment["parent"], target)
         parent = store.submission(assignment["parent"]) or {}
         if assignment.get("track") == "harness" and parent.get("environment") and not (work / "environment").exists():
-            copy_tree(store.root / "environments" / parent["environment"][:16], work / "environment")
-        evidence = store.root / "evaluations" / assignment["parent"]
+            copy_tree(store.layout.environments / parent["environment"][:16], work / "environment")
+        evidence = store.layout.evaluations / assignment["parent"]
         (work / "parent").mkdir(exist_ok=True)
         for name in ("report.json", "solver-001.md"):
             if (evidence / name).is_file() and not (work / "parent" / name).exists():
@@ -458,7 +458,7 @@ def first_line(task: Path) -> str:
 
 
 def summary(store: Store, key: str, item: dict) -> str:
-    task = store.root / "tasks" / key
+    task = store.layout.tasks / key
     mode = ""
     if (task / "task.json").is_file():
         try:
@@ -493,7 +493,7 @@ def claims(store: Store, direction: str) -> list[str]:
 def bases(store: Store, direction: str | None = None) -> list[dict]:
     """The Harbor base images built for this run (`trajevo base build`), oldest first."""
     found = []
-    for path in sorted((store.root / "bases").glob("*.json")):  # one per context and direction
+    for path in sorted(store.layout.bases.glob("*.json")):  # one per context and direction
         item = read_json(path)
         if direction is None or item.get("direction") == direction:
             found.append(item)
@@ -509,7 +509,7 @@ async def ensure_bases(store: Store, task: Path) -> None:
     for record in run_bases(store, task):
         if await inspect(record["tag"]) is None:
             await run(["docker", "build", "-t", record["tag"], "--label", f"trajevo.run={store.data['id']}",
-                       str(store.root / "bases" / record["digest"][:12])], timeout=3600)
+                       str(store.layout.bases / record["digest"][:12])], timeout=3600)
 
 
 def render(store: Store, config: Config, assignment: dict, command: str) -> str:
@@ -604,8 +604,8 @@ def build_part(store: Store, config: Config, assignment: dict, direction: dict, 
         "and exceptions, the language. Write or improve it in your own words; never copy original text into it."
         + (f"\n\nIt is withheld from derive assignments now: {problem}" if problem else "")
         + ("\n\nIt is missing: write it." if summary_text is None and not problem else "")
-        + f"\n\nMaterial you collect goes to `{store.root / 'materials'}` with its source in `sources.md` there; look there "
-          f"first. Reusable pieces (an MCP server scaffold, a shared service) go to `{store.root / 'components'}`."]
+        + f"\n\nMaterial you collect goes to `{store.layout.materials}` with its source in `sources.md` there; look there "
+          f"first. Reusable pieces (an MCP server scaffold, a shared service) go to `{store.layout.components}`."]
 
 
 def derive_part(store: Store, config: Config, assignment: dict, direction: dict, command: str) -> list[str]:
@@ -659,22 +659,20 @@ def parent_part(store: Store, assignment: dict, copy: str) -> list[str]:
 
 
 def adopt_part(store: Store, assignment: dict, command: str) -> list[str]:
-    from trajevo.production.library import Library, outdated, project_of
+    from trajevo.production.library import Library, project_of
     item = Library(project_of(store)).item(assignment["seed"])
     world = ("the environment it ran on in `environment/`: yours, and the one it is evaluated on"
              if item["track"] == "harness" else "its Dockerfile on the base image it was built on (rebuilt here when missing)")
-    change = outdated(item)
     return [
         f"## Your job: hand in `{item['task']}` again, a task an earlier run accepted\n\n"
         f"`{assignment['seed']}` was accepted in run `{item.get('run')}` and the desk chose it as a seed for this "
         f"direction: once accepted here it is a parent that derive assignments build on. It is not counted among the "
         f"run's tasks, so keep it the task it is. Your workspace holds a copy in `tasks/{item['task']}/` and {world}; "
         "`earlier/` has its report and the solver's transcript from that run.\n\n"
-        + (f"It was {change}.\n\n" if change else "It was made with the current task layout.\n\n")
-        + f"Run `{command} check tasks/{item['task']}` and submit it as soon as it passes. This run checks it in full: "
-          "against this run's original tasks, its accepted tasks and the judge's review. Change only what the "
-          "checks, the reports or the current layout require; if it cannot pass without becoming another task, "
-          f"`{command} done \"<why>\"`.",
+        f"Run `{command} check tasks/{item['task']}` and submit it as soon as it passes. This run checks it in full: "
+        "against this run's original tasks, its accepted tasks and the judge's review. Change only what the "
+        "checks or the reports require; if it cannot pass without becoming another task, "
+        f"`{command} done \"<why>\"`.",
         "## You work offline\n\nEverything you need is in this workspace. Do not read the reference material or the "
         "run's `references/`, and do not use the network."]
 
@@ -685,7 +683,7 @@ def coverage(store: Store, direction: str) -> dict | None:
     task is accepted."""
     members = pool(store).get(direction, [])
     environments = [item["environment"] for _, item in members if item.get("track") == "harness" and item.get("environment")]
-    listing = store.root / "evaluations" / f"environment-{environments[-1][:16]}" / "tools.json" if environments else None
+    listing = store.layout.evaluations / f"environment-{environments[-1][:16]}" / "tools.json" if environments else None
     if listing is None or not listing.is_file():
         return None
     try:
@@ -694,7 +692,7 @@ def coverage(store: Store, direction: str) -> dict | None:
         return None
     used: Counter = Counter()
     for key, _ in members:
-        solution = store.root / "tasks" / key / "solution.json"
+        solution = store.layout.tasks / key / "solution.json"
         try:
             steps = read_json(solution).get("steps", []) if solution.is_file() else []
         except (OSError, ValueError):
@@ -717,15 +715,14 @@ def coverage_line(store: Store, direction: str) -> str | None:
 
 
 def library_note(store: Store, direction: dict) -> str:
-    """For a build assignment of a direction that started from a library world: where it came
-    from and what an older one needs."""
+    """For a build assignment of a direction that started from a library world: where it came from."""
     if not direction.get("world"):
         return ""
-    from trajevo.production.library import Library, outdated, project_of
+    from trajevo.production.library import Library, project_of
     try:
         item = Library(project_of(store)).item(direction["world"])
     except ConfigError:
         return ""
-    change = outdated(item)
-    return (f" It started as `{direction['world']}`, the world of an earlier run (`{item.get('run')}`), with its summary "
-            "and notes" + (f"; it was {change}: do that first, and check its selftests" if change else "") + ".")
+    origin = f"the world of an earlier run (`{item['run']}`)" if item.get("run") else "a world made outside a run"
+    return (f" It started as `{direction['world']}`, {origin}, with its summary and notes"
+            + ("" if item.get("run") else "; check it against the harness-task skill and run its selftests first") + ".")

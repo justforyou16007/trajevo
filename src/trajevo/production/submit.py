@@ -105,7 +105,7 @@ class Submission:
                 **({"assignment": assignment} if assignment else {}),
                 # A seed handed in again: a parent here, not counted and not exported.
                 **({"seed": made_by["seed"]} if made_by.get("kind") == "adopt" else {})}
-        write_json(self.store.root / "evaluations" / key / "handed.json", meta)
+        write_json(self.store.layout.evaluations / key / "handed.json", meta)
         prepared = await self.prepare(key, meta)  # a revision refused here is the producer's to fix, not counted
         if assignment:
             assignments.reserve_revision(self.store, assignment, key,
@@ -116,9 +116,9 @@ class Submission:
         """A task's name in its direction belongs to the assignment that first handed it in, so a
         revision never replaces another assignment's accepted task. The name is reserved here,
         before anything is frozen or bought; the desk (no assignment) may hand in any name."""
-        path = self.store.root / "submissions" / ".names" / direction / f"{name}.json"
+        path = self.store.layout.private / "names" / direction / f"{name}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
-        with FileLock(str(path) + ".lock", timeout=60):
+        with FileLock(str(self.store.layout.lock(f"name-{direction}-{name}")), timeout=60):
             if path.is_file():
                 owner = read_json(path).get("assignment")
                 if assignment is not None and owner != assignment:
@@ -129,9 +129,9 @@ class Submission:
 
     async def prepare(self, key: str, meta: dict) -> dict:
         """What evaluating a frozen revision needs, read from the frozen copies."""
-        frozen = self.store.root / "tasks" / key
+        frozen = self.store.layout.tasks / key
         if meta["track"] == "harness":
-            environment = self.store.root / "environments" / meta["environment"][:16]
+            environment = self.store.layout.environments / meta["environment"][:16]
             data = load_environment(environment)
             settings = load_task(frozen, environment, data, self.config)
             await self.gateway()
@@ -146,7 +146,7 @@ class Submission:
 
     async def resume(self, key: str) -> dict:
         """Evaluate a revision handed in earlier (`trajevo evaluate`, in a process of its own)."""
-        meta = read_json(self.store.root / "evaluations" / key / "handed.json")
+        meta = read_json(self.store.layout.evaluations / key / "handed.json")
         return await self.run(key, meta, await self.prepare(key, meta))
 
     def finished(self, key: str) -> dict | None:
@@ -154,7 +154,7 @@ class Submission:
         item = self.store.submission(key)
         if not item or item.get("status") not in FINAL:
             return None
-        ledger.ensure(self.store, key, "submission", self.store.root / "submissions" / f"{key}.json")
+        ledger.ensure(self.store, key, "submission", self.store.layout.submissions / f"{key}.json")
         return self.report(key, item)
 
     async def run(self, key: str, meta: dict, prepared: dict) -> dict:
@@ -171,7 +171,7 @@ class Submission:
             item.pop("error", None)
             self.store.save_submission(key, item)
             try:
-                item.update(await self.evaluate(key, self.store.root / "tasks" / key, meta["track"], prepared, meta))
+                item.update(await self.evaluate(key, self.store.layout.tasks / key, meta["track"], prepared, meta))
             except Exception as exc:
                 item.update(status="unscored", error=self.redact(f"{type(exc).__name__}: {exc}"))
             item["finished_at"] = time.time()
@@ -179,14 +179,14 @@ class Submission:
                 item.pop(field, None)
             # Acceptances are published one at a time, each checked again against the accepted tasks
             # as they are now: two assignments evaluating the same request at once cannot both count.
-            with FileLock(str(self.store.root / "private/accept.lock"), timeout=300):
+            with FileLock(str(self.store.layout.lock("accept")), timeout=300):
                 if item["status"] == "accepted":
-                    again = siblings(self.store, self.config, self.store.root / "tasks" / key, meta)
+                    again = siblings(self.store, self.config, self.store.layout.tasks / key, meta)
                     if not again["passed"]:
                         item.update(status="rejected", siblings=again)
                 self.store.save_submission(key, item)
                 if item["status"] in FINAL:
-                    ledger.record(self.store, key, "submission", self.store.root / "submissions" / f"{key}.json")
+                    ledger.record(self.store, key, "submission", self.store.layout.submissions / f"{key}.json")
             return self.report(key, item)
 
     async def evaluate(self, key: str, task: Path, track: str, prepared: dict, meta: dict | None = None) -> dict:
@@ -199,7 +199,7 @@ class Submission:
             # The base images it builds on are what its agent sees too, whoever made them.
             from trajevo.production.library import run_bases
             more = [reason for record in run_bases(self.store, task)
-                    for reason in check_material(self.store.root / "bases" / record["digest"][:12], f"base image {record['tag']}",
+                    for reason in check_material(self.store.layout.bases / record["digest"][:12], f"base image {record['tag']}",
                                                  index, self.config.leakage)]
             if more:
                 check = {**check, "passed": False, "reasons": [*check["reasons"], *more]}
@@ -229,9 +229,9 @@ class Submission:
             def stage(name, mode):
                 async def job():
                     await self.harbor.preflight()
-                    async with slot(self.store.root / "private/slots", "harbor", lambda: self.store.load(self.config)["harbor"]):
+                    async with slot(self.store.layout.slots, "harbor", lambda: self.store.load(self.config)["harbor"]):
                         result = await self.harbor.job(key, task, name)
-                    saved = self.store.root / "evaluations" / key / f"{name}.json"
+                    saved = self.store.layout.evaluations / key / f"{name}.json"
                     if result.get("graded") and saved.is_file():
                         ledger.ensure(self.store, key, name, saved)
                     return result
@@ -290,7 +290,7 @@ class Submission:
 
     async def gateway(self) -> None:
         from filelock import FileLock
-        with FileLock(str(self.store.root / "private/gateway.lock"), timeout=300):
+        with FileLock(str(self.store.layout.lock("gateway")), timeout=300):
             await self.deployment.gateway()
 
     def transcript(self, key: str, index: int, attempt: dict, loaded=None, track: str = "harbor",
@@ -308,7 +308,7 @@ class Submission:
         if len(text) > TRANSCRIPT_HEAD + TRANSCRIPT_TAIL:
             omitted = len(text) - TRANSCRIPT_HEAD - TRANSCRIPT_TAIL
             text = f"{text[:TRANSCRIPT_HEAD]}\n\n…[{omitted} characters omitted]…\n\n{text[-TRANSCRIPT_TAIL:]}"
-        path = self.store.root / "evaluations" / key / f"{role}-{index + 1:03}.md"
+        path = self.store.layout.evaluations / key / f"{role}-{index + 1:03}.md"
         write_text(path, text)
         reasoning = sum(1 for segment in segments for message in segment.messages if message.get("reasoning_content"))
         turns = sum(1 for segment in segments for message in segment.messages if message.get("role") == "assistant")
@@ -318,7 +318,7 @@ class Submission:
         progress = direction_progress(self.store, item["direction"])
         report = {**item, "progress": progress}
         report["text"] = self.redact(render(key, report))
-        write_json(self.store.root / "evaluations" / key / "report.json", report)
+        write_json(self.store.layout.evaluations / key / "report.json", report)
         return report
 
 
@@ -327,7 +327,7 @@ def evaluating(store: Store) -> list[str]:
     whose process died is only waiting to be handed in again."""
     found = [key for key, item in store.submissions().items()
              if item.get("status") == "evaluating" and item.get("pid") and process_alive(item["pid"], item.get("created"))]
-    for state in live_processes(store.root / "private/jobs"):
+    for state in live_processes(store.layout.jobs):
         name = Path(state["pid_file"]).name
         if name.startswith("evaluate-") and (key := name[len("evaluate-"):-len(".pid.json")]) not in found:
             found.append(key)
@@ -335,7 +335,7 @@ def evaluating(store: Store) -> list[str]:
 
 
 def evaluator(store: Store, key: str) -> Path:
-    return store.root / "private/jobs" / f"evaluate-{key}.pid.json"
+    return store.layout.jobs / f"evaluate-{key}.pid.json"
 
 
 BREAKAWAY = """
@@ -360,7 +360,7 @@ def spawn(store: Store, key: str, config_path: Path, project: Path) -> float:
             return state.get("started_at", 0)
         argv = [sys.executable, "-u", "-m", "trajevo.cli", "--config", str(Path(config_path).resolve()),
                 "--project", str(project), "evaluate", store.root.name, key]
-        log = store.root / "evaluations" / key / "evaluate.log"
+        log = store.layout.job_logs / f"evaluate-{key}.log"
         log.parent.mkdir(parents=True, exist_ok=True)
         started = time.time()
         with log.open("ab", buffering=0) as stream:
@@ -399,10 +399,10 @@ async def wait(store: Store, key: str, since: float, poll_s: float = 3) -> dict:
         if state.get("running") and state.get("pid") and process_alive(state["pid"], state.get("created")):
             continue
         item = store.submission(key) or {}
-        report = store.root / "evaluations" / key / "report.json"
+        report = store.layout.evaluations / key / "report.json"
         if item.get("status") not in (None, "evaluating") and item.get("finished_at", 0) >= since and report.is_file():
             return read_json(report)
-        log = store.root / "evaluations" / key / "evaluate.log"
+        log = store.layout.job_logs / f"evaluate-{key}.log"
         tail = log.read_text(encoding="utf-8", errors="replace")[-1500:] if log.is_file() else ""
         return {"status": "unscored", "text": f"# revision `{key}`: the evaluation ended without a verdict\n{tail}\n"
                                               "Submit the same task again to continue; what was already judged is kept."}
@@ -435,7 +435,7 @@ def siblings(store: Store, config: Config, task: Path, meta: dict) -> dict:
     of theirs, adds nothing and is refused. Revisions of the same task do not count, nor a seed's
     own earlier copy."""
     from trajevo.production.library import earlier_tasks
-    others = [(item["task"], store.root / "tasks" / key) for (direction, name), (key, item) in ledger.accepted(store).items()
+    others = [(item["task"], store.layout.tasks / key) for (direction, name), (key, item) in ledger.accepted(store).items()
               if (direction, name) != (meta.get("direction"), meta.get("task"))]
     others += earlier_tasks(store, meta.get("seed"))
     mine = solution_digest(task)

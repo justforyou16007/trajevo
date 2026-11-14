@@ -60,7 +60,7 @@ flowchart TD
 3. **生产**：`trajevo start` 启动监督进程（supervisor），按派单（assignment）调度出题会话。每个派单是一个新的会话（Claude Code 或 Codex 在宿主上以 CLI 进程运行，不经过 Paseo，记录在 `trajevo web` 上看），出一道题，最多提交 3 个被评分的版本；用完仍没通过时会话挂起、让出名额，由总控决定再给一版（同一个会话接着改）还是结束，总控没表态时差一点就过的自动再给一版、其余结束。总控和宿主的消息在它工作中途就能送达；同时运行的派单数由负载决定。
    - **build 派单**：和总控一样能读参考材料、能联网收集，负责建或扩展方向的世界（world：自建线是环境，Harbor 线是基础镜像加材料），写 `summary.md`（参考资料的形态摘要，宿主会对照原题检查），再出一道父题。每个方向同一时刻只有一个 build 派单：父题不够 `parents`、没有可派生的题，或派生饱和时派出。
    - **derive 派单**：第一道题通过就开始派生，和方向的下一个 build 并行，不等父题出齐；同一道题可以同时被几个派单拿去派生。离线工作（没有联网工具、不读参考材料），复制一道通过的题和它跑过的世界，改成更难或不同的新题；世界不能改。派单页直接带上父题的文件和环境的工具清单，会话不用逐个打开文件。自建线的派生要说明加了哪种工具调用能力，页面上会列出还没有题用到的工具。
-   - **adopt 派单**：每个种子一个，离线把以前通过的题（连同它的环境）更新到当前格式，再完整测评一次；通过后作为父题供派生，不计入题数，也不导出。
+   - **adopt 派单**：每个种子一个，离线把以前通过的题（连同它的环境）在本运行完整测评一次，只改测评要求改的地方；通过后作为父题供派生，不计入题数，也不导出。
    - **名额跟着产出走**：空位先给没达到份额的方向，再给还能多出的方向。连续几个派生没通过的方向算"饱和"：暂停派生，由 build 出新父题；连续几个 build 没通过的方向"暂停"，等总控处理。它们空出的名额自动给产出好的方向，直到总目标达成。
    出题会话自己决定交互形态、系统提示、工具、难度，`trajevo check` 自测，`trajevo submit` 提交，题通过后会话结束。
 4. **测评**：每次提交先查原题（脚本硬性拒绝抄写；Harbor 题连同它用的基础镜像一起查），再查本运行和项目库里早先运行已通过的题（参考解相同或请求大部分重复的拒绝），然后由评审模型审题（默认开启；父题默认有三项会拒题："判分能从描述推出""检查到位""不是原题变体"；派生题去掉最后一项，其余只给反馈，包括"是否符合线别"；评审会看到最相近的几道原题），然后跑参考解、空操作和 solver，报告带 solver 的完整转写直接回给出题会话，出题会话据此改题，直到通过或提交次数用完。
@@ -72,7 +72,7 @@ flowchart TD
 `trajevo web` 打开只读进度页（默认 http://127.0.0.1:8787）：
 - **总览**：通过题数和总目标（附已导出的轨迹数）、在跑派单和负载、速度（近 2 小时、全程平均和按近期速度估计的剩余时间）、运行耗时；每个方向的份额、上限、父题、在跑、被拒和饱和/暂停；最新一份运行概况。
 - **题目与会话**：按方向的题目树，派生题挂在它的父题下面，可以只看通过的；选一道题看它每个版本的结果和被拒原因、出题会话记录和消息往来。
-- **训练数据与文件**：导出的训练数据（`sft.jsonl`、`trajectories.jsonl` 等，每个附说明），以及整个运行目录的浏览，顶层每一项注明放的是什么（`private/` 不展示）。
+- **训练数据与文件**：导出的训练数据（`sft.jsonl`、`trajectories.jsonl` 等，每个附说明），以及整个运行目录的浏览，每个目录注明放的是什么、属于哪一类（参考、导出依据、日志；`private/` 不展示）。
 - **监督进程日志**：每个派单何时启动、从哪道题派生、何时结束及原因，等总控决定的派单，调度和导出的错误；可以只看出错和警告。
 
 ## 命令
@@ -95,7 +95,7 @@ trajevo claim "<what it is about>" / trajevo note "<what you learned>"   # 出�
 trajevo base build                           # build 派单：把方向的 base/ 构建成本运行的 Harbor 基础镜像
 trajevo done "<reason>" / trajevo blocked "<question>"
 trajevo stop <run> / trajevo fork <run> <new>
-trajevo archive <run>                        # 压缩已结束派单的会话记录、删掉只为续跑留的文件；运行结束后整份归档
+trajevo archive <run>                        # 压缩已结束派单的会话事件流、删掉会话 home 和环境；运行结束后整份归档
 trajevo merge <name> <run> <run> ...         # 几个运行的导出合成一份数据集，在 exports/<name>/，跨运行重复的题剔除
 trajevo wiki show | trajevo wiki lesson <slug> --statement "..."
 trajevo library [list|show <id>|add <run>|add-world <dir> <name>|note <id> "<note>"|retire <id> "<reason>"]   # 项目库
@@ -108,33 +108,36 @@ trajevo library [list|show <id>|add <run>|add-world <dir> <name>|note <id> "<not
 - **自建线**：每个运行一个常驻测评容器（运行时镜像）。每个试次通过 `docker exec` 进容器，用独立的用户和目录运行，环境副本和种子数据经 tar 传入，runner 调模型用的网关令牌（按角色和记录 ID 签发，不是上游 key）只经标准输入交给 runner，环境自己的进程拿不到；solver 跑完后才把 `tests/` 放进去，由另一个用户运行验证器。并发由 `trajevo load --trials` 控制。
 - **Harbor 线**：每个任务照 Harbor 的方式起自己的容器，`harbor lint` 有发现即拒，并发由 `--harbor` 控制。
 - 每个阶段（评审、参考解、空操作、每次 solver）的结果单独落盘；同一快照再提交直接返回已有结论，未评分的阶段从断点继续，已完成的 solver 运行只会重做验证。服务出错自动退避重试，仍失败则报告"未评分"，原样再提交即可续上。
-- 每个结论写入运行的 `ledger.jsonl` 哈希链；导出和 `status` 逐条校验，被改过的结论不计入。
+- 每个结论写入运行的 `evidence/ledger.jsonl` 哈希链；导出和 `status` 逐条校验，被改过的结论不计入。
 
 ## 输出
 
+运行目录按用途分开（每个目录谁写、谁读、导出用不用、能否分享，见 [docs/internals.md](docs/internals.md) 第 2 节）：
+
 ```text
 runs/<run>/
-  run.json                 请求、输入、会话状态
-  directions.json、target.json   方向和总目标（总控写）
-  load.json                并发设置（总控写）
-  references/              原题查重文本、scope.json 和总控的分析 analysis.md
-  work/<direction>/        方向的世界 environment/（自建线）或 base/（Harbor 线）、summary.md、notes.md、claims.md、guidance.md；
-                           每个派单一个子目录 <assignment>/：assignment.md、CLAUDE.md、tasks/，派生的还有 environment/（副本）和 parent/，
-                           接入种子的有 environment/（它自己的）和 earlier/
-  materials/、components/  build 派单收集的材料（附来源）和可复用组件
-  bases/<digest>/          冻结的 Harbor 基础镜像构建上下文
-  tasks/<revision>/        不可变任务快照；environments/<digest>/ 不可变环境快照
-  submissions/<revision>.json   每次提交的结论；evaluations/<revision>/ 证据、报告和 solver 转写
-  ledger.jsonl             结论哈希链
-  events.jsonl             推给总控的事件
-  private/                 key、会话 home（派单结束即删）与事件流（sessions/）、模型调用记录（增量存储：每次只存新增消息）；禁止公开分享
-  export/                  sft.jsonl、trajectories.jsonl、rollouts.jsonl、tasks/、environments/、bases/（只含用到的）、summary.json、
-                           manifest.json（最后写：版本、配置指纹、harness 与运行时镜像、每个文件的大小和哈希；没有它说明导出还没写完）
+  run.json        运行状态：格式、请求、配置、派单、会话
+  plan/           总控的规划：directions.json（方向和份额）、target.json（总目标）、load.json（并发）
+  references/     【参考】原题查重文本 texts/、scope.json、总控的分析 analysis.md
+  shared/         【参考】build 派单收集的 materials/（附 sources.md）和可复用的 components/
+  work/           【参考】<direction>/ 方向的世界 environment/（自建线）或 base/（Harbor 线）、summary.md、notes.md、
+                  claims.md、guidance.md；<direction>/<assignment>/ 派单工作区：assignment.md、CLAUDE.md、tasks/，
+                  派生的还有 environment/（副本）和 parent/，接入种子的有 environment/（它自己的）和 earlier/
+  evidence/       【导出依据，写入后不改】tasks/、environments/、bases/ 冻结快照；submissions/ 结论；
+                  evaluations/ 各阶段证据、报告和 solver 转写；model-calls/ solver、student、模拟用户和评审的模型调用；
+                  ledger.jsonl 结论哈希链
+  export/         sft.jsonl、trajectories.jsonl、rollouts.jsonl、tasks/、environments/、bases/（只含用到的）、summary.json、
+                  manifest.json（最后写：版本、运行格式、配置指纹、harness 与运行时镜像、每个文件的大小和哈希；没有它说明导出还没写完）
+  logs/           【日志】supervisor.log、events.jsonl（推给总控的事件）、threads/（发给会话的消息）、sessions/（会话事件流）、
+                  model-calls/（出题会话的模型调用）、jobs/（测评和 Harbor 作业日志）、failed-trials/、builds/、checks/、usage.json
+  private/        网关令牌和配置、会话 home 和环境、进程记录、槽位、锁；禁止分享
 ```
 
 `sft.jsonl` 每行是 `messages`（OpenAI 格式，上游返回推理时 assistant 消息带 `reasoning_content`）和 `tools`，`meta` 记录方向、线别、环境、工具调用数。一道题只按最新通过的版本计入；种子不导出（它属于做出它的那次运行）。导出目录只保留记录用到的任务和环境。训练上下文来自网关记录，不凭空补写。
 
-项目库在项目根目录的 `.trajevo/library/`：`references/<sha16>/`（原题文本、各次分析 `analyses/`、规划与结果 `plans/`）、`worlds/<run>--<direction>/`（世界的环境或基础镜像，加 summary.md、notes.md）、`tasks/<revision>/`（通过的题、报告和转写）、`environments/`、`bases/`。每个条目的 `item.json` 记录来源运行和格式版本；格式比当前旧的标为 outdated，由 build 或 adopt 派单先更新再用。
+项目库在项目根目录的 `.trajevo/library/`：`references/<sha16>/`（原题文本、各次分析 `analyses/`、规划与结果 `plans/`）、`worlds/<run>--<direction>/`（世界的环境或基础镜像，加 summary.md、notes.md）、`tasks/<revision>/`（通过的题、报告和转写）、`environments/`、`bases/`。每个条目的 `item.json` 记录来源运行、TrajEvo 版本和项目库格式；格式不同的条目不能用。
+
+版本号从 1.0.0 起按 [CHANGELOG](CHANGELOG.md) 开头的规则编号；运行格式和项目库格式另有编号，旧格式的运行不能继续，见 [docs/internals.md](docs/internals.md) 第 14 节。
 
 ## 开发
 

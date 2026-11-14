@@ -10,11 +10,11 @@ from trajevo.production.review import CRITERIA, material, parse_review
 
 def with_originals(tmp_path):
     store = run_at(tmp_path)
-    texts = store.root / "references/texts"
+    texts = store.layout.reference_texts
     texts.mkdir(parents=True)
     (texts / "refund.txt").write_text("Refund a duplicated card charge for a customer after checking the dispute window.", encoding="utf-8")
     (texts / "hiring.txt").write_text("Schedule interviews for the shortlisted candidates and send calendar invites.", encoding="utf-8")
-    write_json(store.root / "references/scope.json", {"status": "ready", "reason": "t", "sha256": tree_digest(texts)})
+    write_json(store.layout.references / "scope.json", {"status": "ready", "reason": "t", "sha256": tree_digest(texts)})
     return store
 
 

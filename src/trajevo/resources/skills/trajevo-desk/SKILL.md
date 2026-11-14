@@ -74,8 +74,7 @@ own words to `runs/<run>/references/analysis.md` as it grows; the library keeps 
      environment or base image, its summary and notes) to extend instead of building one;
      `"seeds": ["task:<name>", …]` hands accepted tasks of earlier runs in again, by adopt
      assignments, as parents to derive from. Seeds are not counted among the run's tasks; with
-     seeds, `"parents": 0` skips building parents. An item marked `outdated` was made by an older
-     TrajEvo: the assignments bring it up to date first.
+     seeds, `"parents": 0` skips building parents.
 4. `trajevo start <run>` right after the first plan, and `trajevo load <run> --producers N` to what
    the machine can take (`trajevo status` shows its memory). Do not wait for approval.
 
@@ -178,8 +177,8 @@ and the machine.
 
 ## Rules
 
-- Do not read or print credentials or configuration files, and never edit a run's `evaluations/`,
-  `submissions/` or `ledger.jsonl`: verdicts are the host's, and an edited one is not counted.
+- Do not read or print credentials or configuration files, and never edit a run's `evidence/`:
+  verdicts are the host's, and an edited one is not counted.
 - Use Docker and Paseo only through `trajevo`. Never prune or remove containers, images or sessions
   that are not this run's, never restart the Paseo daemon, and ask the operator before deleting
   anything.

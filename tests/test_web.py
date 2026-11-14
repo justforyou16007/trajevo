@@ -32,7 +32,8 @@ async def dashboard(tmp_path):
 
 def saved_run(root, name="existing"):
     store = Store.create(root / "runs" / name, load_config(root / "configs/local.yaml"), "Audit original inventory")
-    write_json(store.root / "directions.json", [{"id": "s1", "title": "Inventory", "brief": "b", "count": 1}])
+    write_json(store.layout.directions, [{"id": "s1", "title": "Inventory", "brief": "b", "count": 1}])
+    write_json(store.layout.target, {"target": 1})
     return store
 
 
@@ -55,14 +56,14 @@ async def test_dashboard_requires_local_session_and_offers_no_write_actions(dash
 async def test_files_are_text_only_and_do_not_expose_private_or_external_paths(dashboard):
     client, root = dashboard
     store = saved_run(root)
-    write_json(store.root / "private/access.json", {"solver": "proxy-capability-private"})
+    write_json(store.layout.access, {"solver": "proxy-capability-private"})
     (store.root / "feedback.md").write_text('<script>alert(1)</script> proxy-capability-private')
     base = f'/api/runs/{(await runs_of(client))[0]["id"]}/files'
     listing = await (await client.get(base)).json()
     assert 'private' not in [item['name'] for item in listing['entries']]
     file = await (await client.get(base, params={"path": "feedback.md"})).json()
     assert file['content'] == '<script>alert(1)</script> [redacted]'
-    for path in ('private/access.json', '../../configs/local.yaml', '.run.lock'):
+    for path in ('private/access.json', '../../configs/local.yaml', '.hidden'):
         assert (await client.get(base, params={"path": path})).status == 403
 
 
@@ -87,7 +88,7 @@ async def test_a_derived_task_sits_under_the_assignment_whose_task_it_derives_fr
     store.save_submission("s1-root-1", {"key": "s1-root-1", "direction": "s1", "task": "root", "track": "harness",
                                         "status": "accepted", "assignment": "s1-a001", "submitted_at": 1,
                                         "attempts": [{"graded": True, "passed": True, "agent_tool_calls": 9}]})
-    ledger.record(store, "s1-root-1", "submission", store.root / "submissions/s1-root-1.json")
+    ledger.record(store, "s1-root-1", "submission", store.layout.submissions / "s1-root-1.json")
     store.save_submission("s1-child-1", {"key": "s1-child-1", "direction": "s1", "task": "child", "track": "harness",
                                          "status": "rejected", "assignment": "s1-a002", "submitted_at": 2,
                                          "attempts": [{"graded": True, "passed": False, "problem": "wrong total"}]})
@@ -103,9 +104,10 @@ async def test_a_derived_task_sits_under_the_assignment_whose_task_it_derives_fr
 async def test_console_masks_upstream_and_proxy_credentials(dashboard):
     client, root = dashboard
     store = saved_run(root)
-    write_json(store.root / 'private/issued.json', {'solver/job': 'scope-private-token'})
-    write_json(store.root / 'private/gateway-config/gateway.json', {'endpoints': {'solver': {'api_key': 'upstream-private-key'}}})
-    (store.root / 'private/console.log').write_text('Failure scope-private-token upstream-private-key: bad output')
+    write_json(store.layout.private / 'issued.json', {'solver/job': 'scope-private-token'})
+    write_json(store.layout.gateway_config / 'gateway.json', {'endpoints': {'solver': {'api_key': 'upstream-private-key'}}})
+    store.layout.logs.mkdir()
+    store.layout.supervisor_log.write_text('Failure scope-private-token upstream-private-key: bad output')
     await client.get('/api/runs')
     result = await (await client.get(f'/api/runs/{store.data["id"]}/console')).json()
     assert result['text'] == 'Failure [redacted] [redacted]: bad output'
@@ -117,7 +119,7 @@ async def test_threads_are_shown_redacted(dashboard):
     store.data['actors']['s1'] = {'workspace': str(store.root / 'work/s1'), 'epoch': 2,
                                   'declared': {'status': 'blocked', 'note': 'token issued-gateway-token?'}}
     store.save()
-    write_json(store.root / 'private/access.json', {'author': 'issued-gateway-token'})
+    write_json(store.layout.access, {'author': 'issued-gateway-token'})
     Thread(store.root, 's1').queue('nudge', 'solver used issued-gateway-token', 2)
     await client.get('/api/runs')
     base = f'/api/runs/{store.data["id"]}/actors'
@@ -141,8 +143,8 @@ async def test_a_session_timeline_is_authenticated_and_redacted(dashboard, monke
     store = saved_run(root)
     store.data['actors']['s1'] = {'location':'local', 'external':True, 'role':'producer',
         'workspace':str(store.root / 'work/s1'), 'session':'own-session'}
-    write_json(store.root / 'private/issued.json', {'producer/job':'scope-private-token'})
-    turn = store.root / 'private/sessions/s1/turn-001.jsonl'
+    write_json(store.layout.private / 'issued.json', {'producer/job':'scope-private-token'})
+    turn = store.layout.sessions / 's1/turn-001.jsonl'
     turn.parent.mkdir(parents=True)
     turn.write_text(json.dumps({'type': 'assistant', 'message': {'content': [
         {'type': 'text', 'text': 'wrote feedback; scope-private-token'}]}}) + '\n', encoding='utf-8')
