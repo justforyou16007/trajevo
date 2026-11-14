@@ -220,7 +220,8 @@ class Submission:
             return {**result, "status": "rejected"}
         if track == "harness":
             def stage(name, mode):
-                return lambda: self.trials.trial(key, name, task, prepared["environment_dir"], prepared["environment"], settings, mode)
+                return lambda: self.trials.trial(key, name, task, prepared["environment_dir"], prepared["environment"], settings, mode,
+                                                 "student" if name.startswith("student-") else "solver")
             attempts_wanted, solver_mode = self.config.harness.attempts, settings["mode"]
         else:
             def stage(name, mode):
@@ -257,6 +258,17 @@ class Submission:
         if any(not stage_.get("graded") for stage_ in stages):
             return {**result, "status": "unscored"}
         accepted = references_pass and any(a["passed"] and not a.get("trajectory_problems") for a in attempts)
+        if accepted and self.config.has_student():
+            tries = [await self.retrying(stage(f"student-{index_ + 1:03}", solver_mode))
+                     for index_ in range(self.config.student.attempts)]
+            for index_, attempt in enumerate(tries):
+                attempt.update(self.transcript(key, index_, attempt, None, track, "student"))
+            result["student"] = student_summary(tries, self.config)
+            if any(not attempt.get("graded") for attempt in tries):
+                return {**result, "status": "unscored"}
+            if result["student"]["easy"] and self.config.student.easy == "uncounted":
+                result["uncounted"] = (f"the student passed {result['student']['passed']} of {len(tries)} tries "
+                                       f"(more than {self.config.student.max_pass_rate:.0%})")
         return {**result, "status": "accepted" if accepted else "rejected"}
 
     async def retrying(self, call, ok=lambda value: value.get("graded")) -> dict:
@@ -280,7 +292,8 @@ class Submission:
         with FileLock(str(self.store.root / "private/gateway.lock"), timeout=300):
             await self.deployment.gateway()
 
-    def transcript(self, key: str, index: int, attempt: dict, loaded=None, track: str = "harbor") -> dict:
+    def transcript(self, key: str, index: int, attempt: dict, loaded=None, track: str = "harbor",
+                   role: str = "solver") -> dict:
         """The solver's conversation as text next to its evidence, for the producer to read."""
         log = Path(attempt.get("log", ""))
         if not attempt.get("graded") or not log.is_file():
@@ -294,7 +307,7 @@ class Submission:
         if len(text) > TRANSCRIPT_HEAD + TRANSCRIPT_TAIL:
             omitted = len(text) - TRANSCRIPT_HEAD - TRANSCRIPT_TAIL
             text = f"{text[:TRANSCRIPT_HEAD]}\n\n…[{omitted} characters omitted]…\n\n{text[-TRANSCRIPT_TAIL:]}"
-        path = self.store.root / "evaluations" / key / f"solver-{index + 1:03}.md"
+        path = self.store.root / "evaluations" / key / f"{role}-{index + 1:03}.md"
         write_text(path, text)
         reasoning = sum(1 for segment in segments for message in segment.messages if message.get("reasoning_content"))
         turns = sum(1 for segment in segments for message in segment.messages if message.get("role") == "assistant")
@@ -444,6 +457,18 @@ def siblings(store: Store, config: Config, task: Path, meta: dict) -> dict:
     return {"passed": True, "closest": closest, "score": score}
 
 
+def student_summary(tries: list[dict], config: Config) -> dict:
+    """How the student did on a task the solver passed: its passes, its pass rate and whether that is
+    above `student.max_pass_rate`, and the transcripts of its tries."""
+    graded = [attempt for attempt in tries if attempt.get("graded")]
+    passed = sum(bool(attempt.get("passed")) for attempt in graded)
+    rate = passed / len(graded) if graded else None
+    return {"model": config.role("student").model, "tries": len(tries), "graded": len(graded), "passed": passed,
+            "pass_rate": rate, "easy": rate is not None and len(graded) == len(tries) and rate > config.student.max_pass_rate,
+            "attempts": [{field: attempt.get(field) for field in ("graded", "passed", "score", "stop_reason", "agent_tool_calls",
+                                                                   "problem", "transcript", "trial")} for attempt in tries]}
+
+
 def direction_progress(store: Store, direction: str) -> dict:
     """The tasks this run made in a direction, counted as the supervisor counts them (seeds are not)."""
     accepted = len(assignments.made(store, assignments.pool(store).get(direction, [])))
@@ -500,6 +525,18 @@ def render(key: str, report: dict) -> str:
         output = Path(attempt.get("trial") or "") / "verifier/test-stdout.txt"
         if attempt.get("graded") and not attempt.get("passed") and output.is_file():
             lines.append("  verifier output:\n  " + output.read_text(encoding="utf-8", errors="replace")[-1500:].replace("\n", "\n  "))
+    student = report.get("student") or {}
+    for index, attempt in enumerate(student.get("attempts", [])):
+        lines.append(_stage_line(f"student {index + 1:03}", attempt))
+        if attempt.get("transcript"):
+            lines.append(f"  transcript: {attempt['transcript']}")
+    if student.get("pass_rate") is not None:
+        lines.append(f"- the student ({student.get('model')}), the model the data is for, passed {student['passed']} of "
+                     f"{student['graded']} tries")
+    if report.get("uncounted"):
+        lines.append(f"- accepted, but it does not count: {report['uncounted']}. The model the data is for can already do "
+                     "this work, so it learns little from it. Make the task harder where the student's transcripts show it "
+                     "found the work easy, and submit it again under the same name; a counted revision replaces this one.")
     if report["status"] == "unscored":
         lines.append("Not scored because a service failed, not because of the task. Submit the same task again to continue; "
                      "what was already judged is kept.")

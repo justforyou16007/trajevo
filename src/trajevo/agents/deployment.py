@@ -78,10 +78,12 @@ class Deployment:
         self.private.mkdir(exist_ok=True)
         self.network = f"trajevo-{store.data['id']}"
         access = self.private / "access.json"
-        if not access.exists():
-            write_json(access, {role: secrets.token_urlsafe(32) for role in config.roles | dict.fromkeys(
-                ROLES)})
-        self.tokens = read_json(access)
+        tokens = read_json(access) if access.exists() else {}
+        missing = [role for role in [*ROLES, *config.roles] if role not in tokens]
+        if missing:  # a role added since the run started (the student) gets its token now
+            tokens.update({role: secrets.token_urlsafe(32) for role in missing})
+            write_json(access, tokens)
+        self.tokens = tokens
 
     async def owned(self, name: str) -> dict | None:
         item = await inspect(name)

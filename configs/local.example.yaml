@@ -12,6 +12,7 @@ roles:
   solver: {harness: claude-code, endpoint: main}    # Harbor tasks use the harness; harness tasks only the model
   user: {harness: claude-code, endpoint: main}      # the simulated user of harness conversations; only model and endpoint
   judge: {harness: claude-code, endpoint: main}     # reviews every submission
+  # student: {harness: claude-code, endpoint: main, model: your-target-model}  # optional: the model the data is for (see student)
 paseo:                          # the desk's host Paseo; producer sessions do not use it
   command: [paseo]               # installed public CLI; Windows npm shims resolve automatically
   home: null                    # optional host Paseo home; default uses your existing daemon
@@ -33,6 +34,10 @@ harbor:
   timeout_s: null                # no host command deadline; task.toml controls native phases
   approved_images: [trajevo-runtime:24.04]
   lint_ignore: []               # harbor lint rules to skip; any other finding refuses a task
+student:                        # used only when roles.student is set: the target model tries each accepted task
+  attempts: 4                   # its tries on a task the solver passed
+  max_pass_rate: 0.5            # a task it passes more often than this teaches it little
+  easy: uncounted               # such a task stays a parent but does not count nor export (or: counted, marked)
 harness:                        # the self-built tool-calling harness; a task may lower these limits
   protocol: openai              # openai returns the solver's reasoning; or anthropic
   max_tool_calls: 50

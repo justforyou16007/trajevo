@@ -121,11 +121,18 @@ def report(store: Store, config: Config, since: float, calls_before: dict[str, d
         lines.append(f"The run was not producing for part of it: its supervisor started again "
                      f"{max(1, round((time.time() - started) / 60))} minutes ago.")
     live = Counter((item["direction"], item["kind"]) for item in store.assignments().values() if item["status"] in planner.LIVE)
+    recent = [sub for sub in store.submissions().values() if sub.get("status") == "accepted" and sub.get("finished_at", 0) >= since]
     paused, saturated = store.data.get("paused") or {}, store.data.get("saturated") or {}
     for direction in store.directions():
         name = direction["id"]
         parts = [f"{made.get(name, 0)}/{direction['count']} (cap {planner.cap(direction, config)})",
                  f"+{accepted[name]} -{rejected[name]}"]
+        rates = [sub["student"]["pass_rate"] for sub in recent if sub.get("direction") == name
+                 and (sub.get("student") or {}).get("pass_rate") is not None]
+        if rates:
+            easy = sum(rate > config.student.max_pass_rate for rate in rates)
+            parts.append(f"the student passed {sum(rates) / len(rates):.0%} of its tries on {len(rates)} accepted tasks"
+                         + (f", {easy} too easy" + (" (not counted)" if config.student.easy == "uncounted" else "") if easy else ""))
         if reasons.get(name):
             parts.append("rejected for " + ", ".join(f"{reason} ×{count}" for reason, count in reasons[name].most_common(2)))
         at_work = [f"{live[(name, kind)]} {kind}" for kind in ("build", "derive", "adopt") if live[(name, kind)]]

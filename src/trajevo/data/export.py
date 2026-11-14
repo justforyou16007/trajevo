@@ -151,12 +151,17 @@ def collect(store: Store, config: Config) -> tuple[list[dict], list[dict], Count
         if item.get("seed"):
             rejected["seed from an earlier run"] += 1  # a parent here, exported by the run that made it
             continue
+        if item.get("uncounted"):
+            rejected["easy for the student"] += 1  # a parent here, but it teaches the student little
+            continue
+        student = item.get("student") or {}
         for index, attempt in enumerate(item.get("attempts", [])):
             name = f"evaluations/{key}/solver-{index + 1:03}.json"
             meta = {"task": key, "direction": item["direction"], "track": item["track"], "environment": item.get("environment"),
                     "assignment": item.get("assignment"), "parent": store.assignments().get(item.get("assignment"), {}).get("parent"),
                     "attempt": index, "model": config.role("solver").model, "tool_calls": attempt.get("agent_tool_calls"),
-                    "user_turns": attempt.get("user_turns")}
+                    "user_turns": attempt.get("user_turns"),
+                    **({"student_pass_rate": student["pass_rate"]} if student.get("pass_rate") is not None else {})}
             rollouts.append({"meta": meta, **{k: v for k, v in attempt.items() if k != "log"}})
             if not attempt.get("graded") or not attempt.get("passed") or attempt.get("trajectory_problems"):
                 continue

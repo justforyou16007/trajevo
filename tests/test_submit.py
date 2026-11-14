@@ -47,11 +47,12 @@ class Fake:
             write_json(saved, result)
             return result
 
-        async def trial(key, name, task, environment_dir, environment, settings, mode):
+        async def trial(key, name, task, environment_dir, environment, settings, mode, role="solver"):
             saved = store_root(sub) / "evaluations" / key / f"{name}.json"
             if saved.is_file() and read_json(saved).get("graded"):
                 return read_json(saved)
             self.bought.append(name)
+            self.roles = {**getattr(self, "roles", {}), name: role}
             outcome = self.outcomes[name]
             result = outcome.pop(0) if isinstance(outcome, list) else outcome
             write_json(saved, {**result, "trial": str(saved.parent / name)})
@@ -432,3 +433,68 @@ def test_revisions_handed_in_at_once_cannot_pass_the_limit_together(tmp_path):
     store.save_submission("k1", {"direction": "ops", "task": "t", "status": "unscored", "assignment": "ops-a001"})
     reserve_revision(store, "ops-a001", "k3", 2)  # an unscored one gives its place back
 
+
+
+STUDENT = config(roles={"student": {"model": "qwen3.5-35b-a3b"}})
+
+
+async def test_without_a_student_nothing_more_is_bought(tmp_path, monkeypatch):
+    store = run_at(tmp_path)
+    sub = Submission(store, config())
+    fake = Fake(monkeypatch, sub, {"oracle": PASS, "nop": FAIL, "solver-001": PASS})
+    report = await sub.submit("ops", workspace(store) / "tasks/clear-duplicates")
+    assert report["status"] == "accepted" and "student" not in report and not any(n.startswith("student") for n in fake.bought)
+
+
+async def test_a_task_the_student_finds_hard_counts_with_its_pass_rate(tmp_path, monkeypatch):
+    from trajevo.production import assignments
+    store = run_at(tmp_path, STUDENT)
+    sub = Submission(store, STUDENT)
+    tries = [PASS, FAIL, FAIL, FAIL]
+    fake = Fake(monkeypatch, sub, {"oracle": PASS, "nop": FAIL, "solver-001": PASS,
+                                   **{f"student-{i:03}": tries[i - 1] for i in range(1, 5)}})
+    report = await sub.submit("ops", workspace(store) / "tasks/clear-duplicates")
+    assert report["status"] == "accepted" and fake.bought[-4:] == [f"student-{i:03}" for i in range(1, 5)]
+    assert {fake.roles[f"student-{i:03}"] for i in range(1, 5)} == {"student"} and fake.roles["solver-001"] == "solver"
+    assert report["student"]["pass_rate"] == 0.25 and not report["student"]["easy"] and "uncounted" not in report
+    assert "passed 1 of 4 tries" in report["text"]
+    assert len(assignments.made(store, assignments.pool(store)["ops"])) == 1
+
+
+async def test_a_task_the_student_finds_easy_stays_a_parent_but_does_not_count(tmp_path, monkeypatch):
+    from trajevo.data.export import collect
+    from trajevo.production import assignments
+    store = run_at(tmp_path, STUDENT)
+    sub = Submission(store, STUDENT)
+    monkeypatch.setattr("trajevo.data.export.trajectory", lambda *a, **k: ([{"messages": [], "tools": []}], []))
+    Fake(monkeypatch, sub, {"oracle": PASS, "nop": FAIL, "solver-001": PASS, **{f"student-{i:03}": PASS for i in range(1, 5)}})
+    report = await sub.submit("ops", workspace(store) / "tasks/clear-duplicates")
+    assert report["status"] == "accepted" and report["student"]["easy"] and "4 of 4" in report["uncounted"]
+    assert "does not count" in report["text"] and "harder" in report["text"]
+    members = assignments.pool(store)["ops"]
+    assert len(members) == 1 and assignments.made(store, members) == []  # a parent, not one of the run's tasks
+    records, _, rejected, _ = collect(store, STUDENT)
+    assert records == [] and rejected["easy for the student"] == 1
+
+
+async def test_a_student_easy_task_may_count_when_configured(tmp_path, monkeypatch):
+    cfg = config(roles={"student": {"model": "qwen3.5-35b-a3b"}}, student={"easy": "counted"})
+    store = run_at(tmp_path, cfg)
+    sub = Submission(store, cfg)
+    Fake(monkeypatch, sub, {"oracle": PASS, "nop": FAIL, "solver-001": PASS, **{f"student-{i:03}": PASS for i in range(1, 5)}})
+    report = await sub.submit("ops", workspace(store) / "tasks/clear-duplicates")
+    assert report["status"] == "accepted" and report["student"]["easy"] and "uncounted" not in report
+
+
+async def test_a_student_try_lost_to_a_service_leaves_the_task_unscored_until_handed_in_again(tmp_path, monkeypatch):
+    cfg = config(roles={"student": {"model": "qwen3.5-35b-a3b"}}, student={"attempts": 2}, budget={"infrastructure_retries": 0})
+    store = run_at(tmp_path, cfg)
+    sub = Submission(store, cfg)
+    down = {"graded": False, "passed": False, "problem": "HTTP 502"}
+    Fake(monkeypatch, sub, {"oracle": PASS, "nop": FAIL, "solver-001": PASS, "student-001": FAIL, "student-002": down})
+    task = workspace(store) / "tasks/clear-duplicates"
+    assert (await sub.submit("ops", task))["status"] == "unscored"
+    sub2 = Submission(store, cfg)
+    fake = Fake(monkeypatch, sub2, {"student-002": FAIL})
+    again = await sub2.submit("ops", task)
+    assert again["status"] == "accepted" and fake.bought == ["student-002"] and again["student"]["pass_rate"] == 0.0

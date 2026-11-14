@@ -118,7 +118,7 @@ async def test_a_verdict_waiting_only_for_its_recording_is_not_judged_again(tmp_
 
     replay = trials.spec
     monkeypatch.setattr("trajevo.harness.trial.wait_drained", wait_drained)
-    monkeypatch.setattr(trials, "spec", lambda job, task_, mode, env, settings: replay(job, task_, "replay", env, settings))
+    monkeypatch.setattr(trials, "spec", lambda job, task_, mode, env, settings, role="solver": replay(job, task_, "replay", env, settings))
     first = await trials.trial("k", "solver-001", task, env_dir, environment(), {"mode": "tool_calling"}, "tool_calling")
     assert not first["graded"] and first["problem"] == "model recording is still in flight"
     second = await trials.trial("k", "solver-001", task, env_dir, environment(), {"mode": "tool_calling"}, "tool_calling")

@@ -65,10 +65,14 @@ service failed: submit the same task again and it continues.
 
 ## 5. Improve from the report
 
+When the run has a target model (the student), the report also shows how often it passed your
+accepted task. A task it already passes most of the time does not count: make it harder where its
+transcripts show the work came easy, and submit it again under the same name.
+
 - The solver failed: was it the task (an unclear request, a check that demands one wording, a rule
   the data does not hold) or the solver? Fix the task when it is the task.
 - Blocking review findings: fix exactly what they name.
-- Accepted: the host ends this session.
+- Accepted and counted: the host ends this session.
 
 Before you end, `trajevo note "<text>"` what the next assignments should know about the world. If
 you cannot go on, `trajevo blocked "<question>"` and end your turn; `trajevo done "<why>"` gives the

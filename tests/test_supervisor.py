@@ -144,6 +144,20 @@ async def test_a_blocked_assignment_gives_its_place_up_and_a_desk_answer_resumes
     assert store.assignments()["ops-a001"]["status"] == "running" and "A retail bank." in Session.sessions["ops-a001"].sent[-1]
 
 
+async def test_a_task_the_student_found_easy_leaves_its_assignment_at_work(tmp_path, monkeypatch):
+    store, cfg, sup = wired(tmp_path, monkeypatch, ONE)
+    store.set_load(cfg, producers=1)
+    await sup.fill()
+    await sup.tend()
+    Session.sessions["ops-a001"].status = "running"  # at work on a harder version
+    accept(store, "ops", "clear-dupes", assignment="ops-a001", at=2, uncounted="the student passed 4 of 4 tries")
+    await sup.tend()
+    assert store.assignments()["ops-a001"]["status"] == "running" and sup.progress()["ops"] == 1  # the parent it derived from
+    accept(store, "ops", "clear-dupes", assignment="ops-a001", at=3)  # a harder revision, counted, replaces it
+    await sup.tend()
+    assert store.assignments()["ops-a001"]["status"] == "accepted" and sup.progress()["ops"] == 2
+
+
 async def test_desk_guidance_reaches_running_assignments_and_later_ones(tmp_path, monkeypatch):
     store, cfg, sup = wired(tmp_path, monkeypatch, ONE)
     store.set_load(cfg, producers=1)

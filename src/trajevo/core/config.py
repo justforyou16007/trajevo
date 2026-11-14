@@ -34,8 +34,9 @@ class Endpoint(Settings):
     auth_header: Literal["both", "bearer", "x-api-key"] = "both"
 
 
-# The desk talks to the operator and plans; producers write tasks; the rest evaluate them.
-ROLES = ("desk", "producer", "solver", "user", "judge")
+# The desk talks to the operator and plans; producers write tasks; the rest evaluate them. The
+# student, the model the data is for, is optional: only a run that configures it measures it.
+ROLES = ("desk", "producer", "solver", "user", "judge", "student")
 
 
 class Role(Settings):
@@ -101,6 +102,17 @@ class HarnessSettings(Settings):
     # Fields added to a model request when a task turns reasoning on or off; provider specific.
     reasoning_on: dict[str, Any] = Field(default_factory=dict)
     reasoning_off: dict[str, Any] = Field(default_factory=dict)
+
+
+class StudentSettings(Settings):
+    """The model the data is made for (`roles.student`), when the run has one. On a task the solver
+    passed, it tries `attempts` times; a task it passes more often than `max_pass_rate` teaches it
+    little. `easy` says what such a task does: `uncounted` (it stays a parent but does not count
+    towards the target and is not exported, and its producer is asked for a harder one) or
+    `counted` (it counts and is exported, marked with its pass rate)."""
+    attempts: int = Field(default=4, ge=1)
+    max_pass_rate: float = Field(default=0.5, ge=0, le=1)
+    easy: Literal["uncounted", "counted"] = "uncounted"
 
 
 class ReviewSettings(Settings):
@@ -186,6 +198,7 @@ class Config(Settings):
     harbor: HarborSettings = Field(default_factory=HarborSettings)
     harness: HarnessSettings = Field(default_factory=HarnessSettings)
     review: ReviewSettings = Field(default_factory=ReviewSettings)
+    student: StudentSettings = Field(default_factory=StudentSettings)
     assignments: AssignmentSettings = Field(default_factory=AssignmentSettings)
     budget: Budget = Field(default_factory=Budget)
     leakage: LeakageConfig = Field(default_factory=LeakageConfig)
@@ -202,6 +215,10 @@ class Config(Settings):
         if self.role("desk").harness != "claude-code":
             raise ValueError("desk: only Claude Code is supported")
         return self
+
+    def has_student(self) -> bool:
+        """Whether the run measures its tasks on the model the data is for."""
+        return "student" in self.roles
 
     def role(self, name: str) -> Role:
         role = self.roles.get(name, Role())

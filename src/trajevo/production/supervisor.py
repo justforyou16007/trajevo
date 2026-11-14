@@ -64,14 +64,16 @@ class Supervisor:
 
     def accepted(self) -> tuple[dict[str, int], set[str]]:
         """Tasks this run made per direction (seeds handed in again are not counted) and the
-        assignments whose task was accepted, as export counts them; counted again when the ledger
+        assignments whose work is done: a task accepted and counted, or a seed handed in again (a
+        task the student found easy leaves its assignment at work); counted again when the ledger
         grows."""
         path = self.store.root / "ledger.jsonl"
         stamp = (path.stat().st_size, path.stat().st_mtime_ns) if path.is_file() else None
         if self.counted[0] != stamp or stamp is None:
             members = planner.pool(self.store)
             self.counted = (stamp, {name: len(planner.made(self.store, items)) for name, items in members.items()},
-                            {item["assignment"] for items in members.values() for _, item in items if item.get("assignment")})
+                            {item["assignment"] for items in members.values() for _, item in items
+                             if item.get("assignment") and not item.get("uncounted")})
         return self.counted[1], self.counted[2]
 
     def progress(self) -> dict[str, int]:

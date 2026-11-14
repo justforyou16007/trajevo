@@ -122,6 +122,9 @@ and the machine.
   - a direction that produces: give it more share (`count`, or `cap`); one that does not: guide it,
     lower its share, or drop it (count 0); the target out of reach: add a direction.
   - say what you changed and why when you tell the operator.
+- **The student**: when the run has a target model (`roles.student`), the report gives each
+  direction's student pass rate on its accepted tasks and how many were too easy to count. A
+  direction whose tasks the student mostly passes needs harder work: say what makes it harder.
 - **New parent task**: read it and the direction's `summary.md` (`trajevo status` says when the
   summary is withheld for repeating the originals). Every derived task inherits both, so fix a
   wrong style or world here, through `trajevo tell <run> <direction>`.

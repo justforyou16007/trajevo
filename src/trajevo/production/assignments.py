@@ -55,8 +55,8 @@ def pool(store: Store, good: set[str] | None = None) -> dict[str, list[tuple[str
 
 def made(store: Store, members: list[tuple[str, dict]]) -> list[tuple[str, dict]]:
     """The accepted tasks this run made, which count towards its directions; seeds (marked `seed`
-    when handed in) do not."""
-    return [(key, item) for key, item in members if not item.get("seed")]
+    when handed in) do not, nor tasks the student found easy (marked `uncounted`)."""
+    return [(key, item) for key, item in members if not item.get("seed") and not item.get("uncounted")]
 
 
 def parents_wanted(direction: dict) -> int:

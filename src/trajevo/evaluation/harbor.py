@@ -214,7 +214,7 @@ class Harbor:
         model_env = {}
         agent = {"name": name} if name in ("oracle", "nop") else None
         if agent is None:
-            agent, model_env = self.agent("solver", job_id)
+            agent, model_env = self.agent("student" if name.startswith("student-") else "solver", job_id)
         judge_env = self.deployment.model_env("judge", job_id + "-judge")
         payload = {"job_name": name, "jobs_dir": str(root), "n_attempts": 1, "n_concurrent_trials": 1,
             "retry": {"max_retries": self.config.harbor.retries}, "quiet": True,

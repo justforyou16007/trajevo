@@ -67,7 +67,7 @@ def snapshot(store: Store) -> dict:
     work = store.assignments()
     for (direction, name), (key, item) in accepted(store).items():
         kind = (work.get(item.get("assignment") or "") or {}).get("kind")
-        if kind != "adopt":  # a seed is a parent here, not a task of this run
+        if kind != "adopt" and not item.get("uncounted"):  # a seed is a parent here, not a task of this run
             progress[direction] = progress.get(direction, 0) + 1
         if kind in ("build", "adopt"):  # a parent a builder made, or a seed handed in again
             parents.setdefault(direction, []).append(name)

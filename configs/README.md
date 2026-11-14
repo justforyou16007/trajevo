@@ -23,6 +23,7 @@
 | harbor.timeout_s | 单次宿主 Harbor 命令时限；默认 null，阶段时限由任务的 `task.toml` 决定 |
 | harbor.approved_images | Harbor 任务允许使用的基础镜像与预构建镜像 |
 | harbor.lint_ignore | 提交时 `harbor lint` 要忽略的规则名；有发现即拒。替代隔离检查的规则（共享验证器、privileged、宿主挂载等）不可忽略 |
+| roles.student、student.attempts/max_pass_rate/easy | 可选的目标模型（数据要训练的模型）。不配置 `roles.student` 时不测。配置后，solver 通过的题再让它跑 `attempts` 次（默认 4）；通过率高于 `max_pass_rate`（默认 0.5）的题对它用处不大：`easy: uncounted`（默认）时这道题仍可当父题，但不计入份额、不导出，出题会话会被要求改难；`easy: counted` 时照常计入和导出，只记下通过率。通过率写进导出的 `meta.student_pass_rate`。属于运行的配置身份，换要 fork |
 | harness.protocol | 自建线调用模型的格式，`openai`（默认，带回 `reasoning_content`）或 `anthropic` |
 | harness.max_tool_calls/max_user_turns/max_tool_result_chars/max_output_tokens | 每个试次的上限：工具调用（默认 50）、模拟用户轮数（默认 30）、单条工具结果字符（默认 20000，超出截断）、每次回复的输出 token（默认 8192）。题目的 `task.json` 只能调低 |
 | harness.concurrency | 测评容器里同时运行的试次初始值，默认 8；之后用 `trajevo load --trials` 调整 |

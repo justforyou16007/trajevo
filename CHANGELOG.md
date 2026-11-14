@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.9.0] - 2026-11-14
+Compatible with 2.2–2.8 runs; no image changes. Without `roles.student` nothing changes.
+### Features
+- **A target model measures the SFT data (`roles.student`, optional).** When a run configures the model the data is for, every task the solver passed is tried by it `student.attempts` times (4) on the same harness, as its own role with its own gateway token and records (`<key>-student-NNN`), and its pass rate is kept with the submission, shown in the producer's report with the transcripts, in the run report per direction and on the progress page. A task it passes more often than `student.max_pass_rate` (0.5) teaches it little: with `student.easy: uncounted` (the default) it stays an accepted task and a parent, but it does not count towards the target, is not exported, and its assignment goes on with a report asking for a harder version under the same name (a counted revision replaces it); with `counted` it counts and exports as before. Exported records carry `student_pass_rate`. A student try lost to a service leaves the task unscored until it is handed in again, as for any stage.
+### Design Rationale
+- SFT data is worth most where the target model fails: a task it already solves adds little. Measuring it only on tasks the solver passed keeps the cost to the tasks that could be exported. RL data will need its own rule (a pass rate within a band over several rollouts, and runnable environments) and is not part of this version.
+### Notes & Caveats
+- `roles.student` and `student.*` are part of the run's configuration identity: adding them to a running run needs `trajevo fork`.
+- On the Harbor track the student runs with `roles.student.harness` (Claude Code or Codex), which must reach its endpoint.
+- Checked end to end on the conversation example with the solver's own model as the student (2 tries): both passed, so the task was accepted but not counted, its producer asked for a harder version, and the export left it out; the student's calls were recorded under its own role. The Harbor track's student was not exercised.
+
 ## [2.8.7] - 2026-11-14
 Compatible with 2.2–2.8 runs; no image changes.
 ### Fixes

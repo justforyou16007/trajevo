@@ -87,7 +87,9 @@ lacks something a good task needs, say so with `trajevo note`; a build assignmen
 `trajevo submit tasks/<name>`, in the background. The report has the copy checks, the judge's review
 (blocking criteria reject the task), the reference, doing nothing and the solver's attempt with its
 transcript. Fix the task when the task is at fault; a task the solver cannot pass yields no training
-data. When it is accepted the host ends this session. Before you end, `trajevo note` what worked.
+data. When the run has a target model (the student), a task it already passes most of the time does
+not count: make it harder, under the same name. When your task is accepted and counts, the host ends
+this session. Before you end, `trajevo note` what worked.
 
 ## Rules of the run
 

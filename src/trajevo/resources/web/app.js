@@ -142,7 +142,7 @@ function showNode(node) {
   const box=$('revisions'); box.replaceChildren();
   for(const r of node.revisions.slice().reverse()) {
     const row=el('div',undefined,'revision'); const head=el('div',undefined,'revision-head');
-    head.append(el('code',r.key),el('span',(REVISION[r.status]||r.status)+(r.counted?' · 计入':'')+(r.seed?' · 种子':''),`badge ${r.status==='accepted'?'completed':r.status==='rejected'?'failed':''}`));
+    head.append(el('code',r.key),el('span',(REVISION[r.status]||r.status)+(r.counted?' · 计入':'')+(r.seed?' · 种子':'')+(r.student_pass_rate!=null?` · student ${Math.round(r.student_pass_rate*100)}%`:''),`badge ${r.status==='accepted'?'completed':r.status==='rejected'?'failed':''}`));
     if(r.tool_calls!=null)head.append(el('small',`solver ${r.tool_calls} 次工具调用`,'muted'));
     row.append(head); if(r.why)row.append(el('p',r.why)); if(r.error)row.append(el('p',r.error));
     const open=el('button','查看证据 ↗','text-button'); open.onclick=async()=>{showTab('files',false);await loadFiles('');await loadFiles(`evaluations/${r.key}/report.json`);}; row.append(open);

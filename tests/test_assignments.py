@@ -11,7 +11,7 @@ from trajevo.production import ledger
 TWO = [{"id": "a", "title": "A", "brief": "Work on a", "count": 3}, {"id": "b", "title": "B", "brief": "Work on b", "count": 2}]
 
 
-def accept(store, direction, task, assignment=None, at=1.0, track="harness", instruction=None, seed=None):
+def accept(store, direction, task, assignment=None, at=1.0, track="harness", instruction=None, seed=None, uncounted=None):
     """An accepted task as `trajevo submit` leaves it: frozen, its environment kept, in the ledger."""
     key = f"{direction}-{task}-{int(at * 1000):016x}"
     frozen = store.root / "tasks" / key
@@ -23,6 +23,7 @@ def accept(store, direction, task, assignment=None, at=1.0, track="harness", ins
     write_json(store.root / "environments" / digest[:16] / "environment.json", {"servers": []})
     store.save_submission(key, {"key": key, "direction": direction, "task": task, "track": track, "environment": digest,
                                 "status": "accepted", "submitted_at": at, "assignment": assignment, **({"seed": seed} if seed else {}),
+                                **({"uncounted": uncounted} if uncounted else {}),
                                 "attempts": [{"graded": True, "passed": True, "agent_tool_calls": 7}]})
     ledger.record(store, key, "submission", store.root / "submissions" / f"{key}.json")
     return key

@@ -72,7 +72,8 @@
 6. **参考解（oracle）**：必须通过。
 7. **空操作（nop）**：什么都不做，必须不通过。
 8. **solver**：用配置的模型解题，采样 `attempts` 次（默认 1）。通过的那次还要检查轨迹记录是否完整、能否训练。
-9. **结论**：参考解通过、空操作不通过、至少一次 solver 通过且轨迹干净，就是 **accepted**；否则 **rejected**；服务或容器故障导致某阶段没评出来是 **unscored**，再提交会从断点继续，已经评出结论的阶段不重买（见第 8 节）。
+9. **student**（只在配置了 `roles.student` 时）：题通过后，让目标模型（数据要训练的模型）同样跑 `student.attempts` 次（默认 4），记下通过率。通过率高于 `student.max_pass_rate`（默认 0.5）说明它已经会做这道题：默认这道题仍算通过、可以当父题，但不计入份额、不导出，报告会要求出题会话在同一个题名下改难（改难后通过的修订替换它）。
+10. **结论**：参考解通过、空操作不通过、至少一次 solver 通过且轨迹干净，就是 **accepted**；否则 **rejected**；服务或容器故障导致某阶段没评出来是 **unscored**，再提交会从断点继续，已经评出结论的阶段不重买（见第 8 节）。
 
 每个阶段的结果单独落盘；每个评出结论的阶段和每个提交的结论，都在哈希链账本 `ledger.jsonl` 里记一条。导出和 `status` 都会逐条校验，被改过的结论不计入。报告（附 solver 的完整转写）同步打印给会话。
 
@@ -340,7 +341,7 @@ export/
 ### 导出的数据格式
 
 - `sft.jsonl` 每行：`messages`（OpenAI 格式的列表，assistant 消息可能带 `reasoning_content`，取决于上游是否返回）、`tools`（这一段可用的工具定义）、`meta`。
-- `meta`：`task`（修订号，字符串）、`direction`、`track`（`harness` 或 `harbor`）、`environment`（自建线是环境 digest，Harbor 线为 null）、`assignment`、`parent`（派生题的父题修订号，非派生为 null）、`attempt`（第几次尝试，从 0 起）、`model`（solver 模型名）、`tool_calls`、`user_turns`；sft 每行另有 `trajectory_id`、`segment`（段序号）、`kind`（`main`、`continuation`、`compaction`、`subagent`）；合并后另有 `run`。
+- `meta`：`student_pass_rate`（配置了目标模型时，它在这道题上的通过率）、`task`（修订号，字符串）、`direction`、`track`（`harness` 或 `harbor`）、`environment`（自建线是环境 digest，Harbor 线为 null）、`assignment`、`parent`（派生题的父题修订号，非派生为 null）、`attempt`（第几次尝试，从 0 起）、`model`（solver 模型名）、`tool_calls`、`user_turns`；sft 每行另有 `trajectory_id`、`segment`（段序号）、`kind`（`main`、`continuation`、`compaction`、`subagent`）；合并后另有 `run`。
 - 一条轨迹的几段共享同一个 `trajectory_id`，按 `segment` 排序就是原来的顺序。
 - `tool_calls`、`user_turns` 是整次尝试的数，不是这一段的。
 

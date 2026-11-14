@@ -63,7 +63,7 @@ def production(store: Store) -> dict:
     from trajevo.production import assignments as planner
     submissions, work = store.submissions(), store.assignments()
     members = planner.pool(store)
-    counted = {key for items in members.values() for key, _ in items}
+    counted = {key for items in members.values() for key, item in items if not item.get("uncounted")}
     over_share = ((store.data.get("config") or {}).get("assignments") or {}).get("over_share", 2.0)
     actors = store.data.get("actors", {})
     held = run_secrets(store.root)  # read once: every revision is redacted with them
@@ -75,7 +75,8 @@ def production(store: Store) -> dict:
         attempts = item.get("attempts") or []
         revisions.setdefault(item.get("assignment") or f"desk:{key}", []).append({
             "key": key, "task": item.get("task"), "direction": item.get("direction"), "status": item.get("status"), "counted": key in counted,
-            "seed": bool(item.get("seed")), "why": clean(planner.trouble(item)) if item.get("status") == "rejected" else "",
+            "seed": bool(item.get("seed")), "why": clean(planner.trouble(item)) if item.get("status") == "rejected" else clean(item.get("uncounted") or ""),
+            "student_pass_rate": (item.get("student") or {}).get("pass_rate"),
             "tool_calls": attempts[0].get("agent_tool_calls") if attempts else None,
             "error": clean(item.get("error") or "")[:300]})
     nodes = []

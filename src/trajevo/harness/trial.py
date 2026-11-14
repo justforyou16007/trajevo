@@ -68,7 +68,7 @@ class Trials:
                 "max_user_turns": settings.get("max_user_turns", harness.max_user_turns),
                 "max_tool_result_chars": harness.max_tool_result_chars, "max_context_tokens": self.config.export.max_tokens}
 
-    def spec(self, job: str, task: Path, mode: str, environment: dict, settings: dict) -> tuple[dict, dict]:
+    def spec(self, job: str, task: Path, mode: str, environment: dict, settings: dict, role: str = "solver") -> tuple[dict, dict]:
         """The runner's input: only what this mode needs, so no trial holds the solution or the tests
         unless it replays that solution."""
         seen: dict = {}
@@ -86,7 +86,7 @@ class Trials:
         harness = self.config.harness
         if mode in ("tool_calling", "conversation"):
             extra = harness.reasoning_off if settings.get("reasoning") == "off" else harness.reasoning_on
-            spec["agent_model"], key = self.model("solver", job, extra)
+            spec["agent_model"], key = self.model(role, job, extra)
             keys.update(key)
         if mode == "conversation":
             spec["user_model"], key = self.model("user", job + "-user", harness.reasoning_off)
@@ -136,7 +136,8 @@ class Trials:
     def slot(self):
         return slot(self.store.root / "private/slots", "trial", lambda: self.store.load(self.config)["trials"])
 
-    async def trial(self, key: str, name: str, task: Path, environment_dir: Path, environment: dict, settings: dict, mode: str) -> dict:
+    async def trial(self, key: str, name: str, task: Path, environment_dir: Path, environment: dict, settings: dict, mode: str,
+                    role: str = "solver") -> dict:
         """One trial: run the mode, then verify. `mode` is replay, nop, tool_calling or conversation.
         It holds one of the run's trial slots from the run through its verification."""
         job = f"{key}-{name}"
@@ -147,7 +148,7 @@ class Trials:
             return read_json(saved)  # durable evidence; nothing is bought twice
         started = time.monotonic()
         async with self.slot():
-            attempt = await self.judged(job, task, environment_dir, environment, settings, mode, directory)
+            attempt = await self.judged(job, task, environment_dir, environment, settings, mode, directory, role)
         attempt.update(trial=str(directory), elapsed_s=round(time.monotonic() - started, 3))
         if "stop_reason" in attempt and mode in ("tool_calling", "conversation"):
             base = f"http://127.0.0.1:{self.store.data['services']['gateway']['port']}"
@@ -163,7 +164,7 @@ class Trials:
         return attempt
 
     async def judged(self, job: str, task: Path, environment_dir: Path, environment: dict, settings: dict, mode: str,
-                     directory: Path) -> dict:
+                     directory: Path, role: str = "solver") -> dict:
         """The run and its verdict. Each is kept once done: a finished run is never bought again,
         and a verdict already reached is not asked for again while only its recording is awaited."""
         root, name = directory.parent, directory.name
@@ -175,7 +176,7 @@ class Trials:
             verified.unlink(missing_ok=True)
             if (self.store.root / "private/stop").exists():
                 raise ConfigError("production stop requested; no new trial started")
-            spec, keys = self.spec(job, task, mode, environment, settings)
+            spec, keys = self.spec(job, task, mode, environment, settings, role)
             if mode in ("tool_calling", "conversation"):
                 # A run bought again (the last one failed on a service) gets a recording of its own;
                 # the failed one is kept beside it, still counted in usage.
