@@ -1,4 +1,5 @@
-"""Agent sessions in the user's host Paseo daemon, which TrajEvo uses but never restarts."""
+"""The host side of sessions: the Paseo CLI the desk lives in (found, checked, never restarted) and
+each producer session's workspace, home, skills and gateway tokens."""
 from __future__ import annotations
 
 import asyncio

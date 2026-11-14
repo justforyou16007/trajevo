@@ -1,1 +1,2 @@
-"""What the operator uses: the desk, its MCP tools, run operations and the read-only dashboard."""
+"""What the operator and the desk use: run operations, the desk's setup in Paseo, its notices and run
+reports, and the read-only progress page."""

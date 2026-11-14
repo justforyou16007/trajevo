@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.8.7] - 2026-11-14
+Compatible with 2.2–2.8 runs; no image changes.
+### Fixes
+- `interfaces/notify.py` did not parse on Python 3.11, which `requires-python` allows: a nested f-string reused its outer quotes, legal only since 3.12. Every source file now parses on 3.11.
+- `uv.lock` holds `psutil`, a dependency since 2.8.0.
+- The descriptions of `agents/`, `interfaces/` and `agents/host.py` say what they hold now (they still named the desk's MCP tools and an authors' note helper, both gone).
+
 ## [2.8.6] - 2026-11-13
 Compatible with 2.2–2.8 runs; no image changes.
 ### Changes

@@ -110,8 +110,8 @@ def changes(store: Store, before: dict, after: dict) -> list[tuple[str, str]]:
                                    + why_ended(store, after["status"])))
     total_before, total_after = sum(before.get("progress", {}).values()), sum(after["progress"].values())
     if total_after // MILESTONE > total_before // MILESTONE:
-        found.append(("progress", f"{run_name}: {total_after}/{after.get('target') or '-'} accepted tasks so far "
-                                  f"({', '.join(f'{name} {count}/{after['counts'].get(name, 0)}' for name, count in sorted(after['progress'].items()))}). "
+        shares = ", ".join(f"{name} {count}/{after['counts'].get(name, 0)}" for name, count in sorted(after["progress"].items()))
+        found.append(("progress", f"{run_name}: {total_after}/{after.get('target') or '-'} accepted tasks so far ({shares}). "
                                   "Read a few of the newest trajectories in export/ and judge whether they serve the request."))
     for name, count in after["progress"].items():
         wanted = after["counts"].get(name)
