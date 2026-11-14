@@ -79,5 +79,6 @@ What TrajEvo does at 1.0.0, the baseline later versions are told against:
   published even though their runs are no longer in the project.
 - The first `trajevo plan` of a run must name its `target`; a plan is always
   `{"target": N, "directions": [...]}` (`target` may be left out later).
+- A configuration that still has `export.pairs` no longer loads: delete the line.
 - The gateway image changes: run `trajevo setup` after upgrading. A gateway whose mounts are of an
   earlier layout (the desk's, which keeps running) is removed and made again on its port.
