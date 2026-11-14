@@ -106,7 +106,9 @@ def failing(store: Store, direction: str, kind: str, since: float) -> list[dict]
 def paused(store: Store, config: Config, direction: str) -> str | None:
     """Why a direction gets no new assignments: its build assignments failed several times in a row
     since the desk last spoke about it, so its world or its brief needs the desk."""
-    streak = failing(store, direction, "build", changed_at(store, direction))
+    # A build whose task was accepted but did not count still made a parent to derive from.
+    streak = [item for item in failing(store, direction, "build", changed_at(store, direction))
+              if not produced(store, item["id"])]
     if len(streak) < config.budget.unfinished_assignments:
         return None
     reasons = "; ".join(f"{item['id']}: {item.get('note', 'unfinished')}" for item in streak[:3])
@@ -259,13 +261,16 @@ NEAR_MISS = 0.8  # partial credit at which a task the solver failed is worth ano
 def near_miss(store: Store, assignment: str) -> str | None:
     """Why the assignment's last judged revision is worth one more, if it is: only the solver
     failed it, and it came close (partial credit at least NEAR_MISS) or ran out of tool calls,
-    which a shorter task fixes."""
+    which a shorter task fixes; or it was accepted but did not count by the student's pass rate,
+    which a harder (or an easier) version fixes."""
     mine = sorted((item for item in store.submissions().values()
                    if item.get("assignment") == assignment and item.get("status") in ("accepted", "rejected")),
                   key=lambda item: item.get("submitted_at", 0))
     if not mine:
         return None
     last = mine[-1]
+    if last.get("status") == "accepted":
+        return f"it was accepted but does not count: {last['uncounted']}" if last.get("uncounted") else None
     review = last.get("review") or {}
     if (not (last.get("check") or {}).get("passed", True) or not (last.get("siblings") or {}).get("passed", True)
             or (review.get("graded") and not review.get("passed")) or not (last.get("oracle") or {}).get("passed", True)
@@ -278,6 +283,30 @@ def near_miss(store: Store, assignment: str) -> str | None:
     if any(attempt.get("stop_reason") == "tool_budget" for attempt in attempts):
         return "the solver ran out of tool calls"
     return None
+
+
+def retry_advice(store: Store, assignment: str) -> str:
+    """What one more revision should change, by how the last judged one fared."""
+    mine = sorted((item for item in store.submissions().values()
+                   if item.get("assignment") == assignment and item.get("status") in ("accepted", "rejected")),
+                  key=lambda item: item.get("submitted_at", 0))
+    last = mine[-1] if mine else {}
+    verdict = (last.get("student") or {}).get("verdict") if last.get("uncounted") else None
+    if verdict == "too_easy":
+        return ("Your task was accepted but the student already solves it, so it does not count. You get one more "
+                "revision: make it harder where the student's transcripts show the work came easy, under the same name.")
+    if verdict == "too_hard":
+        return ("Your task was accepted but the student never solved it, so it does not count. You get one more revision: "
+                "make it easier where its transcripts show it went wrong, without saying how to solve it, so that the "
+                "solver still passes; submit it under the same name.")
+    return ("Your revision came close, so you get one more. Read its report, fix what failed "
+            "(make the task shorter or clearer rather than adding to it) and submit again.")
+
+
+def produced(store: Store, assignment: str) -> bool:
+    """Whether an assignment's task was accepted, counted or not: a build that made a parent did not fail."""
+    return any(item.get("assignment") == assignment and item.get("status") == "accepted"
+               for item in store.submissions().values())
 
 
 def decision_path(store: Store, assignment: str) -> Path:

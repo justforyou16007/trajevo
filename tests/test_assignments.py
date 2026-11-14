@@ -240,3 +240,30 @@ def test_notes_reach_derivers_only_when_they_do_not_repeat_an_original(tmp_path)
     (store.workspace("a") / "notes.md").write_text("- [a-a001] the original said: " + original, encoding="utf-8")
     assert "the original said" not in planner.render(store, config(), store.assignments()["a-a002"], "trajevo")
 
+
+
+def test_a_build_that_made_a_parent_the_student_found_easy_does_not_pause_its_direction(tmp_path):
+    store = run_at(tmp_path, directions=[{"id": "a", "title": "A", "brief": "b", "count": 9}])
+    cfg = config(budget={"unfinished_assignments": 2})
+    os.utime(store.root / "directions.json", (1, 1))
+    now = time.time()
+    for number, name in enumerate(("a-a001", "a-a002")):
+        store.data["assignments"][name] = {"id": name, "direction": "a", "kind": "build", "status": "unfinished",
+                                           "created_at": 10 + number, "ended_at": now - 30 + number}
+    accept(store, "a", "first", assignment="a-a001", at=1, uncounted="the student passed 4 of 4 tries")
+    assert planner.paused(store, cfg, "a") is None  # a-a001 made a parent; one failing build is no streak of two
+    store.data["assignments"]["a-a003"] = {"id": "a-a003", "direction": "a", "kind": "build", "status": "unfinished",
+                                           "created_at": 13, "ended_at": now - 10}
+    assert planner.paused(store, cfg, "a")
+
+
+def test_one_more_revision_for_an_uncounted_task_asks_for_the_right_change(tmp_path):
+    store = run_at(tmp_path)
+    for verdict, word in (("too_easy", "harder"), ("too_hard", "easier")):
+        name = f"ops-{verdict}"
+        store.save_submission(f"{name}-1", {"direction": "ops", "task": verdict, "status": "accepted", "assignment": name,
+                                            "submitted_at": 1, "uncounted": "the student passed ...",
+                                            "attempts": [{"graded": True, "passed": True, "rewards": {"partial_credit": 0.9}}],
+                                            "student": {"verdict": verdict}})
+        assert "does not count" in planner.near_miss(store, name)
+        assert word in planner.retry_advice(store, name) and "shorter" not in planner.retry_advice(store, name)

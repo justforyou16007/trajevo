@@ -344,9 +344,9 @@ class Supervisor:
         limit = planner.revision_limit(item, self.config)
         if item["status"] == "running" and name not in rnd.live and planner.revisions(self.store, name, rnd.subs) >= limit:
             if item.get("granted", 0) >= settings.extra_revisions:
-                await self.finish(name, "done", f"Your {limit} revisions were evaluated and none was accepted: this "
-                                  "assignment ends. Record with `trajevo note` what the next assignment should know.",
-                                  "unfinished", f"its {limit} revisions were not accepted")
+                await self.finish(name, "done", f"Your {limit} revisions were evaluated and none was accepted and counted: "
+                                  "this assignment ends. Record with `trajevo note` what the next assignment should know.",
+                                  "unfinished", f"its {limit} revisions were not accepted and counted")
             else:
                 await self.hold(name, rnd.now)
             return True
@@ -389,8 +389,7 @@ class Supervisor:
             if not item["deciding"].get("near_miss"):  # the desk said nothing: the default
                 await self.end(name, "unfinished", f"its {planner.revision_limit(item, self.config)} revisions were not accepted")
                 return False
-            self.tell(name, "user", "Your revision came close, so you get one more. Read its report, fix what failed "
-                      "(make the task shorter or clearer rather than adding to it) and submit again.")
+            self.tell(name, "user", planner.retry_advice(self.store, name))
         if item.get("deciding") and thread.pending():  # the desk went on (or the default did): one revision more
             item.pop("deciding")
             item["granted"] = item.get("granted", 0) + 1

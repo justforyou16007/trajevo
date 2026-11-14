@@ -188,7 +188,8 @@ def export_run(store: Store, config: Config) -> dict:
     out.mkdir(exist_ok=True)
     (out / "manifest.json").unlink(missing_ok=True)  # until it is written again, the export is incomplete
     keys = sorted({r["meta"]["task"] for r in records})
-    for key in keys:
+    rl_keys = counted_tasks(store) if config.mode == "rl" else []
+    for key in sorted({*keys, *rl_keys}):
         destination = out / "tasks" / key
         if not destination.exists():
             copy_tree(store.root / "tasks" / key, destination)
@@ -199,13 +200,13 @@ def export_run(store: Store, config: Config) -> dict:
         if not destination.exists():
             copy_tree(store.root / "environments" / name, destination)
     # The export holds what its records use and nothing else: a task superseded or filtered since goes.
-    for folder, kept in (("tasks", set(keys)), ("environments", set(environments))):
+    for folder, kept in (("tasks", {*keys, *rl_keys}), ("environments", set(environments))):
         for stale in (out / folder).glob("*") if (out / folder).is_dir() else []:
             if stale.is_dir() and stale.name not in kept:
                 remove_tree(stale)
     # A Harbor task built on one of the run's base images needs the image's build context, and no other.
     from trajevo.production.library import run_bases
-    used = {record["digest"][:12]: record for key in keys for record in run_bases(store, store.root / "tasks" / key)}
+    used = {record["digest"][:12]: record for key in {*keys, *rl_keys} for record in run_bases(store, store.root / "tasks" / key)}
     for name, record in used.items():
         if not (out / "bases" / name).exists():
             copy_tree(store.root / "bases" / name, out / "bases" / name)
@@ -217,7 +218,7 @@ def export_run(store: Store, config: Config) -> dict:
     write_jsonl(out / "rollouts.jsonl", rollouts)
     rl = {}
     if config.mode == "rl":
-        tasks_index, student_rollouts, rl_issues = rl_data(store, config, keys)
+        tasks_index, student_rollouts, rl_issues = rl_data(store, config, rl_keys)
         write_jsonl(out / "rl_tasks.jsonl", tasks_index)
         write_jsonl(out / "rl_rollouts.jsonl", student_rollouts)
         rl = {"rl_tasks": len(tasks_index), "rl_rollouts": len(student_rollouts), "rl_rollout_problems": dict(rl_issues)}
@@ -242,6 +243,16 @@ def export_run(store: Store, config: Config) -> dict:
     return summary
 
 
+WITHHELD = ("credential in model context", "source label in model context")
+
+
+def counted_tasks(store: Store) -> list[str]:
+    """The revisions the run counts (accepted, matching the ledger, the latest of each task, neither a
+    seed nor uncounted): an RL run exports these, whatever became of the solver's trajectory."""
+    from trajevo.production import assignments
+    return sorted(key for items in assignments.pool(store).values() for key, _ in assignments.made(store, items))
+
+
 def rl_data(store: Store, config: Config, keys: list[str]) -> tuple[list[dict], list[dict], Counter]:
     """RL mode: an index of the exported Harbor tasks with the student's pass rate on each, and every
     one of the student's tries as a rollout (its whole model context where the recording allows, its
@@ -259,6 +270,8 @@ def rl_data(store: Store, config: Config, keys: list[str]) -> tuple[list[dict], 
                 continue
             segments, problems = trajectory(attempt, config, secrets, track=item.get("track", "harbor"))
             issues.update(problems)
+            if any(problem in WITHHELD for problem in problems):
+                segments = []  # its reward and why stay; a credential or a source label never leaves the run
             rollouts.append({"task": key, "attempt": index, "model": student.get("model"),
                              "reward": 1 if attempt.get("passed") else 0, "score": attempt.get("score"),
                              "rewards": attempt.get("rewards"), "stop_reason": attempt.get("stop_reason"),

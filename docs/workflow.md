@@ -221,7 +221,7 @@ export/
 
 `meta` 里有：`task`（修订号）、`direction`、`track`、`environment`、`assignment`、`parent`（派生自哪道题）、`attempt`、`model`、`tool_calls`、`user_turns`，sft 记录另有 `trajectory_id`、`segment`、`kind`。
 
-`mode: rl` 的运行另外写两个文件：`rl_tasks.jsonl`（每道导出的 Harbor 题一行：路径 `tasks/<revision>`、方向、student 模型、尝试次数、通过次数和通过率）和 `rl_rollouts.jsonl`（student 的每次尝试一行：奖励 0/1、得分、结束原因、工具调用数，以及能从录制还原时的完整上下文 `segments`）。题目本身就是原生 Harbor 格式，连同用到的基础镜像上下文一起在 `tasks/` 和 `bases/` 里，可以直接交给按 Harbor 跑 rollout 的训练框架。
+`mode: rl` 的运行导出所有计入的题（不管 solver 轨迹能不能当 SFT 数据导出），另外写两个文件：`rl_tasks.jsonl`（每道导出的 Harbor 题一行：路径 `tasks/<revision>`、方向、student 模型、尝试次数、通过次数和通过率）和 `rl_rollouts.jsonl`（student 的每次尝试一行：奖励 0/1、得分、结束原因、工具调用数，以及能从录制还原时的完整上下文 `segments`；上下文里有凭据或来源标签的那次尝试只留奖励和原因，`segments` 为空）。`trajevo merge` 也会合并这两个文件，每行加上 `run`。题目本身就是原生 Harbor 格式，连同用到的基础镜像上下文一起在 `tasks/` 和 `bases/` 里，可以直接交给按 Harbor 跑 rollout 的训练框架。
 
 几个运行要合成一份数据集时用 `trajevo merge <name> <run> <run> ...`：输出在 `exports/<name>/`，结构同上；每条记录的 `meta.run` 标明来源运行，跨运行重复的题被剔除并列在 `summary.json` 里，manifest 记下每个来源导出的 manifest 哈希。
 
@@ -255,7 +255,8 @@ export/
 
 - 只数结束为 accepted 或 unfinished 的派单，按结束时间排序；cancelled 不算。
 - **饱和**：最新父题通过之后（或总控最近一次对这个方向发话之后，取较晚的），连续 `assignments.saturation` 个 derive 结束为 unfinished。饱和时不派 derive，派 build 出新父题；新父题通过后重新计数。已经在跑的 derive 继续。
-- **暂停**：总控最近一次对这个方向发话之后，连续 `budget.unfinished_assignments` 个 build 结束为 unfinished。暂停时这个方向不派新派单，已在跑的继续。
+- **暂停**：总控最近一次对这个方向发话之后，连续 `budget.unfinished_assignments` 个 build 结束为 unfinished。题已通过、只是因 student 通过率不计入的 build 不算在内：它做出了能派生的父题。暂停时这个方向不派新派单，已在跑的继续。
+- 题已通过但不计入的派单，版本用完时同样等总控决定；总控不表态时默认再给一版，并按 student 的结果要求改难或改容易。
 - "对方向发话"指 `trajevo tell <run> <direction>`（写进方向的 `guidance.md`）或 `trajevo plan`（改 `directions.json`）；对单个派单的 `tell` 不算。
 
 ### 派生的父题选择

@@ -228,6 +228,11 @@ class Config(Settings):
             raise ValueError("desk: only Claude Code is supported")
         if self.mode == "rl" and not self.has_student():
             raise ValueError("mode rl measures each task on the model it trains: set roles.student")
+        low, high = self.student.rl_pass_rates
+        tries = self.student.attempts
+        if self.mode == "rl" and not any(low <= passes / tries <= high for passes in range(tries + 1)):
+            raise ValueError(f"student.rl_pass_rates {low}-{high} holds no pass rate of {tries} tries (k/{tries}): "
+                             "no task could count; widen it or raise student.attempts")
         return self
 
     def has_student(self) -> bool:

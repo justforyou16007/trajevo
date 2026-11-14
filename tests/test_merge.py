@@ -50,3 +50,18 @@ def test_an_export_still_being_written_is_not_merged(tmp_path):
     (second.root / "export/manifest.json").unlink()
     with pytest.raises(ConfigError, match="no manifest"):
         merge(tmp_path, "both", ["first", "second"], config())
+
+
+def test_merging_rl_runs_keeps_their_rl_files(tmp_path):
+    step = lambda entry: [{"tool": "ops_update_entry", "arguments": {"entry_id": entry}}]
+    for name, key, request, entry in (("first", "a", "Reconcile the vendor ledger", "EX-1"),
+                                      ("second", "b", "Clear the bakery's duplicate debit", "EX-2")):
+        store = exported(tmp_path, name, {key: (request, step(entry))})
+        out = store.root / "export"
+        (out / "rl_tasks.jsonl").write_text(json.dumps({"task": key, "pass_rate": 0.5}) + "\n", encoding="utf-8")
+        (out / "rl_rollouts.jsonl").write_text(json.dumps({"task": key, "reward": 1}) + "\n", encoding="utf-8")
+        write_manifest(store, out)
+    merge(tmp_path, "both", ["first", "second"], config())
+    lines = [json.loads(line) for line in (tmp_path / "exports/both/rl_tasks.jsonl").open(encoding="utf-8")]
+    assert [(line["run"], line["task"]) for line in lines] == [("first", "a"), ("second", "b")]
+    assert len((tmp_path / "exports/both/rl_rollouts.jsonl").read_text(encoding="utf-8").splitlines()) == 2

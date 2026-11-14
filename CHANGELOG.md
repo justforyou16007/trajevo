@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.10.1] - 2026-11-14
+Compatible with 2.2–2.10 runs; no image changes. Fixes from an outside review of 2.9 and 2.10.
+### Fixes
+- **An RL export could write a credential.** `rl_rollouts.jsonl` kept a student try's context even when it held a run credential or a source label; SFT export drops such a trajectory. Such a try now keeps its reward and its problems with no context.
+- **An RL export left out counted tasks.** RL tasks were taken from the solver trajectories the SFT export keeps, so a counted task whose solver trajectory was a duplicate, too long or changed after evaluation vanished from `rl_tasks.jsonl` and its `tasks/` copy was removed. They are now the run's counted revisions, whatever became of the solver's trajectory.
+- **A band no pass rate can reach is refused.** With `mode: rl`, `student.rl_pass_rates` must hold some k/`student.attempts` (one try and the default band held none: no task could ever count).
+- **One more revision asks for the right change.** A task accepted but not counted was taken for a near miss when its assignment used its revisions, and by default got one more revision with "make it shorter or clearer". It now gets one with "make it harder" (or, in RL mode, "make it easier while the solver still passes"); the closing message says none was accepted and counted.
+- **A build that made an uncounted parent does not pause its direction.** It made a task to derive from; the pause counts only builds that made nothing.
+- `trajevo merge` carries `rl_tasks.jsonl` and `rl_rollouts.jsonl` (each line with its `run`); they were dropped.
+- The gateway tokens a run adds for a new role are written under a lock.
+### Notes & Caveats
+- Four tries estimate a pass rate roughly: a task the student solves 90% of the time passes three or fewer of four about a third of the time. Raise `student.attempts` where the band matters more than the cost.
+
 ## [2.10.0] - 2026-11-14
 Compatible with 2.2–2.9 runs; no image changes.
 ### Features

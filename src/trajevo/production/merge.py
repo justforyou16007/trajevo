@@ -23,6 +23,7 @@ from trajevo.evaluation.leakage import LeakageIndex
 
 EXPORTS = Path("exports")
 LINES = ("sft.jsonl", "trajectories.jsonl", "rollouts.jsonl")
+RL_LINES = ("rl_tasks.jsonl", "rl_rollouts.jsonl")  # an RL run's: their task is at the top level
 
 
 def complete(export: Path) -> dict:
@@ -88,14 +89,19 @@ def merge(project: Path, name: str, run_names: list[str], config: Config) -> dic
     known: dict[str, dict] = {}  # hashes of files copied unchanged, from their export's manifest
     for run, export in sources:
         count = counts.setdefault(run, Counter())
-        for file in LINES:
+        for file in LINES + RL_LINES:
+            if file in RL_LINES and not (export / file).is_file():
+                continue
             with (export / file).open(encoding="utf-8") as lines, (out / file).open("a", encoding="utf-8", newline="\n") as merged:
                 for line in lines:
                     record = json.loads(line)
-                    if (run, record["meta"]["task"]) in dropped:
+                    if (run, record["task"] if file in RL_LINES else record["meta"]["task"]) in dropped:
                         count[f"{file} left out"] += 1
                         continue
-                    record["meta"] = {**record["meta"], "run": run}
+                    if file in RL_LINES:
+                        record["run"] = run
+                    else:
+                        record["meta"] = {**record["meta"], "run": run}
                     merged.write(json.dumps(record, ensure_ascii=False) + "\n")
                     count[file] += 1
                     if file == "trajectories.jsonl":

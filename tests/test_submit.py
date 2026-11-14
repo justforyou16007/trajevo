@@ -543,3 +543,40 @@ def test_the_rl_export_lists_tasks_and_every_student_try(tmp_path):
     assert tasks == [{"task": "ops-t-1", "path": "tasks/ops-t-1", "direction": "ops", "track": "harbor",
                       "student_model": "qwen3.5-35b-a3b", "tries": 2, "passed": 1, "pass_rate": 0.5}]
     assert [r["reward"] for r in rollouts] == [1, 0] and issues["missing recorded model context"] == 2
+
+
+def test_an_rl_band_no_pass_rate_can_reach_is_refused():
+    with pytest.raises(ValueError, match="holds no pass rate"):
+        config(mode="rl", roles={"student": {"model": "s"}}, student={"attempts": 1})
+    with pytest.raises(ValueError, match="holds no pass rate"):
+        config(mode="rl", roles={"student": {"model": "s"}}, student={"attempts": 2, "rl_pass_rates": [0.3, 0.4]})
+    config(mode="rl", roles={"student": {"model": "s"}}, student={"attempts": 2})  # 1 of 2 is within 0.25-0.75
+
+
+def test_an_rl_rollout_with_a_credential_in_its_context_keeps_its_reward_but_not_its_context(tmp_path, monkeypatch):
+    from trajevo.data import export
+    store = run_at(tmp_path, RL)
+    store.save_submission("ops-t-1", {"direction": "ops", "task": "t", "track": "harbor", "status": "accepted",
+                                      "student": submit_module.student_summary([PASS, FAIL], RL)})
+    leaked = [{"messages": [{"role": "tool", "content": "sk-secret"}]}]
+    monkeypatch.setattr(export, "trajectory", lambda *a, **k: (leaked, ["credential in model context"]))
+    _, rollouts, issues = export.rl_data(store, RL, ["ops-t-1"])
+    assert [r["segments"] for r in rollouts] == [[], []] and [r["reward"] for r in rollouts] == [1, 0]
+    assert "credential in model context" in rollouts[0]["problems"]
+
+
+def test_an_rl_export_holds_every_counted_task_whatever_became_of_its_solver_trajectory(tmp_path, monkeypatch):
+    from test_assignments import accept
+    from trajevo.data import export
+    store = run_at(tmp_path, RL)
+    key = accept(store, "ops", "audit", at=1, track="harbor")
+    item = store.submission(key)
+    item["student"] = submit_module.student_summary([PASS, FAIL, FAIL, FAIL], RL)
+    store.save_submission(key, item)
+    from trajevo.production import ledger as ledger_module
+    ledger_module.record(store, key, "submission", store.root / "submissions" / f"{key}.json")
+    monkeypatch.setattr(export, "trajectory", lambda *a, **k: ([], ["model recording changed after evaluation"]))
+    summary = export.export_run(store, RL)
+    out = store.root / "export"
+    assert summary["n_trajectories"] == 0 and summary["rl_tasks"] == 1  # no SFT trajectory, still an RL task
+    assert (out / "tasks" / key).is_dir() and json.loads((out / "rl_tasks.jsonl").read_text(encoding="utf-8"))["task"] == key

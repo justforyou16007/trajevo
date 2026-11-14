@@ -24,7 +24,7 @@
 | harbor.approved_images | Harbor 任务允许使用的基础镜像与预构建镜像 |
 | harbor.lint_ignore | 提交时 `harbor lint` 要忽略的规则名；有发现即拒。替代隔离检查的规则（共享验证器、privileged、宿主挂载等）不可忽略 |
 | mode | 运行做什么数据：`sft`（默认，训练轨迹，两条线都可以）或 `rl`（强化学习用的题：只收 Harbor 线的题，必须配置 `roles.student`，student 的通过率落在 `student.rl_pass_rates` 里的才计入并导出）。属于运行的配置身份 |
-| student.rl_pass_rates | `mode: rl` 时计入的通过率区间，两端都算，默认 [0.25, 0.75]（跑 4 次时就是通过 1 到 3 次）。太简单的要求改难，太难的要求在 solver 仍能通过的前提下改容易 |
+| student.rl_pass_rates | `mode: rl` 时计入的通过率区间，两端都算，默认 [0.25, 0.75]（跑 4 次时就是通过 1 到 3 次）；区间里取不到任何 k/attempts 的配置会被拒绝。太简单的要求改难，太难的要求在 solver 仍能通过的前提下改容易 |
 | roles.student、student.attempts/max_pass_rate/easy | 可选的目标模型（数据要训练的模型）。不配置 `roles.student` 时不测。配置后，solver 通过的题再让它跑 `attempts` 次（默认 4）；通过率高于 `max_pass_rate`（默认 0.5）的题对它用处不大：`easy: uncounted`（默认）时这道题仍可当父题，但不计入份额、不导出，出题会话会被要求改难；`easy: counted` 时照常计入和导出，只记下通过率。通过率写进导出的 `meta.student_pass_rate`。属于运行的配置身份，换要 fork |
 | harness.protocol | 自建线调用模型的格式，`openai`（默认，带回 `reasoning_content`）或 `anthropic` |
 | harness.max_tool_calls/max_user_turns/max_tool_result_chars/max_output_tokens | 每个试次的上限：工具调用（默认 50）、模拟用户轮数（默认 30）、单条工具结果字符（默认 20000，超出截断）、每次回复的输出 token（默认 8192）。题目的 `task.json` 只能调低 |
