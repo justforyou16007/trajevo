@@ -1,4 +1,5 @@
 # Copy to configs/local.yaml (Git-ignored). Paths resolve from the command's cwd.
+mode: sft                       # sft: training trajectories; rl: Harbor tasks kept by the student's pass rate (needs roles.student)
 model: deepseek-v4.1-flash-1017
 endpoints:
   main:
@@ -38,6 +39,7 @@ student:                        # used only when roles.student is set: the targe
   attempts: 4                   # its tries on a task the solver passed
   max_pass_rate: 0.5            # a task it passes more often than this teaches it little
   easy: uncounted               # such a task stays a parent but does not count nor export (or: counted, marked)
+  rl_pass_rates: [0.25, 0.75]   # mode rl: a task counts when the student's pass rate is within these, ends included
 harness:                        # the self-built tool-calling harness; a task may lower these limits
   protocol: openai              # openai returns the solver's reasoning; or anthropic
   max_tool_calls: 50

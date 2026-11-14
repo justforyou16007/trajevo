@@ -123,8 +123,12 @@ and the machine.
     lower its share, or drop it (count 0); the target out of reach: add a direction.
   - say what you changed and why when you tell the operator.
 - **The student**: when the run has a target model (`roles.student`), the report gives each
-  direction's student pass rate on its accepted tasks and how many were too easy to count. A
-  direction whose tasks the student mostly passes needs harder work: say what makes it harder.
+  direction's student pass rate on its accepted tasks and how many fell outside what counts. A
+  direction whose tasks the student mostly passes needs harder work, one whose tasks it never
+  passes (in RL mode) needs a gentler step: say which, and what would make it so.
+- **RL runs** (`mode: rl` in the configuration): the run makes tasks for reinforcement learning,
+  kept when the student passes them sometimes but not always (`student.rl_pass_rates`). Only Harbor
+  tasks are taken: plan every direction on the Harbor track.
 - **New parent task**: read it and the direction's `summary.md` (`trajevo status` says when the
   summary is withheld for repeating the originals). Every derived task inherits both, so fix a
   wrong style or world here, through `trajevo tell <run> <direction>`.

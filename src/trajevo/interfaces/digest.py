@@ -130,9 +130,12 @@ def report(store: Store, config: Config, since: float, calls_before: dict[str, d
         rates = [sub["student"]["pass_rate"] for sub in recent if sub.get("direction") == name
                  and (sub.get("student") or {}).get("pass_rate") is not None]
         if rates:
-            easy = sum(rate > config.student.max_pass_rate for rate in rates)
+            verdicts = Counter(sub["student"].get("verdict") for sub in recent if sub.get("direction") == name
+                               and (sub.get("student") or {}).get("pass_rate") is not None)
+            off = [f"{verdicts[v]} {v.replace('_', ' ')}" for v in ("too_easy", "too_hard") if verdicts[v]]
+            counted_anyway = config.mode == "sft" and config.student.easy == "counted"
             parts.append(f"the student passed {sum(rates) / len(rates):.0%} of its tries on {len(rates)} accepted tasks"
-                         + (f", {easy} too easy" + (" (not counted)" if config.student.easy == "uncounted" else "") if easy else ""))
+                         + (f", {', '.join(off)}" + ("" if counted_anyway else " (not counted)") if off else ""))
         if reasons.get(name):
             parts.append("rejected for " + ", ".join(f"{reason} ×{count}" for reason, count in reasons[name].most_common(2)))
         at_work = [f"{live[(name, kind)]} {kind}" for kind in ("build", "derive", "adopt") if live[(name, kind)]]

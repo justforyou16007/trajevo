@@ -85,6 +85,21 @@ def freeze(source: Path, parent: Path, name: Callable[[str], str]) -> tuple[str,
             remove_tree(temporary)
 
 
+def recorded_with_defaults(recorded: dict) -> dict:
+    """A run's recorded configuration with the settings added to TrajEvo since filled with their
+    defaults: a run continues under a newer version unless a setting it would produce with differs."""
+    defaults = Config.model_validate({"endpoints": {"main": {"upstream": "https://example.invalid"}}}).public()
+    filled = dict(recorded)
+    for section, values in defaults.items():
+        if section in ("endpoints", "roles"):
+            continue
+        if section not in filled:
+            filled[section] = values
+        elif isinstance(values, dict) and isinstance(filled[section], dict):
+            filled[section] = {**{key: value for key, value in values.items() if key not in filled[section]}, **filled[section]}
+    return filled
+
+
 class Store:
     def __init__(self, root: Path, *, any_schema: bool = False):
         """A run of this format; with `any_schema`, a run of any format, only to read what it made
@@ -143,7 +158,7 @@ class Store:
             for section, fields in ADJUSTABLE.items():
                 result[section] = {key: value for key, value in data.get(section, {}).items() if key not in fields}
             return result
-        if without_adjustable(self.data["config"]) != without_adjustable(config.public()):
+        if without_adjustable(recorded_with_defaults(self.data["config"])) != without_adjustable(config.public()):
             raise ConfigError("the configuration changed in what this run produces with (models, endpoints, export); "
                               "fork the run to produce with the new configuration")
 

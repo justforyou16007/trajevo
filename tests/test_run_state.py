@@ -169,3 +169,15 @@ def test_the_ledger_is_checked_again_when_it_or_a_verdict_changes(tmp_path):
     rows = (store.root / "ledger.jsonl").read_text(encoding="utf-8").replace('"stage": "submission"', '"stage": "forged"')
     (store.root / "ledger.jsonl").write_text(rows, encoding="utf-8")
     assert "the ledger is broken" in ledger.trusted(store)[1][0]
+
+
+def test_a_run_continues_under_settings_added_since_it_started(tmp_path):
+    cfg = config()
+    store = run_at(tmp_path, cfg)
+    recorded = store.data["config"]
+    recorded.pop("student")  # as a run started before 2.9 recorded it
+    recorded["harness"].pop("reasoning_on")
+    store.data["config_sha256"] = "older"
+    store.check_config(cfg)  # the new settings at their defaults change nothing it produces with
+    with pytest.raises(ConfigError, match="fork"):
+        store.check_config(config(roles={"student": {"model": "target"}}))  # a student it never had does

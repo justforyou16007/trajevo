@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.10.0] - 2026-11-14
+Compatible with 2.2–2.9 runs; no image changes.
+### Features
+- **RL runs (`mode: rl`).** A run can make tasks for reinforcement learning instead of SFT trajectories. It needs `roles.student`, the model being trained, and takes Harbor tasks only (a harness task is refused when handed in), since the rollouts run on Harbor. A task the solver passed is tried by the student `student.attempts` times (4); it counts towards the target and is exported when the student's pass rate is within `student.rl_pass_rates` (0.25–0.75, both ends included: one to three passes of four). One it always passes is sent back for a harder version, one it never passes for an easier one the solver still passes; both stay accepted parents meanwhile. The export adds `rl_tasks.jsonl` (each Harbor task with its pass rate) and `rl_rollouts.jsonl` (every student try with its reward and, where the recording allows, its whole context), beside the tasks and base image contexts already exported in Harbor's own format and the solver's trajectories. The run report and the desk's skill speak of both ends of the band.
+### Fixes
+- A run started before 2.9 could not be continued: the `student` settings 2.9 added were missing from its recorded configuration, so the check took them for a change that needs a fork. Settings added to TrajEvo since a run started now take their defaults when its configuration is compared; one that differs from them (a student it never had) still needs a fork.
+### Notes & Caveats
+- Checked end to end on the `order-audit` Harbor example with the solver's own model as the student (2 tries, Claude Code): a harness task was refused, the Harbor task was accepted, the student passed both tries, so it did not count and its producer was asked for a harder one; `rl_data` listed the task and both rollouts with their whole context.
+- The student's pass rate is measured with `roles.student.harness` (Claude Code or Codex). Trained with another agent, the same model may pass a little more or less often, so the band is an estimate of where its learning signal lies.
+
 ## [2.9.0] - 2026-11-14
 Compatible with 2.2–2.8 runs; no image changes. Without `roles.student` nothing changes.
 ### Features

@@ -82,6 +82,8 @@ class Submission:
             raise ConfigError(f"{task} is not a task directory")
         self.own_name(direction, task.name, assignment)
         track = track_of(task)
+        if self.config.mode == "rl" and track != "harbor":
+            raise ConfigError("this run makes RL data: it takes Harbor tasks only (a task.toml, the harbor-task skill)")
         references.index(self.store, self.config)  # declared and unchanged; refuses before anything else
         sources = [task]
         if track == "harness":
@@ -266,9 +268,8 @@ class Submission:
             result["student"] = student_summary(tries, self.config)
             if any(not attempt.get("graded") for attempt in tries):
                 return {**result, "status": "unscored"}
-            if result["student"]["easy"] and self.config.student.easy == "uncounted":
-                result["uncounted"] = (f"the student passed {result['student']['passed']} of {len(tries)} tries "
-                                       f"(more than {self.config.student.max_pass_rate:.0%})")
+            if reason := uncounted(result["student"], self.config):
+                result["uncounted"] = reason
         return {**result, "status": "accepted" if accepted else "rejected"}
 
     async def retrying(self, call, ok=lambda value: value.get("graded")) -> dict:
@@ -458,15 +459,38 @@ def siblings(store: Store, config: Config, task: Path, meta: dict) -> dict:
 
 
 def student_summary(tries: list[dict], config: Config) -> dict:
-    """How the student did on a task the solver passed: its passes, its pass rate and whether that is
-    above `student.max_pass_rate`, and the transcripts of its tries."""
+    """How the student did on a task the solver passed: its passes and pass rate, how that compares
+    with what the run's mode wants (`verdict`: too_easy, too_hard or fits), and its tries."""
     graded = [attempt for attempt in tries if attempt.get("graded")]
     passed = sum(bool(attempt.get("passed")) for attempt in graded)
     rate = passed / len(graded) if graded else None
+    verdict = None
+    if rate is not None and len(graded) == len(tries):
+        if config.mode == "rl":
+            low, high = config.student.rl_pass_rates
+            verdict = "too_easy" if rate > high else "too_hard" if rate < low else "fits"
+        else:
+            verdict = "too_easy" if rate > config.student.max_pass_rate else "fits"
     return {"model": config.role("student").model, "tries": len(tries), "graded": len(graded), "passed": passed,
-            "pass_rate": rate, "easy": rate is not None and len(graded) == len(tries) and rate > config.student.max_pass_rate,
-            "attempts": [{field: attempt.get(field) for field in ("graded", "passed", "score", "stop_reason", "agent_tool_calls",
-                                                                   "problem", "transcript", "trial")} for attempt in tries]}
+            "pass_rate": rate, "verdict": verdict, "easy": verdict == "too_easy",
+            "attempts": [{field: attempt.get(field) for field in ("graded", "passed", "score", "rewards", "stop_reason",
+                                                                   "agent_tool_calls", "user_turns", "problem", "transcript",
+                                                                   "trial", "log", "record_sha256", "elapsed_s")}
+                         for attempt in tries]}
+
+
+def uncounted(summary: dict, config: Config) -> str | None:
+    """Why a task the solver passed does not count, by the student's pass rate: in RL mode outside
+    `student.rl_pass_rates`, in SFT mode above `student.max_pass_rate` (unless `student.easy` counts it)."""
+    passes = f"the student passed {summary['passed']} of {summary['tries']} tries"
+    if config.mode == "rl":
+        low, high = config.student.rl_pass_rates
+        if summary["verdict"] in ("too_easy", "too_hard"):
+            return f"{passes}, outside {low:.0%}-{high:.0%}"
+        return None
+    if summary["verdict"] == "too_easy" and config.student.easy == "uncounted":
+        return f"{passes} (more than {config.student.max_pass_rate:.0%})"
+    return None
 
 
 def direction_progress(store: Store, direction: str) -> dict:
@@ -533,7 +557,12 @@ def render(key: str, report: dict) -> str:
     if student.get("pass_rate") is not None:
         lines.append(f"- the student ({student.get('model')}), the model the data is for, passed {student['passed']} of "
                      f"{student['graded']} tries")
-    if report.get("uncounted"):
+    if report.get("uncounted") and student.get("verdict") == "too_hard":
+        lines.append(f"- accepted, but it does not count: {report['uncounted']}. The model being trained never solved it, "
+                     "so it gets no signal from it. Make it easier where the student's transcripts show it went wrong (a "
+                     "shorter chain, fewer distractors, a clearer request), without saying how to solve it, and submit it "
+                     "again under the same name: the solver must still pass, and a counted revision replaces this one.")
+    elif report.get("uncounted"):
         lines.append(f"- accepted, but it does not count: {report['uncounted']}. The model the data is for can already do "
                      "this work, so it learns little from it. Make the task harder where the student's transcripts show it "
                      "found the work easy, and submit it again under the same name; a counted revision replaces this one.")

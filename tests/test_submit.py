@@ -498,3 +498,48 @@ async def test_a_student_try_lost_to_a_service_leaves_the_task_unscored_until_ha
     fake = Fake(monkeypatch, sub2, {"student-002": FAIL})
     again = await sub2.submit("ops", task)
     assert again["status"] == "accepted" and fake.bought == ["student-002"] and again["student"]["pass_rate"] == 0.0
+
+
+RL = config(mode="rl", roles={"student": {"model": "qwen3.5-35b-a3b"}})
+
+
+def test_rl_mode_needs_a_student_and_a_band_in_order():
+    with pytest.raises(ValueError, match="roles.student"):
+        config(mode="rl")
+    with pytest.raises(ValueError, match="rl_pass_rates"):
+        config(student={"rl_pass_rates": [0.8, 0.2]})
+
+
+async def test_an_rl_run_takes_harbor_tasks_only(tmp_path, monkeypatch):
+    store = run_at(tmp_path, RL)
+    sub = Submission(store, RL)
+    fake = Fake(monkeypatch, sub, {})
+    with pytest.raises(ConfigError, match="Harbor tasks only"):
+        await sub.submit("ops", workspace(store) / "tasks/clear-duplicates")
+    assert fake.bought == []
+
+
+@pytest.mark.parametrize("passes, verdict, counts", [(0, "too_hard", False), (1, "fits", True), (3, "fits", True), (4, "too_easy", False)])
+def test_an_rl_task_counts_when_the_student_passes_it_sometimes(passes, verdict, counts):
+    tries = [PASS] * passes + [FAIL] * (4 - passes)
+    summary = submit_module.student_summary(tries, RL)
+    assert summary["verdict"] == verdict and (submit_module.uncounted(summary, RL) is None) == counts
+
+
+def test_an_rl_task_the_student_never_solves_asks_for_an_easier_one():
+    summary = submit_module.student_summary([FAIL] * 4, RL)
+    text = submit_module.render("k", {"task": "t", "track": "harbor", "status": "accepted", "student": summary,
+                                      "uncounted": submit_module.uncounted(summary, RL), "progress": {}})
+    assert "never solved it" in text and "easier" in text and "solver must still pass" in text
+
+
+def test_the_rl_export_lists_tasks_and_every_student_try(tmp_path):
+    from trajevo.data.export import rl_data
+    store = run_at(tmp_path, RL)
+    tries = [{**PASS, "log": str(tmp_path / "missing.jsonl")}, {**FAIL, "log": str(tmp_path / "missing.jsonl")}]
+    store.save_submission("ops-t-1", {"direction": "ops", "task": "t", "track": "harbor", "status": "accepted",
+                                      "student": submit_module.student_summary(tries, RL)})
+    tasks, rollouts, issues = rl_data(store, RL, ["ops-t-1"])
+    assert tasks == [{"task": "ops-t-1", "path": "tasks/ops-t-1", "direction": "ops", "track": "harbor",
+                      "student_model": "qwen3.5-35b-a3b", "tries": 2, "passed": 1, "pass_rate": 0.5}]
+    assert [r["reward"] for r in rollouts] == [1, 0] and issues["missing recorded model context"] == 2

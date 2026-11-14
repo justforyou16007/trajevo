@@ -113,6 +113,15 @@ class StudentSettings(Settings):
     attempts: int = Field(default=4, ge=1)
     max_pass_rate: float = Field(default=0.5, ge=0, le=1)
     easy: Literal["uncounted", "counted"] = "uncounted"
+    # RL data (`mode: rl`): the pass rates a task must fall within to count, both ends included.
+    rl_pass_rates: tuple[float, float] = (0.25, 0.75)
+
+    @model_validator(mode="after")
+    def check_band(self) -> StudentSettings:
+        low, high = self.rl_pass_rates
+        if not 0 <= low <= high <= 1:
+            raise ValueError("student.rl_pass_rates is [low, high] with 0 <= low <= high <= 1")
+        return self
 
 
 class ReviewSettings(Settings):
@@ -189,6 +198,9 @@ class ExportSettings(Settings):
 
 
 class Config(Settings):
+    # What the run makes: `sft` trajectories (both tracks), or `rl` tasks, Harbor tasks only, kept
+    # when the student's pass rate falls within `student.rl_pass_rates`.
+    mode: Literal["sft", "rl"] = "sft"
     model: str = DEFAULT_MODEL
     endpoints: dict[str, Endpoint] = Field(min_length=1)
     roles: dict[str, Role] = Field(default_factory=dict)
@@ -214,6 +226,8 @@ class Config(Settings):
                 raise ValueError(f"{name}: unknown endpoint {role.endpoint!r}")
         if self.role("desk").harness != "claude-code":
             raise ValueError("desk: only Claude Code is supported")
+        if self.mode == "rl" and not self.has_student():
+            raise ValueError("mode rl measures each task on the model it trains: set roles.student")
         return self
 
     def has_student(self) -> bool:

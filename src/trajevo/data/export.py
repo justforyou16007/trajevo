@@ -215,6 +215,15 @@ def export_run(store: Store, config: Config) -> dict:
             remove_tree(stale) if stale.is_dir() else stale.unlink()
     write_jsonl(out / "trajectories.jsonl", records)
     write_jsonl(out / "rollouts.jsonl", rollouts)
+    rl = {}
+    if config.mode == "rl":
+        tasks_index, student_rollouts, rl_issues = rl_data(store, config, keys)
+        write_jsonl(out / "rl_tasks.jsonl", tasks_index)
+        write_jsonl(out / "rl_rollouts.jsonl", student_rollouts)
+        rl = {"rl_tasks": len(tasks_index), "rl_rollouts": len(student_rollouts), "rl_rollout_problems": dict(rl_issues)}
+    else:
+        for name in ("rl_tasks.jsonl", "rl_rollouts.jsonl"):
+            (out / name).unlink(missing_ok=True)
     count = write_jsonl(out / "sft.jsonl", ({"messages": segment["messages"], "tools": segment["tools"],
         "meta": {**record["meta"], "trajectory_id": record["id"], "segment": index, "kind": segment["kind"]}}
         for record in records for index, segment in enumerate(record["segments"])))
@@ -226,11 +235,35 @@ def export_run(store: Store, config: Config) -> dict:
     summary = {"target_tasks": target, "accepted_tasks": sum(tasks.values()), "n_trajectories": len(records), "sft_records": count,
                "target_reached": bool(target) and sum(tasks.values()) >= target,
                "directions": directions, "filtered": dict(rejected), "ledger_problems": problems,
-               "elapsed_s": store.data.get("elapsed_s", 0), "cost_usd": None,
+               **rl, "elapsed_s": store.data.get("elapsed_s", 0), "cost_usd": None,
                "cost_note": "Endpoint prices are unknown; raw usage is recorded separately, never treated as free."}
     write_json(out / "summary.json", summary)
     write_manifest(store, out)
     return summary
+
+
+def rl_data(store: Store, config: Config, keys: list[str]) -> tuple[list[dict], list[dict], Counter]:
+    """RL mode: an index of the exported Harbor tasks with the student's pass rate on each, and every
+    one of the student's tries as a rollout (its whole model context where the recording allows, its
+    reward, and why its context is missing when it is)."""
+    secrets = list(run_secrets(store.root, config))
+    tasks, rollouts, issues = [], [], Counter()
+    for key in keys:
+        item = store.submission(key) or {}
+        student = item.get("student") or {}
+        tasks.append({"task": key, "path": f"tasks/{key}", "direction": item.get("direction"), "track": item.get("track"),
+                      "student_model": student.get("model"), "tries": student.get("tries"), "passed": student.get("passed"),
+                      "pass_rate": student.get("pass_rate")})
+        for index, attempt in enumerate(student.get("attempts") or []):
+            if not attempt.get("graded"):
+                continue
+            segments, problems = trajectory(attempt, config, secrets, track=item.get("track", "harbor"))
+            issues.update(problems)
+            rollouts.append({"task": key, "attempt": index, "model": student.get("model"),
+                             "reward": 1 if attempt.get("passed") else 0, "score": attempt.get("score"),
+                             "rewards": attempt.get("rewards"), "stop_reason": attempt.get("stop_reason"),
+                             "tool_calls": attempt.get("agent_tool_calls"), "problems": problems, "segments": segments})
+    return tasks, rollouts, issues
 
 
 def file_hashes(out: Path, known: dict[str, dict] | None = None) -> dict[str, dict]:
