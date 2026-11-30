@@ -224,6 +224,11 @@ class DeviceKind(Settings):
     hosts: list[SshTarget] = Field(default_factory=list)  # ssh leases: one machine and device each
     visible_env: str = ""  # the variable a lease sets to its index (ASCEND_RT_VISIBLE_DEVICES, CUDA_VISIBLE_DEVICES, ...)
     env: dict[str, str] = Field(default_factory=dict)  # added to every lease of this kind
+    # A script run in a new lease that says where this machine's toolchain is, as `NAME=value` lines
+    # which become the lease's environment. A bare name is one TrajEvo ships
+    # (`resources/devices/probes/<name>.sh`, e.g. `ascend`); a path is read from disk. What it finds
+    # is a default: `env` above, being what the operator asked for, wins over it.
+    probe: str = ""
     workdir: str = "/work"
     image: str = ""  # container leases: the image they run
     # `{index}` in any of these becomes the leased device's index.

@@ -91,6 +91,7 @@ gpud:                           # the device broker (`trajevo gpud`): it owns th
   #     devices: [0, 1, 2, 3]   # the indices this machine has
   #     visible_env: ASCEND_RT_VISIBLE_DEVICES   # how this vendor pins work to a device
   #     image: trajevo-kernel-base:cann8
+  #     probe: ascend           # a shipped script that says where the machine's toolchain is
   #     device_paths: ["/dev/davinci{index}", "/dev/davinci_manager", "/dev/devmm_svm", "/dev/hisi_hdc"]
   #     mounts: ["/usr/local/Ascend/driver:/usr/local/Ascend/driver:ro"]
   #   cuda:
@@ -98,12 +99,12 @@ gpud:                           # the device broker (`trajevo gpud`): it owns th
   #     visible_env: CUDA_VISIBLE_DEVICES
   #     image: trajevo-kernel-base:cu124
   #     docker_args: ["--gpus", "device={index}"]
-  #   remote-ascend:            # ssh leases: one entry is one device on one machine
-  #     visible_env: ASCEND_RT_VISIBLE_DEVICES
-  #     env: {ASCEND_HOME_PATH: /usr/local/Ascend/ascend-toolkit/latest}
+  #   remote-ascend:            # ssh leases: one entry is one device on one machine,
+  #     visible_env: ASCEND_RT_VISIBLE_DEVICES   # each with its own login and its own key
+  #     probe: ascend           # so no machine's toolkit path has to be written down here
   #     hosts:                  # a machine with several devices is listed once per `device`
-  #       - {host: ubuntu@npu-1, key: ~/.ssh/npu.pem, workdir: /scratch/trajevo-leases}
-  #       - {host: ubuntu@npu-2, key: ~/.ssh/npu.pem, workdir: /scratch/trajevo-leases}
+  #       - {host: ubuntu@npu-1, key: ~/.ssh/npu-1.pem, workdir: /scratch/trajevo-leases}
+  #       - {host: root@npu-2,   key: ~/.ssh/npu-2.pem, workdir: /scratch/trajevo-leases}
   #     # first host ever: add `options: ["-o", "StrictHostKeyChecking=accept-new"]` or know it already
 export:
   max_tokens: 131072            # Harbor Claude Code solver context window; it compacts at it (100000 at least)

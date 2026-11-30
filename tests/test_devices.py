@@ -46,7 +46,7 @@ class FakeBackend(backends.Backend):
     async def get(self, path: str) -> bytes:
         return self.files.get(path, b"")
 
-    async def exec(self, argv, cwd, env, timeout):
+    async def exec(self, argv, cwd, env, timeout) -> tuple[int, str]:
         self.calls.append(argv)
         if argv[:1] == ["fail"]:
             return 3, "no"
@@ -400,3 +400,87 @@ def test_a_directory_comes_back_as_its_contents():
     assert "tar -czf - -C /work ." in script
     assert "tar -czf - -C / work" in script  # a plain file gives itself, under its own name
     assert "-C '/a b'" in backends.archive_script("/a b/c.txt")
+
+
+async def test_every_host_entry_uses_its_own_user_and_key():
+    """One machine per environment, each with its own login and its own PEM: a lease must reach its
+    own machine with its own key, never the first entry's."""
+    cfg = config(gpud={"kinds": {"ascend": {"hosts": [
+        {"host": "ubuntu@npu-1", "key": "/keys/one.pem"},
+        {"host": "root@npu-2", "key": "/keys/two.pem", "options": ["-p", "2222"]}]}}})
+    settings = cfg.gpud.kinds["ascend"]
+    first = backends.backend("l1", "ascend", settings, Place(index=0, host=settings.hosts[0]))
+    second = backends.backend("l2", "ascend", settings, Place(index=0, host=settings.hosts[1]))
+    assert "ubuntu@npu-1" in first._ssh("ls") and "/keys/one.pem" in first._ssh("ls")
+    assert "root@npu-2" in second._ssh("ls") and "/keys/two.pem" in second._ssh("ls")
+    assert "/keys/one.pem" not in second._ssh("ls")  # no entry borrows another's key
+    assert "-p" in second._ssh("ls") and "-p" not in first._ssh("ls")
+
+
+def test_only_assignments_become_environment():
+    """A probe explains itself on the same stream it reports on; prose with an `=` is not a value."""
+    assert backends.probed_env("ASCEND_HOME_PATH=/usr/local/Ascend\nPATH=/a:/b\n") == {
+        "ASCEND_HOME_PATH": "/usr/local/Ascend", "PATH": "/a:/b"}
+    assert backends.probed_env("looked at: a=b, c=d\n") == {}
+    assert backends.probed_env("no toolkit found\n") == {}
+    assert backends.probed_env("EMPTY=\n") == {"EMPTY": ""}
+    assert backends.probed_env("2BAD=x\nnot a name=y\n") == {}
+
+
+def test_a_named_probe_is_one_trajevo_ships():
+    assert "CANN" in backends.probe_script("ascend")
+    with pytest.raises(backends.LeaseError, match="TrajEvo ships: ascend"):
+        backends.probe_script("nonesuch")
+
+
+class Probing(FakeBackend):
+    """A lease whose machine answers the probe."""
+    answer = "ASCEND_HOME_PATH=/found/here\nPATH=/found/here/bin:/usr/bin\n"
+    code = 0
+
+    async def exec(self, argv, cwd, env, timeout) -> tuple[int, str]:
+        if argv[:2] == ["bash", "-c"]:
+            return type(self).code, type(self).answer
+        self.calls.append(argv)
+        return 0, f"env={json.dumps(self.environment(env))}"
+
+
+@pytest.fixture
+def probing(monkeypatch):
+    monkeypatch.setattr(backends, "backend",
+                        lambda lease, kind, settings, place: Probing(lease=lease, kind=kind, settings=settings, place=place))
+    monkeypatch.setattr(backends, "sweep", lambda: asyncio.sleep(0))
+
+
+async def test_what_the_probe_finds_is_a_default_the_operator_can_override(probing):
+    cfg = config(gpud={"kinds": {"ascend": {
+        "devices": [0], "image": "cann:test", "probe": "ascend",
+        "visible_env": "ASCEND_RT_VISIBLE_DEVICES",
+        "env": {"PATH": "/the/operator/said/so"}}}})
+    pool = Pool(cfg.gpud)
+    held = await pool.acquire("ascend")
+    assert held.backend.discovered["ASCEND_HOME_PATH"] == "/found/here"
+    _, output = await held.backend.exec(["make"], "/work", {"CFLAGS": "-O2"}, 10)
+    seen = json.loads(output.split("env=", 1)[1])
+    assert seen["ASCEND_HOME_PATH"] == "/found/here"          # discovered on the machine
+    assert seen["PATH"] == "/the/operator/said/so"            # configuration beats discovery
+    assert seen["ASCEND_RT_VISIBLE_DEVICES"] == "0"           # the device it holds
+    assert seen["CFLAGS"] == "-O2"                            # this one command
+    await pool.release(held)
+
+
+async def test_a_machine_that_cannot_say_where_its_toolchain_is_gives_the_device_back(probing, monkeypatch):
+    cfg = config(gpud={"kinds": {"ascend": {"devices": [0], "image": "cann:test", "probe": "ascend"}}})
+    pool = Pool(cfg.gpud)
+    monkeypatch.setattr(Probing, "code", 1)
+    monkeypatch.setattr(Probing, "answer", "no CANN toolkit found. Looked at: /usr/local/Ascend")
+    with pytest.raises(backends.LeaseError, match="found nothing usable"):
+        await pool.acquire("ascend")
+    assert pool.free["ascend"] == [Place(index=0)] and pool.leases == {}
+
+
+async def test_a_kind_without_a_probe_asks_the_machine_nothing(fake_leases):
+    pool = Pool(pool_config(devices=(0,)).gpud)
+    held = await pool.acquire("npu")
+    assert held.backend.discovered == {} and held.backend.calls == []
+    await pool.release(held)

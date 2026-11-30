@@ -107,10 +107,16 @@ class Pool:
             self.leases[ident] = held
         try:
             await held.backend.create()
+            await held.backend.probe()  # the machine says where its toolchain is, before any work
         except BaseException:
             # A client that disconnects while its environment comes up must not leave the device
             # held until the deadline: cancellation is not an error here, it is the normal way a
-            # cancelled job lets go.
+            # cancelled job lets go. Tearing down can only add a second failure, never explain the
+            # first, so what went wrong here is what the caller is told.
+            try:
+                await held.backend.destroy()
+            except Exception:
+                pass
             await self._give_back(held)
             raise
         return held

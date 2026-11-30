@@ -10,8 +10,9 @@ not by a container, so give the broker an account that may do no more than the w
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
+from pathlib import Path
 import shlex
-from dataclasses import dataclass
 
 from trajevo.core.config import DeviceKind, SshTarget
 from trajevo.core.process import host_env, run
@@ -63,6 +64,30 @@ def archive_script(path: str) -> str:
             f"else tar -czf - -C {shlex.quote(parent or '/')} {shlex.quote(name or '.')}; fi")
 
 
+PROBES = Path(__file__).resolve().parents[1] / "resources/devices/probes"
+
+
+def probe_script(name: str) -> str:
+    """The script a device kind names: one TrajEvo ships, or a path of the operator's own."""
+    path = Path(name).expanduser() if ("/" in name or name.endswith(".sh")) else PROBES / f"{name}.sh"
+    if not path.is_file():
+        shipped = sorted(p.stem for p in PROBES.glob("*.sh"))
+        raise LeaseError(f"no probe {name!r} at {path}; TrajEvo ships: {', '.join(shipped) or 'none'}")
+    return path.read_text(encoding="utf-8")
+
+
+def probed_env(output: str) -> dict[str, str]:
+    """`NAME=value` lines, and nothing else: a probe may explain itself in prose on the same stream,
+    and prose that happens to hold an `=` must not become an environment variable."""
+    found = {}
+    for line in output.splitlines():
+        name, sep, value = line.partition("=")
+        if sep and name.strip() == name and name and not name[0].isdigit() \
+                and all(c.isalnum() or c == "_" for c in name):
+            found[name] = value
+    return found
+
+
 @dataclass
 class Backend:
     """One lease's environment and the single device it holds."""
@@ -70,6 +95,7 @@ class Backend:
     kind: str
     settings: DeviceKind
     place: Place
+    discovered: dict[str, str] = field(default_factory=dict)  # what the kind's probe found on this machine
 
     @property
     def index(self) -> int:
@@ -78,6 +104,24 @@ class Backend:
     @property
     def workdir(self) -> str:
         return self.settings.workdir
+
+    def environment(self, extra: dict[str, str]) -> dict[str, str]:
+        """Weakest first: what the probe discovered about the machine, then what the operator
+        configured for the kind, then what this one command asked for."""
+        return {**self.discovered, **device_env(self.kind, self.settings, self.index), **extra}
+
+    async def probe(self) -> None:
+        """Ask the machine where its toolchain is, once, as the lease comes up. A machine that
+        cannot answer is refused here rather than failing every compile later with less to go on."""
+        self.discovered = {}
+        if not self.settings.probe:
+            return
+        code, output = await self.exec(["bash", "-c", probe_script(self.settings.probe)], self.workdir, {}, 300)
+        found = probed_env(output)
+        if code != 0 or not found:
+            raise LeaseError(f"the {self.kind} probe found nothing usable on {self.place.label} "
+                             f"(exit {code}): {output.strip()[-500:]}")
+        self.discovered = found
 
     async def create(self) -> None: ...
     async def destroy(self) -> None: ...
@@ -145,7 +189,7 @@ class ContainerLease(Backend):
 
     async def exec(self, argv: list[str], cwd: str, env: dict[str, str], timeout: float) -> tuple[int, str]:
         command = ["docker", "exec", "-w", cwd or self.settings.workdir]
-        for name, value in env.items():
+        for name, value in self.environment(env).items():
             command += ["--env", f"{name}={value}"]
         command += [self.name, *argv]
         try:
@@ -215,8 +259,7 @@ class SshLease(Backend):
         return data
 
     async def exec(self, argv: list[str], cwd: str, env: dict[str, str], timeout: float) -> tuple[int, str]:
-        environment = {**device_env(self.kind, self.settings, self.index), **env}
-        assignments = " ".join(f"{name}={shlex.quote(value)}" for name, value in environment.items())
+        assignments = " ".join(f"{name}={shlex.quote(value)}" for name, value in self.environment(env).items())
         inner = " ".join(shlex.quote(part) for part in argv)
         script = (f"cd {shlex.quote(self._path(cwd or self.settings.workdir))} && "
                   f"exec env {assignments} timeout {timeout:.0f} {inner}")
