@@ -52,10 +52,13 @@ def check_dockerfile(file: Path, approved: set[str]) -> None:
                 raise ConfigError("external COPY images must also be approved")
 
 
-def validate_task(task: Path, config: Config, run_images: set[str] | frozenset[str] = frozenset()) -> dict:
+def validate_task(task: Path, config: Config, run_images: set[str] | frozenset[str] = frozenset(),
+                  reference: bool = True) -> dict:
     """TrajEvo policy beyond `harbor lint`: references, approved images (the configured ones and the
-    run's own base images) and host isolation."""
-    for relative in ("solution/solve.sh", "tests/test.sh"):
+    run's own base images) and host isolation. `reference` is false for a problem imported from a
+    benchmark, which has no reference solution to require and never claims to."""
+    wanted = ("solution/solve.sh", "tests/test.sh") if reference else ("tests/test.sh",)
+    for relative in wanted:
         if not (task / relative).is_file():
             raise ConfigError(f"task is missing {relative}")
     data = tomllib.loads((task / "task.toml").read_text(encoding="utf-8-sig"))
@@ -102,6 +105,14 @@ def judge_error(value: object) -> bool:
     if isinstance(value, dict):
         return any(bool(v) if k in ("error", "errors") else judge_error(v) for k, v in value.items())
     return any(judge_error(v) for v in value) if isinstance(value, list) else False
+
+
+def gpud_token(store: Store, config: Config) -> str:
+    """The broker token a task container is given, read where the broker keeps it. None is written
+    here: a run whose tasks need no accelerator leaves no credential behind in the project."""
+    from trajevo.devices.service import token_of
+    from trajevo.production.library import project_of
+    return token_of(config, project_of(store), create=False)
 
 
 def read_trial(path: Path) -> dict:
@@ -228,6 +239,11 @@ class Harbor:
                 "REWARDKIT_MODEL": self.config.role("judge").model}},
         }
         model_env["TRAJEVO_JUDGE_KEY"] = judge_env["ANTHROPIC_API_KEY"]
+        # A task that needs an accelerator borrows one; the address of the broker is what its
+        # `${TRAJEVO_GPUD_*}` resolve from. The agent and the verifier each take a lease of their
+        # own, so both sides are told, and neither is given a device.
+        model_env.update(TRAJEVO_GPUD_URL=self.config.kernel.url, TRAJEVO_GPUD_KIND=self.config.kernel.kind,
+                         TRAJEVO_GPUD_TOKEN=gpud_token(self.store, self.config))
         control = self.store.layout.jobs / f"{job_id}.json"
         write_json(control, payload)
         logs = self.store.layout.job_logs

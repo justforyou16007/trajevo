@@ -36,6 +36,7 @@ from trajevo.evaluation.leakage import LeakageIndex, check_harness_task, check_m
 from trajevo.harness.package import check_tools, load_environment, load_task
 from trajevo.harness.trial import Trials
 from trajevo.production import assignments, ledger, references
+from trajevo.production.kernel import imported
 from trajevo.production.review import review, skipped
 
 FINAL = ("accepted", "rejected")
@@ -101,7 +102,9 @@ class Submission:
         digest = self.store.environment(environment)[0] if track == "harness" else ""
         key, _ = self.store.snapshot(task, direction, slug(task), digest)
         made_by = self.store.assignments().get(assignment or "") or {}
+        benchmark = imported(task)
         meta = {"direction": direction, "task": task.name, "track": track, "environment": digest or None,
+                **({"imported": benchmark} if benchmark else {}),
                 **({"assignment": assignment} if assignment else {}),
                 # A seed handed in again: a parent here, not counted and not exported.
                 **({"seed": made_by["seed"]} if made_by.get("kind") == "adopt" else {})}
@@ -140,7 +143,8 @@ class Submission:
             return {"environment_dir": environment, "environment": data, "settings": settings, "tools": tools}
         if problems := await self.harbor.lint(frozen):
             raise ConfigError("harbor lint: " + "; ".join(problems))
-        validate_task(frozen, self.config, {item["tag"] for item in assignments.bases(self.store)})
+        validate_task(frozen, self.config, {item["tag"] for item in assignments.bases(self.store)},
+                      reference=not imported(frozen))
         await assignments.ensure_bases(self.store, frozen)
         return {}
 
@@ -180,7 +184,7 @@ class Submission:
             # Acceptances are published one at a time, each checked again against the accepted tasks
             # as they are now: two assignments evaluating the same request at once cannot both count.
             with FileLock(str(self.store.layout.lock("accept")), timeout=300):
-                if item["status"] == "accepted":
+                if item["status"] == "accepted" and not meta.get("imported"):
                     again = siblings(self.store, self.config, self.store.layout.tasks / key, meta)
                     if not again["passed"]:
                         item.update(status="rejected", siblings=again)
@@ -195,7 +199,12 @@ class Submission:
         if track == "harness":
             check = check_harness_task(task, prepared["environment_dir"], index, self.config.leakage)
         else:
-            check = check_task(task, index, self.config.leakage)
+            # An imported problem shows the agent the reference it is judged against, and keeps an
+            # unalterable copy under `tests/`: that copy is the same public text, not a leaked secret.
+            # The problem it showed the agent, and the tooling both sides use: public by design,
+            # kept under `tests/` only so the agent cannot edit what judges it.
+            public = ("tests/task", "tests/eval", "tests/gpuctl.py") if (meta or {}).get("imported") else ()
+            check = check_task(task, index, self.config.leakage, public_paths=public)
             # The base images it builds on are what its agent sees too, whoever made them.
             from trajevo.production.library import run_bases
             more = [reason for record in run_bases(self.store, task)
@@ -206,9 +215,12 @@ class Submission:
         result: dict = {"check": check}
         if not check["passed"]:
             return {**result, "status": "rejected"}
-        result["siblings"] = siblings(self.store, self.config, task, meta or self.store.submission(key) or {})
-        if not result["siblings"]["passed"]:
-            return {**result, "status": "rejected"}
+        # Problems of one benchmark resemble each other by construction, so the check that refuses
+        # an assignment for repeating another's request would refuse the benchmark after its first.
+        if not (meta or {}).get("imported"):
+            result["siblings"] = siblings(self.store, self.config, task, meta or self.store.submission(key) or {})
+            if not result["siblings"]["passed"]:
+                return {**result, "status": "rejected"}
         settings, tools = prepared.get("settings") or {}, prepared.get("tools")
         derived = (self.store.assignments().get((meta or {}).get("assignment") or "") or {}).get("kind") == "derive"
         required = self.config.review.required_derived if derived else self.config.review.required
@@ -237,8 +249,16 @@ class Submission:
                     return result
                 return job
             attempts_wanted, solver_mode = self.config.harbor.attempts, None
-        result["oracle"] = await self.retrying(stage("oracle", "replay"))
-        stages = [result["oracle"]]
+        # An imported problem has no reference solution: nobody holds a correct kernel for a
+        # thousand operators, and getting them is what the run is for. What is left still has to
+        # hold — doing nothing must fail — and that is what proves the judging is not giving marks
+        # away. A task whose reference cannot be run is not a task whose verifier is unchecked.
+        stages = []
+        if (meta or {}).get("imported"):
+            result["oracle"] = {"graded": True, "passed": True, "skipped": "imported problem: no reference solution"}
+        else:
+            result["oracle"] = await self.retrying(stage("oracle", "replay"))
+            stages.append(result["oracle"])
         if result["oracle"]["graded"] and result["oracle"]["passed"]:  # nothing else is bought for a failed reference
             result["nop"] = await self.retrying(stage("nop", "nop"))
             stages.append(result["nop"])

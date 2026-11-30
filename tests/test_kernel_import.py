@@ -1,0 +1,318 @@
+from __future__ import annotations
+
+from pathlib import Path
+import shutil
+import tomllib
+
+import pytest
+
+from conftest import config, run_at
+
+from trajevo.core.config import ConfigError
+from trajevo.evaluation.harbor import validate_task
+from trajevo.production import kernel
+
+ASSETS = Path(__file__).resolve().parents[1] / "src/trajevo/resources"
+REFERENCE = '''import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import json
+import os
+
+
+class Model(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.relu(x)
+
+
+def get_input_groups():
+    json_path = os.path.join(os.path.dirname(__file__), "10_Relu.json")
+    with open(json_path, "r") as f:
+        cases = [json.loads(line) for line in f if line.strip()]
+    return [[torch.randn(c["inputs"][0]["shape"])] for c in cases]
+
+
+def get_init_inputs():
+    return []
+'''
+CASES = '{"inputs": [{"name": "x", "type": "tensor", "required": true, "dtype": "float16", "shape": [3]}]}\n'
+
+
+def benchmark(tmp_path: Path, names=("10_Relu", "11_Sigmoid", "3_LogicalNot")) -> Path:
+    """A seed directory shaped like the benchmark's: a reference and its cases, side by side."""
+    directory = tmp_path / "level0"
+    directory.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        (directory / f"{name}.py").write_text(REFERENCE.replace("10_Relu", name), encoding="utf-8")
+        (directory / f"{name}.json").write_text(CASES, encoding="utf-8")
+        # The benchmark keeps the unreduced case list beside the one the reference reads.
+        (directory / f"{name}_all_case.json").write_text(CASES * 50, encoding="utf-8")
+    return directory
+
+
+def test_a_problem_is_a_reference_with_its_cases_beside_it(tmp_path):
+    found = kernel.operators(benchmark(tmp_path))
+    assert [o.name for o in found] == ["10_Relu", "11_Sigmoid", "3_LogicalNot"]
+    assert all(o.cases.name.endswith(".json") and "_all_case" not in o.cases.name for o in found)
+
+
+def test_files_without_a_pair_are_not_problems(tmp_path):
+    directory = benchmark(tmp_path, names=("10_Relu",))
+    (directory / "helper.py").write_text("# not a problem\n", encoding="utf-8")
+    (directory / "99_NoCases.py").write_text("# no cases beside it\n", encoding="utf-8")
+    assert [o.name for o in kernel.operators(directory)] == ["10_Relu"]
+    with pytest.raises(ConfigError, match="holds no operator problems"):
+        kernel.operators(tmp_path / "empty" if (tmp_path / "empty").mkdir() is None else tmp_path)
+
+
+def test_a_package_is_a_native_harbor_task(tmp_path):
+    operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
+    task = kernel.package(operator, tmp_path / "tasks", "kernel-base:cann8", ASSETS, config())
+    data = tomllib.loads((task / "task.toml").read_text())
+    assert data["schema_version"] == "1.4"
+    assert data["verifier"]["environment_mode"] == "separate"
+    assert (task / "instruction.md").is_file() and (task / "tests/test.sh").is_file()
+    assert not (task / "solution").exists()  # nobody holds a correct kernel for a thousand operators
+    for place in ("environment/Dockerfile", "tests/Dockerfile"):
+        assert (task / place).read_text().startswith("FROM kernel-base:cann8")
+
+
+def test_the_agent_is_given_the_problem_and_the_verifier_its_own_copy(tmp_path):
+    """A reference the agent could edit would decide its own verdict."""
+    operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
+    task = kernel.package(operator, tmp_path / "tasks", "kernel-base:cann8", ASSETS, config())
+    assert (task / "environment/model.py").read_text() == (task / "tests/task/model.py").read_text()
+    assert (task / "tests/task/operator").read_text().strip() == "10_Relu"
+    assert (task / "tests/verify.py").is_file() and (task / "tests/gpuctl.py").is_file()
+    assert (task / "tests/eval/evaluate_ascendc.sh").is_file()
+
+
+def test_only_sources_are_collected_never_the_agents_build(tmp_path):
+    operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
+    task = kernel.package(operator, tmp_path / "tasks", "kernel-base:cann8", ASSETS, config())
+    data = tomllib.loads((task / "task.toml").read_text())
+    kernel_artifact = [a for a in data["artifacts"] if isinstance(a, dict)][0]
+    assert kernel_artifact["source"].endswith("/kernel")
+    assert "build" in kernel_artifact["exclude"] and "dist" in kernel_artifact["exclude"]
+
+
+def test_both_sides_are_told_how_to_reach_the_broker(tmp_path):
+    """Each borrows a device of its own; neither is given one."""
+    operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
+    task = kernel.package(operator, tmp_path / "tasks", "kernel-base:cann8", ASSETS, config())
+    data = tomllib.loads((task / "task.toml").read_text())
+    for side in (data["environment"], data["verifier"]):
+        assert side["env"]["GPUD_URL"] == "${TRAJEVO_GPUD_URL}"
+        assert side["env"]["GPUD_TOKEN"] == "${TRAJEVO_GPUD_TOKEN}"
+
+
+def test_a_bit_exact_operator_is_marked_for_the_verifier(tmp_path):
+    directory = benchmark(tmp_path, names=("7_Cast", "10_Relu"))
+    packages = {o.name: kernel.package(o, tmp_path / "tasks", "b:1", ASSETS, config())
+                for o in kernel.operators(directory)}
+    assert (packages["7_Cast"] / "tests/task/non-compute").is_file()
+    assert not (packages["10_Relu"] / "tests/task/non-compute").exists()
+    assert "bit for bit" in (packages["7_Cast"] / "instruction.md").read_text()
+
+
+def test_a_package_says_where_it_came_from(tmp_path):
+    operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
+    task = kernel.package(operator, tmp_path / "tasks", "b:1", ASSETS, config())
+    assert kernel.imported(task) == {"source": "benchmark", "operator": "10_Relu", "non_compute": False}
+    assert kernel.imported(tmp_path) is None  # a task a producer wrote says nothing
+
+
+def test_an_imported_problem_is_not_asked_for_a_reference_solution(tmp_path):
+    operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
+    task = kernel.package(operator, tmp_path / "tasks", "b:1", ASSETS, config())
+    settings = config(harbor={"approved_images": ["b:1"]})
+    validate_task(task, settings, reference=False)  # it has none, and never claims to
+    with pytest.raises(ConfigError, match="missing solution/solve.sh"):
+        validate_task(task, settings)
+
+
+def test_the_base_image_must_be_approved(tmp_path):
+    operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
+    task = kernel.package(operator, tmp_path / "tasks", "unapproved:1", ASSETS, config())
+    with pytest.raises(ConfigError, match="base image is not approved"):
+        validate_task(task, config(harbor={"approved_images": ["b:1"]}), reference=False)
+
+
+def test_naming_an_operator_that_is_not_there_says_what_is(tmp_path):
+    found = kernel.operators(benchmark(tmp_path))
+    assert [o.name for o in kernel.chosen(found, ["3_LogicalNot", "10_Relu"], None)] == ["3_LogicalNot", "10_Relu"]
+    assert [o.name for o in kernel.chosen(found, None, 2)] == ["10_Relu", "11_Sigmoid"]
+    with pytest.raises(ConfigError, match="no such operator in the seed directory: 42_Nope"):
+        kernel.chosen(found, ["42_Nope"], None)
+
+
+async def test_import_packages_every_problem_and_hands_each_in(tmp_path, monkeypatch):
+    """Each is evaluated on its own, so one the solver cannot do leaves the rest alone."""
+    settings = config(harbor={"approved_images": ["kernel-base:cann8"]})
+    store = run_at(tmp_path, settings, directions=[
+        {"id": "ops", "title": "ops", "brief": "operators", "count": 3, "source": "import"}], target=3)
+    handed = []
+
+    async def submit(self, direction, task, environment=None, assignment=None):
+        handed.append((direction, task.name))
+        return {"status": "accepted" if task.name != "11_Sigmoid" else "rejected",
+                "key": f"rev-{task.name}", "direction": direction,
+                "attempts": [{"passed": task.name != "11_Sigmoid"}]}
+
+    monkeypatch.setattr("trajevo.production.submit.Submission.submit", submit)
+    result = await kernel.import_tasks(store, settings, "ops", benchmark(tmp_path), "kernel-base:cann8")
+    assert [name for _, name in handed] == ["10_Relu", "11_Sigmoid", "3_LogicalNot"]
+    assert result["imported"] == 3
+    statuses = {item["operator"]: item["status"] for item in result["tasks"]}
+    assert statuses == {"10_Relu": "accepted", "11_Sigmoid": "rejected", "3_LogicalNot": "accepted"}
+    refused = [item for item in result["tasks"] if item["operator"] == "11_Sigmoid"][0]
+    assert refused["why"] == "the solver did not deliver a working kernel"
+    assert (store.workspace("ops") / "tasks/10_Relu/task.toml").is_file()
+
+
+async def test_import_refuses_a_direction_that_writes_its_own_tasks(tmp_path):
+    settings = config(harbor={"approved_images": ["b:1"]})
+    store = run_at(tmp_path, settings, directions=[
+        {"id": "ops", "title": "ops", "brief": "operators", "count": 3}], target=3)
+    with pytest.raises(ConfigError, match='give it `"source": "import"`'):
+        await kernel.import_tasks(store, settings, "ops", benchmark(tmp_path), "b:1")
+
+
+async def test_import_refuses_an_unapproved_base_before_writing_anything(tmp_path):
+    settings = config(harbor={"approved_images": ["b:1"]})
+    store = run_at(tmp_path, settings, directions=[
+        {"id": "ops", "title": "ops", "brief": "operators", "count": 3, "source": "import"}], target=3)
+    with pytest.raises(ConfigError, match="is not approved"):
+        await kernel.import_tasks(store, settings, "ops", benchmark(tmp_path), "nope:1")
+    assert not (store.workspace("ops") / "tasks").exists()
+
+
+def test_an_imported_direction_gets_no_producer(tmp_path):
+    """Its tasks come from a benchmark; the next version gives it producers of its own."""
+    from trajevo.production.assignments import plan_next
+    settings = config()
+    store = run_at(tmp_path, settings, directions=[
+        {"id": "ops", "title": "ops", "brief": "operators", "count": 3, "source": "import"},
+        {"id": "other", "title": "other", "brief": "written here", "count": 3}], target=6)
+    planned = plan_next(store, settings, free=4)
+    assert {item["direction"] for item in planned} == {"other"}
+
+
+class Jobs:
+    """Harbor jobs, scripted: what each stage returns and which ones were bought at all."""
+
+    def __init__(self, monkeypatch, sub, outcomes):
+        self.bought, self.outcomes = [], outcomes
+
+        async def nothing():
+            return None
+
+        async def job(key, task, name, root=None):
+            self.bought.append(name)
+            result = {**self.outcomes[name], "trial": str(sub.store.layout.evaluations / key / name)}
+            from trajevo.core.fsutil import write_json
+            write_json(sub.store.layout.evaluations / key / f"{name}.json", result)
+            return result
+
+        async def review(store, cfg, deployment, key, task, track, tools, settings, required=None):
+            return {"graded": True, "passed": True, "failed": [], "feedback": []}
+
+        monkeypatch.setattr(sub, "gateway", nothing)
+        monkeypatch.setattr(sub.harbor, "preflight", nothing)
+        monkeypatch.setattr(sub.harbor, "job", job)
+        monkeypatch.setattr("trajevo.production.submit.review", review)
+        monkeypatch.setattr("trajevo.production.submit.trajectory",
+                            lambda attempt, cfg, secrets, loaded=None, track="harbor": ([{"messages": []}], []))
+        monkeypatch.setattr("trajevo.production.submit.BACKOFF_S", 0)
+
+
+PASSED = {"graded": True, "passed": True, "score": 1}
+FAILED = {"graded": True, "passed": False, "score": 0}
+
+
+async def imported_run(tmp_path, monkeypatch, outcomes, names=("10_Relu", "11_Sigmoid")):
+    from trajevo.production.submit import Submission
+    settings = config(harbor={"approved_images": ["kernel-base:cann8"]})
+    store = run_at(tmp_path, settings, directions=[
+        {"id": "ops", "title": "ops", "brief": "operators", "count": 2, "source": "import"}], target=2)
+    sub = Submission(store, settings)
+    jobs = Jobs(monkeypatch, sub, outcomes)
+    reports = []
+    for operator in kernel.operators(benchmark(tmp_path, names=names)):
+        task = kernel.package(operator, store.workspace("ops") / "tasks", "kernel-base:cann8", ASSETS, settings)
+        reports.append(await sub.submit("ops", task))
+    return store, jobs, reports
+
+
+async def test_an_imported_problem_is_judged_without_a_reference_run(tmp_path, monkeypatch):
+    """Nobody holds a correct kernel for a thousand operators; getting them is what the run is for."""
+    _, jobs, reports = await imported_run(tmp_path, monkeypatch,
+                                          {"nop": FAILED, "solver-001": PASSED}, names=("10_Relu",))
+    assert reports[0]["status"] == "accepted"
+    assert jobs.bought == ["nop", "solver-001"]  # the reference is never run, because there is none
+    assert reports[0]["oracle"]["skipped"] == "imported problem: no reference solution"
+
+
+async def test_doing_nothing_must_still_fail_an_imported_problem(tmp_path, monkeypatch):
+    """It is what proves the judging is not giving marks away, now that no reference is run."""
+    _, jobs, reports = await imported_run(tmp_path, monkeypatch,
+                                          {"nop": PASSED, "solver-001": PASSED}, names=("10_Relu",))
+    assert reports[0]["status"] == "rejected"
+    assert "solver-001" not in jobs.bought  # nothing more is bought once the judging looks broken
+
+
+async def test_an_imported_problem_still_needs_the_solver_to_deliver(tmp_path, monkeypatch):
+    _, _, reports = await imported_run(tmp_path, monkeypatch,
+                                       {"nop": FAILED, "solver-001": FAILED}, names=("10_Relu",))
+    assert reports[0]["status"] == "rejected"
+
+
+async def test_one_benchmarks_problems_do_not_refuse_each_other(tmp_path, monkeypatch):
+    """They resemble each other by construction, so the check for a repeated request would refuse
+    the benchmark after its first task."""
+    _, _, reports = await imported_run(tmp_path, monkeypatch, {"nop": FAILED, "solver-001": PASSED})
+    assert [report["status"] for report in reports] == ["accepted", "accepted"]
+    assert all("siblings" not in report for report in reports)
+
+
+async def test_a_task_a_producer_wrote_is_still_checked_against_its_siblings(tmp_path, monkeypatch):
+    """Skipping that check is about imported problems, not about this run being lenient."""
+    from trajevo.production.submit import Submission
+    settings = config(harbor={"approved_images": ["kernel-base:cann8"]})
+    store = run_at(tmp_path, settings, directions=[
+        {"id": "ops", "title": "ops", "brief": "operators", "count": 2, "source": "import"}], target=2)
+    sub = Submission(store, settings)
+    Jobs(monkeypatch, sub, {"oracle": PASSED, "nop": FAILED, "solver-001": PASSED})
+    operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
+    task = kernel.package(operator, store.workspace("ops") / "tasks", "kernel-base:cann8", ASSETS, settings)
+    # As a producer would have written it: no marker, a reference solution, and no copy of the
+    # problem under tests/ (which is what the marker justifies).
+    (task / "trajevo.json").unlink()
+    for copied in ("tests/task", "tests/eval", "tests/gpuctl.py", "environment/eval", "environment/gpuctl.py"):
+        path = task / copied
+        shutil.rmtree(path) if path.is_dir() else path.unlink()
+    (task / "solution").mkdir()
+    (task / "solution/solve.sh").write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
+    report = await sub.submit("ops", task)
+    assert "siblings" in report and report["oracle"].get("skipped") is None
+
+
+def test_a_package_brings_its_own_tooling_so_the_base_image_needs_nothing(tmp_path):
+    """A requirement that can only be checked on the machine with the accelerators fails late and
+    reads as the agent's fault."""
+    operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
+    task = kernel.package(operator, tmp_path / "tasks", "whatever:1", ASSETS, config())
+    for side in ("environment", "tests"):
+        assert (task / side / "gpuctl.py").is_file()
+        assert (task / side / "eval/evaluate_ascendc.sh").is_file()
+        assert (task / side / "eval/verification_ascendc.py").is_file()
+    built = (task / "environment/Dockerfile").read_text()
+    assert "/usr/local/bin/gpuctl" in built  # the instruction tells the agent to run `gpuctl`
+    assert f"COPY eval {kernel.EVAL_DIR}" in built  # where the instruction says they are
+
+
+def test_the_container_account_is_the_base_images_own(tmp_path):
+    operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
+    task = kernel.package(operator, tmp_path / "tasks", "b:1", ASSETS, config(kernel={"user": "builder"}))
+    built = (task / "environment/Dockerfile").read_text()
+    assert "USER builder" in built and "chown -R builder:builder" in built

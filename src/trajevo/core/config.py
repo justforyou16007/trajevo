@@ -262,6 +262,17 @@ class GpudSettings(Settings):
     acquire_timeout_s: float = Field(default=1800, gt=0)  # how long a client waits for a free device
 
 
+class KernelSettings(Settings):
+    """Operator problems imported from a benchmark (`trajevo import`). The agent and the verifier
+    each borrow a device from the broker, so both need to reach it: `url` is the broker as a task
+    container sees it, which is not how the host sees it when the containers have their own network."""
+    url: str = "http://host.docker.internal:8790"
+    kind: str = "ascend"  # the device kind such a task asks the broker for
+    user: str = "agent"  # the non-root account its containers run as, as the base image names it
+    agent_timeout_s: float = Field(default=7200, gt=0)  # one solving attempt, builds and runs included
+    verifier_timeout_s: float = Field(default=7200, gt=0)  # building the delivered kernel again and measuring it
+
+
 class ExportSettings(Settings):
     max_tokens: int = Field(default=131072, ge=1)  # solver context in tokens; Claude Code compacts at it (100000 at least)
     tokenizer: str | None = None
@@ -288,6 +299,7 @@ class Config(Settings):
     budget: Budget = Field(default_factory=Budget)
     leakage: LeakageConfig = Field(default_factory=LeakageConfig)
     gpud: GpudSettings = Field(default_factory=GpudSettings)
+    kernel: KernelSettings = Field(default_factory=KernelSettings)
     export: ExportSettings = Field(default_factory=ExportSettings)
 
     @model_validator(mode="after")

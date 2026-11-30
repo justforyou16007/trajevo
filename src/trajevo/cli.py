@@ -89,6 +89,14 @@ def parser() -> argparse.ArgumentParser:
                        ("claim", "a producer says what its new task is about"), ("note", "a producer shares what it learned")):
         command = commands.add_parser(name, help=help)
         command.add_argument("note")
+    bring = run_command("import", help="bring a benchmark's operator problems in as tasks and evaluate them")
+    bring.add_argument("direction")
+    bring.add_argument("--from", dest="source", required=True, type=Path,
+                       help="the seed directory of operator problems (`<id>_<Name>.py` with its cases beside it)")
+    bring.add_argument("--base", required=True, help="the kernel base image its tasks build on (must be approved)")
+    bring.add_argument("--only", help="comma-separated operator names, instead of the whole directory")
+    bring.add_argument("--limit", type=int, help="take only the first N problems")
+
     base = commands.add_parser("base", help="a build assignment's Harbor base image")
     base.add_argument("action", choices=["build"])
     run_command("stop", "stop a run")
@@ -469,6 +477,13 @@ async def dispatch(args: argparse.Namespace) -> dict | int:
         from trajevo.agents.deployment import setup
         from trajevo.interfaces.desk import setup_desk
         return {**await setup(config), "desk": await setup_desk(project, config_path, config)}
+    if args.command == "import":
+        from trajevo.production.kernel import import_tasks
+        store = open_run(project, args.run)
+        claim(store, args.take_over)
+        only = [name.strip() for name in args.only.split(",") if name.strip()] if args.only else None
+        return await import_tasks(store, config, args.direction, args.source.expanduser().resolve(),
+                                  args.base, only, args.limit)
     if args.command == "gpud":
         from trajevo.devices.service import serve as serve_devices
         await serve_devices(config, project, args.port)

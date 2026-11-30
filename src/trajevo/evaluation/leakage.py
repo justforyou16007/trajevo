@@ -324,18 +324,25 @@ def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8-sig", errors="replace") if path.is_file() else ""
 
 
-def _private_texts(task: Path, cfg: LeakageConfig, private_paths: Iterable[str] = ()) -> dict[str, str]:
+def _private_texts(task: Path, cfg: LeakageConfig, private_paths: Iterable[str] = (),
+                   public_paths: Iterable[str] = ()) -> dict[str, str]:
+    """What the agent must not have seen. `public_paths` names parts of `tests/` that the agent was
+    given on purpose: a task may keep an unalterable copy of what it showed the agent, so that what
+    it is judged against is not something it could edit."""
+    open_ = tuple(public_paths)
     private = {name: _read(task / name) for name in ("persona.md", "user_prompt.md", *private_paths)}
     for top in ("tests", "solution"):
         for rel, path, kind in walk_tree(task / top):
-            if kind == FILE:
+            name = f"{top}/{rel}"
+            if kind == FILE and not any(name == part or name.startswith(part.rstrip("/") + "/") for part in open_):
                 text, _ = file_text(path, cfg.max_text_file_bytes)
                 if text:
-                    private[f"{top}/{rel}"] = text
+                    private[name] = text
     return {name: text for name, text in private.items() if text.strip()}
 
 
-def _secret_problems(task_dir: Path, agent_texts: dict[str, str], cfg: LeakageConfig, private_paths: Iterable[str] = ()) -> list[str]:
+def _secret_problems(task_dir: Path, agent_texts: dict[str, str], cfg: LeakageConfig,
+                     private_paths: Iterable[str] = (), public_paths: Iterable[str] = ()) -> list[str]:
     problems = []
     environment = {file_digest(path): rel for rel, path, kind in walk_tree(task_dir / "environment") if kind == FILE}
     public = {label: shingles(text, cfg.secret_ngram) for label, text in agent_texts.items()}
@@ -349,7 +356,7 @@ def _secret_problems(task_dir: Path, agent_texts: dict[str, str], cfg: LeakageCo
         if isinstance(value, list):
             return [s for v in value for s in strings(v)]
         return []
-    for name, text in _private_texts(task_dir, cfg, private_paths).items():
+    for name, text in _private_texts(task_dir, cfg, private_paths, public_paths).items():
         try:
             fields = strings(json.loads(text))
         except (ValueError, TypeError):
@@ -392,12 +399,13 @@ def _copied(texts: dict[str, str], shared: list[str], unchecked: list[str], inde
     return score, reasons
 
 
-def check_task(task_dir: Path, index: LeakageIndex, cfg: LeakageConfig, private_paths: Iterable[str] = ()) -> dict[str, Any]:
+def check_task(task_dir: Path, index: LeakageIndex, cfg: LeakageConfig, private_paths: Iterable[str] = (),
+               public_paths: Iterable[str] = ()) -> dict[str, Any]:
     agent_texts = {"instruction.md": _read(task_dir / "instruction.md"),
                    "task.toml": _read(task_dir / "task.toml")}
     public, unchecked = dir_text(task_dir / "environment", cfg.max_text_file_bytes)
     agent_texts["environment"] = public
-    private = _private_texts(task_dir, cfg, private_paths)
+    private = _private_texts(task_dir, cfg, private_paths, public_paths)
     extra = {}
     for relative, path, kind in walk_tree(task_dir):
         if kind == FILE and relative.split("/")[0] not in ("environment", "tests", "solution") and relative not in agent_texts and relative not in private:
@@ -406,7 +414,7 @@ def check_task(task_dir: Path, index: LeakageIndex, cfg: LeakageConfig, private_
                 extra[relative] = text
     score, reasons = _copied({**agent_texts, **private, **extra}, index.shared_files(task_dir / "environment"),
                              unchecked, index, cfg)
-    reasons += _secret_problems(task_dir, agent_texts, cfg, private_paths)
+    reasons += _secret_problems(task_dir, agent_texts, cfg, private_paths, public_paths)
     return {"passed": not reasons, "reasons": reasons, "max_containment": score,
             "unchecked_files": [f"environment/{p}" for p in unchecked]}
 

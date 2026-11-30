@@ -189,6 +189,11 @@ def plan_next(store: Store, config: Config, now: float | None = None, free: int 
         name = direction["id"]
         if direction["count"] == 0 or paused(store, config, name):
             continue
+        if direction.get("source") == "import":
+            # Its tasks come from a benchmark (`trajevo import`), so there is nothing to write.
+            # The next version gives such a direction producers of its own: build assignments to
+            # make parent operators and derive assignments to vary them.
+            continue
         live = [item for item in live_all if item["direction"] == name]
         mine = members.get(name, [])
         own = made(store, mine)

@@ -22,6 +22,14 @@ Changes gather under `[Unreleased]`; a release is one `Release X.Y.Z` commit, ta
 ## [Unreleased]
 
 ### Features
+- **原题直采**（`trajevo import`）：方向写 `"source": "import"` 就不派出题会话（下个版本给它自己的
+  build 和 derive 派单），题由种子目录里的算子问题机械打包而来。一道题是并排的 `<id>_<Name>.py`
+  （PyTorch 参考）和 `<id>_<Name>.json`（shape 和 dtype），打成原生 Harbor 任务包逐个提交。任务包
+  自带 `gpuctl` 和判分脚本，基础镜像不需要预先准备。参考实现放两份：agent 那份是题面，验证器那份
+  在 `tests/` 下、agent 碰不到——一份它能改的参考等于让它自己定自己的分。这种题**不跑参考解**（没有
+  人手里有一千个算子的正确 kernel，做出来正是运行的目的）、**不和同运行的题查重**（一个 benchmark
+  的题天然相似，那条检查会在第一道之后拒掉整个 benchmark）；空操作必须仍然不过，solver 必须仍然
+  通过且轨迹干净。查重新增 `public_paths`：任务可以声明 `tests/` 下哪部分是按设计公开的。
 - **设备中间件**（`trajevo gpud`）：常驻服务，独占机器上的加速器并按租约发放。一个租约持有一个
   设备，持有者停止调用就被回收，回收即销毁环境，所以下一个持有者拿到的是干净的。一个设备种类
   用两种租约环境之一：`devices` 加 `image`（在中间件这台机器上起容器，把设备接上）或 `hosts`

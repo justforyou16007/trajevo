@@ -106,6 +106,12 @@ gpud:                           # the device broker (`trajevo gpud`): it owns th
   #       - {host: ubuntu@npu-1, key: ~/.ssh/npu-1.pem, workdir: /scratch/trajevo-leases}
   #       - {host: root@npu-2,   key: ~/.ssh/npu-2.pem, workdir: /scratch/trajevo-leases}
   #     # first host ever: add `options: ["-o", "StrictHostKeyChecking=accept-new"]` or know it already
+kernel:                         # operator problems imported from a benchmark (`trajevo import`)
+  url: http://host.docker.internal:8790   # the broker as a task container sees it, not as the host does
+  kind: ascend                  # the device kind such a task asks the broker for
+  user: agent                   # the non-root account its containers run as, as the base image names it
+  agent_timeout_s: 7200         # one solving attempt, builds and runs on a leased device included
+  verifier_timeout_s: 7200      # building the delivered kernel again and measuring it
 export:
   max_tokens: 131072            # Harbor Claude Code solver context window; it compacts at it (100000 at least)
   tokenizer: null                # optional local tokenizer JSON to check segment lengths

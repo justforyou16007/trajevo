@@ -146,17 +146,21 @@ class Service:
             self._runner = None
 
 
-def token_of(config: Config, project: Path) -> str:
+def token_of(config: Config, project: Path, create: bool = True) -> str:
     """The pool token: the configured one, or one kept in the project so that a broker started
-    without a token is still not open to whoever reaches the port."""
+    without a token is still not open to whoever reaches the port. Readers that only want to pass
+    the token on (a task container being told how to reach the broker) ask not to create one: a run
+    whose tasks need no accelerator should not leave a credential behind in the project."""
     if config.gpud.token is not None:
         return config.gpud.token.get_secret_value()
     path = project / ".trajevo" / "gpud-token"
     if not path.is_file():
+        if not create:
+            return ""
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(secrets.token_urlsafe(32), encoding="utf-8")
         path.chmod(0o600)
-    return path.read_text(encoding="utf-8").strip()
+    return path.read_text(encoding="utf-8").strip() if path.is_file() else ""
 
 
 def check_keys(config: Config) -> None:
