@@ -257,7 +257,7 @@ async def test_gpuctl_borrows_sends_runs_and_gives_back(fake_leases, tmp_path, m
         code, _ = await gpuctl("release")
         assert code == 0 and serving.service.pool.free["npu"] == [Place(index=5)]
         code, out = await gpuctl("info")
-        assert code == 2 and "no lease here" in out
+        assert code == 125 and "no lease here" in out  # gpuctl's own failure, never a verdict
 
 
 async def test_gpuctl_says_where_it_cannot_reach(tmp_path):
@@ -266,7 +266,7 @@ async def test_gpuctl_says_where_it_cannot_reach(tmp_path):
         env={"GPUD_URL": "http://127.0.0.1:1", "GPUD_TOKEN": "x", "PATH": "/usr/bin:/bin", "HOME": str(tmp_path)},
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
     out, _ = await process.communicate()
-    assert process.returncode == 2 and "cannot reach the broker" in out.decode()
+    assert process.returncode == 125 and "cannot reach the broker" in out.decode()
 
 
 async def test_a_cancelled_acquire_lets_go_of_its_device(fake_leases, monkeypatch):

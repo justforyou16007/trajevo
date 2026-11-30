@@ -17,6 +17,9 @@ run commands there, read the results back, and release it. Someone else is waiti
 Settings come from the environment: GPUD_URL and GPUD_TOKEN (the broker and the token to acquire
 with), optionally GPUD_KIND for the default kind. The lease is kept in GPUD_LEASE_FILE (by default
 ~/.gpuctl/lease.json), so the commands after `acquire` need no arguments. Standard library only.
+
+Exit codes: `exec` and `run` exit with the command's own code, so a build failure reads as one.
+125 is gpuctl's own failure (no broker, no device, no lease) and is never a command's verdict.
 """
 from __future__ import annotations
 
@@ -33,11 +36,16 @@ import urllib.parse
 import urllib.request
 
 TIMEOUT_S = 7200
+# `exec` and `run` exit with the command's own code, so gpuctl's own failures need a code the
+# command is not expected to use: 125 is what `timeout` and `env` use for "the wrapper could not
+# do its job". Whoever reads a verdict from an exit code must be able to tell a wrong answer from
+# a broken machine, and the two are not the same kind of fact.
+OWN_FAILURE = 125
 
 
 def fail(message: str) -> NoReturn:
     print(f"gpuctl: {message}", file=sys.stderr, flush=True)
-    raise SystemExit(2)
+    raise SystemExit(OWN_FAILURE)
 
 
 def lease_file() -> Path:

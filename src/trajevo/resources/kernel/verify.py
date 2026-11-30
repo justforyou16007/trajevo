@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Judge one generated Ascend operator, from the files the agent delivered.
+
+The judging itself is not ours. Two scripts of the upstream benchmark decide it, unmodified, and
+what they decide is read from their exit codes rather than their output: their own authors note
+that the output of a run can be polluted (several processes share the stream, and a line can come
+back cut in half), which is why their verifier writes JSON to a file instead. An exit code cannot
+be cut in half.
+
+    validate_ascendc_impl.py    does the implementation really use an AscendC kernel?
+    evaluate_ascendc.sh         does it compile, and do its numbers match the reference?
+
+The order matters. An implementation that quietly falls back to torch passes the numbers perfectly
+and teaches a model to cheat, so it is refused before anything is measured.
+
+Neither script runs here: this container has no accelerator. It borrows one from the broker
+(`gpuctl`), sends the agent's sources into that lease, and runs them there. The lease is a fresh
+one, so nothing the agent installed while it worked can reach the judging — and the kernel is built
+again from source here, so a build the agent left behind is never what gets measured.
+
+A wrong or missing answer is a task failure and scores zero. A broker that cannot be reached, or a
+lease that will not come up, is not the agent's fault and must not be recorded as one: the task is
+left unscored instead, by exiting 2 without writing a reward.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+# `gpuctl` exits with the command's own code, except for this one, which is gpuctl itself failing.
+GPUCTL_OWN_FAILURE = 125
+INFRASTRUCTURE = 2  # no reward is written: Harbor records a verifier error, not a failed task
+REWARD = Path(os.environ.get("TRAJEVO_REWARD", "/logs/verifier/reward.json"))
+DETAILS = REWARD.with_name("reward-details.json")
+# The agent's work, as Harbor collected it, and the task's own reference files.
+ARTIFACTS = Path(os.environ.get("TRAJEVO_ARTIFACTS", "/logs/artifacts"))
+TASK = Path(os.environ.get("TRAJEVO_TASK", "/tests/task"))
+EVAL = Path(os.environ.get("TRAJEVO_EVAL", "/opt/trajevo/ascend-eval"))
+GPUCTL = os.environ.get("TRAJEVO_GPUCTL", "/opt/trajevo/gpuctl.py")
+# What the agent must deliver. `kernel/build/` is deliberately not among them: it is rebuilt.
+DELIVERED = ("model_new_ascendc.py", "kernel")
+
+
+class Infrastructure(Exception):
+    """Something on our side failed. Nothing about the operator follows from it."""
+
+
+def run(argv: list[str], timeout: float) -> tuple[int, str]:
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    return done.returncode, (done.stdout or "") + (done.stderr or "")
+
+
+def gpuctl(*args: str, timeout: float = 7200) -> tuple[int, str]:
+    """One gpuctl call. Its own failure is ours, never the operator's."""
+    code, output = run([sys.executable, GPUCTL, *args], timeout)
+    if code == GPUCTL_OWN_FAILURE:
+        raise Infrastructure(f"gpuctl {args[0]}: {output.strip()[-800:]}")
+    return code, output
+
+
+def assemble(work: Path) -> str | None:
+    """The directory the upstream scripts expect: the reference model and its cases beside the
+    implementation the agent wrote. Returns why it cannot be built, or None."""
+    work.mkdir(parents=True, exist_ok=True)
+    cases = sorted(TASK.glob("*.json"))
+    if not (TASK / "model.py").is_file() or not cases:
+        raise Infrastructure(f"the task's reference files are missing from {TASK}")
+    shutil.copy2(TASK / "model.py", work / "model.py")
+    for case in cases:
+        shutil.copy2(case, work / case.name)
+    missing = [name for name in DELIVERED if not (ARTIFACTS / name).exists()]
+    if missing:
+        return f"the agent delivered no {', '.join(missing)}"
+    shutil.copy2(ARTIFACTS / "model_new_ascendc.py", work / "model_new_ascendc.py")
+    # Only sources: whatever the agent built is rebuilt here, so its own build output is not read.
+    shutil.copytree(ARTIFACTS / "kernel", work / "kernel",
+                    ignore=shutil.ignore_patterns("build", "dist", "*.so", "*.whl", "*.egg-info"))
+    if not any(path.is_file() for path in (work / "kernel").rglob("*")):
+        return "the agent delivered an empty kernel directory"
+    return None
+
+
+def judge(work: Path, operator: str, non_compute: bool) -> tuple[bool, str]:
+    """Borrow a device, run the upstream scripts there, and say what they said."""
+    gpuctl("acquire")
+    try:
+        remote = f"/work/{operator}"
+        gpuctl("put", str(EVAL), "/work/eval")
+        gpuctl("put", str(work), remote)
+        code, output = gpuctl("exec", "--", "python3",
+                              "/work/eval/validate_ascendc_impl.py", f"{remote}/model_new_ascendc.py")
+        if code != 0:
+            return False, f"the implementation does not use an AscendC kernel:\n{output.strip()[-2000:]}"
+        argv = ["exec", "--timeout", "5400", "--", "bash", "/work/eval/evaluate_ascendc.sh", remote]
+        if non_compute:
+            argv.append("--non-compute")
+        code, output = gpuctl(*argv)
+        return code == 0, output.strip()[-6000:]
+    finally:
+        # The device goes back even when the judging raised; the next task is already waiting.
+        try:
+            gpuctl("release")
+        except Exception:
+            pass
+
+
+def write(passed: bool, reason: str) -> None:
+    """Harbor reads the reward; the details are for whoever asks why. `error`/`errors` keys would
+    mean the grader itself failed, so a wrong answer says `reason` instead."""
+    REWARD.parent.mkdir(parents=True, exist_ok=True)
+    REWARD.write_text(json.dumps({"task_completed_correctly": int(passed),
+                                  "partial_credit": float(passed)}) + "\n", encoding="utf-8")
+    DETAILS.write_text(json.dumps({"passed": passed, "reason": reason}, ensure_ascii=False) + "\n",
+                       encoding="utf-8")
+
+
+def operator_name() -> str:
+    """Which operator this is: the task says so in a file, and the environment may override it."""
+    named = os.environ.get("TRAJEVO_OP", "").strip()
+    if named:
+        return named
+    marker = TASK / "operator"
+    return marker.read_text(encoding="utf-8").strip() if marker.is_file() else ""
+
+
+def main() -> int:
+    operator = operator_name()
+    if not operator:
+        print("INFRASTRUCTURE ERROR: the task does not say which operator this is", file=sys.stderr)
+        return INFRASTRUCTURE
+    work = Path(os.environ.get("TRAJEVO_WORK", "/tmp/judge")) / operator
+    try:
+        if problem := assemble(work):
+            write(False, problem)  # the agent delivered nothing to judge: a failed task, not a broken one
+            print(problem)
+            return 0
+        passed, reason = judge(work, operator, (TASK / "non-compute").is_file())
+    except Infrastructure as exc:
+        print(f"INFRASTRUCTURE ERROR: {exc}", file=sys.stderr)
+        return INFRASTRUCTURE
+    except subprocess.TimeoutExpired as exc:
+        print(f"INFRASTRUCTURE ERROR: judging did not finish: {exc}", file=sys.stderr)
+        return INFRASTRUCTURE
+    write(passed, reason)
+    print(f"{operator}: {'passed' if passed else 'failed'}\n{reason}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
