@@ -10,6 +10,11 @@ be cut in half.
     validate_ascendc_impl.py    does the implementation really use an AscendC kernel?
     evaluate_ascendc.sh         does it compile, and do its numbers match the reference?
 
+Both are kept verbatim in `eval/` beside this file, with their upstream origin and licence
+(`eval/upstream.json`, `eval/LICENSE.ascendopgensft`). Judging with the same scripts that made the
+data this work follows means its results can be told against that data; a reimplementation would
+be a second yardstick, and two yardsticks measure nothing.
+
 The order matters. An implementation that quietly falls back to torch passes the numbers perfectly
 and teaches a model to cheat, so it is refused before anything is measured.
 

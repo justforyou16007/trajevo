@@ -148,4 +148,4 @@ uv run python -m pytest -q
 
 `examples/` 有两条线的完整示例题（自建线的环境和两道题、三道 Harbor 题），可以用 `trajevo check` 试跑，见 `examples/README.md`。
 
-Harbor 任务技能的上游出处与许可证位于 `src/trajevo/resources/skills/`。
+Harbor 任务技能的上游出处与许可证位于 `src/trajevo/resources/skills/`；算子判分脚本的位于 `src/trajevo/resources/kernel/eval/`（原样保留，未修改）。

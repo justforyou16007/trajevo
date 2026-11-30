@@ -33,10 +33,18 @@ Changes gather under `[Unreleased]`; a release is one `Release X.Y.Z` commit, ta
   的变量报出来，所以任务编译前不用 source 任何东西，也不用在配置里写死每台机器的路径；探不到的机器
   在建租约时就被拒绝并把设备还回池子。中间件不认识 CANN，只是跑点名的脚本并转发它说的话。环境变量
   由弱到强：探测到的、种类配置的、单条命令带的。
+- **算子判分**（`resources/kernel/verify.py`）：按上游 benchmark 的两个脚本判定一个生成的算子，
+  脚本原样 vendor 在 `resources/kernel/eval/`（出处与许可见其中的 `upstream.json`，未修改）。
+  判定读**退出码**不读输出：上游一次真实运行的输出里，一行会被另一条流从中间劈开（多进程共用
+  输出流，他们自己的 verifier 为此加了 `--json-file`），而退出码劈不开。退化检测先跑且一票决定
+  要不要往下测——偷用 torch 兜底的实现数值上会完美通过，测它等于教模型糊弄。判分借一个全新租约
+  并从源码重新编译，所以 agent 干活时装的东西和留下的构建产物都不是被测的对象。答案错记 0 分；
+  够不到中间件不写 reward，留作未评分——记错了会把基础设施问题写成 agent 写不出 kernel。
 - **`gpuctl`**（`resources/devices/gpuctl.py`）：租借客户端，只用标准库，复制进镜像即可。
   `acquire` / `put` / `exec` / `get` / `reset` / `release`，`run` 把送入、执行、取回合成一步；
-  `exec` 的退出码就是命令自己的退出码，标准输出只有命令自己的输出。需要加速器的任务容器因此
-  不必被透传设备，Harbor 任务的隔离规则一条都不用放宽。
+  `exec` 的退出码就是命令自己的退出码，标准输出只有命令自己的输出；125 是 gpuctl 自己失败
+  （`timeout`/`env` 的惯例），永远不会是某条命令的判定结果。需要加速器的任务容器因此不必被透传
+  设备，Harbor 任务的隔离规则一条都不用放宽。
 
 ## [1.0.0] - 2026-11-14
 Run format 1, library format 1.

@@ -1,0 +1,16 @@
+{
+  "repository": "https://github.com/lvyou19/AscendOpGenSFT",
+  "commit": "0901a56295e6eec8074838ba467968ccd7c2ffae",
+  "files": {
+    "evaluate_ascendc.sh": "dataset_distillation/proxy/clean/eval/evaluate_ascendc.sh",
+    "verification_ascendc.py": "dataset_distillation/proxy/clean/eval/verification_ascendc.py",
+    "msprof_perf_summary.py": "dataset_distillation/proxy/clean/eval/msprof_perf_summary.py",
+    "validate_ascendc_impl.py": "dataset_distillation/proxy/clean/validate_ascendc_impl.py"
+  },
+  "modified": false,
+  "license": {
+    "repository_license": "Apache-2.0",
+    "file": "LICENSE.ascendopgensft",
+    "note": "The upstream repository disagrees with itself: its root LICENSE is Apache 2.0, while every one of these four files carries a header naming the CANN Open Software License Agreement Version 2.0 and pointing at that same root LICENSE for its text. Both statements are reproduced as they stand: the root LICENSE is kept here verbatim, and the headers are untouched in the files."
+  }
+}
