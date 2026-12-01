@@ -1,7 +1,10 @@
 """The evaluation ledger: every verdict the host writes is appended to `evidence/ledger.jsonl` as a
 link of a hash chain, holding the digest of the file it wrote (its path relative to `evidence/`).
-Export and status recheck the chain and the files, so a verdict edited afterwards, by a person or by
-an agent on this machine, is not used.
+Every use of a kept verdict checks that file against the chain (`ensure`), and a final export (the
+end of the run, `trajevo export`) checks every file, so a verdict edited afterwards, by a person or
+by an agent on this machine, is not exported. Counting progress (status, the progress page, the
+periodic export, the sibling check) checks the chain only: rehashing thousands of verdicts each
+time cost minutes in a fresh process.
 
 This notices changes; it cannot stop someone who rewrites the whole chain."""
 from __future__ import annotations
@@ -58,26 +61,42 @@ def verify(store: Store) -> tuple[dict[str, str], list[str]]:
 
 
 def _verify(path: Path) -> tuple[dict[str, str], list[str]]:
-    rows, problems, latest, previous = read_jsonl(path), [], {}, GENESIS
-    for row in rows:
-        if row.get("prev") != previous or row.get("hash") != _hash(row):
-            problems.append(f"the ledger is broken at entry {row.get('seq')}; verdicts after it are not trusted")
+    problems: list[str] = []
+    latest: dict[str, str] = {}
+    previous = GENESIS
+    if not path.is_file():
+        return latest, problems
+    for line_no, raw in enumerate(path.read_text(encoding="utf-8-sig", errors="replace").splitlines(), 1):
+        if not raw.strip():
+            continue
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            problems.append(f"the ledger is broken at line {line_no} (unparseable JSON); verdicts after it are not trusted")
+            break
+        if not isinstance(row, dict) or row.get("prev") != previous or row.get("hash") != _hash(row) or not isinstance(row.get("file"), str):
+            problems.append(f"the ledger is broken at entry {row.get('seq') if isinstance(row, dict) else line_no}; verdicts after it are not trusted")
             break
         latest[row["file"]] = row["sha256"]
         previous = row["hash"]
     return latest, problems
 
 
-def trusted(store: Store) -> tuple[set[str], list[str]]:
-    """Verdict files (paths relative to `evidence/`) that match the ledger, and every mismatch found. A file is
-    hashed again whenever its size or modification time changes; a long-lived process (the
-    supervisor, the progress page) does not rehash a thousand unchanged verdicts every round."""
-    latest, problems = verify(store)
+def trusted(store: Store, files: bool = False) -> tuple[set[str], list[str]]:
+    """Verdict files (paths relative to `evidence/`) the ledger holds, and every mismatch found. With
+    `files`, each file is also hashed and must match its record; a long-lived process hashes a file
+    again only when its size or modification time changes."""
+    if not files:
+        latest, problems = verify(store)
+        return set(latest), problems
+    latest, problems = _verify(store.layout.ledger)  # the full check trusts no cache
     good = set()
     for relative, digest in latest.items():
         path = store.layout.evidence / relative
         try:
-            current = _digest(path)
+            if not path.is_file():
+                raise FileNotFoundError(path)
+            current = file_digest(path)
         except FileNotFoundError:
             problems.append(f"{relative} is recorded but missing")
             continue
@@ -86,19 +105,6 @@ def trusted(store: Store) -> tuple[set[str], list[str]]:
         else:
             good.add(relative)
     return good, problems
-
-
-_DIGESTS: dict[str, tuple[int, int, str]] = {}
-
-
-def _digest(path: Path) -> str:
-    stat = path.stat()
-    known = _DIGESTS.get(str(path))
-    if known and known[:2] == (stat.st_size, stat.st_mtime_ns):
-        return known[2]
-    digest = file_digest(path)
-    _DIGESTS[str(path)] = (stat.st_size, stat.st_mtime_ns, digest)
-    return digest
 
 
 def ensure(store: Store, key: str, stage: str, path: Path) -> None:
@@ -116,7 +122,8 @@ def ensure(store: Store, key: str, stage: str, path: Path) -> None:
 
 def accepted(store: Store, good: set[str] | None = None) -> dict[tuple[str, str], tuple[str, dict]]:
     """The accepted revision that counts for each task (direction, name): its latest whose verdict
-    matches the ledger. Progress, status and export all count by this."""
+    the ledger holds (`good`: those checked against their files). Progress, status and export all
+    count by this."""
     if good is None:
         good, _ = trusted(store)
     found = {}

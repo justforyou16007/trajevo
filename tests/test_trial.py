@@ -41,7 +41,8 @@ class LocalContainer:
         self.keys_on_disk.append(any("token" in path.read_text(errors="ignore") for path in work.rglob("*") if path.is_file()))
         try:
             if mode == "trial":
-                spec.update(environment_dir=str(work / "env"), task_dir=str(work / "task"), out=str(work / "out"))
+                spec.update(environment_dir=str(work / "env"), task_dir=str(work / "task"),
+                            out=str(work / "out"), initial_out=str(work / "out" / ".initial"))
                 spec["environment"] = {**spec["environment"], **{key: local(spec["environment"][key]) for key in ("seed", "export") if spec["environment"].get(key)},
                                        "servers": [{**server, "command": local(server["command"])} for server in spec["environment"]["servers"]]}
                 (work / "task").mkdir()
@@ -50,8 +51,10 @@ class LocalContainer:
                 done = subprocess.run([sys.executable, str(HARNESS / "runner.py"), "-"], input=json.dumps(spec).encode(), capture_output=True)
                 return pack({"out": work / "out"}), done.stderr.decode()
             (work / "verdict").mkdir()
+            init_dir = work / "out" / ".initial"
             run_env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(HARNESS), str(work / "provided"), str(work / "tests")]),
-                       "TRAJEVO_OUT": str(work / "out"), "TRAJEVO_VERDICT": str(work / "verdict"), **(env or {})}
+                       "TRAJEVO_OUT": str(work / "out"), "TRAJEVO_VERDICT": str(work / "verdict"),
+                       **({"TRAJEVO_INITIAL": str(init_dir)} if init_dir.is_dir() else {}), **(env or {})}
             done = subprocess.run([sys.executable, str(work / "tests/verify.py")], env=run_env, capture_output=True)
             (work / "verifier.log").write_bytes(done.stdout + done.stderr)
             (work / "exit_code").write_text(str(done.returncode))
@@ -143,3 +146,58 @@ def test_archives_carry_files_and_in_memory_entries(tmp_path):
 def test_a_verifier_that_crashes_in_its_own_code_fails_the_task():
     assert authored_failure('Traceback (most recent call last):\n  File "/t/verify.py"\nNameError: name x')
     assert not authored_failure("Traceback (most recent call last):\n urllib.error.HTTPError: HTTP Error 502")
+
+
+async def test_a_reference_step_the_verifier_does_not_require_is_found(tmp_path):
+    store, trials = trials_for(tmp_path)
+    task, env_dir = tmp_path / "clear-duplicates", FIXTURES / "harness/ledger-env"
+    shutil.copytree(FIXTURES / "harness/clear-duplicates", task)
+    oracle = await trials.trial("k", "oracle", task, env_dir, environment(), {"mode": "tool_calling"}, "replay")
+    reference = Path(oracle["trial"]) / "out"
+    found = await trials.ablation(task, env_dir, environment(), {"mode": "tool_calling"}, reference, tmp_path / "a")
+    # The reads change nothing and are passed over; the verifier requires both writes.
+    assert found == {"steps": 4, "checked": 2, "unchecked": 0, "unrequired": []}
+    verifier = task / "tests/verify.py"
+    verifier.write_text(verifier.read_text(encoding="utf-8").replace("cleared and untouched and notified", "cleared and untouched"),
+                        encoding="utf-8")
+    found = await trials.ablation(task, env_dir, environment(), {"mode": "tool_calling"}, reference, tmp_path / "b")
+    assert found["unrequired"] == [{"step": 4, "tool": "notice_send"}]
+
+
+
+def test_a_task_asks_its_reasoning_effort_in_the_providers_own_field(tmp_path):
+    import pytest
+    from trajevo.core.config import ConfigError
+    from trajevo.harness.package import load_task
+    store, trials = trials_for(tmp_path)
+    task = tmp_path / "clear-duplicates"
+    shutil.copytree(FIXTURES / "harness/clear-duplicates", task)
+    env_dir = FIXTURES / "harness/ledger-env"
+    settings = {"mode": "tool_calling", "system_prompt": "p"}
+    assert trials.spec("j", task, "tool_calling", environment(), settings)[0]["agent_model"]["extra"] == {}
+    assert trials.spec("j", task, "tool_calling", environment(), {**settings, "reasoning_effort": "low"})[0]["agent_model"]["extra"] == {"reasoning_effort": "low"}
+    trials.config = config(harness={"protocol": "anthropic", "reasoning_on": {"thinking": {"type": "enabled"}}})
+    spec, _ = trials.spec("j", task, "tool_calling", environment(), {**settings, "reasoning_effort": "max"})
+    assert spec["agent_model"]["extra"] == {"thinking": {"type": "enabled"}, "output_config": {"effort": "max"}}
+    # Another model's levels, each sent as the configuration says (or as it is, with `{}`).
+    other = config(harness={"efforts": {"minimal": {"reasoning": {"effort": "minimal"}}, "medium": {}}})
+    trials.config = other
+    assert trials.spec("j", task, "tool_calling", environment(), {**settings, "reasoning_effort": "minimal"})[0]["agent_model"]["extra"] == {"reasoning": {"effort": "minimal"}}
+    assert trials.spec("j", task, "tool_calling", environment(), {**settings, "reasoning_effort": "medium"})[0]["agent_model"]["extra"] == {"reasoning_effort": "medium"}
+    data = read_json(env_dir / "environment.json")
+    for cfg, bad, why in ((config(), {"reasoning_effort": "medium"}, "one of low, high, max"),
+                          (other, {"reasoning_effort": "max"}, "one of minimal, medium"),
+                          (config(), {"reasoning_effort": "low", "reasoning": "off"}, "needs reasoning on")):
+        (task / "task.json").write_text(json.dumps({"mode": "tool_calling", **bad}), encoding="utf-8")
+        with pytest.raises(ConfigError, match=why):
+            load_task(task, env_dir, data, cfg)
+    with pytest.raises(ValueError, match="short names"):
+        config(harness={"efforts": {"very high": {}}})
+
+
+async def test_replay_only_exports_initial_baseline_and_reports_changed_files(tmp_path):
+    store, trials = trials_for(tmp_path)
+    task, env_dir = FIXTURES / "harness/clear-duplicates", FIXTURES / "harness/ledger-env"
+    res = await trials.replay_only(task, env_dir, environment(), {"mode": "tool_calling"}, tmp_path / "chk")
+    assert res["problems"] == [] and "ledger.json" in res["changed_files"]
+    assert (tmp_path / "chk/replay/out/.initial/ledger.json").is_file()

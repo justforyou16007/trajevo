@@ -4,8 +4,10 @@ should train, what to watch out for), its share of the target (`count`), optiona
 share it may go while other directions fall short (`cap`), how many parent tasks build assignments
 make for it at least (`parents`; more follow when its derivations stop working), optionally the
 wiki idea it tries, and optionally what it starts from in the project's library: a `world` (a
-direction's world from an earlier run) and `seeds` (accepted tasks of earlier runs, handed in again
-as parents and never counted). How the tasks work (track, mode, tools, prompts, difficulty) is the
+direction's world from an earlier run), `seeds` (accepted tasks of earlier runs, handed in again as
+parents and never counted) and `reuse` (accepted tasks of earlier runs, `task:<name>`, or every task
+of a library world, `world:<name>`, tried again as they are and counted; `production/reuse.py`;
+they take part of its `count`). How the tasks work (track, mode, tools, prompts, difficulty) is the
 producer's to decide and to adjust from its reports. The desk may plan one direction, start, and
 add the others as it goes: the supervisor follows every new plan at once."""
 from __future__ import annotations
@@ -18,7 +20,7 @@ from trajevo.core.state import Store
 from trajevo.production.library import Library, project_of
 
 DIRECTION_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
-FIELDS = ("id", "title", "brief", "count", "cap", "parents", "idea", "world", "seeds")
+FIELDS = ("id", "title", "brief", "count", "cap", "parents", "idea", "world", "seeds", "reuse")
 
 
 def whole(value: object, lowest: int = 0) -> bool:
@@ -26,11 +28,11 @@ def whole(value: object, lowest: int = 0) -> bool:
 
 
 def validate(directions: object, library: Library | None = None) -> list[dict]:
-    """The directions as they are kept; with the project's `library`, the worlds and seeds they
-    name must be usable."""
+    """The directions as they are kept; with the project's `library`, the worlds, seeds and reused
+    tasks they name must be usable (a reused world becomes the tasks it lists)."""
     if not isinstance(directions, list) or not directions:
         raise ConfigError('directions are a non-empty list of {"id", "title", "brief", "count"}')
-    plan, ids = [], set()
+    plan, ids, reused = [], set(), set()
     for item in directions:
         if not isinstance(item, dict):
             raise ConfigError("each direction is an object")
@@ -58,11 +60,20 @@ def validate(directions: object, library: Library | None = None) -> list[dict]:
         if library is not None:
             for ident in [*seeds, *([world] if world else [])]:
                 library.usable(ident)
+        reuse = item.get("reuse") or []
+        if not isinstance(reuse, list) or not all(isinstance(ident, str) and ident.startswith(("task:", "world:")) for ident in reuse):
+            raise ConfigError(f"{name}: reuse names library tasks (task:<name>) or worlds (world:<name>) to try again")
+        if library is not None:
+            from trajevo.production.reuse import expand
+            reuse = expand(library, reuse)
+        if twice := sorted(set(reuse) & reused):
+            raise ConfigError(f"{name}: {twice[0]} is reused by another direction already")
+        reused.update(reuse)
         parents = item.get("parents")
-        lowest = 0 if seeds else 1
+        lowest = 0 if seeds or reuse else 1
         if parents is not None and (not whole(parents, lowest) or parents > max(count, 1)):
             raise ConfigError(f"{name}: parents is how many parent tasks build assignments make at least ({lowest} to "
-                              "count; 0 only when seeds give it parents)")
+                              "count; 0 only when seeds or reused tasks give it parents)")
         title = item.get("title") or name
         if not isinstance(title, str):
             raise ConfigError(f"{name}: title is text")
@@ -72,7 +83,8 @@ def validate(directions: object, library: Library | None = None) -> list[dict]:
         plan.append({"id": name, "title": title.strip(), "brief": brief.strip(), "count": count,
                      **({"cap": cap} if cap is not None else {}),
                      **({"parents": parents} if parents is not None else {}), **({"idea": idea} if idea else {}),
-                     **({"world": world} if world else {}), **({"seeds": list(dict.fromkeys(seeds))} if seeds else {})})
+                     **({"world": world} if world else {}), **({"seeds": list(dict.fromkeys(seeds))} if seeds else {}),
+                     **({"reuse": list(dict.fromkeys(reuse))} if reuse else {})})
     return plan
 
 

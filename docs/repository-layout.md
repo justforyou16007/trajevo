@@ -12,10 +12,10 @@
 | `agents/` | 出题会话的 CLI 进程（`local.py`）、会话的 home 与令牌（`host.py`）、网关服务（`deployment.py`）、消息线程 |
 | `harness/` | 自建线：环境与任务格式（`package.py`）、测评容器（`container.py`）、试次与验证（`trial.py`） |
 | `evaluation/` | Harbor lint 与试次（`harbor.py`）、原题查重（`leakage.py`） |
-| `production/` | 提交测评（`submit.py`）、合并多个运行的导出（`merge.py`）、评审（`review.py`）、原题库（`references.py`）、方向（`directions.py`）、派单（`assignments.py`，派生页上的父题 `parent.py`）、账本（`ledger.py`）、监督进程（`supervisor.py`）、知识库（`wiki.py`）、项目库（`library.py`）、归档（`archive.py`） |
-| `data/` | 网关、协议归一化、轨迹重建与质检、增量记录（`compact.py`）、训练导出 |
+| `production/` | 提交测评（`submit.py`）、合并多个运行的导出（`merge.py`）、评审（`review.py`）、原题库（`references.py`）、方向（`directions.py`）、派单（`assignments.py`，派生页与环境摘要 `parent.py`）、项目库重用（`reuse.py`）、账本（`ledger.py`）、监督进程（`supervisor.py`）、知识库（`wiki.py`）、项目库（`library.py`）、归档（`archive.py`） |
+| `data/` | 网关、协议归一化、轨迹重建与质检、增量记录（`compact.py`）、导出分布画像（`profile.py`）、训练导出 |
 | `interfaces/` | 运行操作（`runs.py`）、总控的准备与 Paseo 注册（`desk.py`）、事件推送（`notify.py`）、运行概况（`digest.py`）、只读网页 |
-| `resources/` | `roles/`（desk、builder、deriver、adopter）、`skills/`、`harness/`（runner、launch、评审提示）、`images/`、`web/` |
+| `resources/` | `roles/`（desk、builder、deriver、salvager、adopter）、`skills/`、`harness/`（runner、launch、`trajevo_verify`、评审提示）、`images/`、`web/` |
 
 项目根目录的 `.trajevo/` 是跨运行的记忆：`wiki/`（学到的东西）和 `library/`（做出来的东西，见根 README）。它们不随运行删除；要完全重来，让总控建运行时不读它们即可。
 
@@ -36,8 +36,8 @@
 - 测评报告不走线程：`trajevo submit` 同步打印报告，完整 JSON 和 solver 转写在 `evidence/evaluations/<revision>/`。
 - 会话空闲、没有待发消息、没有在测评的提交、也没声明 done/blocked 时才提醒，连续次数受 `budget.author_nudges` 限制，新的提交会清零；提醒用完仍空闲，派单就结束为未完成。`trajevo done|blocked` 写 `work/<direction>/<assignment>/.trajevo/status.json`；受阻的派单让出名额，总控收到事件，它的回复让同一会话继续，期限顺延。
 - 派单不按时间结束：被评分的版本用满 `assignments.max_revisions` 仍未通过时，会话进程停下、派单让出名额等总控决定（运行概况里列出它的最后结论和默认处理）：`trajevo tell <run> <assignment>` 让同一个会话（`--resume`）再交一版，`trajevo end <run> <assignment> --reason ... [--drop-parent]` 结束它（加 `--drop-parent` 时，以后也不再从它的父题派生；已在跑的、从这道父题派生的其他派单不受影响）；一共最多追加 `extra_revisions` 版；`decide_minutes` 内没有决定时，差一点就过的（只是 solver 没过，部分分不低于 0.8 或工具调用用完）再给一版，其余结束；`remind_minutes` 后还没提交过会收到一次"先交一版"的提醒；到 `backstop_minutes` 硬上限先提醒，宽限 `grace_minutes` 后结束。已交出去的测评在独立进程里继续，结果仍算这个派单的。
-- 一轮因模型服务错误或进程中断而结束时，监督进程请会话继续；连续 3 次后停止续接，派单结束为已取消（cancelled，不计入方向的饱和与暂停），名额由新的派单接替。
+- 一轮因模型服务错误或进程中断而结束时，监督进程请会话继续；连续 3 次后停止续接，派单结束为已取消（cancelled，不计入方向的饱和与暂停），名额由新的派单接替。多数会话同时失败时判为模型服务故障：再失败的会话等服务恢复（名额让出、不派新单、每 10 分钟试一个），恢复后接着做并补回等待的时间；4 小时仍不恢复才取消。
 
 ## 停止
 
-`trajevo stop` 请求停止：监督进程停掉各出题会话后结束，正在进行的提交不再买新的阶段；没有监督进程时直接结束会话进程、删除网关、测评容器和 Harbor 留下的容器、网络与镜像，也会结束后台残留的 Harbor 进程。本运行的基础镜像保留（缺失时提交会从 `bases/` 重新构建）。总控所在的宿主 Paseo daemon 保留，文件和证据都保留。
+`trajevo stop` 请求停止：监督进程停掉各出题会话后结束，正在进行的提交不再开始新的阶段；没有监督进程时直接结束会话进程、删除网关、测评容器和 Harbor 留下的容器、网络与镜像，也会结束后台残留的 Harbor 进程。本运行的基础镜像保留（缺失时提交会从 `bases/` 重新构建）。总控所在的宿主 Paseo daemon 保留，文件和证据都保留。

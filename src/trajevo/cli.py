@@ -16,6 +16,7 @@ from pathlib import Path
 import sys
 import time
 
+from filelock import FileLock
 from filelock import Timeout as LockTimeout
 
 from trajevo import __version__
@@ -62,6 +63,9 @@ def parser() -> argparse.ArgumentParser:
     run_command("supervise", "the supervisor of a run (started by `start`)")
     evaluate = run_command("evaluate", "evaluate a handed-in revision (started by `submit`)")
     evaluate.add_argument("key")
+    reused = run_command("hand-in-reused", "hand a reused library task in (started by `supervise`)")
+    for name in ("direction", "ident", "name"):
+        reused.add_argument(name)
     status = commands.add_parser("status", help="runs, or one run in detail")
     status.add_argument("run", nargs="?", default=os.environ.get("TRAJEVO_RUN"))
     status.add_argument("--json", action="store_true")
@@ -83,10 +87,15 @@ def parser() -> argparse.ArgumentParser:
         command.add_argument("--run", default=os.environ.get("TRAJEVO_RUN"))
         command.add_argument("--direction", default=os.environ.get("TRAJEVO_DIRECTION"))
         command.add_argument("--environment", type=Path, help="the environment of a harness task (default: environment/ beside tasks/)")
+        if name == "check":
+            command.add_argument("--ablate", action="store_true", help="also replay the reference without each agent step to find unrequired writes")
+            command.add_argument("--replay-only", action="store_true", help="only replay the reference solution and show changed files (skip nop and ablation)")
     for name, help in (("done", "a producer gives its assignment up"), ("blocked", "a producer asks the desk"),
                        ("claim", "a producer says what its new task is about"), ("note", "a producer shares what it learned")):
         command = commands.add_parser(name, help=help)
         command.add_argument("note")
+        if name == "claim":
+            command.add_argument("--check", action="store_true", help="search similar existing claims without recording a new one")
     base = commands.add_parser("base", help="a build assignment's Harbor base image")
     base.add_argument("action", choices=["build"])
     run_command("stop", "stop a run")
@@ -136,9 +145,23 @@ def agent() -> str | None:
     return os.environ.get("PASEO_AGENT_ID")
 
 
-def assignment() -> str | None:
-    """The assignment of the producer session running this command."""
-    return os.environ.get("TRAJEVO_ASSIGNMENT") or None
+def assignment(store: Store | None = None) -> str | None:
+    """The current assignment of the producer session running this command. A live session that
+    takes a follow-up assignment in the same process reads its active id from `.trajevo/current.json`
+    in its original workspace (falling back to `TRAJEVO_ASSIGNMENT`)."""
+    base = os.environ.get("TRAJEVO_ASSIGNMENT") or None
+    if not base:
+        return None
+    if store is not None:
+        try:
+            marker = store.assignment_dir(base) / ".trajevo/current.json"
+            if marker.is_file():
+                current = read_json(marker).get("assignment")
+                if isinstance(current, str) and current in store.assignments():
+                    return current
+        except (OSError, ValueError, ConfigError):
+            pass
+    return base
 
 
 def open_run(project: Path, name: str | None) -> Store:
@@ -222,6 +245,7 @@ def library_command(args: argparse.Namespace, project: Path) -> dict:
 
 def status_of(store: Store, config: Config, direction: str | None = None) -> dict:
     from trajevo.production import ledger
+    from trajevo.production import reuse
     from trajevo.production.assignments import bases, cap, coverage, lineage, made, parents_wanted, pool, shared_summary
     store.reload()
     good, problems = ledger.trusted(store)
@@ -241,12 +265,13 @@ def status_of(store: Store, config: Config, direction: str | None = None) -> dic
             "paused": (store.data.get("paused") or {}).get(item["id"], {}).get("reason"),
             "saturated": (store.data.get("saturated") or {}).get(item["id"], {}).get("reason"),
             "accepted": [sub["task"] for _, sub in own],
-            "parents": {"accepted": sum(lineage(store, key, work)[1] == 0 for key, _ in own),
+            "parents": {"accepted": sum(lineage(store, key, work, submissions)[1] == 0 for key, _ in own),
                         "wanted": parents_wanted(item)},
             **({"world": item["world"]} if item.get("world") else {}),
             **({"seeds": {"named": len(item["seeds"]), "accepted": len(members.get(item["id"], [])) - len(own)}}
                if item.get("seeds") else {}),
-            "tool_coverage": coverage(store, item["id"]),
+            **({"reuse": reuse.progress(store, item["id"])} if item.get("reuse") else {}),
+            "tool_coverage": coverage(store, item["id"], members.get(item["id"], [])),
             "summary_withheld": shared_summary(store, config, item["id"])[1],
             "base_images": [base["tag"] for base in bases(store, item["id"])],
             "submissions": {status: sum(sub.get("status") == status for _, sub in mine)
@@ -259,7 +284,8 @@ def status_of(store: Store, config: Config, direction: str | None = None) -> dic
                      for a in tasks if a["status"] in ("running", "blocked", "evaluating")],
             "recent": [{"task": sub["task"], "assignment": sub.get("assignment"), "status": sub.get("status"),
                         "report": f"evidence/evaluations/{key}/report.json"} for key, sub in mine[-8:]]})
-    summary = store.layout.export / "summary.json"
+    summary_path = store.layout.export / "summary.json"
+    summary_data = read_json(summary_path) if summary_path.is_file() else None
     usage = store.layout.usage
     from trajevo.interfaces.digest import demand
     return {"run": store.root.name, "status": store.data["status"], "active": runs.active(store),
@@ -269,9 +295,17 @@ def status_of(store: Store, config: Config, direction: str | None = None) -> dic
             # The machine and the places are the desk's to judge; a producer asking about its direction skips them.
             **({} if assignment() else {"waiting_for_places": demand(store, config), "machine": machine(store, config)}),
             "directions": directions, "ledger_problems": problems,
-            "trajectories": read_json(summary).get("n_trajectories") if summary.exists() else 0,
+            "trajectories": summary_data.get("n_trajectories", 0) if summary_data else 0,
+            **({"data": data_profile(summary_data["profile"])} if summary_data and summary_data.get("profile") else {}),
             "usage": {role: {"calls": row["calls"], "errors": row["errors"], "output_tokens": row["usage"].get("output_tokens")}
                       for role, row in (read_json(usage)["roles"].items() if usage.exists() else [])}}
+
+
+def data_profile(profile: dict) -> dict:
+    """The export's profile, short: where the records come from and each spread's median, mean, p90 and max."""
+    return {"sources": profile["sources"],
+            **{name: {key: found[key] for key in ("median", "mean", "p90", "max") if key in found}
+               for name, found in profile["spreads"].items() if found}}
 
 
 def machine(store: Store, config: Config) -> dict:
@@ -295,9 +329,12 @@ def machine(store: Store, config: Config) -> dict:
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         result["docker"] = f"unavailable: {exc}"
     log = store.layout.supervisor_log
-    if log.exists():
-        result["recent_errors"] = [line for line in log.read_text(encoding="utf-8", errors="replace").splitlines()[-200:]
-                                   if "Error" in line or "did not answer" in line][-5:]
+    if log.is_file():
+        with log.open("rb") as fh:
+            size = fh.seek(0, 2)
+            fh.seek(max(0, size - 65536))
+            tail = fh.read().decode("utf-8", errors="replace").splitlines()[-200:]
+        result["recent_errors"] = [line for line in tail if "Error" in line or "did not answer" in line][-5:]
     return result
 
 
@@ -417,6 +454,34 @@ async def base_command(project: Path) -> dict:
     return {"tag": tag, "context": str(frozen)}
 
 
+def _prune_checks(checks_dir: Path, keep: int = 8, active_dir: Path | None = None) -> None:
+    """Keep only the newest `keep` completed scratch check directories so Windows NTFS does not
+    accumulate hundreds of thousands of small files during a long run. Never removes a directory
+    still held by a concurrent `trajevo check` (marked by `.active.lock`)."""
+    from trajevo.core.fsutil import remove_tree
+    if not checks_dir.is_dir():
+        return
+    dirs = []
+    for d in checks_dir.iterdir():
+        if not d.is_dir() or (active_dir is not None and d == active_dir):
+            continue
+        try:
+            dirs.append((d.stat().st_mtime, d))
+        except OSError:
+            continue
+    dirs.sort(key=lambda pair: pair[0], reverse=True)
+    for _, old in dirs[keep:]:
+        lock_file = old / ".active.lock"
+        if lock_file.exists():
+            lock = FileLock(str(lock_file), timeout=0)
+            try:
+                lock.acquire()
+            except LockTimeout:
+                continue  # another check process is still using this directory
+            lock.release()
+        remove_tree(old)
+
+
 async def check_command(args: argparse.Namespace, config: Config, project: Path) -> dict:
     from trajevo.agents.deployment import Deployment
     from trajevo.harness.package import load_environment, load_task, selftests
@@ -424,25 +489,42 @@ async def check_command(args: argparse.Namespace, config: Config, project: Path)
     store, direction = producer_place(args, project)
     trials = Trials(store, config, Deployment(store, config))
     target = store.layout.checks / f"{direction}-{time.time_ns()}"
+    target.mkdir(parents=True, exist_ok=True)
+    active_lock = FileLock(str(target / ".active.lock"), timeout=0)
+    active_lock.acquire()
     from trajevo.production.assignments import environment_for
-    if args.task is None:
-        environment = (args.environment or environment_for(store, assignment(), direction, store.workspace(direction) / "tasks/x")).resolve()
+    try:
+        if args.task is None:
+            environment = (args.environment or environment_for(store, assignment(store), direction, store.workspace(direction) / "tasks/x")).resolve()
+            data = load_environment(environment)
+            frozen = store.environment(environment)[1]
+            tools = await trials.tools(frozen, data)
+            problems = await trials.selftests(frozen, data, selftests(frozen), target)
+            return {"problems": problems, "tools": {side: [tool["name"] for tool in items] for side, items in tools.items()}}
+        task = task_path(args)
+        if (task / "task.toml").is_file():
+            return await check_harbor(store, config, task, target)
+        environment = (args.environment or environment_for(store, assignment(store), direction, task)).resolve()
         data = load_environment(environment)
+        settings = load_task(task, environment, data, config)
         frozen = store.environment(environment)[1]
-        tools = await trials.tools(frozen, data)
-        problems = await trials.selftests(frozen, data, selftests(frozen), target)
-        return {"problems": problems, "tools": {side: [tool["name"] for tool in items] for side, items in tools.items()}}
-    task = task_path(args)
-    if (task / "task.toml").is_file():
-        return await check_harbor(store, config, task, target)
-    environment = (args.environment or environment_for(store, assignment(), direction, task)).resolve()
-    data = load_environment(environment)
-    settings = load_task(task, environment, data, config)
-    frozen = store.environment(environment)[1]
-    from trajevo.harness.package import check_tools
-    check_tools(task, settings, await trials.tools(frozen, data))
-    problems = await trials.check(task, frozen, data, settings, target)
-    return {"problems": problems, "evidence": str(target)}
+        from trajevo.harness.package import check_tools
+        check_tools(task, settings, await trials.tools(frozen, data))
+        if getattr(args, "replay_only", False):
+            out = await trials.replay_only(task, frozen, data, settings, target)
+            return {**out, "evidence": str(target)}
+        problems = await trials.check(task, frozen, data, settings, target)
+        if problems:
+            return {"problems": problems, "evidence": str(target)}
+        if getattr(args, "ablate", False):
+            from trajevo.production.submit import ablation_lines
+            found = await trials.ablation(task, frozen, data, settings, target / "replay" / "out", target / "ablation")
+            return {"problems": [], "advice": [line.removeprefix("- ") for line in ablation_lines(found)], "evidence": str(target)}
+        return {"problems": [], "advice": [], "evidence": str(target)}
+    finally:
+        active_lock.release()
+        (target / ".active.lock").unlink(missing_ok=True)
+        _prune_checks(store.layout.checks, active_dir=target)
 
 
 async def dispatch(args: argparse.Namespace) -> dict | int:
@@ -500,17 +582,20 @@ async def dispatch(args: argparse.Namespace) -> dict | int:
         from trajevo.production.submit import Submission, spawn, wait
         store, direction = producer_place(args, project)
         submission = Submission(store, config)
-        key, _, _ = await submission.hand_in(direction, task_path(args), args.environment, assignment())
+        key, _, _ = await submission.hand_in(direction, task_path(args), args.environment, assignment(store))
         report = submission.finished(key)
         if report is None:
             report = await wait(store, key, spawn(store, key, config_path, project))
         print(report["text"])
         return 0 if report["status"] in ("accepted", "rejected") else 3
     if args.command in PRODUCER_STATUS + PRODUCER_SHARED:
-        name, me = os.environ.get("TRAJEVO_RUN"), assignment()
-        if not me:
+        name = os.environ.get("TRAJEVO_RUN")
+        if not os.environ.get("TRAJEVO_ASSIGNMENT"):
             raise ConfigError(f"`{args.command}` is for producer sessions (TRAJEVO_ASSIGNMENT is not set)")
         store = open_run(project, name)
+        me = assignment(store)
+        if not me:
+            raise ConfigError(f"`{args.command}` is for producer sessions (TRAJEVO_ASSIGNMENT is not set)")
         text = " ".join(args.note.split())[:2000]
         if not text:
             raise ConfigError("say it in a few words")
@@ -518,6 +603,19 @@ async def dispatch(args: argparse.Namespace) -> dict | int:
             write_json(store.assignment_dir(me) / ".trajevo/status.json", {"status": args.command, "note": text, "at": time.time()})
             return {"status": args.command, "assignment": me}
         shared = store.workspace(store.assignments()[me]["direction"]) / ("claims.md" if args.command == "claim" else "notes.md")
+        if args.command == "claim" and getattr(args, "check", False):
+            import re
+            existing = [line for line in shared.read_text(encoding="utf-8").splitlines() if line.startswith("- ")] if shared.is_file() else []
+            words = {w for w in re.findall(r"[a-z0-9_-]{3,}", text.lower())}
+            scored = []
+            for line in existing:
+                lw = {w for w in re.findall(r"[a-z0-9_-]{3,}", line.lower())}
+                overlap = len(words & lw) / max(len(words), 1)
+                if overlap > 0:
+                    scored.append((overlap, line))
+            scored.sort(key=lambda pair: pair[0], reverse=True)
+            return {"query": text, "total_claims": len(existing),
+                    "closest": [line for _, line in scored[:12]], "recent": existing[-10:]}
         runs.append_shared(shared, f"- [{me}] {text}")
         if args.command == "claim":
             others = [line for line in shared.read_text(encoding="utf-8").splitlines() if line.startswith("- ") and f"[{me}]" not in line]
@@ -533,13 +631,20 @@ async def dispatch(args: argparse.Namespace) -> dict | int:
         finally:
             finish_evaluator(store, args.key)
         return {"status": report["status"], "key": args.key}
+    if args.command == "hand-in-reused":
+        from trajevo.production import reuse
+        from trajevo.production.submit import finish_job
+        try:
+            return await reuse.run_job(store, config, args.direction, args.ident, args.name, config_path, project)
+        finally:
+            finish_job(reuse.job_record(store, args.ident))
     claim(store, args.take_over)
     if args.command == "references":
         from trajevo.production.references import declare
         return declare(store, config, None if args.none else args.texts, args.reason)
     if args.command == "plan":
         from trajevo.production.directions import plan
-        directions, notes = plan(store, json.loads(args.file.read_text(encoding="utf-8")))
+        directions, notes = plan(store, read_json(args.file))
         return {"target": store.target(), "directions": directions, **({"library": notes} if notes else {})}
     if args.command == "start":
         if runs.active(store):

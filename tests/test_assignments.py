@@ -133,7 +133,37 @@ def test_a_derive_assignment_starts_from_its_parent_and_works_offline(tmp_path):
                            "inputSchema": {"properties": {"entry_id": {"type": "string"}, "note": {"type": "string"}},
                                            "required": ["entry_id"]}}], "user": []})
     page = planner.render(store, cfg, store.assignments()[planned["id"]], "trajevo")
-    assert "`ledger_clear(entry_id: string, note?: string)`: Clear an entry." in page
+    # The page names the tools; their arguments are in parent/tools.md, read once.
+    assert "**agent tools**: `ledger_clear`" in page and "entry_id" not in page
+    assert "`ledger_clear(entry_id: string, note?: string)`: Clear an entry." in (work / "parent/tools.md").read_text(encoding="utf-8")
+
+
+def test_a_derive_page_shows_what_makes_the_parent_and_points_to_its_data(tmp_path):
+    from trajevo.production.parent import parent_files
+    task = tmp_path / "t"
+    (task / "seed").mkdir(parents=True)
+    (task / "tests").mkdir()
+    (task / "instruction.md").write_text("Clear the duplicate entries.", encoding="utf-8")
+    (task / "tests/verify.py").write_text("print('ok')", encoding="utf-8")
+    (task / "seed/ledger.json").write_text('{"entries": [{"id": "E1"}, {"id": "E2"}]}', encoding="utf-8")
+    shown = parent_files(task)
+    assert "### `instruction.md`" in shown and "### `tests/verify.py`" in shown
+    assert "### `seed/ledger.json`" not in shown and "- `seed/ledger.json`:" in shown and "entries (2 items)" in shown
+
+
+def test_a_deriver_reads_the_reference_summary_in_its_workspace(tmp_path):
+    store = run_at(tmp_path, directions=[{"id": "a", "title": "A", "brief": "b", "count": 3}])
+    from trajevo.production import references
+    texts = store.layout.reference_texts
+    texts.mkdir(parents=True)
+    (texts / "t1.txt").write_text("Refund the duplicate card charge after checking the member. " * 3, encoding="utf-8")
+    references.declare(store, config(), texts, "the originals")
+    (store.workspace("a")).mkdir(parents=True, exist_ok=True)
+    (store.workspace("a") / "summary.md").write_text("Customers write to a ledger desk; replies are short.", encoding="utf-8")
+    item = {"id": "a-a002", "direction": "a", "kind": "derive", "track": "harness", "parent": "missing", "parent_task": "p"}
+    page = planner.render(store, config(), item, "trajevo")
+    assert "`reference.md`" in page and "replies are short" not in page
+    assert "replies are short" in (store.workspace("a") / "a-a002/reference.md").read_text(encoding="utf-8")
 
 
 def test_the_summary_reaches_derivers_unless_it_repeats_an_original(tmp_path):
@@ -251,7 +281,7 @@ def test_notes_reach_derivers_only_when_they_do_not_repeat_an_original(tmp_path)
 
 
 
-def test_a_build_that_made_a_parent_the_student_found_easy_does_not_pause_its_direction(tmp_path):
+def test_a_build_that_made_a_parent_the_model_found_easy_does_not_pause_its_direction(tmp_path):
     store = run_at(tmp_path, directions=[{"id": "a", "title": "A", "brief": "b", "count": 9}])
     cfg = config(budget={"unfinished_assignments": 2})
     os.utime(store.layout.directions, (1, 1))
@@ -259,7 +289,7 @@ def test_a_build_that_made_a_parent_the_student_found_easy_does_not_pause_its_di
     for number, name in enumerate(("a-a001", "a-a002")):
         store.data["assignments"][name] = {"id": name, "direction": "a", "kind": "build", "status": "unfinished",
                                            "created_at": 10 + number, "ended_at": now - 30 + number}
-    accept(store, "a", "first", assignment="a-a001", at=1, uncounted="the student passed 4 of 4 tries")
+    accept(store, "a", "first", assignment="a-a001", at=1, uncounted="the model passed 4 of 4 tries")
     assert planner.paused(store, cfg, "a") is None  # a-a001 made a parent; one failing build is no streak of two
     store.data["assignments"]["a-a003"] = {"id": "a-a003", "direction": "a", "kind": "build", "status": "unfinished",
                                            "created_at": 13, "ended_at": now - 10}
@@ -271,8 +301,159 @@ def test_one_more_revision_for_an_uncounted_task_asks_for_the_right_change(tmp_p
     for verdict, word in (("too_easy", "harder"), ("too_hard", "easier")):
         name = f"ops-{verdict}"
         store.save_submission(f"{name}-1", {"direction": "ops", "task": verdict, "status": "accepted", "assignment": name,
-                                            "submitted_at": 1, "uncounted": "the student passed ...",
+                                            "submitted_at": 1, "uncounted": "the model passed ...",
                                             "attempts": [{"graded": True, "passed": True, "rewards": {"partial_credit": 0.9}}],
-                                            "student": {"verdict": verdict}})
+                                            "difficulty": {"verdict": verdict}})
         assert "does not count" in planner.near_miss(store, name)
         assert word in planner.retry_advice(store, name) and "shorter" not in planner.retry_advice(store, name)
+
+
+def test_parent_selection_penalizes_unfinished_derivations_and_bloated_verifiers(tmp_path):
+    store = run_at(tmp_path, directions=[{"id": "a", "title": "A", "brief": "b", "count": 10}])
+    healthy = accept(store, "a", "healthy", at=2)
+    bloated = accept(store, "a", "bloated", at=1)
+    # Give bloated an oversized verify.py (> 35 KB) even though it is older
+    (store.layout.tasks / bloated / "tests").mkdir(parents=True, exist_ok=True)
+    (store.layout.tasks / bloated / "tests/verify.py").write_text("#" * 40000, encoding="utf-8")
+    members = [(bloated, store.submission(bloated)), (healthy, store.submission(healthy))]
+    chosen_key, _ = planner.choose_parent(store, members, [])
+    assert chosen_key == healthy
+
+    # Now make healthy equal in size, give bloated an unfinished derivation
+    (store.layout.tasks / bloated / "tests/verify.py").write_text("ok", encoding="utf-8")
+    everything = [{"id": "a-a001", "direction": "a", "kind": "derive", "parent": bloated, "status": "unfinished"}]
+    chosen_key, _ = planner.choose_parent(store, members, everything)
+    assert chosen_key == healthy
+
+
+def test_derive_prepare_creates_solver_summary_and_world_index(tmp_path):
+    store = run_at(tmp_path, directions=[{"id": "a", "title": "A", "brief": "b", "count": 5}])
+    key = accept(store, "a", "parent-one", at=1)
+    digest = store.submission(key)["environment"][:16]
+    base_dir = store.layout.environments / digest / "base"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    write_json(base_dir / "accounts.json", {"accounts": {"A-1": {"name": "Alice"}, "A-2": {"name": "Bob"}}})
+    ev_dir = store.layout.evaluations / key / "solver-001" / "out"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    write_json(ev_dir / "result.json", {"actions": [{"side": "agent", "tool": "get_account", "arguments": {"id": "A-1"}, "error": False}]})
+    item = {"id": "a-a002", "direction": "a", "kind": "derive", "parent": key, "parent_task": "parent-one", "track": "harness"}
+    work = planner.prepare(store, item)
+    summary_md = (work / "parent/solver-summary.md").read_text(encoding="utf-8")
+    world_md = (work / "parent/world-index.md").read_text(encoding="utf-8")
+    assert "get_account" in summary_md and "A-1" in summary_md
+    assert "base/accounts.json" in world_md and "A-1=Alice" in world_md
+
+
+def test_parent_files_handles_large_files_and_oserror_cleanly(tmp_path, monkeypatch):
+    from trajevo.production import parent
+    task = tmp_path / "t"
+    task.mkdir()
+    (task / "instruction.md").write_text("hi", encoding="utf-8")
+    (task / "big.json").write_text("{" + " " * 200 + "}", encoding="utf-8")
+    (task / "bin.dat").write_bytes(b"\xff\xfe\x00\x01")
+    monkeypatch.setattr(parent, "MAX_DESCRIBE_BYTES", 50)
+    shown = parent.parent_files(task)
+    assert "large file" in shown and "binary, 4 bytes" in shown
+
+
+def test_balanced_parent_selection_fans_out_root_before_linear_chain(tmp_path):
+    store = run_at(tmp_path, directions=[{"id": "a", "title": "A", "brief": "b", "count": 20, "parents": 1}])
+    root = accept(store, "a", "root", at=1)
+    store.data["assignments"]["a-a001"] = {"id": "a-a001", "direction": "a", "kind": "derive", "parent": root,
+                                           "parent_task": "root", "track": "harness", "status": "accepted", "created_at": 2}
+    child = accept(store, "a", "root-a001", assignment="a-a001", at=2)
+    members = [(root, store.submission(root)), (child, store.submission(child))]
+    # root has depth=0, uses=1 -> score 1 (depth 0); child has depth=1, uses=0 -> score 1 (depth 1): root wins tie
+    first_key, _ = planner.choose_parent(store, members, list(store.assignments().values()))
+    assert first_key == root
+    # After root has 2 children (score 2), child (depth=1, uses=0 -> score 1) is chosen next
+    everything = [*store.assignments().values(),
+                  {"id": "a-a002", "direction": "a", "kind": "derive", "parent": root, "status": "running"}]
+    second_key, _ = planner.choose_parent(store, members, everything)
+    assert second_key == child
+
+
+def test_final_five_percent_tail_suppresses_nominal_builds_but_allows_saturated_build(tmp_path):
+    store = run_at(tmp_path, directions=[{"id": "a", "title": "A", "brief": "b", "count": 100, "parents": 20}])
+    cfg = config()
+    # 95 accepted tasks -> left=5, tail_window=round(100*0.05)=5 -> left <= tail_window -> no nominal build
+    for i in range(95):
+        accept(store, "a", f"t{i}", at=1 + i)
+    store.set_load(cfg, producers=4)
+    planned = planner.plan_next(store, cfg)
+    assert len(planned) == 4 and all(item["kind"] == "derive" for item in planned)
+
+    # If the direction becomes saturated even in the tail, a build is still allowed
+    now = time.time()
+    os.utime(store.layout.directions, (1, 1))
+    for i in range(3):
+        store.data["assignments"][f"a-a{900 + i}"] = {"id": f"a-a{900 + i}", "direction": "a", "kind": "derive",
+                                                      "status": "unfinished", "created_at": 1000 + i, "ended_at": now + i}
+    planned_sat = planner.plan_next(store, cfg)
+    assert [item["kind"] for item in planned_sat] == ["build"]
+
+
+def test_salvage_picks_oracle_passing_unfinished_task_and_prepares_workspace(tmp_path):
+    store = run_at(tmp_path, directions=[{"id": "a", "title": "A", "brief": "b", "count": 10, "parents": 1}])
+    cfg = config()
+    parent_key = accept(store, "a", "root", at=1)
+    env_digest = store.submission(parent_key)["environment"]
+    # Add a solution.json to root so tool-examples.md gets populated too
+    write_json(store.layout.tasks / parent_key / "solution.json", {
+        "steps": [{"tool": "ops_lookup", "arguments": {"id": "A-1", "verbose": True}}]
+    })
+    # Unfinished derive assignment whose last rejected revision passed oracle & failed nop
+    bad_key = "a-almost-0001"
+    frozen = store.layout.tasks / bad_key
+    frozen.mkdir(parents=True)
+    (frozen / "instruction.md").write_text("Almost working task.", encoding="utf-8")
+    write_json(frozen / "task.json", {"mode": "tool_calling"})
+    ev_dir = store.layout.evaluations / bad_key
+    ev_dir.mkdir(parents=True)
+    (ev_dir / "report.json").write_text('{"status": "rejected"}', encoding="utf-8")
+    store.data["assignments"]["a-a001"] = {"id": "a-a001", "direction": "a", "kind": "derive", "parent": parent_key,
+                                           "parent_task": "root", "status": "unfinished", "created_at": 2, "ended_at": 10}
+    store.save_submission(bad_key, {
+        "key": bad_key, "direction": "a", "task": "almost", "track": "harness", "environment": env_digest,
+        "assignment": "a-a001", "status": "rejected", "submitted_at": 9,
+        "check": {"passed": True}, "siblings": {"passed": True},
+        "oracle": {"graded": True, "passed": True}, "nop": {"graded": True, "passed": False},
+        "attempts": [{"graded": True, "passed": False, "problem": "off by one"}],
+    })
+    store.set_load(cfg, producers=1)
+    (planned,) = planner.plan_next(store, cfg)
+    assert planned["kind"] == "salvage" and planned["salvage_from"] == "a-a001" and planned["salvage_task"] == "almost"
+    assert planned["minutes"] == cfg.assignments.salvage_backstop_minutes
+    assert planner.revision_limit(planned, cfg) == cfg.assignments.salvage_max_revisions
+    store.data["assignments"][planned["id"]] = {**planned, "deadline": time.time() + 1800}
+    work = planner.prepare(store, planned)
+    assert (work / "tasks/almost/instruction.md").is_file()
+    assert (work / "earlier/report.json").is_file()
+    examples_md = (work / "earlier/tool-examples.md").read_text(encoding="utf-8")
+    assert "ops_lookup" in examples_md and "A-1" in examples_md
+    page = planner.render(store, cfg, store.assignments()[planned["id"]], "trajevo")
+    assert "Your job: rescue `almost`" in page and "earlier/tool-examples.md" in page
+
+
+def test_family_descendants_cap_stops_deriving_and_triggers_new_parent_build(tmp_path):
+    store = run_at(tmp_path, directions=[{"id": "a", "title": "A", "brief": "b", "count": 20, "parents": 1}])
+    cfg = config(assignments={"max_family_descendants": 2, "max_depth": 3})
+    root = accept(store, "a", "root", at=1)
+    # Depth-1 child and depth-2 grandchild both belong to `root`'s family -> total 2 descendants (at cap)
+    store.data["assignments"]["a-a001"] = {"id": "a-a001", "direction": "a", "kind": "derive", "parent": root,
+                                           "parent_task": "root", "track": "harness", "status": "accepted", "created_at": 2}
+    child = accept(store, "a", "root-a001", assignment="a-a001", at=2)
+    store.data["assignments"]["a-a002"] = {"id": "a-a002", "direction": "a", "kind": "derive", "parent": child,
+                                           "parent_task": "root-a001", "track": "harness", "status": "accepted", "created_at": 3}
+    accept(store, "a", "root-a002", assignment="a-a002", at=3)
+    store.set_load(cfg, producers=4)
+    planned = planner.plan_next(store, cfg)
+    # Family reached max_family_descendants=2 across all depths -> no more derives from it, triggers a new build
+    assert [item["kind"] for item in planned] == ["build"]
+
+    # Also verify cap enforcement within a single planning batch (live + planned count toward cap)
+    store2 = run_at(tmp_path / "b", directions=[{"id": "a", "title": "A", "brief": "b", "count": 20, "parents": 1}])
+    accept(store2, "a", "root", at=1)
+    store2.set_load(cfg, producers=5)
+    planned2 = planner.plan_next(store2, cfg)
+    assert [item["kind"] for item in planned2] == ["derive", "derive", "build"]

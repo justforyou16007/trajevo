@@ -90,7 +90,9 @@ async def host_session(deployment, actor_id: str, role: str, skills: tuple[str, 
         target = work / folder / skill
         shutil.rmtree(target, ignore_errors=True)
         shutil.copytree(Path(__file__).resolve().parents[1] / "resources/skills" / skill, target)
-    env = {**deployment.model_env(role, log_id, local=True), **(extra_env or {}),
+    compact = ({"CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(config.sessions.autocompact_tokens)}
+               if config.role(role).harness == "claude-code" and config.sessions.autocompact_tokens else {})
+    env = {**compact, **deployment.model_env(role, log_id, local=True), **(extra_env or {}),
            "HOME": str(home), "USERPROFILE": str(home), "CLAUDE_CONFIG_DIR": str(home / ".claude"), "CODEX_HOME": str(home / ".codex")}
     if config.role(role).harness == "codex":
         (home / ".codex/config.toml").write_text(

@@ -65,7 +65,8 @@ class Trial:
         self.servers: dict[str, StdioServer] = {}
         self.routes: dict[str, dict[str, tuple[StdioServer, dict]]] = {"agent": {}, "user": {}}
         self.result = {"mode": spec["mode"], "stop_reason": None, "final_answer": "", "replies": [], "model_calls": 0,
-                       "agent_tool_calls": 0, "user_tool_calls": 0, "user_turns": 0, "max_context_tokens": 0}
+                       "agent_tool_calls": 0, "user_tool_calls": 0, "user_turns": 0, "max_context_tokens": 0,
+                       "failed_calls": []}  # ids of the agent's calls that failed, for the export to mark
 
     def command(self, argv: list[str], what: str) -> None:
         env = {**clean_environment(), "TRAJEVO_TASK": self.spec["task_dir"], "TRAJEVO_OUT": str(self.out)}
@@ -73,10 +74,22 @@ class Trial:
         if done.returncode:
             raise ServerError(f"{what} failed ({done.returncode}): {(done.stderr or done.stdout)[-1000:]}")
 
+    def export_state(self, destination: Path, what: str) -> None:
+        if not self.spec["environment"].get("export"):
+            return
+        destination.mkdir(parents=True, exist_ok=True)
+        env = {**clean_environment(), "TRAJEVO_TASK": self.spec["task_dir"], "TRAJEVO_OUT": str(destination)}
+        done = subprocess.run(self.spec["environment"]["export"], cwd=self.spec["environment_dir"], env=env,
+                              capture_output=True, text=True, timeout=300)
+        if done.returncode:
+            raise ServerError(f"{what} failed ({done.returncode}): {(done.stderr or done.stdout)[-1000:]}")
+
     def start(self) -> None:
         environment = self.spec["environment"]
         if environment.get("seed") and self.spec["mode"] != "tools":
             self.command(environment["seed"], "seeding the environment")
+            if self.spec.get("initial_out"):
+                self.export_state(Path(self.spec["initial_out"]), "exporting the initial environment state")
         for server in environment["servers"]:
             process = StdioServer(server["name"], server["command"], self.spec["environment_dir"], server.get("env") or {}, clean_environment())
             self.servers[server["name"]] = process
@@ -144,10 +157,12 @@ class Trial:
             for call in reply.calls:
                 if call["id"] in reply.invalid:
                     self.result[f"{side}_tool_calls"] += 1  # a malformed call still uses the budget
-                    results.append((call["id"], "the arguments were not valid JSON", True))
+                    text, failed = "the arguments were not valid JSON", True
                 else:
                     text, failed = self.call(side, call["name"], call["arguments"])
-                    results.append((call["id"], text, failed))
+                if failed and side == "agent":
+                    self.result["failed_calls"].append(call["id"])
+                results.append((call["id"], text, failed))
             history.extend(model.results(results))
             if side == "agent" and set(c["name"] for c in reply.calls) & set(self.spec.get("end_tools") or ()):
                 self.result["stop_reason"] = "ended_by_tool"

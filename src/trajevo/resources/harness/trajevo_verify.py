@@ -19,6 +19,7 @@ from pathlib import Path
 import sys
 
 OUT = Path(os.environ.get("TRAJEVO_OUT", "/trial/out"))
+INITIAL = Path(os.environ.get("TRAJEVO_INITIAL", str(OUT / ".initial")))
 VERDICT = Path(os.environ.get("TRAJEVO_VERDICT", "/verdict"))
 
 
@@ -59,17 +60,65 @@ def state(name: str):
     return json.loads(text) if path.suffix == ".json" else text
 
 
-def judge(question: str, criteria: str) -> tuple[bool, str]:
-    """Ask the judge model whether the agent's final answer meets the criteria. Errors raise."""
+def initial(name: str):
+    """The initial exported baseline of `name` right after seeding (before any agent action)."""
+    path = INITIAL / name
+    text = path.read_text(encoding="utf-8")
+    return json.loads(text) if path.suffix == ".json" else text
+
+
+def unchanged(name: str) -> bool:
+    """Whether the exported file `name` is identical to its initial seeded baseline."""
+    return state(name) == initial(name)
+
+
+def unchanged_except(name: str, allowed_keys=(), *, section: str | None = None, id_field: str = "id") -> tuple[bool, list[str]]:
+    """Verify that every record in JSON file `name` (or `data[section]`) outside `allowed_keys`
+    stayed identical to its initial seeded baseline. Works for both dict-keyed tables and lists of
+    record dicts (keyed by `id_field`). Returns ``(ok, changed_or_extra_ids)``."""
+    allowed = {str(k) for k in allowed_keys}
+    before, after = initial(name), state(name)
+    if section is not None:
+        if not isinstance(before, dict) or not isinstance(after, dict):
+            return False, [f"{name} is not a JSON object"]
+        before, after = before.get(section), after.get(section)
+    if isinstance(before, dict) and isinstance(after, dict):
+        diffs = [str(k) for k in set(before) | set(after)
+                 if str(k) not in allowed and before.get(k) != after.get(k)]
+        return not diffs, sorted(diffs)
+    if isinstance(before, list) and isinstance(after, list) and all(isinstance(x, dict) and id_field in x for x in before + after):
+        bmap = {str(x[id_field]): x for x in before}
+        amap = {str(x[id_field]): x for x in after}
+        diffs = [k for k in set(bmap) | set(amap) if k not in allowed and bmap.get(k) != amap.get(k)]
+        return not diffs, sorted(diffs)
+    ok = before == after
+    return ok, ([] if ok else [section or name])
+
+
+JUDGE_TRIES = 2  # a judge reply without a usable verdict is asked again once before the verifier raises
+
+
+def judge(question: str, criteria: str, text: str | None = None) -> tuple[bool, str]:
+    """Ask the judge model whether a text meets the criteria: the agent's final answer, or `text`
+    (everything it said, `replies()`, or what it wrote into the state: an email's body, a note). A
+    reply without a usable verdict is asked again once; then, as on any other error, it raises."""
     from model import Model  # the harness's model client, on the verifier's path
     prompt = (f"Decide whether an agent's answer meets the criteria. Reply with JSON only: "
               f'{{"pass": true or false, "reason": "<one sentence>"}}.\n\nQuestion:\n{question}\n\n'
-              f"Criteria:\n{criteria}\n\nAnswer:\n{answer()}")
+              f"Criteria:\n{criteria}\n\nAnswer:\n{answer() if text is None else text}")
     client = Model({"protocol": "anthropic", "base_url": os.environ["JUDGE_BASE_URL"], "model": os.environ["JUDGE_MODEL"],
                     "key": os.environ["JUDGE_API_KEY"], "max_output_tokens": 16000})
-    text = client.complete("", [client.user(prompt)], []).text
-    verdict = json.loads(text[text.index("{"):text.rindex("}") + 1])
-    return bool(verdict["pass"]), str(verdict.get("reason", ""))
+    for attempt in range(JUDGE_TRIES):
+        reply = client.complete("", [client.user(prompt)], []).text
+        try:
+            verdict = json.loads(reply[reply.index("{"):reply.rindex("}") + 1])
+            if not isinstance(verdict, dict) or not isinstance(verdict.get("pass"), bool):
+                raise ValueError(f"the judge gave no true or false verdict: {reply[:200]}")
+            return verdict["pass"], str(verdict.get("reason", ""))
+        except ValueError:
+            if attempt == JUDGE_TRIES - 1:
+                raise
+    raise AssertionError("unreachable")
 
 
 def finish(passed: bool, reason: str, partial: float | None = None, **details) -> None:

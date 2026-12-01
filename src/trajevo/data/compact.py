@@ -70,11 +70,14 @@ class Recent:
         if not isinstance(request, dict):
             return request, None
         recent = self._recent.pop(log, [])
-        best = max(recent, key=lambda item: (saved(request, item[1]), item[0]), default=None)
-        stored, delta = request, None
-        if best is not None and saved(request, best[1]):
-            stored, parts = difference(request, best[1])
-            delta = {"base": best[0], **parts}
+        stored, delta, best_score = request, None, (0, -1)
+        for base_seq, base_req in recent:
+            candidate_stored, parts = difference(request, base_req)
+            score = (sum(parts["prefix"].values()) + len(parts["same"]), base_seq)
+            if score[0] > 0 and score > best_score:
+                best_score = score
+                stored = candidate_stored
+                delta = {"base": base_seq, **parts}
         self._recent[log] = [*recent, (seq, request)][-self.window:]
         while len(self._recent) > self.logs:
             self._recent.popitem(last=False)
@@ -83,19 +86,40 @@ class Recent:
 
 def expand(entries: list[dict]) -> None:
     """Rebuild, in place, the requests of one log's entries stored as differences. An entry whose
-    base is missing (a line lost to a crash) is marked `missing_request_base`."""
+    base is missing or whose delta is malformed (a line lost/corrupted in a crash) is marked
+    `missing_request_base`."""
     full: dict[int, dict] = {}
     for entry in entries:
         delta, request = entry.get("delta"), entry.get("request")
         if isinstance(delta, dict) and isinstance(request, dict):
             base = full.get(delta.get("base"))
-            if base is None:
+            same_keys = delta.get("same", [])
+            prefix = delta.get("prefix") or {}
+            if base is None or not isinstance(same_keys, list) or not isinstance(prefix, dict):
                 entry["missing_request_base"] = True
                 continue
-            rebuilt = {key: base[key] for key in delta.get("same", []) if key in base}
-            for key, value in request.items():
-                count = (delta.get("prefix") or {}).get(key)
-                rebuilt[key] = base[key][:count] + value if count else value
+            bad = False
+            rebuilt = {}
+            for key in same_keys:
+                if not isinstance(key, str) or key not in base:
+                    bad = True
+                    break
+                rebuilt[key] = base[key]
+            if not bad:
+                for key, value in request.items():
+                    count = prefix.get(key)
+                    if count:
+                        if (isinstance(count, bool) or not isinstance(count, int) or count < 0
+                                or not isinstance(base.get(key), list) or not isinstance(value, list)
+                                or count > len(base[key])):
+                            bad = True
+                            break
+                        rebuilt[key] = base[key][:count] + value
+                    else:
+                        rebuilt[key] = value
+            if bad:
+                entry["missing_request_base"] = True
+                continue
             entry["request"] = request = rebuilt
             del entry["delta"]
         if isinstance(request, dict) and isinstance(entry.get("seq"), int):

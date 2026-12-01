@@ -196,8 +196,8 @@ class Library:
     def _add_task(self, store: Store, key: str, item: dict, added: Counter) -> None:
         ident = f"task:{key}"
         where = self.path(ident)
-        if (where / "item.json").is_file() or not (store.layout.tasks / key).is_dir():
-            return
+        if item.get("reused") or (where / "item.json").is_file() or not (store.layout.tasks / key).is_dir():
+            return  # a reused task is in the library already, as the run that made it accepted it
         copy_tree(store.layout.tasks / key, where / "task")
         for name in ("report.json", "solver-001.md"):
             evidence = store.layout.evaluations / key / name
@@ -350,8 +350,8 @@ def accepted_tasks(store: Store) -> list[tuple[str, dict]]:
 
 def earlier_tasks(store: Store, seed: str | None = None) -> list[tuple[str, Path]]:
     """Tasks earlier runs of the project accepted, as the library keeps them (retired ones left
-    out), each named with its run: a new task must not repeat them either. A seed handed in again
-    is not compared with its own earlier copy."""
+    out), each named with its run: a new task must not repeat them either. A seed handed in again,
+    or a reused task, is not compared with its own earlier copy."""
     library = Library(project_of(store))
     return [(f"{item['task']} (accepted in run {item.get('run')})", library.path(item["id"]) / "task")
             for item in library.items("task")

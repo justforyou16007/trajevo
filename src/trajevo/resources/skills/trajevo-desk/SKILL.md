@@ -75,6 +75,15 @@ own words to `runs/<run>/references/analysis.md` as it grows; the library keeps 
      `"seeds": ["task:<name>", …]` hands accepted tasks of earlier runs in again, by adopt
      assignments, as parents to derive from. Seeds are not counted among the run's tasks; with
      seeds, `"parents": 0` skips building parents.
+   - **Trying library tasks again**: `"reuse": ["task:<name>", "world:<name>", …]` has the run's
+     model try accepted tasks of earlier runs again as they are (a world stands for every task it
+     lists): no producer session, the same copy checks, review, reference and doing nothing as any
+     task, then the model's tries. Accepted, they count among the direction's tasks, are exported
+     and are parents to derive from; they take part of its `count`, so a direction that only reuses
+     has `count` no larger than its list, and producers make the rest. This is the cheapest way to
+     more data from worlds that already work: reuse what the library holds before building anew.
+     A reused task the review rejects, or whose reference no longer passes, no longer holds up:
+     retire it in the library.
 4. `trajevo start <run>` right after the first plan, and `trajevo load <run> --producers N` to what
    the machine can take (`trajevo status` shows its memory). Do not wait for approval.
 
@@ -121,13 +130,18 @@ and the machine.
   - a direction that produces: give it more share (`count`, or `cap`); one that does not: guide it,
     lower its share, or drop it (count 0); the target out of reach: add a direction.
   - say what you changed and why when you tell the operator.
-- **The student**: when the run has a target model (`roles.student`), the report gives each
-  direction's student pass rate on its accepted tasks and how many fell outside what counts. A
-  direction whose tasks the student mostly passes needs harder work, one whose tasks it never
-  passes (in RL mode) needs a gentler step: say which, and what would make it so.
+- **The model's pass rate**: the run's model tries every task (`harness.attempts`,
+  `harbor.attempts`), and every try that passes is data. The report gives each direction's passes
+  of tries on its accepted tasks and how many fell outside what counts (`difficulty` in the
+  configuration). A direction whose tasks the model mostly passes needs harder work, one whose tasks
+  it rarely passes a gentler step: say which, and what would make it so. It also gives the passing
+  tries' reasoning a reply and tool calls a try: how the data works.
 - **RL runs** (`mode: rl` in the configuration): the run makes tasks for reinforcement learning,
-  kept when the student passes them sometimes but not always (`student.rl_pass_rates`). Only Harbor
-  tasks are taken: plan every direction on the Harbor track.
+  kept when the model passes them sometimes but not always (`difficulty.rl_pass_rates`; one it
+  never or always passes teaches it nothing, whatever the band). Only Harbor tasks are taken: plan
+  every direction on the Harbor track.
+- **Reused tasks judged**: a direction has tried again every library task it reuses. Read a few
+  rejected reports and retire the items that no longer hold up; the places left go to its producers.
 - **New parent task**: read it and the direction's `summary.md` (`trajevo status` says when the
   summary is withheld for repeating the originals). Every derived task inherits both, so fix a
   wrong style or world here, through `trajevo tell <run> <direction>`.
@@ -160,9 +174,14 @@ and the machine.
 
 ## 4. Finishing
 
-- `completed`: the run has its target. Report the trajectories and where they are (`export/` in
-  the run: sft.jsonl, trajectories.jsonl, the tasks and their environments). Runs meant as one
-  dataset are merged with `trajevo merge <name> <run> <run> …` into `exports/<name>/`.
+- `completed`: the run has its target and the supervisor has already written the final `export/` and
+  added the run to `.trajevo/library/`. Keep wrap-up brief (a few commands, not a corpus-wide
+  audit): read `export/summary.json`, record only genuinely new high-signal wiki lessons or library
+  notes/retirements, and **report immediately to the operator** with the final counts and export
+  path (`runs/<run>/export/`: `sft.jsonl`, `trajectories.jsonl`, tasks and environments). Do not
+  scan every exported task directory or spend dozens of turns auditing unless the operator asks.
+  Runs meant as one dataset are merged with `trajevo merge <name> <run> <run> …` into
+  `exports/<name>/`.
 - `incomplete`: no assignment could go on (directions paused, saturated without a build, at their
   caps, or waiting for your answer); read why in the event, then tell or plan, and start again.
 - To produce with another model or configuration, the operator changes the configuration and you

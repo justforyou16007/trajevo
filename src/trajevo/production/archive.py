@@ -74,7 +74,18 @@ def archive(store: Store, active: bool) -> dict:
     if ended and live_processes(layout.jobs):
         raise ConfigError("an evaluation of this run is still running; archive the run when it has finished")
     before = _size(layout.private) + _size(layout.logs)
-    done = [name for name, item in store.data.get("assignments", {}).items() if ended or item.get("status") in ASSIGNMENT_ENDED]
+    assignments = store.data.get("assignments", {})
+    # A reused live session keeps running under the original host assignment's home/env/sessions
+    # even after that first assignment was accepted; do not shrink a host while any follow-up is live.
+    active_hosts = set() if ended else {
+        item.get("session_host") or name
+        for name, item in assignments.items()
+        if item.get("status") not in ASSIGNMENT_ENDED
+    }
+    done = [
+        name for name, item in assignments.items()
+        if (ended or item.get("status") in ASSIGNMENT_ENDED) and name not in active_hosts
+    ]
     for name in done:
         shrink(store.root, name)
     if ended:

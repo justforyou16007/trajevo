@@ -298,8 +298,8 @@ def test_sim_log_merges_into_usersim_chains(tmp_path: Path) -> None:
     a1, a2 = call("sh", {"cmd": "ls"}), say("report written")
     follow = "Please also add a summary table"
     a3 = say("table added")
-    student = tmp_path / "gateway.jsonl"
-    student.write_text("".join(json.dumps(e) + "\n" for e in [
+    solver = tmp_path / "gateway.jsonl"
+    solver.write_text("".join(json.dumps(e) + "\n" for e in [
         _chat_entry(0, 1.0, "agent", [SYS, user("task")], a1),
         _chat_entry(1, 2.0, "agent", [SYS, user("task"), a1, tool("x")], a2),
         _chat_entry(2, 4.0, "agent", [SYS, user("task"), a1, tool("x"), a2, user(follow)], a3),
@@ -310,7 +310,7 @@ def test_sim_log_merges_into_usersim_chains(tmp_path: Path) -> None:
         _chat_entry(0, 3.0, "sim", [sim_sys, user("### user\ntask\n\n### assistant\nreport written")], say(follow), tools=False),
         _chat_entry(1, 5.0, "sim", [sim_sys, user("### assistant\ntable added")], say("great [DONE]"), tools=False),
     ]), encoding="utf-8")
-    segments = build_segments([student, sim], MARKERS)
+    segments = build_segments([solver, sim], MARKERS)
     assert [s.kind for s in segments] == [MAIN, USERSIM, USERSIM]
     assert segments[0].n_calls == 3 and segments[0].messages[-1]["content"] == "table added"
     transcript = render_transcript(segments)
@@ -357,3 +357,26 @@ def test_unsupported_blocks_and_foreign_models_are_not_trained(tmp_path: Path) -
                    encoding="utf-8")
     issues = rollout_issues(build_segments(log, MARKERS))
     assert any("served by 'small', not by the main model 'big'" in i for i in issues)
+
+
+def test_sizes_divide_a_conversation_into_what_is_written_and_what_is_read():
+    from trajevo.data.trajectory import sizes
+    messages = [SYS, user("Clear the duplicate."), {**call("ledger_list", {"status": "OPEN"}), "reasoning_content": "List first."},
+                tool("EX-7 EX-8"), say("Done.")]
+    assert sizes(messages) == {"assistant_turns": 2, "tool_calls": 1, "reasoning_chars": 11, "content_chars": 5,
+                               "tool_argument_chars": len('{"status": "OPEN"}'), "tool_result_chars": 9}
+
+
+def test_failed_calls_come_from_the_recording_and_mark_their_turns(tmp_path):
+    from trajevo.data.trajectory import failed_call_ids, failed_turns
+    log = tmp_path / "anthropic.jsonl"
+    request = {"messages": [{"role": "user", "content": "go"},
+                            {"role": "assistant", "content": [{"type": "tool_use", "id": "a", "name": "x", "input": {}},
+                                                              {"type": "tool_use", "id": "b", "name": "y", "input": {}}]},
+                            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": "ok"},
+                                                         {"type": "tool_result", "tool_use_id": "b", "content": "no such id",
+                                                          "is_error": True}]}]}
+    log.write_text(json.dumps({"seq": 0, "protocol": "anthropic", "request": request, "response": {}}) + "\n", encoding="utf-8")
+    assert failed_call_ids(log) == {"b"}
+    messages = [user("go"), call("x", {}, "a"), tool("ok", "a"), call("y", {}, "b"), tool("no such id", "b"), say("done")]
+    assert failed_turns(messages, {"b"}) == [3]

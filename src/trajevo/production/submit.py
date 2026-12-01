@@ -26,11 +26,11 @@ from trajevo.agents.deployment import Deployment
 from trajevo.core.config import Config, ConfigError
 from trajevo.core.fsutil import read_json, write_json, write_text
 from trajevo.core.process import detached_process, hidden_process, host_env, live_processes, process_alive, process_created
-from trajevo.core.secrets import redact, run_secrets
+from trajevo.core.secrets import credentials, redact, run_secrets
 from trajevo.core.slots import slot
 from trajevo.core.state import Store, tree_digest
-from trajevo.data.export import trajectory
-from trajevo.data.trajectory import build_segments, load, render_transcript
+from trajevo.data.export import make_record, record_path
+from trajevo.data.trajectory import TRAINABLE_KINDS, build_segments, load, render_transcript
 from trajevo.evaluation.harbor import Harbor, validate_task
 from trajevo.evaluation.leakage import LeakageIndex, check_harness_task, check_material, check_task
 from trajevo.harness.package import check_tools, load_environment, load_task
@@ -72,10 +72,11 @@ class Submission:
         return await self.run(key, meta, prepared)
 
     async def hand_in(self, direction: str, task: Path, environment: Path | None = None,
-                      assignment: str | None = None) -> tuple[str, dict, dict]:
+                      assignment: str | None = None, reused: str | None = None) -> tuple[str, dict, dict]:
         """Freeze a task (and its environment) and check its format; nothing is bought. What is
         wrong here is the producer's to fix and is reported at once. Evaluation reads only the
-        frozen copies, so what is judged is what was stored under the revision."""
+        frozen copies, so what is judged is what was stored under the revision. `reused` names the
+        library task a reused one is a copy of (`reuse`)."""
         self.store.direction(direction)
         task = task.resolve()
         if not task.is_dir():
@@ -87,22 +88,22 @@ class Submission:
         references.index(self.store, self.config)  # declared and unchanged; refuses before anything else
         sources = [task]
         if track == "harness":
-            if (self.store.assignments().get(assignment or "") or {}).get("kind") in ("derive", "adopt"):
-                environment = None  # its world is its parent's, or the seed's in its workspace, whatever is named
+            if (self.store.assignments().get(assignment or "") or {}).get("kind") in ("derive", "adopt", "salvage"):
+                environment = None  # its world is its parent's, salvaged revision's, or seed's, whatever is named
             environment = (environment or assignments.environment_for(self.store, assignment, direction, task)).resolve()
             if not (environment / "environment.json").is_file():
                 raise ConfigError(f"{environment} is not an environment (no environment.json)")
             sources.append(environment)
-        secrets = [value.encode() for value in run_secrets(self.store.root, self.config)]
+        secrets = credentials(run_secrets(self.store.root, self.config))
         for root in sources:
             for path in root.rglob("*"):
-                if path.is_file() and any(secret in path.read_bytes() for secret in secrets):
+                if path.is_file() and secrets.found_bytes(path.read_bytes()):
                     raise ConfigError(f"{path.name} contains an execution credential")
         digest = self.store.environment(environment)[0] if track == "harness" else ""
         key, _ = self.store.snapshot(task, direction, slug(task), digest)
         made_by = self.store.assignments().get(assignment or "") or {}
         meta = {"direction": direction, "task": task.name, "track": track, "environment": digest or None,
-                **({"assignment": assignment} if assignment else {}),
+                **({"assignment": assignment} if assignment else {}), **({"reused": reused} if reused else {}),
                 # A seed handed in again: a parent here, not counted and not exported.
                 **({"seed": made_by["seed"]} if made_by.get("kind") == "adopt" else {})}
         write_json(self.store.layout.evaluations / key / "handed.json", meta)
@@ -121,9 +122,12 @@ class Submission:
         with FileLock(str(self.store.layout.lock(f"name-{direction}-{name}")), timeout=60):
             if path.is_file():
                 owner = read_json(path).get("assignment")
-                if assignment is not None and owner != assignment:
+                salvaging = (self.store.assignments().get(assignment or "") or {}).get("salvage_from")
+                if assignment is not None and owner != assignment and (salvaging is None or owner != salvaging):
                     raise ConfigError(f"the task name {name} belongs to {'assignment ' + owner if owner else 'the desk'}; "
                                       "give your task a name of its own")
+                if assignment is not None and salvaging and owner == salvaging:
+                    write_json(path, {"assignment": assignment, "salvaged_from": owner, "at": time.time()})
             else:
                 write_json(path, {"assignment": assignment, "at": time.time()})
 
@@ -210,7 +214,7 @@ class Submission:
         if not result["siblings"]["passed"]:
             return {**result, "status": "rejected"}
         settings, tools = prepared.get("settings") or {}, prepared.get("tools")
-        derived = (self.store.assignments().get((meta or {}).get("assignment") or "") or {}).get("kind") == "derive"
+        derived = (self.store.assignments().get((meta or {}).get("assignment") or "") or {}).get("kind") in ("derive", "salvage")
         required = self.config.review.required_derived if derived else self.config.review.required
         verdict = (await self.retrying(lambda: review(self.store, self.config, self.deployment, key, task, track, tools,
                                                       settings or None, required))
@@ -220,23 +224,8 @@ class Submission:
             return {**result, "status": "unscored"}
         if not verdict["passed"]:
             return {**result, "status": "rejected"}
-        if track == "harness":
-            def stage(name, mode):
-                return lambda: self.trials.trial(key, name, task, prepared["environment_dir"], prepared["environment"], settings, mode,
-                                                 "student" if name.startswith("student-") else "solver")
-            attempts_wanted, solver_mode = self.config.harness.attempts, settings["mode"]
-        else:
-            def stage(name, mode):
-                async def job():
-                    await self.harbor.preflight()
-                    async with slot(self.store.layout.slots, "harbor", lambda: self.store.load(self.config)["harbor"]):
-                        result = await self.harbor.job(key, task, name)
-                    saved = self.store.layout.evaluations / key / f"{name}.json"
-                    if result.get("graded") and saved.is_file():
-                        ledger.ensure(self.store, key, name, saved)
-                    return result
-                return job
-            attempts_wanted, solver_mode = self.config.harbor.attempts, None
+        stage, solver_mode = self.stages(key, task, track, prepared)
+        attempts_wanted = self.config.harness.attempts if track == "harness" else self.config.harbor.attempts
         result["oracle"] = await self.retrying(stage("oracle", "replay"))
         stages = [result["oracle"]]
         if result["oracle"]["graded"] and result["oracle"]["passed"]:  # nothing else is bought for a failed reference
@@ -244,33 +233,59 @@ class Submission:
             stages.append(result["nop"])
         nop = result.get("nop") or {}
         references_pass = result["oracle"]["graded"] and result["oracle"]["passed"] and nop.get("graded") and not nop.get("passed")
-        attempts = []
-        if references_pass:
-            for index_ in range(attempts_wanted):
-                attempt = await self.retrying(stage(f"solver-{index_ + 1:03}", solver_mode))
-                log = Path(attempt.get("log", ""))
-                loaded = load(log) if attempt.get("graded") and log.is_file() else None  # read once for both
-                if attempt.get("graded") and attempt.get("passed"):
-                    segments, problems = trajectory(attempt, self.config, list(run_secrets(self.store.root, self.config)), loaded, track)
-                    attempt["trajectory_problems"] = problems or ([] if segments else ["no trainable context"])
-                attempt.update(self.transcript(key, index_, attempt, loaded, track))
-                attempts.append(attempt)
+        attempts = await self.tries(key, track, stage, solver_mode, attempts_wanted) if references_pass else []
         result["attempts"] = attempts
+        if settings.get("reasoning_effort"):
+            result["reasoning_effort"] = settings["reasoning_effort"]  # what the task asked of the model's tries
         stages += attempts
         if any(not stage_.get("graded") for stage_ in stages):
             return {**result, "status": "unscored"}
         accepted = references_pass and any(a["passed"] and not a.get("trajectory_problems") for a in attempts)
-        if accepted and self.config.has_student():
-            tries = [await self.retrying(stage(f"student-{index_ + 1:03}", solver_mode))
-                     for index_ in range(self.config.student.attempts)]
-            for index_, attempt in enumerate(tries):
-                attempt.update(self.transcript(key, index_, attempt, None, track, "student"))
-            result["student"] = student_summary(tries, self.config)
-            if any(not attempt.get("graded") for attempt in tries):
-                return {**result, "status": "unscored"}
-            if reason := uncounted(result["student"], self.config):
+        if accepted:
+            result["difficulty"] = difficulty(attempts, self.config)
+            if reason := uncounted(result["difficulty"], self.config):
                 result["uncounted"] = reason
         return {**result, "status": "accepted" if accepted else "rejected"}
+
+    def stages(self, key: str, task: Path, track: str, prepared: dict):
+        """How a paid stage of this revision runs (`stage(name, mode)` gives the call), and the
+        solver's mode."""
+        settings = prepared.get("settings") or {}
+        if track == "harness":
+            def stage(name, mode):
+                return lambda: self.trials.trial(key, name, task, prepared["environment_dir"], prepared["environment"], settings, mode)
+            return stage, settings["mode"]
+
+        def stage(name, mode):
+            async def job():
+                await self.harbor.preflight()
+                async with slot(self.store.layout.slots, "harbor", lambda: self.store.load(self.config)["harbor"]):
+                    result = await self.harbor.job(key, task, name)
+                saved = self.store.layout.evaluations / key / f"{name}.json"
+                if result.get("graded") and saved.is_file():
+                    ledger.ensure(self.store, key, name, saved)
+                return result
+            return job
+        return stage, None
+
+    async def tries(self, key: str, track: str, stage, mode, wanted: int) -> list[dict]:
+        """The model's tries of a revision whose reference passed; independent, they run at once, as
+        many as the run's trial places allow. Tries already judged are kept, not bought again."""
+        attempts = list(await asyncio.gather(*(self.retrying(stage(f"solver-{index_ + 1:03}", mode)) for index_ in range(wanted))))
+        secrets = credentials(run_secrets(self.store.root, self.config))
+        for index_, attempt in enumerate(attempts):
+            log = Path(attempt.get("log", ""))
+            loaded = load(log) if attempt.get("graded") and log.is_file() else None  # read once for both
+            if attempt.get("graded") and attempt.get("passed"):  # checked once, here: export trusts the record
+                record, problems = make_record(attempt, self.config, secrets, loaded, track)
+                attempt["trajectory_problems"] = problems
+                if record is not None:
+                    path = record_path(self.store, key, index_)
+                    write_json(path, record)
+                    # The verdict, in the ledger, names the record it lets the export use.
+                    attempt["training_record_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+            attempt.update(self.transcript(key, index_, attempt, loaded, track))
+        return attempts
 
     async def retrying(self, call, ok=lambda value: value.get("graded")) -> dict:
         """Run a paid stage again after a failing service, with a pause: a model or Docker failure
@@ -310,9 +325,11 @@ class Submission:
             text = f"{text[:TRANSCRIPT_HEAD]}\n\n…[{omitted} characters omitted]…\n\n{text[-TRANSCRIPT_TAIL:]}"
         path = self.store.layout.evaluations / key / f"{role}-{index + 1:03}.md"
         write_text(path, text)
-        reasoning = sum(1 for segment in segments for message in segment.messages if message.get("reasoning_content"))
-        turns = sum(1 for segment in segments for message in segment.messages if message.get("role") == "assistant")
-        return {"transcript": str(path), "reasoning_turns": reasoning, "assistant_turns": turns}
+        replies = [message for segment in segments if segment.kind in TRAINABLE_KINDS
+                   for message in segment.messages if message.get("role") == "assistant"]
+        return {"transcript": str(path), "recorded_tool_calls": sum(len(message.get("tool_calls") or []) for message in replies),
+                "reasoning_turns": sum(1 for message in replies if message.get("reasoning_content")),
+                "assistant_turns": len(replies), "reasoning_chars": sum(len(message.get("reasoning_content") or "") for message in replies)}
 
     def report(self, key: str, item: dict) -> dict:
         progress = direction_progress(self.store, item["direction"])
@@ -352,28 +369,42 @@ def spawn(store: Store, key: str, config_path: Path, project: Path) -> float:
     """Evaluate `key` in a process of its own (`trajevo evaluate`) that outlives the caller, so a
     producer's command ending or its session stopping never loses work already bought. Returns
     when it was started; an evaluator already at work on `key` is left to it."""
-    record = evaluator(store, key)
+    return detached(store, evaluator(store, key), ["evaluate", store.root.name, key],
+                    store.layout.job_logs / f"evaluate-{key}.log", config_path, project)
+
+
+def job_alive(record: Path) -> bool:
+    """Whether the process a job record names still runs."""
+    state = read_json(record) if record.is_file() else {}
+    return bool(state.get("running") and state.get("pid") and process_alive(state["pid"], state.get("created")))
+
+
+def detached(store: Store, record: Path, command: list[str], log: Path, config_path: Path, project: Path) -> float:
+    """Run a `trajevo` command in a process of its own that outlives the caller, its pid kept in
+    `record`; returns when it was started. One already running under `record` is left to it."""
     record.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(str(record) + ".lock", timeout=60):
         state = read_json(record) if record.is_file() else {}
         if state.get("running") and state.get("pid") and process_alive(state["pid"], state.get("created")):
             return state.get("started_at", 0)
         argv = [sys.executable, "-u", "-m", "trajevo.cli", "--config", str(Path(config_path).resolve()),
-                "--project", str(project), "evaluate", store.root.name, key]
-        log = store.layout.job_logs / f"evaluate-{key}.log"
+                "--project", str(project), *command]
         log.parent.mkdir(parents=True, exist_ok=True)
         started = time.time()
         with log.open("ab", buffering=0) as stream:
-            stream.write(f"\n--- evaluate {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n".encode())
+            stream.write(f"\n--- {command[0]} {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n".encode())
         env = host_env({"PYTHONUNBUFFERED": "1"})
         if os.name == "nt":
             # Started through a launcher that exits at once, so the evaluator is no descendant of the
             # producer session whose command started it: ending that session's process tree spares it.
             spec = {"argv": argv, "cwd": store.data["cwd"], "log": str(log), "flags": detached_process()["creationflags"]}
-            out = subprocess.run([sys.executable, "-c", BREAKAWAY, json.dumps(spec)], env=env, capture_output=True,
-                                 text=True, timeout=60, **hidden_process())
+            try:
+                out = subprocess.run([sys.executable, "-c", BREAKAWAY, json.dumps(spec)], env=env, capture_output=True,
+                                     text=True, timeout=60, **hidden_process())
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(f"could not start `{' '.join(command)}`: its launcher did not answer") from exc
             if out.returncode or not out.stdout.strip().isdigit():
-                raise RuntimeError(f"could not start the evaluation of {key}: {out.stderr.strip()[-300:]}")
+                raise RuntimeError(f"could not start `{' '.join(command)}`: {out.stderr.strip()[-300:]}")
             pid = int(out.stdout.strip())
         else:
             with log.open("ab", buffering=0) as stream:
@@ -384,7 +415,10 @@ def spawn(store: Store, key: str, config_path: Path, project: Path) -> float:
 
 
 def finish_evaluator(store: Store, key: str) -> None:
-    record = evaluator(store, key)
+    finish_job(evaluator(store, key))
+
+
+def finish_job(record: Path) -> None:
     with FileLock(str(record) + ".lock", timeout=60):
         if record.is_file():  # its pid may be a launcher's (a venv on Windows), not this process's
             write_json(record, {**read_json(record), "running": False})
@@ -433,11 +467,11 @@ def siblings(store: Store, config: Config, task: Path, meta: dict) -> dict:
     library's), so runs merged into one dataset never repeat each other: a request that mostly
     repeats one of them (in either direction of containment), or a reference solution that is one
     of theirs, adds nothing and is refused. Revisions of the same task do not count, nor a seed's
-    own earlier copy."""
+    or a reused task's own library copy."""
     from trajevo.production.library import earlier_tasks
     others = [(item["task"], store.layout.tasks / key) for (direction, name), (key, item) in ledger.accepted(store).items()
               if (direction, name) != (meta.get("direction"), meta.get("task"))]
-    others += earlier_tasks(store, meta.get("seed"))
+    others += earlier_tasks(store, meta.get("seed") or meta.get("reused"))
     mine = solution_digest(task)
     same = [name for name, path in others if mine and solution_digest(path) == mine]
     if same:
@@ -458,38 +492,35 @@ def siblings(store: Store, config: Config, task: Path, meta: dict) -> dict:
     return {"passed": True, "closest": closest, "score": score}
 
 
-def student_summary(tries: list[dict], config: Config) -> dict:
-    """How the student did on a task the solver passed: its passes and pass rate, how that compares
-    with what the run's mode wants (`verdict`: too_easy, too_hard or fits), and its tries."""
-    graded = [attempt for attempt in tries if attempt.get("graded")]
-    passed = sum(bool(attempt.get("passed")) for attempt in graded)
-    rate = passed / len(graded) if graded else None
+def difficulty(attempts: list[dict], config: Config) -> dict:
+    """How hard an accepted task is for the run's model: its passes of its tries and pass rate, and
+    how that compares with what the run's mode wants (`verdict`: too_easy, too_hard or fits; none
+    when nothing is asked of it)."""
+    passed = sum(bool(attempt.get("passed")) for attempt in attempts)
+    rate = passed / len(attempts) if attempts else None
     verdict = None
-    if rate is not None and len(graded) == len(tries):
-        if config.mode == "rl":
-            low, high = config.student.rl_pass_rates
-            verdict = "too_easy" if rate > high else "too_hard" if rate < low else "fits"
-        else:
-            verdict = "too_easy" if rate > config.student.max_pass_rate else "fits"
-    return {"model": config.role("student").model, "tries": len(tries), "graded": len(graded), "passed": passed,
-            "pass_rate": rate, "verdict": verdict, "easy": verdict == "too_easy",
-            "attempts": [{field: attempt.get(field) for field in ("graded", "passed", "score", "rewards", "stop_reason",
-                                                                   "agent_tool_calls", "user_turns", "problem", "transcript",
-                                                                   "trial", "log", "record_sha256", "elapsed_s")}
-                         for attempt in tries]}
+    if rate is not None and config.mode == "rl":  # passing none or all of its tries, the model learns nothing from it
+        low, high = config.difficulty.rl_pass_rates
+        verdict = "too_easy" if rate > high or passed == len(attempts) else "too_hard" if rate < low or not passed else "fits"
+    elif rate is not None and config.difficulty.max_pass_rate is not None:
+        verdict = "too_easy" if rate > config.difficulty.max_pass_rate else "fits"
+    return {"model": config.role("solver").model, "tries": len(attempts), "passed": passed, "pass_rate": rate, "verdict": verdict}
 
 
 def uncounted(summary: dict, config: Config) -> str | None:
-    """Why a task the solver passed does not count, by the student's pass rate: in RL mode outside
-    `student.rl_pass_rates`, in SFT mode above `student.max_pass_rate` (unless `student.easy` counts it)."""
-    passes = f"the student passed {summary['passed']} of {summary['tries']} tries"
+    """Why an accepted task does not count, by the model's pass rate: in RL mode outside
+    `difficulty.rl_pass_rates` or at none or all of its tries, in SFT mode above
+    `difficulty.max_pass_rate`."""
+    passes = f"the model passed {summary['passed']} of {summary['tries']} tries"
     if config.mode == "rl":
-        low, high = config.student.rl_pass_rates
+        low, high = config.difficulty.rl_pass_rates
         if summary["verdict"] in ("too_easy", "too_hard"):
+            if low <= summary["pass_rate"] <= high:  # the band holds it, but none or all of the tries passed
+                return f"{passes}: it gives the model nothing to learn from"
             return f"{passes}, outside {low:.0%}-{high:.0%}"
         return None
-    if summary["verdict"] == "too_easy" and config.student.easy == "uncounted":
-        return f"{passes} (more than {config.student.max_pass_rate:.0%})"
+    if summary["verdict"] == "too_easy":
+        return f"{passes} (more than {config.difficulty.max_pass_rate:.0%})"
     return None
 
 
@@ -510,6 +541,17 @@ def _stage_line(name: str, stage: dict | None) -> str:
     counts = (f" · {stage['agent_tool_calls']} tool calls, {stage.get('user_turns', 0)} user turns"
               if stage.get("agent_tool_calls") is not None and name.startswith("solver") else "")
     return f"- {name}: {outcome}{counts}{extra}"
+
+
+def ablation_lines(found: dict) -> list[str]:
+    """What replaying the reference without each of its steps showed, as advice."""
+    lines = [f"- without step {item['step']} (`{item['tool']}`) the reference leaves a different state, yet the verifier "
+             "passes: check whether the verifier should require what that step does" for item in found.get("unrequired", [])]
+    if found.get("unchecked"):
+        lines.append(f"- the last {found['unchecked']} reference steps were not replayed without")
+    if found.get("problem"):
+        lines.append(f"- the reference could not be replayed without its steps: {found['problem']}")
+    return lines
 
 
 def render(key: str, report: dict) -> str:
@@ -543,29 +585,28 @@ def render(key: str, report: dict) -> str:
         if attempt.get("trajectory_problems"):
             lines.append("  trajectory problems: " + ", ".join(attempt["trajectory_problems"]))
         if attempt.get("assistant_turns"):
-            lines.append(f"  reasoning in {attempt.get('reasoning_turns', 0)}/{attempt['assistant_turns']} replies")
+            lines.append(f"  reasoning in {attempt.get('reasoning_turns', 0)}/{attempt['assistant_turns']} replies"
+                         + (f", {attempt['reasoning_chars'] // attempt['assistant_turns']} characters a reply on average"
+                            if attempt.get("reasoning_chars") is not None else ""))
         if attempt.get("transcript"):
             lines.append(f"  transcript: {attempt['transcript']}")
         output = Path(attempt.get("trial") or "") / "verifier/test-stdout.txt"
         if attempt.get("graded") and not attempt.get("passed") and output.is_file():
             lines.append("  verifier output:\n  " + output.read_text(encoding="utf-8", errors="replace")[-1500:].replace("\n", "\n  "))
-    student = report.get("student") or {}
-    for index, attempt in enumerate(student.get("attempts", [])):
-        lines.append(_stage_line(f"student {index + 1:03}", attempt))
-        if attempt.get("transcript"):
-            lines.append(f"  transcript: {attempt['transcript']}")
-    if student.get("pass_rate") is not None:
-        lines.append(f"- the student ({student.get('model')}), the model the data is for, passed {student['passed']} of "
-                     f"{student['graded']} tries")
-    if report.get("uncounted") and student.get("verdict") == "too_hard":
-        lines.append(f"- accepted, but it does not count: {report['uncounted']}. The model being trained never solved it, "
-                     "so it gets no signal from it. Make it easier where the student's transcripts show it went wrong (a "
-                     "shorter chain, fewer distractors, a clearer request), without saying how to solve it, and submit it "
-                     "again under the same name: the solver must still pass, and a counted revision replaces this one.")
+    found = report.get("difficulty") or {}
+    effort = report.get("reasoning_effort") or "the model's default"
+    if found.get("pass_rate") is not None:
+        lines.append(f"- the model ({found.get('model')}) passed {found['passed']} of {found['tries']} tries"
+                     + (f", at reasoning effort {effort}" if report.get("track") == "harness" else ""))
+    if report.get("uncounted") and found.get("verdict") == "too_hard":
+        lines.append(f"- accepted, but it does not count: {report['uncounted']}. The model rarely solves it, so it gets "
+                     "little signal from it. Make it easier where the failing transcripts show it went wrong (a shorter "
+                     "chain, fewer distractors, a clearer request), without saying how to solve it, and submit it again "
+                     "under the same name; a counted revision replaces this one.")
     elif report.get("uncounted"):
-        lines.append(f"- accepted, but it does not count: {report['uncounted']}. The model the data is for can already do "
-                     "this work, so it learns little from it. Make the task harder where the student's transcripts show it "
-                     "found the work easy, and submit it again under the same name; a counted revision replaces this one.")
+        lines.append(f"- accepted, but it does not count: {report['uncounted']}. The model can already do this work, so it "
+                     "learns little from it. Make the task harder where the transcripts show the work came easy, and "
+                     "submit it again under the same name; a counted revision replaces this one.")
     if report["status"] == "unscored":
         lines.append("Not scored because a service failed, not because of the task. Submit the same task again to continue; "
                      "what was already judged is kept.")

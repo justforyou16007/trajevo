@@ -349,6 +349,8 @@ def reason_of(item: dict) -> str:
     """Why a rejected submission was rejected, in a few words."""
     if not (item.get("check") or {}).get("passed", True):
         return "copy check"
+    if not (item.get("siblings") or {}).get("passed", True):
+        return "repeats an accepted task"
     review = item.get("review") or {}
     if review.get("graded") and not review.get("passed"):
         return "review: " + ", ".join(entry["criterion"] for entry in review.get("failed", []))

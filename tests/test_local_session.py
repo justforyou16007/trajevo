@@ -145,3 +145,15 @@ def test_npm_shims_resolve_to_the_program_they_run(tmp_path, monkeypatch):
     monkeypatch.setattr("shutil.which", lambda name: None)
     with pytest.raises(ConfigError, match="not found"):
         resolve(["claude"])
+
+
+async def test_sessions_autocompact_tokens_injected_for_claude_code(tmp_path):
+    from trajevo.agents.deployment import Deployment
+    from trajevo.agents.host import host_session
+    cfg = config(sessions={"autocompact_tokens": 200000})
+    store = Store.create(tmp_path / "runs/r", cfg, "req")
+    store.data["services"] = {"gateway": {"port": 1}}
+    dep = Deployment(store, cfg)
+    await host_session(dep, "a-a001", "producer", (), "a-a001-producer", tmp_path / "w", "t")
+    env = json.loads((store.layout.env / "a-a001.json").read_text(encoding="utf-8"))
+    assert env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "200000"
