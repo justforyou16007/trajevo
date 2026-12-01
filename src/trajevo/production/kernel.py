@@ -26,7 +26,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 
 from trajevo.core.config import Config, ConfigError
@@ -38,6 +38,13 @@ OPERATOR = re.compile(r"^(\d+)_([A-Za-z][A-Za-z0-9_]*)$")
 # A reference names its case file in its own source, or derives it from its own filename. The
 # literals are what can be read without running it, and running it needs torch and a device.
 NAMED_CASES = re.compile(r"""["']([A-Za-z0-9_.-]+\.json)["']""")
+# How an operator's output is compared, declared by its case file in a top-level `type`. The two
+# are the comparison methods the benchmark's verifier has: within tolerances that depend on the
+# dtype, or bit for bit. A case file that says nothing is compared within tolerances, which is the
+# forgiving direction: judging a computing operator bit for bit would reject every correct kernel,
+# while comparing a data-moving one within tolerances only accepts a kernel that is already exact.
+TYPES = {"compute": False, "non_compute": True}
+DEFAULT_TYPE = "compute"
 WORKDIR = "/app"
 EVAL_DIR = "/opt/trajevo/ascend-eval"
 GPUCTL = "/opt/trajevo/gpuctl.py"
@@ -57,11 +64,14 @@ class Operator:
     # Case files it names that are nowhere in the seed directory. Such a problem cannot run at all,
     # here or in the benchmark it came from.
     absent: tuple[str, ...] = ()
-    # Judge it bit for bit instead of within tolerances. The benchmark does not label its
-    # operators, so this is the importer's to declare: the name cannot be read for it (an
-    # `AddRmsNormCast` computes, and a `broadcast_tensors` only holds `cast` by accident), and
-    # guessing it wrong in this direction rejects every correct floating-point kernel.
-    non_compute: bool = False
+    # What its case file says it is, which decides how its output is compared. Never read from the
+    # operator's name: an `AddRmsNormCast` computes, and a `broadcast_tensors` holds `cast` by
+    # accident.
+    type: str = DEFAULT_TYPE
+
+    @property
+    def non_compute(self) -> bool:
+        return TYPES[self.type]
 
     def case_names(self) -> list[str]:
         """What to call this operator's own case file. A reference that names it asks for
@@ -69,6 +79,32 @@ class Operator:
         the verifier requires the reference to be called `model.py`. Writing the one file under both
         names serves either without editing a reference we keep verbatim."""
         return sorted({self.cases.name, Path(REFERENCE).with_suffix(".json").name})
+
+
+def declared_type(cases: Path) -> str:
+    """What the case file says this operator is. Every case must say the same thing, or nothing:
+    the comparison is chosen once for the whole run of them, so two answers have no meaning and
+    picking one of them would be the guess this field exists to remove."""
+    said = set()
+    for number, line in enumerate(cases.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError as exc:
+            raise ConfigError(f"{cases.name} line {number} is not readable JSON: {exc}") from exc
+        if isinstance(row, dict) and "type" in row:
+            said.add(row["type"])
+    if not said:
+        return DEFAULT_TYPE
+    if len(said) > 1:
+        raise ConfigError(f"{cases.name} declares more than one type ({', '.join(sorted(map(str, said)))}); "
+                          "the comparison is chosen once for all of its cases")
+    kind = said.pop()
+    if kind not in TYPES:
+        raise ConfigError(f"{cases.name} declares type {kind!r}; the comparisons the verifier has are "
+                          f"{', '.join(sorted(TYPES))}")
+    return kind
 
 
 def operators(directory: Path) -> list[Operator]:
@@ -84,6 +120,7 @@ def operators(directory: Path) -> list[Operator]:
         named = set(NAMED_CASES.findall(reference.read_text(encoding="utf-8", errors="replace")))
         wanted = sorted(named - {cases.name})
         found.append(Operator(name=reference.stem, reference=reference, cases=cases,
+                              type=declared_type(cases),
                               also=tuple(directory / name for name in wanted if (directory / name).is_file()),
                               absent=tuple(name for name in wanted if not (directory / name).is_file())))
     if not found:
@@ -195,7 +232,7 @@ def package(operator: Operator, destination: Path, base: str, resources: Path, s
     write_text(task / "task.toml", task_toml(operator, settings))
     write_text(task / "instruction.md", instruction(operator))
     write_json(task / "trajevo.json", {"source": "benchmark", "operator": operator.name,
-                                       "non_compute": operator.non_compute})
+                                       "type": operator.type})
 
     shutil.copy2(operator.reference, environment / REFERENCE)
     for name in operator.case_names():
@@ -230,8 +267,8 @@ def package(operator: Operator, destination: Path, base: str, resources: Path, s
     for other in operator.also:
         shutil.copy2(other, tests / "task" / other.name)
     write_text(tests / "task/operator", operator.name + "\n")
-    if operator.non_compute:
-        write_text(tests / "task/non-compute", "")
+    # The verifier reads what the operator is, rather than a flag someone set for it.
+    write_text(tests / "task/type", operator.type + "\n")
     shutil.copy2(resources / "kernel/verify.py", tests / "verify.py")
     shutil.copytree(resources / "kernel/eval", tests / "eval")
     shutil.copy2(resources / "devices/gpuctl.py", tests / "gpuctl.py")
@@ -262,12 +299,10 @@ def imported(task: Path) -> dict | None:
     return data if isinstance(data, dict) and data.get("source") == "benchmark" else None
 
 
-def chosen(found: list[Operator], only: list[str] | None, limit: int | None,
-           exact: list[str] | None = None) -> list[Operator]:
-    """The problems this import takes: those named, else the first `limit` of them. `exact` names
-    the ones judged bit for bit."""
+def chosen(found: list[Operator], only: list[str] | None, limit: int | None) -> list[Operator]:
+    """The problems this import takes: those named, else the first `limit` of them."""
     by_name = {operator.name: operator for operator in found}
-    if unknown := [name for name in (*(only or ()), *(exact or ())) if name not in by_name]:
+    if unknown := [name for name in (only or ()) if name not in by_name]:
         raise ConfigError(f"no such operator in the seed directory: {', '.join(sorted(set(unknown)))}; "
                           f"it holds {len(found)}, starting {', '.join(o.name for o in found[:5])}")
     if named := [by_name[name] for name in (only or ()) if by_name[name].absent]:
@@ -275,10 +310,7 @@ def chosen(found: list[Operator], only: list[str] | None, limit: int | None,
             f"{op.name} cannot run: its reference reads {', '.join(op.absent)}, which is not in the "
             "seed directory (the benchmark is missing it too)" for op in named))
     whole = found[:limit] if limit else found
-    taken = [by_name[name] for name in only] if only else [op for op in whole if not op.absent]
-    bit_exact = set(exact or ())
-    return [replace(operator, non_compute=True) if operator.name in bit_exact else operator
-            for operator in taken]
+    return [by_name[name] for name in only] if only else [op for op in whole if not op.absent]
 
 
 def trouble(report: dict) -> str:
@@ -299,8 +331,7 @@ def trouble(report: dict) -> str:
 
 
 async def import_tasks(store, config: Config, direction: str, source: Path, base: str,
-                       only: list[str] | None = None, limit: int | None = None,
-                       non_compute: list[str] | None = None) -> dict:
+                       only: list[str] | None = None, limit: int | None = None) -> dict:
     """Write a package per problem and hand each in. Each is evaluated on its own, so one that the
     solver cannot do leaves the rest alone, and the run's report reads the same as any other."""
     from trajevo.agents.deployment import ASSETS
@@ -315,7 +346,7 @@ async def import_tasks(store, config: Config, direction: str, source: Path, base
         raise ConfigError(f"the base image {base} is not approved; add it to harbor.approved_images "
                           f"(now: {', '.join(sorted(approved))})")
     every = operators(source)
-    picked = chosen(every, only, limit, non_compute)
+    picked = chosen(every, only, limit)
     unusable = [op.name for op in every if op.absent and op not in picked]
     workspace = store.workspace(direction) / "tasks"
     workspace.mkdir(parents=True, exist_ok=True)
@@ -324,8 +355,9 @@ async def import_tasks(store, config: Config, direction: str, source: Path, base
     for operator in picked:
         task = package(operator, workspace, base, ASSETS, config)
         report = await submission.submit(direction, task)
-        results.append({"operator": operator.name, "status": report.get("status"),
-                        "revision": report.get("key"), "why": trouble(report)})
+        results.append({"operator": operator.name, "type": operator.type,
+                        "status": report.get("status"), "revision": report.get("key"),
+                        "why": trouble(report)})
     return {"direction": direction, "from": str(source), "base": base,
             "imported": len(results), "tasks": results,
             # Named rather than quietly dropped: judged as tasks they would read as the solver

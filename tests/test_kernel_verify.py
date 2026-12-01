@@ -42,13 +42,16 @@ raise SystemExit(0)
     path.chmod(0o755)
 
 
-def layout(tmp_path: Path, delivered: bool = True, kernel_files: bool = True) -> dict[str, Path]:
+def layout(tmp_path: Path, delivered: bool = True, kernel_files: bool = True,
+           kind: str | None = "compute") -> dict[str, Path]:
     task, artifacts, eval_dir = tmp_path / "task", tmp_path / "artifacts", tmp_path / "eval"
     for directory in (task, artifacts, eval_dir):
         directory.mkdir(parents=True, exist_ok=True)
     (task / "model.py").write_text("class Model: pass\n", encoding="utf-8")
     (task / "10_Relu.json").write_text('{"inputs": []}\n', encoding="utf-8")
     (task / "operator").write_text("10_Relu\n", encoding="utf-8")
+    if kind is not None:
+        (task / "type").write_text(kind + "\n", encoding="utf-8")
     (eval_dir / AST_CHECK).write_text("# upstream\n", encoding="utf-8")
     (eval_dir / EVALUATE).write_text("# upstream\n", encoding="utf-8")
     if delivered:
@@ -146,3 +149,31 @@ def test_a_wrong_answer_never_reads_as_the_grader_failing(tmp_path):
     judge(tmp_path, {AST_CHECK: 0, EVALUATE: 1})
     details = json.loads((tmp_path / "logs/verifier/reward-details.json").read_text())
     assert "reason" in details and not {"error", "errors"} & set(details)
+
+
+def asked_of_the_device(tmp_path: Path) -> list[list[str]]:
+    return [c for c in calls(tmp_path) if c and c[0] == "exec"]
+
+
+def test_the_declared_type_chooses_the_comparison(tmp_path):
+    """`non_compute` means bit for bit; the upstream verifier takes that as a flag."""
+    judge(tmp_path, {AST_CHECK: 0, EVALUATE: 0}, kind="non_compute")
+    measuring = [c for c in asked_of_the_device(tmp_path) if any(EVALUATE in part for part in c)][0]
+    assert "--non-compute" in measuring
+
+
+def test_without_that_type_the_comparison_is_within_tolerances(tmp_path):
+    """Which never rejects a kernel that is already exact, so it is the safe thing to default to."""
+    for kind in ("compute", None):  # declared, and a package that says nothing
+        spot = tmp_path / str(kind)
+        spot.mkdir()
+        judge(spot, {AST_CHECK: 0, EVALUATE: 0}, kind=kind)
+        measuring = [c for c in asked_of_the_device(spot) if any(EVALUATE in part for part in c)][0]
+        assert "--non-compute" not in measuring
+
+
+def test_a_type_naming_no_comparison_leaves_the_task_unscored(tmp_path):
+    """Acting on it would mean picking a comparison for it, which is the guess the field removes."""
+    code, output, scored = judge(tmp_path, {AST_CHECK: 0, EVALUATE: 0}, kind="bitwise")
+    assert code == INFRASTRUCTURE and scored is None
+    assert "names no comparison" in output

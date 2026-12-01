@@ -105,7 +105,26 @@ trajevo import ops-1 ops \
 
 `import` 逐道题打包、提交、等判分，返回每道题的结论和不通过的原因。不给 `--only` 就取整个目录，`--limit N` 取前 N 道。
 
-搬移类算子（Cast、Memcpy 之类）要逐位比对而不是按容差，用 `--non-compute 7_Cast,10_Ccopy` 点名。**默认不开**，而且不按名字猜：`AddRmsNormCast` 名字里有 Cast 但它是计算融合算子，`broadcast_tensors` 里的 "cast" 纯属巧合——把一个浮点算子当成逐位比对，等于拒掉每一个正确的 kernel；反过来漏标只是对少数几个算子宽松了一点。两种错的代价不对等，所以默认取安全的那边。
+### 怎么比对，由用例数据说了算
+
+搬移类算子（Cast、Memcpy 之类）要逐位比对，计算类按容差比对。**这件事由用例文件自己声明**，在用例行里加一个顶层 `type` 字段：
+
+```json
+{"type": "non_compute", "inputs": [{"name": "x", "type": "tensor", "dtype": "float16", "shape": [3]}]}
+```
+
+| `type` | 比对方法 |
+| --- | --- |
+| `compute`（不写时的默认） | 三项容差判定：逐元素 allclose、分桶匹配率、平均相对误差，阈值按 dtype 取 |
+| `non_compute` | 逐位完全一致 |
+
+一个算子的所有用例行要么都不写，要么写同一个值——比对方法是对整组用例选一次的，两个答案没有意义，从中挑一个就又变成猜了。写了不认识的值会在导入时报错，不会悄悄按默认处理。
+
+**为什么不从算子名推断**：`AddRmsNormCast` 名字里有 Cast，但它是计算融合算子，浮点 RmsNorm 永远不可能逐位相等；`broadcast_tensors` 里的 "cast" 来自 broad**cast**，纯属巧合。
+
+**为什么默认是容差**：两种错的代价不对等。把计算算子当成逐位比对，会拒掉每一个正确的 kernel；把搬移算子按容差比对，只是接受了一个本来就精确的结果。默认取不会误伤的那边。
+
+benchmark 自带的 1009 个算子都没有声明 `type`，所以全部按容差比对。要改某个算子，在你自己那份种子目录的用例文件里加这个字段即可。
 
 种子目录里一道题是并排的两个文件：`<id>_<Name>.py`（PyTorch 参考实现，`Model` 和 `get_input_groups()` 定义了这个算子要做什么）和 `<id>_<Name>.json`（要支持的 shape 和 dtype）。配不成对的文件、以及 benchmark 放在旁边的 `*_all_case.json`，都不算题。
 

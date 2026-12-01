@@ -89,7 +89,12 @@ def assemble(work: Path) -> str | None:
     return None
 
 
-def judge(work: Path, operator: str, non_compute: bool) -> tuple[bool, str]:
+# What each operator type asks the upstream verifier for. The type is declared by the case data;
+# nothing here reads an operator's name.
+COMPARISONS = {"compute": [], "non_compute": ["--non-compute"]}
+
+
+def judge(work: Path, operator: str, kind: str) -> tuple[bool, str]:
     """Borrow a device, run the upstream scripts there, and say what they said."""
     gpuctl("acquire")
     try:
@@ -100,10 +105,8 @@ def judge(work: Path, operator: str, non_compute: bool) -> tuple[bool, str]:
                               "/work/eval/validate_ascendc_impl.py", f"{remote}/model_new_ascendc.py")
         if code != 0:
             return False, f"the implementation does not use an AscendC kernel:\n{output.strip()[-2000:]}"
-        argv = ["exec", "--timeout", "5400", "--", "bash", "/work/eval/evaluate_ascendc.sh", remote]
-        if non_compute:
-            argv.append("--non-compute")
-        code, output = gpuctl(*argv)
+        code, output = gpuctl("exec", "--timeout", "5400", "--", "bash",
+                              "/work/eval/evaluate_ascendc.sh", remote, *COMPARISONS[kind])
         return code == 0, output.strip()[-6000:]
     finally:
         # The device goes back even when the judging raised; the next task is already waiting.
@@ -121,6 +124,17 @@ def write(passed: bool, reason: str) -> None:
                                   "partial_credit": float(passed)}) + "\n", encoding="utf-8")
     DETAILS.write_text(json.dumps({"passed": passed, "reason": reason}, ensure_ascii=False) + "\n",
                        encoding="utf-8")
+
+
+def operator_type() -> str:
+    """How this operator's output is compared, as its case data declared it: within tolerances
+    (`compute`) or bit for bit (`non_compute`). A package that says nothing is compared within
+    tolerances, which never rejects a kernel that is already exact."""
+    marker = TASK / "type"
+    kind = marker.read_text(encoding="utf-8").strip() if marker.is_file() else "compute"
+    if kind not in COMPARISONS:
+        raise Infrastructure(f"the task declares type {kind!r}, which names no comparison here")
+    return kind
 
 
 def operator_name() -> str:
@@ -143,7 +157,7 @@ def main() -> int:
             write(False, problem)  # the agent delivered nothing to judge: a failed task, not a broken one
             print(problem)
             return 0
-        passed, reason = judge(work, operator, (TASK / "non-compute").is_file())
+        passed, reason = judge(work, operator, operator_type())
     except Infrastructure as exc:
         print(f"INFRASTRUCTURE ERROR: {exc}", file=sys.stderr)
         return INFRASTRUCTURE

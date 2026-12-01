@@ -34,9 +34,11 @@ Changes gather under `[Unreleased]`; a release is one `Release X.Y.Z` commit, ta
   上零误杀、零漏网。
 
 ### Changed
-- **逐位比对改成显式声明**（`trajevo import --non-compute <算子名>`），不再按算子名含 cast/copy 猜。
-  `AddRmsNormCast` 是计算融合算子，`broadcast_tensors` 里的 "cast" 纯属巧合；把浮点算子当成逐位比对
-  会拒掉每一个正确的 kernel，而漏标只是对少数算子宽松一点——两种错的代价不对等。
+- **比对方法由用例数据声明**：用例行里的顶层 `type` 字段（`compute` 按容差、`non_compute` 逐位），
+  不写时按容差。不再从算子名推断（`AddRmsNormCast` 是计算融合算子，`broadcast_tensors` 里的 "cast"
+  纯属巧合），也不再由命令行传——声明跟着数据走，而不是每次重敲一遍。一个算子的所有用例行要么都不写、
+  要么写同一个值：比对方法对整组用例只选一次，从两个答案里挑一个就又变成猜了。写了不认识的值会在
+  导入时报错，验证器拿到不认识的值则留作未评分，都不会悄悄按默认处理。
 
 ### Features
 - **原题直采**（`trajevo import`）：方向写 `"source": "import"` 就不派出题会话（下个版本给它自己的

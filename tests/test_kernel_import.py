@@ -108,25 +108,44 @@ def test_both_sides_are_told_how_to_reach_the_broker(tmp_path):
         assert side["env"]["GPUD_TOKEN"] == "${TRAJEVO_GPUD_TOKEN}"
 
 
-def test_bit_exact_judging_is_declared_not_guessed(tmp_path):
-    """The benchmark does not label its operators, and a name cannot be read for it: an
-    `AddRmsNormCast` computes, and a `broadcast_tensors` only holds `cast` by accident. Guessing it
-    wrong this way rejects every correct floating-point kernel."""
-    found = kernel.operators(benchmark(tmp_path, names=("7_Cast", "29_AddRmsNormCast", "10_Relu")))
-    assert not any(o.non_compute for o in found)  # nothing is bit-exact unless the import says so
-    picked = kernel.chosen(found, None, None, exact=["7_Cast"])
-    marked = {o.name: o.non_compute for o in picked}
-    assert marked == {"7_Cast": True, "29_AddRmsNormCast": False, "10_Relu": False}
-    packages = {o.name: kernel.package(o, tmp_path / "tasks", "b:1", ASSETS, config()) for o in picked}
-    assert (packages["7_Cast"] / "tests/task/non-compute").is_file()
-    assert not (packages["29_AddRmsNormCast"] / "tests/task/non-compute").exists()
+def test_the_case_data_says_how_its_output_is_compared(tmp_path):
+    """Never the operator's name: an `AddRmsNormCast` computes, and a `broadcast_tensors` holds
+    `cast` by accident. Judging a computing operator bit for bit rejects every correct kernel."""
+    directory = benchmark(tmp_path, names=("7_Cast", "29_AddRmsNormCast", "10_Relu"))
+    (directory / "7_Cast.json").write_text(
+        '{"type": "non_compute", "inputs": [{"name": "x", "type": "tensor", "dtype": "float16", "shape": [3]}]}\n',
+        encoding="utf-8")
+    found = {o.name: o for o in kernel.operators(directory)}
+    assert found["7_Cast"].type == "non_compute" and found["7_Cast"].non_compute
+    # Names that look like the other kind change nothing; saying nothing means tolerances.
+    assert found["29_AddRmsNormCast"].type == "compute" and not found["29_AddRmsNormCast"].non_compute
+    assert found["10_Relu"].type == "compute"
+    packages = {name: kernel.package(o, tmp_path / "tasks", "b:1", ASSETS, config())
+                for name, o in found.items()}
+    assert (packages["7_Cast"] / "tests/task/type").read_text().strip() == "non_compute"
+    assert (packages["29_AddRmsNormCast"] / "tests/task/type").read_text().strip() == "compute"
     assert "bit for bit" in (packages["7_Cast"] / "instruction.md").read_text()
+
+
+def test_case_data_that_cannot_be_acted_on_is_refused(tmp_path):
+    directory = benchmark(tmp_path, names=("7_Cast",))
+    line = '{"type": %s, "inputs": []}\n'
+    (directory / "7_Cast.json").write_text(line % '"bitwise"', encoding="utf-8")
+    with pytest.raises(ConfigError, match="declares type 'bitwise'; the comparisons the verifier has"):
+        kernel.operators(directory)
+    # The comparison is chosen once for all of an operator's cases, so two answers have no meaning.
+    (directory / "7_Cast.json").write_text(line % '"compute"' + line % '"non_compute"', encoding="utf-8")
+    with pytest.raises(ConfigError, match="declares more than one type"):
+        kernel.operators(directory)
+    (directory / "7_Cast.json").write_text("{not json}\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="line 1 is not readable JSON"):
+        kernel.operators(directory)
 
 
 def test_a_package_says_where_it_came_from(tmp_path):
     operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
     task = kernel.package(operator, tmp_path / "tasks", "b:1", ASSETS, config())
-    assert kernel.imported(task) == {"source": "benchmark", "operator": "10_Relu", "non_compute": False}
+    assert kernel.imported(task) == {"source": "benchmark", "operator": "10_Relu", "type": "compute"}
     assert kernel.imported(tmp_path) is None  # a task a producer wrote says nothing
 
 
