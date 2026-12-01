@@ -20,7 +20,9 @@ There are two tracks, chosen by what the data should teach:
 
 The whole flow, how each track works and what every step leaves behind are in
 [docs/workflow.md](docs/workflow.md) (Chinese); the architecture in [docs/architecture.md](docs/architecture.md); processes,
-storage formats and algorithms in [docs/internals.md](docs/internals.md).
+storage formats and algorithms in [docs/internals.md](docs/internals.md). Configuring and running
+the Ascend operator tasks (problems taken straight from a benchmark, judged on a borrowed
+accelerator) is in [docs/kernel.md](docs/kernel.md).
 
 ## Install and configure
 

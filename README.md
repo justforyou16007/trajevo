@@ -8,7 +8,7 @@
 - **自建 harness 线**（练特定领域的工具调用：选对工具、参数准确、链式依赖、先查再改、报错恢复、守政策、向客户澄清）：解题 agent 只有系统提示和业务工具，没有终端、文件，长上下文也不压缩，所以题目难在工具怎么用，并且在一段对话内能完成。环境是出题会话写的 MCP 工具服务加业务状态，在运行的测评容器里执行。
 - **Harbor 线**（需要终端、文件系统、真实软件或长程工作的任务）：按配置的 harness（Claude Code、Codex 等）解题，Harbor 负责每个任务的容器、参考解、空操作和独立验证。
 
-详细流程、两条线怎么做、每一步的输出见 [docs/workflow.md](docs/workflow.md)；架构见 [docs/architecture.md](docs/architecture.md)；进程、存储格式和算法等实现细节见 [docs/internals.md](docs/internals.md)。
+详细流程、两条线怎么做、每一步的输出见 [docs/workflow.md](docs/workflow.md)；架构见 [docs/architecture.md](docs/architecture.md)；进程、存储格式和算法等实现细节见 [docs/internals.md](docs/internals.md)。昇腾算子题（题目直接取自 benchmark，判分在租借的加速器上）的配置与使用见 [docs/kernel.md](docs/kernel.md)。
 
 ## 安装与配置
 

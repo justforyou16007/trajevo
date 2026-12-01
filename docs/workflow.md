@@ -207,6 +207,8 @@ evidence/evaluations/<revision>/
 
 ## 5b. 原题直采：算子题
 
+配置和一步步怎么跑见 [kernel.md](kernel.md)。
+
 有些方向的题不是出出来的，是现成的。算子 benchmark 已经有上千道题，运行的价值在于解它们的轨迹，而不是题本身。这样的方向在 `plan.json` 里写 `"source": "import"`：它**不派出题会话**（下个版本会给它自己的 build 和 derive 派单），题由 `trajevo import` 从种子目录机械地打包进来。
 
 ```bash
