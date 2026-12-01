@@ -118,7 +118,7 @@ class Layout:
 
     @property
     def trial_calls(self) -> Path:
-        """Model calls of solver, student, simulated user and judge: what trajectories are made of."""
+        """Model calls of solver, simulated user and judge: what trajectories are made of."""
         return self.evidence / "model-calls"
 
     @property
@@ -239,11 +239,15 @@ def run_dirs(project: Path) -> list[Path]:
 
 
 # Limits that may change when a run continues; nothing they produce depends on them.
-ADJUSTABLE = {"paseo": ("max_runs",), "sessions": ("max_running", "poll_s"), "harbor": ("timeout_s", "concurrency"),
+ADJUSTABLE = {"paseo": ("max_runs",), "sessions": ("max_running", "poll_s", "autocompact_tokens"),
+              "harbor": ("timeout_s", "concurrency"),
               "harness": ("timeout_s", "concurrency"),
               "budget": ("seconds", "evaluations", "author_nudges", "infrastructure_retries", "unfinished_assignments"),
               "assignments": ("max_revisions", "extra_revisions", "decide_minutes", "remind_minutes", "backstop_minutes",
-                              "grace_minutes", "max_depth", "saturation", "over_share")}
+                              "grace_minutes", "max_depth", "max_family_descendants", "saturation", "over_share",
+                              "salvage_enabled", "salvage_max_revisions", "salvage_backstop_minutes",
+                              "tasks_per_session", "session_reuse_max_tokens"),
+              "export": ("max_reasoning_chars",)}  # what the export holds of the tries; production is the same
 
 
 def tree_digest(root: Path, skip: tuple[str, ...] = ()) -> str:
@@ -445,11 +449,17 @@ class Store:
 
     def submission(self, key: str) -> dict | None:
         path = self.layout.submissions / f"{key}.json"
-        try:
-            stat = path.stat()
-            return json.loads(self._text(path.name, str(path), (stat.st_size, stat.st_mtime_ns)))
-        except FileNotFoundError:
-            return None
+        for attempt in range(20):
+            try:
+                stat = path.stat()
+                return json.loads(self._text(path.name, str(path), (stat.st_size, stat.st_mtime_ns)))
+            except FileNotFoundError:
+                return None
+            except PermissionError:  # Windows: another process is replacing it this instant
+                if os.name != "nt" or attempt == 19:
+                    raise
+                time.sleep(0.05)
+        return None
 
     def save_submission(self, key: str, data: dict) -> None:
         write_json(self.layout.submissions / f"{key}.json", data)

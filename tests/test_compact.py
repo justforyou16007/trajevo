@@ -75,3 +75,16 @@ def test_a_number_never_stands_for_a_boolean():
     expand(lines)
     assert [line["request"] for line in lines] == requests
     assert type(lines[1]["request"]["tools"][0]["enum"][0]) is int and lines[1]["request"]["messages"][0]["content"][0] is True
+
+
+def test_malformed_delta_is_marked_missing_request_base():
+    entries = [
+        {"seq": 0, "request": {"model": "m", "messages": [{"role": "user", "content": "hi"}]}},
+        {"seq": 1, "request": {"messages": [{"role": "user", "content": "next"}]},
+         "delta": {"base": 0, "same": ["missing_key"], "prefix": {"messages": 1}}},
+        {"seq": 2, "request": {"messages": [{"role": "user", "content": "next"}]},
+         "delta": {"base": 0, "same": ["model"], "prefix": {"messages": 99}}},
+    ]
+    expand(entries)
+    assert entries[1].get("missing_request_base") is True
+    assert entries[2].get("missing_request_base") is True

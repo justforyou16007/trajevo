@@ -74,13 +74,22 @@ def snapshot(store: Store) -> dict:
     return {"status": store.data["status"], "progress": progress, "parents": {name: sorted(items) for name, items in parents.items()},
             "counts": {item["id"]: item["count"] for item in store.directions()}, "target": store.target(),
             "blocked": {name: (actors.get(name, {}).get("declared") or {}).get("note", "")
-                        for name, item in store.assignments().items() if item["status"] == "blocked" and not item.get("deciding")},
+                        for name, item in store.assignments().items()
+                        if item["status"] == "blocked" and not item.get("deciding") and not item.get("outage")},
+            "outage": bool(store.data.get("outage")),
             "seeds_dropped": {name: f"{item.get('seed')}: {item.get('note', '')}" for name, item in work.items()
                               if item["kind"] == "adopt" and item["status"] == "unfinished"},
             "saturated": {name: item.get("reason", "") for name, item in (store.data.get("saturated") or {}).items()},
             "failed": {name: actor["failed"] for name, actor in actors.items() if actor.get("failed")},
             "paused": {name: item.get("reason", "") for name, item in (store.data.get("paused") or {}).items()},
-            "unscored": sum(item.get("status") == "unscored" for item in store.submissions().values())}
+            "unscored": sum(item.get("status") == "unscored" for item in store.submissions().values()),
+            "reused": reused_progress(store)}
+
+
+def reused_progress(store: Store) -> dict[str, dict]:
+    """Each direction's reused library tasks and how they fared (`production/reuse.py`)."""
+    from trajevo.production import reuse
+    return {item["id"]: reuse.progress(store, item["id"]) for item in store.directions() if item.get("reuse")}
 
 
 def why_ended(store: Store, status: str) -> str:
@@ -90,7 +99,9 @@ def why_ended(store: Store, status: str) -> str:
     actors = store.data["actors"]
     causes = [f"direction {name} is paused: {item.get('reason', '')}" for name, item in (store.data.get("paused") or {}).items()]
     causes += [f"{name} is blocked: {(actors.get(name, {}).get('declared') or {}).get('note', '')}"
-               for name, item in store.assignments().items() if item["status"] == "blocked"]
+               for name, item in store.assignments().items() if item["status"] == "blocked" and not item.get("outage")]
+    if store.data.get("outage"):
+        causes.append("the model service was down: most sessions' model calls failed")
     causes += [f"{name}: {actor['failed']}" for name, actor in actors.items() if actor.get("failed")][-3:]
     log = store.layout.supervisor_log
     if not causes and log.exists():
@@ -101,14 +112,15 @@ def why_ended(store: Store, status: str) -> str:
 def changes(store: Store, before: dict, after: dict) -> list[tuple[str, str]]:
     """Events worth the desk's attention between two snapshots of one run, as (kind, text)."""
     run_name, found = store.root.name, []
-    if after["status"] != before.get("status") and after["status"] in ENDED:
+    ended_now = after["status"] != before.get("status") and after["status"] in ENDED
+    if ended_now:
         summary = store.layout.export / "summary.json"
         data = read_json(summary) if summary.exists() else {}
         found.append(("run_ended", f"{run_name}: run ended with status {after['status']} ({data.get('accepted_tasks', 0)}/"
                                    f"{data.get('target_tasks') or '-'} accepted tasks, {data.get('n_trajectories', 0)} trajectories)."
                                    + why_ended(store, after["status"])))
     total_before, total_after = sum(before.get("progress", {}).values()), sum(after["progress"].values())
-    if total_after // MILESTONE > total_before // MILESTONE:
+    if not ended_now and total_after // MILESTONE > total_before // MILESTONE:
         shares = ", ".join(f"{name} {count}/{after['counts'].get(name, 0)}" for name, count in sorted(after["progress"].items()))
         found.append(("progress", f"{run_name}: {total_after}/{after.get('target') or '-'} accepted tasks so far ({shares}). "
                                   "Read a few of the newest trajectories in export/ and judge whether they serve the request."))
@@ -124,6 +136,12 @@ def changes(store: Store, before: dict, after: dict) -> list[tuple[str, str]]:
                                                  "directions take its places. Read the failed reports: if its world is used "
                                                  f"up, say what to add (`trajevo tell {run_name} {name} \"...\"`); if it will "
                                                  "not give more, lower its count with `trajevo plan` or add a direction."))
+    if after.get("outage") != before.get("outage", False) and "outage" in before:
+        found.append(("model_outage", f"{run_name}: most sessions' model calls fail at once: the model service is down. "
+                                      "Sessions that fail wait for it (one is tried every 10 minutes) and no new assignment "
+                                      "starts; they are cancelled if it stays down for 4 hours. Nothing to decide unless "
+                                      "the operator can fix the service." if after.get("outage")
+                                      else f"{run_name}: the model service answers again; the waiting sessions go on."))
     for name, note in after["blocked"].items():
         if note != before.get("blocked", {}).get(name):
             found.append(("assignment_blocked", f"{run_name}: assignment {name} is blocked and asks: {note} "
@@ -139,6 +157,15 @@ def changes(store: Store, before: dict, after: dict) -> list[tuple[str, str]]:
             found.append(("seed_dropped", f"{run_name}: {name} could not bring its seed into this run ({note}). Retire "
                                           "the seed in the library if it is not worth another try, or raise the direction's "
                                           "`parents` with `trajevo plan` so a build assignment makes one instead."))
+    for name, tried in after.get("reused", {}).items():
+        earlier = before.get("reused", {}).get(name) or {}
+        if "reused" in before and tried["named"] and not tried["waiting"] and (earlier.get("waiting") or earlier.get("named") != tried["named"]):
+            why = f"; rejected for {tried['reasons']}" if tried["reasons"] else ""
+            found.append(("reuse_judged", f"{run_name}: direction {name} has tried again all {tried['named']} library tasks it "
+                                          f"reuses: {tried['accepted']} accepted, {tried['rejected']} rejected, "
+                                          f"{tried['refused']} refused{why}. Read a few rejected reports: an item that no "
+                                          "longer holds up can be retired (`trajevo library retire`); the places it leaves "
+                                          "go to the direction's producers."))
     for name, reason in after.get("paused", {}).items():
         if name not in before.get("paused", {}):
             found.append(("direction_stuck", f"{run_name}: direction {name} gets no new assignments: {reason}. "

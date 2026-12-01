@@ -218,3 +218,47 @@ async def test_the_desk_gateway_keeps_one_port_across_restarts(project, monkeypa
     started = next(argv for argv in calls if argv[1] == "run")
     assert ["docker", "rm", "-f", fresh_name] in calls and service["port"] == kept
     assert "type=bind,source=" + str(fresh.layout.trial_calls) + ",target=/records/trials" in started
+
+
+def test_the_run_report_says_how_the_models_passing_tries_work():
+    from trajevo.interfaces.digest import style
+    tries = lambda reasoning, calls: [{"passed": True, "assistant_turns": 10, "reasoning_chars": reasoning, "agent_tool_calls": calls},
+                                      {"passed": False, "assistant_turns": 50, "reasoning_chars": 99999, "agent_tool_calls": 50}]
+    accepted = [{"direction": "ops", "attempts": tries(17000, 28)}, {"direction": "ops", "attempts": tries(3000, 20)}]
+    assert style(accepted, "ops") == "passing tries: 1000 characters of reasoning a reply, 24 tool calls a try"
+    assert style(accepted, "other") == ""
+
+
+def test_prune_checks_skips_actively_locked_directories(tmp_path):
+    import os
+    from filelock import FileLock
+    from trajevo.cli import _prune_checks
+    checks = tmp_path / "checks"
+    checks.mkdir()
+    locked_dir = checks / "d-000"
+    locked_dir.mkdir()
+    lock = FileLock(str(locked_dir / ".active.lock"), timeout=0)
+    lock.acquire()
+    try:
+        for i in range(1, 12):
+            d = checks / f"d-{i:03}"
+            d.mkdir()
+            (d / "x.txt").write_text("ok", encoding="utf-8")
+            os.utime(d, (1000 + i, 1000 + i))
+        os.utime(locked_dir, (500, 500))  # oldest mtime, yet actively held
+        _prune_checks(checks, keep=4)
+        assert locked_dir.is_dir()  # protected despite being oldest
+        assert len([p for p in checks.iterdir() if p.is_dir()]) == 5  # 4 newest + 1 active
+    finally:
+        lock.release()
+
+
+def test_digest_reports_unknown_demand_when_demand_fails(tmp_path, monkeypatch):
+    from conftest import config, run_at
+    from trajevo.interfaces import digest
+    store = run_at(tmp_path, directions=[{"id": "a", "title": "A", "brief": "b", "count": 2}])
+    monkeypatch.setattr(digest, "demand", lambda s, c: (_ for _ in ()).throw(RuntimeError("boom")))
+    text = digest.report(store, config(), 0, {})
+    assert "could not be counted" in text
+    assert "waiting assignments could not be measured" in text
+    assert "every assignment that can start has a place" not in text

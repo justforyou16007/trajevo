@@ -29,6 +29,7 @@ UNSCORED = ("model_error",)
 SERVICE_FAILURES = ("urllib.error", "HTTPError", "URLError", "TimeoutError", "ConnectionError", "socket.timeout",
                     "RemoteDisconnected", "JSONDecodeError")
 CHECK_LIMITS = {"max_tool_calls": 1000, "max_user_turns": 30, "max_tool_result_chars": 20000, "max_context_tokens": 131072}
+ABLATION_STEPS = 40  # reference steps replayed without, at most; a longer reference has the rest unchecked
 
 
 def authored_failure(output: str) -> bool:
@@ -44,7 +45,7 @@ def clip(text: str, limit: int = 4000) -> str:
 def exported(directory: Path) -> dict[str, str]:
     """What a trial's environment exported, for comparing repeated runs."""
     return {relative: file_digest(path) for relative, path, kind in walk_tree(directory)
-            if kind == FILE and relative != "result.json"}
+            if kind == FILE and relative != "result.json" and not relative.startswith(".initial/")}
 
 
 class Trials:
@@ -85,7 +86,8 @@ class Trials:
         keys: dict = {}
         harness = self.config.harness
         if mode in ("tool_calling", "conversation"):
-            extra = harness.reasoning_off if settings.get("reasoning") == "off" else harness.reasoning_on
+            extra = (harness.reasoning_off if settings.get("reasoning") == "off"
+                     else {**harness.reasoning_on, **harness.effort_fields(settings.get("reasoning_effort"))})
             spec["agent_model"], key = self.model(role, job, extra)
             keys.update(key)
         if mode == "conversation":
@@ -263,6 +265,57 @@ class Trials:
             if mode == "nop" and not verdict.get("graded"):
                 problems.append(f"the verifier could not judge doing nothing: {verdict.get('problem')}")
         return problems
+
+    async def replay_only(self, task: Path, environment_dir: Path, environment: dict, settings: dict, directory: Path) -> dict:
+        """Fast unscored replay of the reference solution only, returning verifier verdict and state diff."""
+        async with self.slot():
+            spec, _ = self.spec("check", task, "replay", environment, {**settings, "max_tool_calls": 1000})
+            label = f"{self.store.data['id']}-replay-{secrets.token_hex(4)}"
+            result, log = await self._run(label, spec, {}, environment_dir, task, directory / "replay" / "out")
+            if result is None or result.get("stop_reason") == "environment_error":
+                return {"problems": [f"replay: {clip(str((result or {}).get('error') or log), 1500)}"], "changed_files": []}
+            verdict = await self.verify(directory / "replay", task, environment_dir, label)
+            problems = []
+            if not verdict.get("passed"):
+                problems.append(f"the reference fails its verifier: {verdict.get('problem') or verdict.get('reason') or ''}\n"
+                                + clip((directory / "replay" / "verifier/test-stdout.txt").read_text(encoding='utf-8', errors='replace'), 1500))
+            before = exported(directory / "replay" / "out" / ".initial") if (directory / "replay" / "out" / ".initial").is_dir() else {}
+            after = exported(directory / "replay" / "out")
+            changed = sorted(name for name in set(before) | set(after) if before.get(name) != after.get(name))
+            return {"problems": problems, "changed_files": changed, "reason": verdict.get("reason")}
+
+    async def ablation(self, task: Path, environment_dir: Path, environment: dict, settings: dict, reference: Path,
+                       directory: Path, *, max_parallel: int = 4) -> dict:
+        """Replay the reference without each of its agent steps in turn (bounded concurrency across
+        trial slots), and find steps whose removal changes exported state while the verifier still
+        passes: work the verifier does not require. A step later steps depend on (the replay fails
+        without it) or that changes nothing (a read) is passed over."""
+        import asyncio
+        steps = load_solution(task).get("steps", [])
+        wanted = exported(reference)
+        indices = [i for i, step in enumerate(steps) if step.get("side", "agent") == "agent"]
+        sem = asyncio.Semaphore(max(1, max_parallel))
+
+        async def check_step(index: int) -> tuple[bool, dict | None]:
+            spec, _ = self.spec("check", task, "replay", environment, {**settings, "max_tool_calls": 1000})
+            spec["task"]["solution"] = {**spec["task"]["solution"], "steps": steps[:index] + steps[index + 1:]}
+            label = f"{self.store.data['id']}-ablate-{secrets.token_hex(4)}"
+            run_dir = directory / f"without-{index + 1:03}"
+            async with sem:
+                async with self.slot():
+                    result, _ = await self._run(label, spec, {}, environment_dir, task, run_dir / "out")
+                    if result is None or result.get("stop_reason") != "replayed" or exported(run_dir / "out") == wanted:
+                        return False, None
+                    verdict = await self.verify(run_dir, task, environment_dir, label)
+            if verdict.get("passed"):
+                return True, {"step": index + 1, "tool": steps[index].get("tool")}
+            return True, None
+
+        results = await asyncio.gather(*(check_step(index) for index in indices[:ABLATION_STEPS]))
+        checked = sum(1 for did, _ in results if did)
+        unrequired = [item for _, item in results if item is not None]
+        return {"steps": len(indices), "checked": checked, "unchecked": max(0, len(indices) - ABLATION_STEPS),
+                "unrequired": unrequired}
 
     async def selftests(self, environment_dir: Path, environment: dict, cases: list[Path], directory: Path) -> list[str]:
         """Every selftest's reference passes, and twice alike."""

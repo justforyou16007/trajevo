@@ -47,7 +47,7 @@ and a first workspace, and a trust entry for the desk directory in `~/.claude.js
 after upgrading TrajEvo or changing `desk.*` or `paseo.command/home`.
 
 The default model is `deepseek-v4.1-flash-1017`. The desk, producer, solver, user and judge roles
-can each use their own model and endpoint; desk and producers run Claude Code (or Codex), the
+can each use their own model and endpoint; the solver is the run's model, whose tries are the data; desk and producers run Claude Code (or Codex), the
 harness solver and simulated user use the model alone, through the OpenAI format by default so
 trajectories carry the reasoning. See [configs](configs/README.md).
 
@@ -60,9 +60,11 @@ flowchart TD
     D -->|new / references / plan / start| S[Supervisor<br/>hands out assignments by load and share]
     S --> B[build assignment<br/>reads the reference, builds the world, makes a parent task]
     S --> V[derive assignment<br/>offline, a new task from an accepted one]
+    S --> R[salvage assignment<br/>offline, rescues an oracle-passing unfinished task]
     S --> A[adopt assignment<br/>offline, brings in a seed from the library]
-    B -->|trajevo submit| E{Evaluation<br/>copy checks · review · reference · nop · solver}
+    B -->|trajevo submit| E{Evaluation<br/>copy checks · review · reference · nop · the model's N tries}
     V -->|trajevo submit| E
+    R -->|trajevo submit| E
     A -->|trajevo submit| E
     E -->|refused: report and transcript| B
     E -->|refused: report and transcript| V
@@ -88,7 +90,8 @@ Say what data you want, from which material, and how much. The desk then works o
    free-text brief per direction (what to read, what to make, what to train, what to watch out for),
    its share of the target (`count`), optionally how far past it it may go (`cap`, twice the share
    by default), how many parent tasks at least (`parents`), and optionally where to start in the
-   library: a `world` of an earlier run and `seeds`, accepted tasks of earlier runs as parents.
+   library: a `world` of an earlier run, `seeds`, accepted tasks of earlier runs as parents, and
+   `reuse`, accepted tasks of earlier runs (or every task of a library world) tried again as they are.
 3. **Produces**: `trajevo start` starts the supervisor, which hands out assignments: each is a
    fresh session (Claude Code or Codex run as CLI processes on the host, without Paseo, followed on
    `trajevo web`) that makes one task with up to three evaluated revisions (when they are used up the session waits,
@@ -99,16 +102,30 @@ Say what data you want, from which material, and how much. The desk then works o
      extends the direction's world (the harness environment, or a Harbor base image with its
      material), writes `summary.md` (what the reference is like, checked against the originals)
      and makes one parent task. One runs per direction at a time: while it has fewer parents than
-     it wants, while it has nothing to derive from, and when its derivations stop working.
+     it wants (outside the final 5% tail of the run target, with room for descendants), while it
+     has nothing to derive from, and when its derivations stop working.
    - Each accepted task starts **derive** assignments at once, beside the direction's next build,
-     several from one task when places allow; their page carries the parent's files and the tools of
-     its world, so the session need not open them one by one. Offline (no network tools, no reference)
-     they copy it and the world it ran on, which they may not change, and make a harder or
-     different task. On the harness track they name the tool-use skill they add; their page lists
-     the tools no accepted task uses yet.
+     several from one task when places allow; parent choice balances width and depth (avoiding
+     linear chains) and caps each root parent family at `assignments.max_family_descendants`
+     descendants across all depths (default 5) to protect diversity. Their workspace carries the
+     parent's files, tools, `parent/solver-summary.md`, `parent/world-index.md` and
+     `parent/tool-examples.md`. Offline (no network tools, no reference) they copy the task and its
+     frozen world (which they may not change) and make structured incremental changes into a harder
+     or different task. On the harness track, a warm Claude Code derive session whose context stays
+     light can directly reuse its live process for up to `assignments.tasks_per_session` tasks
+     (default 2) on the same frozen environment. They name the tool-use skill they add; their page
+     lists the tools no accepted task uses yet.
+   - A **salvage** assignment automatically rescues an earlier unfinished `build`/`derive` task
+     whose last rejected revision already passed `oracle` (and failed `nop` with clean copy checks),
+     using a short fresh-context offline session (`salvage_backstop_minutes` 60,
+     `salvage_max_revisions` 2) that fixes the task in place under the same name.
    - Each seed gets an **adopt** assignment: offline, it hands the seed and its environment in
      again, evaluated in full, changing only what the evaluation asks for. Accepted, it is a parent to derive from; it
      is neither counted among the run's tasks nor exported.
+   - A **reused** task (`reuse`) needs no session: the supervisor hands the library task in as it
+     is, evaluated like any other, then tried by the run's model. Accepted, it counts, is exported
+     and is a parent to derive from; one the review rejects, or whose reference no longer passes,
+     no longer holds up under this TrajEvo.
    - **Places follow what works**: directions below their share first, then those that can take
      more. A direction whose derive assignments keep failing is saturated (its derives wait while a
      build makes a new parent); one whose builds keep failing is paused for the desk. What they
@@ -120,9 +137,9 @@ Say what data you want, from which material, and how much. The desk then works o
    and against the accepted tasks of this run and of earlier runs in the library (the same reference solution, or a request that mostly repeats one, is refused), reviewed by a judge (only "the verifier's demands follow from the description", "the checks are
    decisive" and, for parent tasks, "not a variant of an original" reject; the rest, such as "fits
    the track", is feedback; the judge sees the
-   closest originals), then the reference, doing nothing and the solver run. The report, with the
-   solver's full transcript, goes straight back to the producer, which revises or raises the
-   difficulty.
+   closest originals), then the reference, doing nothing and the run's model (`attempts` tries, at
+   once). The report, with every try's full transcript, goes straight back to the producer, which
+   revises or raises the difficulty.
 5. **Steers**: every 30 minutes of production (`desk.review_minutes`) the run sends the desk a
    report: each direction's accepted and rejected tasks in the interval and why, saturated or
    paused directions, how many assignments wait for a place, those waiting for its decision; and
@@ -147,10 +164,11 @@ against a hash-chained ledger (below).
 - **Overview**: accepted tasks against the target (with the trajectories exported), assignments at work
   against the load, the pace (the last two hours, the average, and the time left at the recent pace), the time so far;
   each direction's share, cap, parents, live work, rejections and whether it is saturated or paused;
+  data profile cards (`directions → environments → tasks → records`) with median, mean, p90, peak (`max`) and histograms;
   the latest run report.
-- **Tasks and sessions**: each direction's tasks as a tree, a derived task under its parent, optionally
-  accepted ones only; a task shows each revision's verdict and why it was refused, its session's
-  transcript and its messages.
+- **Tasks and sessions**: each direction's tasks as a tree, a derived task under its parent, with a fixed header offering
+  "running only", "accepted only", and default-checked "hide cancelled" filters; a task shows each revision's verdict and why it was refused, its session's
+  transcript (including reused host sessions) and its messages.
 - **Training data and files**: the exported training data (`sft.jsonl`, `trajectories.jsonl` and more, each
   explained), and the run's directory to browse, each folder saying what it holds and what kind it is
   (reference, evidence, logs; never `private/`).
@@ -162,7 +180,7 @@ against a hash-chained ledger (below).
 ```bash
 trajevo new <run> --prompt "<request>" --input <path> ...
 trajevo references <run> --texts runs/<run>/references/texts --reason "<what they are>"   # or --none --reason
-trajevo plan <run> plan.json                 # {"target", "directions": [{"id", "title", "brief", "count", "cap", "parents", "world", "seeds"}]}, also while it runs
+trajevo plan <run> plan.json                 # {"target", "directions": [{"id", "title", "brief", "count", "cap", "parents", "world", "seeds", "reuse"}]}, also while it runs
 trajevo start <run>                          # start or continue
 trajevo status [<run>]                       # target, directions, saturation, tool coverage, places wanted, sessions, verdicts, machine, usage
 trajevo events                               # this conversation's unread events
@@ -170,8 +188,8 @@ trajevo tell <run> <direction|assignment> "<message>"   # wakes a stopped run; t
 trajevo end <run> <assignment> --reason "<why>" [--drop-parent]   # end an assignment (and derivation from its parent)
 trajevo load <run> --producers N --trials N --harbor N
 trajevo submit tasks/<name>                  # producer: evaluates and prints the full report
-trajevo check tasks/<name>                   # unscored try (both tracks); --environment environment runs its selftests
-trajevo claim "<what>" / trajevo note "<lesson>"   # producer: claim a topic / share what it learned
+trajevo check tasks/<name> [--replay-only|--ablate]   # unscored try (fast replay+nop by default; --ablate runs concurrent ablation); --environment environment runs selftests
+trajevo claim "<what>" / trajevo claim --check "<idea>" / trajevo note "<lesson>"   # claim a topic / check existing claims / share a lesson
 trajevo base build                           # build assignment: the direction's base/ as the run's Harbor base image
 trajevo done "<why>" / trajevo blocked "<question>"
 trajevo stop <run> / trajevo fork <run> <new>
@@ -184,7 +202,7 @@ trajevo library [list|show <id>|add <run>|add-world <dir> <name>|note <id> "<not
 One supervisor works on a run at a time; `paseo.max_runs` bounds the runs producing at once.
 Changing models or endpoints needs a `fork`; limits (load, time, budget) can change any time.
 
-## Evaluation without buying twice
+## Evaluation: isolation, kept stages and resuming
 
 - **Harness track**: one resident evaluation container per run (the runtime image). Each trial
   enters it with `docker exec` and runs as its own user in its own directory; the environment and
@@ -193,12 +211,13 @@ Changing models or endpoints needs a `fork`; limits (load, time, budget) can cha
   `trajevo load --trials` sets how many run at once.
 - **Harbor track**: each task gets its own containers, the Harbor way; any `harbor lint` finding
   refuses it; `--harbor` sets the concurrency.
-- Every stage (review, reference, nop, each solver attempt) is kept on its own; submitting the same
-  snapshot again returns the earlier verdict, an unscored stage continues where it stopped, and a
-  finished solver run is only verified again. Failing services are retried with backoff; if they
+- Every stage (review, reference, nop, each of the model's tries) is kept on its own, and one
+  that reached a verdict is never run again: submitting the same snapshot returns the earlier
+  verdict, an unscored stage continues where it stopped, and a finished try is only verified again. Failing services are retried with backoff; if they
   still fail the report says "unscored" and submitting again continues it.
-- Every verdict is appended to the run's `evidence/ledger.jsonl` hash chain; export and `status` recheck it,
-  and an edited verdict is not counted.
+- Every verdict is appended to the run's `evidence/ledger.jsonl` hash chain; counting and `status` check the
+  chain, each use of a verdict checks its file, and the final export checks every file: an edited verdict is
+  not exported.
 
 ## Output
 
@@ -215,7 +234,7 @@ runs/<run>/
                   guidance.md; <direction>/<assignment>/: assignment.md, CLAUDE.md, tasks/, and for a derived one
                   environment/ (a copy) and parent/, for an adopted one environment/ (its own) and earlier/
   evidence/       [evidence, never changed once written] frozen tasks/, environments/, bases/; submissions/;
-                  evaluations/ (each stage, reports, solver transcripts); model-calls/ of solvers, students,
+                  evaluations/ (each stage, reports, solver transcripts); model-calls/ of solvers,
                   simulated users and judges; ledger.jsonl
   export/         sft.jsonl, trajectories.jsonl, rollouts.jsonl, tasks/, environments/, bases/ (those used),
                   summary.json, manifest.json (written last: version, run format, configuration hash, harness and
@@ -228,7 +247,14 @@ runs/<run>/
 ```
 
 Each `sft.jsonl` line has `messages` (OpenAI format, assistant messages with `reasoning_content`)
-and `tools`; `meta` records the direction, track, environment and tool calls. A task counts once,
+and `tools`; `meta` records the direction, track, environment, tool calls, how the text divides
+(`sizes`) and, where the recording tells, the turns holding a failed tool call (`failed_call_turns`,
+for a trainer that leaves them out of the loss), and the reasoning effort the task asked of the model
+(`reasoning_effort`, chosen by its producer in `task.json`; null is the model's default). There is one
+model: the run's (`roles.solver`) tries each task `attempts` times, and every try that passes is a record of its own (several of one
+task: train fewer epochs). Its pass rate is the task's difficulty (`pass_rate`); `counted` says
+whether the task counts towards its share (with a `difficulty` threshold, a task found too easy is
+exported but not counted). A task counts once,
 by its latest accepted revision; a seed is not exported (it belongs to the run that made it). The
 export holds only the tasks and environments its records use. Training context comes from the
 gateway's records, never rewritten.

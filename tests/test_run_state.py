@@ -93,8 +93,15 @@ def test_an_edited_verdict_is_noticed(tmp_path):
     good, problems = ledger.trusted(store)
     assert good == {"submissions/a.json", "submissions/b.json"} and problems == []
     write_json(store.layout.submissions / "a.json", {"status": "accepted", "edited": True})
-    good, problems = ledger.trusted(store)
+    assert ledger.trusted(store)[0] == {"submissions/a.json", "submissions/b.json"}  # counting checks the chain only
+    good, problems = ledger.trusted(store, files=True)  # a final export checks every file
     assert good == {"submissions/b.json"} and "submissions/a.json was changed" in problems[0]
+    import os
+    path = store.layout.submissions / "b.json"
+    stat = path.stat()
+    path.write_text(path.read_text().replace("accepted", "rejected"[:8]), encoding="utf-8")
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))  # same size, its time put back
+    assert "submissions/b.json" not in ledger.trusted(store, files=True)[0]  # the final check trusts no cache
     rows = [json.loads(line) for line in (store.layout.ledger).read_text().splitlines()]
     rows[1]["sha256"] = "0" * 64  # rewriting a link breaks the chain from there on
     (store.layout.ledger).write_text("\n".join(json.dumps(row) for row in rows) + "\n")
@@ -153,23 +160,32 @@ def test_the_ledger_is_checked_again_when_it_or_a_verdict_changes(tmp_path):
     ledger.record(store, "ops-a-1", "submission", path)
     assert ledger.trusted(store) == ({"submissions/ops-a-1.json"}, [])
     write_json(path, {"direction": "ops", "task": "a", "status": "accepted", "edited": True})
-    good, problems = ledger.trusted(store)
+    good, problems = ledger.trusted(store, files=True)
     assert good == set() and "changed after the host wrote it" in problems[0]
     rows = (store.layout.ledger).read_text(encoding="utf-8").replace('"stage": "submission"', '"stage": "forged"')
     (store.layout.ledger).write_text(rows, encoding="utf-8")
     assert "the ledger is broken" in ledger.trusted(store)[1][0]
+    # A truncated/corrupt trailing line in the ledger must be reported, never silently skipped.
+    store2 = run_at(tmp_path / "trunc")
+    store2.save_submission("ops-a-1", {"direction": "ops", "task": "a", "status": "accepted"})
+    ledger.record(store2, "ops-a-1", "submission", store2.layout.submissions / "ops-a-1.json")
+    with store2.layout.ledger.open("a", encoding="utf-8") as fh:
+        fh.write('{"seq": 2, "truncated\n')
+    good2, probs2 = ledger.trusted(store2)
+    assert good2 == {"submissions/ops-a-1.json"} and any("unparseable JSON" in p for p in probs2)
 
 
 def test_a_run_continues_under_settings_added_since_it_started(tmp_path):
     cfg = config()
     store = run_at(tmp_path, cfg)
     recorded = store.data["config"]
-    recorded.pop("student")  # as a run started before 2.9 recorded it
-    recorded["harness"].pop("reasoning_on")
+    recorded.pop("difficulty")  # as a run started before 1.1.0 recorded it
+    recorded["export"].pop("max_reasoning_chars")
     store.data["config_sha256"] = "older"
     store.check_config(cfg)  # the new settings at their defaults change nothing it produces with
+    store.check_config(config(export={"max_reasoning_chars": 4000}))  # what the export holds is no production setting
     with pytest.raises(ConfigError, match="fork"):
-        store.check_config(config(roles={"student": {"model": "target"}}))  # a student it never had does
+        store.check_config(config(harness={"attempts": 3}))  # how often the model tries each task is
 
 
 def test_a_run_keeps_each_kind_of_file_in_its_place(tmp_path):
@@ -195,3 +211,20 @@ def test_a_run_keeps_each_kind_of_file_in_its_place(tmp_path):
     assert (store.layout.threads / "ops-a001.jsonl").is_file() and (store.workspace("ops") / "guidance.md").is_file()
     entry = json.loads(store.layout.ledger.read_text(encoding="utf-8").splitlines()[0])
     assert entry["file"] == f"submissions/{key}.json"  # relative to evidence/, where every verdict is
+
+def test_usage_survives_a_recording_renamed_while_it_is_counted(tmp_path, monkeypatch):
+    from pathlib import Path
+    from trajevo.data import export
+    store = run_at(tmp_path)
+    store.layout.trial_calls.mkdir(parents=True, exist_ok=True)
+    gone = store.layout.trial_calls / "k-solver-002.jsonl"
+    gone.write_text("{}\n", encoding="utf-8")
+    real_stat = Path.stat
+
+    def stat(self, *args, **kwargs):
+        if self == gone:  # a trial bought again renamed it after the folder was listed
+            raise FileNotFoundError(str(self))
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    assert export.usage_report(store)["roles"] == {}

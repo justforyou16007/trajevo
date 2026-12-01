@@ -33,6 +33,7 @@
       <div class="tabs" role="tablist" aria-label="运行详情"><button class="tab active" data-tab="overview" role="tab">总览</button><button class="tab" data-tab="tasks" role="tab">题目与会话 <span id="task-count">0</span></button><button class="tab" data-tab="files" role="tab">训练数据与文件</button><button class="tab" data-tab="logs" role="tab">监督进程日志</button></div>
       <section id="overview" class="tab-panel">
         <article class="panel"><div class="panel-heading"><h2>各方向</h2><span>份额 · 上限 · 父题 · 在跑 · 被拒</span></div><div id="directions" class="directions"></div></article>
+        <article class="panel" id="profile-panel" hidden><div class="panel-heading"><h2>产出细节</h2><span id="profile-note">按已导出的训练记录统计</span></div><div id="profile-sources" class="profile-sources"></div><div id="profile-table"></div><div id="profile-charts" class="profile-charts"></div></article>
         <article class="panel"><div class="panel-heading"><h2>最新运行概况</h2><span id="report-time"></span></div><pre id="report" class="report">生产中每隔一段时间推给总控一份运行概况，最新一份会显示在这里。</pre></article>
         <details class="panel prompt-panel"><summary>本次需求</summary><p id="run-prompt" class="prompt-text"></p></details>
         <div class="quick-links"><button data-file="plan/directions.json">查看方向 ↗</button><button data-file="export/summary.json">查看导出统计 ↗</button><button data-file="logs/usage.json">查看模型用量 ↗</button></div>
@@ -40,8 +41,10 @@
       <section id="tasks" class="tab-panel" hidden>
         <div class="task-layout">
           <div class="panel tree-panel">
-            <div class="panel-heading"><h2>题目</h2><label class="filter"><input type="checkbox" id="only-accepted"> 只看通过的</label></div>
-            <p class="muted legend">派生题挂在它的父题下面；✓ 通过 · ⟳ 进行中 · … 等测评 · ⏸ 等总控 · ✗ 未通过 · — 已取消</p>
+            <div class="tree-header">
+              <div class="panel-heading"><h2>题目</h2><div class="filters"><label class="filter"><input type="checkbox" id="only-running"> 只看运行中的</label><label class="filter"><input type="checkbox" id="only-accepted"> 只看通过的</label><label class="filter"><input type="checkbox" id="hide-cancelled" checked> 隐藏已取消</label></div></div>
+              <p class="muted legend">派生题挂在它的父题下面；重用的旧题没有出题会话；✓ 通过 · ⟳ 进行中 · … 等测评 · ⏸ 等总控 · ✗ 未通过 · — 已取消</p>
+            </div>
             <div id="tree" class="tree"></div>
           </div>
           <div class="task-detail">
@@ -51,6 +54,7 @@
               <p class="muted" id="task-meta"></p>
               <div id="revisions" class="revisions"></div>
             </article>
+            <p class="muted" id="no-session" hidden></p>
             <div class="subtabs" id="session-tabs" hidden><button class="subtab active" data-view="timeline">会话记录</button><button class="subtab" data-view="thread">消息往来</button></div>
             <pre id="actor-log" class="console" hidden></pre>
             <article class="panel thread-panel" id="thread-panel" hidden>

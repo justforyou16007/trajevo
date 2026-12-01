@@ -20,6 +20,8 @@ from trajevo.data.records import normalize_responses_request
 from trajevo.evaluation.leakage import check_task, LeakageIndex
 import hashlib
 
+from trajevo.core.secrets import credentials
+
 
 def configuration(**values):
     return Config(endpoints={"main": Endpoint(upstream="https://models.example", api_key="upstream-private-key")}, **values)
@@ -199,9 +201,9 @@ def test_accepted_recording_mutation_is_explicitly_rejected(tmp_path):
     log = tmp_path / "solver.jsonl"
     recording(log)
     attempt = {"log": str(log), "record_sha256": hashlib.sha256(log.read_bytes()).hexdigest()}
-    assert not trajectory(attempt, config, [])[1]
+    assert not trajectory(attempt, config, credentials(set()))[1]
     log.write_text("")
-    assert trajectory(attempt, config, [])[1] == ["model recording changed after evaluation"]
+    assert trajectory(attempt, config, credentials(set()))[1] == ["model recording changed after evaluation"]
 
 
 def test_declared_persona_is_private_under_arbitrary_filename(tmp_path):

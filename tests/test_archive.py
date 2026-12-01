@@ -72,6 +72,25 @@ def test_a_producing_run_sheds_what_its_ended_assignments_leave(tmp_path):
     assert (layout.sessions / "ops-a001/turn-001.jsonl.gz").is_file() and (layout.sessions / "ops-a002/turn-001.jsonl").is_file()
 
 
+def test_archive_keeps_host_home_while_reused_follow_up_is_running(tmp_path):
+    store = run_at(tmp_path)
+    layout = store.layout
+    (layout.homes / "ops-a001").mkdir(parents=True)
+    write_json(layout.env / "ops-a001.json", {"ANTHROPIC_AUTH_TOKEN": "t"})
+    (layout.sessions / "ops-a001").mkdir(parents=True)
+    (layout.sessions / "ops-a001/turn-001.jsonl").write_text("{}\n", encoding="utf-8")
+    store.data["status"] = "producing"
+    store.data["assignments"] = {
+        "ops-a001": {"id": "ops-a001", "status": "accepted"},
+        "ops-a002": {"id": "ops-a002", "status": "running", "session_host": "ops-a001"},
+    }
+    store.save()
+    result = archive(store, active=True)
+    assert result["assignments"] == 0
+    assert (layout.homes / "ops-a001").exists() and (layout.env / "ops-a001.json").exists()
+    assert (layout.sessions / "ops-a001/turn-001.jsonl").is_file()
+
+
 def test_snapshots_leave_out_bytecode_and_stay_valid_when_it_appears(tmp_path):
     source = tmp_path / "env"
     (source / "servers/__pycache__").mkdir(parents=True)

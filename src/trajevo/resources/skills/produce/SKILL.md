@@ -36,6 +36,11 @@ its source in `shared/materials/sources.md`.
 - **A world from the library.** When the direction started from an earlier run's world,
   `assignment.md` says so: read its summary and notes and run its selftests first; a world made
   outside a run (`assignment.md` says so) may need fixing against the harness-task skill.
+- **Keep verifiers concise and worlds reusable**: use `initial`, `unchanged`, and `unchanged_except`
+  from `trajevo_verify` instead of hand-computing SHA-256 digests in `verify.py`; place shared
+  domain verifier helpers in `environment/provided/`. Once the direction's world already supports
+  your new parent task, avoid unnecessary edits to `environment/` so derived tasks share the same
+  frozen environment digest and cached tool metadata/examples.
 - **Keep it working.** Accepted tasks keep the frozen copy they ran on, but derive assignments
   build on the current one: never break a tool or a format earlier tasks use.
 - **Reusable pieces** (an MCP server scaffold, a shared service) go to the run's `shared/components/`.
@@ -54,23 +59,25 @@ Claim it first (`trajevo claim "<what it is about>"`; it prints the other claims
 direction's work no accepted task or claim covers. Make it in `tasks/<name>/`; it is checked against
 the original tasks in full and must be your own work, not a copy, translation, paraphrase or
 variant of one. `trajevo check tasks/<name>` tries it without the solver: the reference must pass
-and doing nothing must fail. Then `trajevo submit tasks/<name>`, in the background: it takes
-minutes, goes on if your command is cut off, and submitting the same task again waits for it.
+and doing nothing must fail; on the harness track, run `trajevo check --ablate tasks/<name>` once
+right before your first `trajevo submit` to catch any unrequired reference write step before review.
+Then `trajevo submit tasks/<name>`, in the background: it takes minutes, goes on if your command is
+cut off, and submitting the same task again waits for it.
 
 The report has: a copy check against the original tasks, a check against the accepted tasks of this run and earlier ones,
 the judge's review (blocking criteria reject the task; feedback criteria are advice), the reference,
-doing nothing, and the solver's attempt with its transcript. The task is accepted when the reference
-passes, doing nothing fails and the solver passes with a clean recording. "Unscored" means a
+doing nothing, and the run's model's tries with their transcripts. The task is accepted when the
+reference passes, doing nothing fails and a try passes with a clean recording. "Unscored" means a
 service failed: submit the same task again and it continues.
 
 ## 5. Improve from the report
 
-When the run has a target model (the student), the report also shows how often it passed your
-accepted task. A task it already passes most of the time does not count: make it harder where its
-transcripts show the work came easy, and submit it again under the same name.
+The report shows how many of its tries the model passed. When the run asks for it, a task the model
+passes too often (or too rarely) does not count: change it where the transcripts show the work came
+easy (or where it went wrong), and submit it again under the same name.
 
-- The solver failed: was it the task (an unclear request, a check that demands one wording, a rule
-  the data does not hold) or the solver? Fix the task when it is the task.
+- Every try failed: was it the task (an unclear request, a check that demands one wording, a rule
+  the data does not hold) or the model? Fix the task when it is the task.
 - Blocking review findings: fix exactly what they name.
 - Accepted and counted: the host ends this session.
 

@@ -163,7 +163,8 @@ def main() -> int:
         base = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "PYTHONUTF8": "1", "LANG": "C.UTF-8"}
         if mode == "trial":
             spec = json.loads(kept["spec.json"])
-            spec.update(environment_dir=str(work / "env"), task_dir=str(work / "task"), out=str(work / "out"))
+            spec.update(environment_dir=str(work / "env"), task_dir=str(work / "task"),
+                        out=str(work / "out"), initial_out=str(work / "out" / ".initial"))
             (work / "task").mkdir(exist_ok=True)
             if (work / "seed").exists():
                 shutil.move(str(work / "seed"), str(work / "task/seed"))
@@ -177,8 +178,10 @@ def main() -> int:
         elif mode == "verify":
             (work / "verdict").mkdir(exist_ok=True)
             own(work, uid)
+            initial_dir = work / "out" / ".initial"
             env = {**base, "PYTHONPATH": os.pathsep.join([str(HERE), str(work / "provided"), str(work / "tests")]),
                    "TRAJEVO_OUT": str(work / "out"), "TRAJEVO_VERDICT": str(work / "verdict"),
+                   **({"TRAJEVO_INITIAL": str(initial_dir)} if initial_dir.is_dir() else {}),
                    **{name: os.environ[name] for name in ("JUDGE_BASE_URL", "JUDGE_API_KEY", "JUDGE_MODEL") if name in os.environ}}
             returncode, output = run_as(uid, [sys.executable, str(work / "tests/verify.py")], work, env, None, label, timeout=1800)
             (work / "verifier.log").write_bytes(output)

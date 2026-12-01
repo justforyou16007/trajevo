@@ -83,8 +83,13 @@ class Model:
         if not isinstance(blocks, list):
             raise ModelError(f"no content in the response: {str(data)[:300]}")
         usage = data.get("usage") or {}
-        tokens = sum(usage.get(name) or 0 for name in ("input_tokens", "output_tokens", "cache_read_input_tokens",
-                                                       "cache_creation_input_tokens"))
+        inp = usage.get("input_tokens") or 0
+        cr = usage.get("cache_read_input_tokens") or 0
+        cc = usage.get("cache_creation_input_tokens") or 0
+        if (cr > 0 and inp >= cr + cc and "billing_usage" not in usage and "service_tier" not in usage
+                and ("claude_cache_creation_5_m_tokens" in usage or "claude_cache_creation_1_h_tokens" in usage)):
+            inp = inp - cr - cc
+        tokens = inp + cr + cc + (usage.get("output_tokens") or 0)
         return Reply(text="".join(b.get("text", "") for b in blocks if b.get("type") == "text"),
                      calls=[{"id": b["id"], "name": b["name"], "arguments": b.get("input") or {}}
                             for b in blocks if b.get("type") == "tool_use"],

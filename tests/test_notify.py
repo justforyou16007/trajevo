@@ -227,3 +227,12 @@ def test_a_process_that_finishes_at_once_still_frees_its_run(tmp_path, config, m
     runs.launch(store, config)
     state = read_json(store.layout.launch)
     assert state["pid"] == os.getpid() and state["running"] is False and not runs.active(store)
+
+
+def test_run_ended_suppresses_redundant_progress_milestone(tmp_path, config):
+    from trajevo.interfaces.notify import changes
+    store = owned_run(tmp_path, config)
+    before = {"status": "producing", "progress": {"a": 4}, "counts": {"a": 5}, "target": 5, "blocked": {}, "failed": {}, "unscored": 0}
+    after = {"status": "completed", "progress": {"a": 5}, "counts": {"a": 5}, "target": 5, "blocked": {}, "failed": {}, "unscored": 0}
+    events = [kind for kind, _ in changes(store, before, after)]
+    assert "run_ended" in events and "progress" not in events

@@ -6,7 +6,7 @@
 操作者 ──需求和材料──▶ 总控 desk ──new / references / plan / start──▶ 监督进程 supervisor
                          ▲                                              │ 按负载和份额派单
                          │ 运行概况（每 30 分钟）和事件                   ▼
-                         └──────────────── 派单 build / derive / adopt（各一个出题会话）
+                         └──────────────── 派单 build / derive / salvage / adopt（出题会话）
                                                                         │ trajevo submit
                                                                         ▼
                          查原题 → 查已通过的题 → 评审 → 参考解 → 空操作 → solver → 轨迹检查
@@ -23,7 +23,7 @@
 2. **读材料**：工作形态、交互方式、工具、判分方式、分布、难点；大批量交给子 agent 分头读。分析写进 `runs/<run>/references/analysis.md`。不等全部读完：一个方向想清楚就开工。
 3. **建运行**：`trajevo new <run> --prompt ... --input ...`。
 4. **原题查重文本**：每道原题写成一个 `.txt`（task-texts skill），`trajevo references <run> --texts ...` 冻结；没有原题时 `--none`。之后每次提交都要和它们比对。
-5. **规划**：`trajevo plan <run> plan.json` 写入总目标 `target` 和方向。每个方向一段 brief（读什么、做什么、练什么能力、注意什么）、份额 `count`、可选上限 `cap`、至少要出的父题数 `parents`，可选从项目库起步的 `world` 和 `seeds`。线别按数据要教的能力定：练某个领域的工具调用走自建线；需要终端、文件、真实软件或长程工作走 Harbor 线。
+5. **规划**：`trajevo plan <run> plan.json` 写入总目标 `target` 和方向。每个方向一段 brief（读什么、做什么、练什么能力、注意什么）、份额 `count`、可选上限 `cap`、至少要出的父题数 `parents`，可选从项目库起步的 `world`、`seeds` 和 `reuse`（项目库里通过的题，或一个世界的全部题，原样再做一遍并计入）。线别按数据要教的能力定：练某个领域的工具调用走自建线；需要终端、文件、真实软件或长程工作走 Harbor 线。
 6. **开工**：`trajevo start <run>` 启动监督进程，`trajevo load` 设并发。
 
 | 输出 | 内容 |
@@ -37,13 +37,16 @@
 
 监督进程在后台循环：按 `producers` 起满派单，空位先给没达到份额的方向，再给还没到上限的方向。每个派单是宿主上一个新的出题会话（Claude Code 或 Codex 的 CLI 进程），只出一道题。会话的 home 是它专用的，环境变量里只有网关令牌。
 
-三种派单：
+四种派单：
 
 | 派单 | 何时派出 | 做什么 | 联网 |
 | --- | --- | --- | --- |
-| **build** | 每个方向同一时刻最多一个：父题不够 `parents`、没有可派生的题，或派生饱和时 | 读参考材料，建或扩展方向的世界，写 `summary.md`，出一道父题 | 能 |
-| **derive** | 方向有通过的题就派，和 build 并行；同一道题可以同时被几个派单派生，最多派生 `max_depth` 代 | 复制一道通过的题和它跑过的世界，出一道更难或不同的新题；世界不能改 | 不能 |
+| **build** | 每个方向同一时刻最多一个：在总目标剩余超过 5% 且该方向还有派生余量时父题不够 `parents`；或没有可派生的题；或派生饱和时 | 读参考材料，建或扩展方向的世界，写 `summary.md`，出一道父题 | 能 |
+| **derive** | 方向有通过的题就派，和 build 并行；同一道题可同时被多个派单派生，受 `max_depth` 和根家族上限 `max_family_descendants`（默认 5）约束 | 复制一道通过的题和它跑过的世界，做增量改动变成更难或不同的新题；世界不能改。自建线 Claude Code 会话上下文尚轻时可在同环境热复用连续做最多 `tasks_per_session`（默认 2）道派生题 | 不能 |
+| **salvage** | 前序未通过的 `build`/`derive` 派单其最后一版已过 `oracle`（且 `nop` 失败、查重干净）时，开启 `salvage_enabled` 时自动优先派出 | 短周期（默认 60 分钟、2 版）离线干净上下文接力定点修复，并沿用原题名提交 | 不能 |
 | **adopt** | 方向的每个种子一个，最先派出 | 把项目库里的种子题连同它的环境在本运行重新完整测评，只改测评要求改的地方；通过后当父题，不计入题数、不导出 | 不能 |
+
+`reuse` 里的题不派单、没有出题会话：监督进程把项目库里的题复制到 `work/.reuse/<direction>/<name>/`，以总控的身份交上去，和别的题一样测评（查原题、查已通过的题时不和它自己在库里的原版比、评审、参考解、空操作、模型的 `attempts` 次尝试），同时在测的个数不超过测评并发。通过的计入方向的份额并导出（`meta.reused`），也能当父题派生；还没评出结论的占着方向的份额，派单不会去补。交不上去的（环境不再能加载、工具变了）记为 refused；测评因服务或 Docker 故障没评出结论的，隔 10 分钟起、逐次加倍到一小时再测，一直占着份额，不放弃（Docker 一时不响应也不算交不上去）；结果都记在 `run.json` 的 `reuse` 里，一个方向的重用题全部评完时推送给总控。运行结束时重用的题不再加入项目库（它已经在里面了）。
 
 一个派单最多提交 `max_revisions`（默认 3）个被评分的版本，未评分的不算。用完仍没通过时，派单暂停、让出名额，由总控决定：`trajevo tell` 让同一个会话再交一版，`trajevo end` 结束它（`--drop-parent` 同时不再从它的父题派生）。总控没表态时，差一点就过的（只是 solver 没过，部分分不低于 0.8，或工具调用次数用完）自动再给一版，其余结束。
 
@@ -63,7 +66,7 @@
 
 ## 3. 提交测评（两条线共用的流程）
 
-`trajevo submit tasks/<name>` 在前台冻结题目、检查格式，然后在独立的后台进程里测评：会话的命令被打断，测评照常继续；再提交同一道题会接着等结果。各阶段按顺序进行，前一步没过就不买后面的：
+`trajevo submit tasks/<name>` 在前台冻结题目、检查格式，然后在独立的后台进程里测评：会话的命令被打断，测评照常继续；再提交同一道题会接着等结果。各阶段按顺序进行，前一步没过就不跑后面的：
 
 1. **冻结**：题目复制到 `evidence/tasks/<revision>/`，自建线连同环境冻结到 `evidence/environments/<digest>/`。修订号由内容算出，同样的内容就是同一个修订。之后测评只读冻结的副本。
 2. **格式**：自建线检查 `task.json`、列出环境里的工具、核对 `tools` 设置；Harbor 线跑 `harbor lint`，有发现就拒。格式问题当场报给会话，不计次数。
@@ -72,11 +75,12 @@
 5. **评审**：评审模型按 `resources/harness/review.md` 审题，同时能看到最相近的几道原题。拒题项：父题是"判分能从描述推出""检查到位""不是原题变体"，派生题不含最后一项；其余项（负向检查有边界、需要真的做事、参考解是推出来的、材料真实、语言、符合线别）只作反馈。
 6. **参考解（oracle）**：必须通过。
 7. **空操作（nop）**：什么都不做，必须不通过。
-8. **solver**：用配置的模型解题，采样 `attempts` 次（默认 1）。通过的那次还要检查轨迹记录是否完整、能否训练。
-9. **student**（只在配置了 `roles.student` 时；`mode: rl` 必须配置）：题通过后，让目标模型（数据要训练的模型）同样跑 `student.attempts` 次（默认 4），记下通过率。通过率高于 `student.max_pass_rate`（默认 0.5）说明它已经会做这道题：默认这道题仍算通过、可以当父题，但不计入份额、不导出，报告会要求出题会话在同一个题名下改难（改难后通过的修订替换它）。`mode: rl` 时规则换成区间：通过率在 `student.rl_pass_rates`（默认 [0.25, 0.75]）里才计入；太简单的要求改难，从没做对的要求在 solver 仍能通过的前提下改容易。RL 运行只收 Harbor 线的题。
-10. **结论**：参考解通过、空操作不通过、至少一次 solver 通过且轨迹干净，就是 **accepted**；否则 **rejected**；服务或容器故障导致某阶段没评出来是 **unscored**，再提交会从断点继续，已经评出结论的阶段不重买（见第 8 节）。
+8. **运行的模型（solver）**：只有一个模型的概念，就是配置的 `roles.solver`。它对这道题尝试 `attempts` 次（默认 1，几次同时进行，受 `trajevo load --trials` 限制），每次通过的尝试还要检查轨迹记录是否完整、能否训练。它的通过率就是这道题的难度：SFT 模式默认只作标签（导出记录的 `meta.pass_rate`）；配置了 `difficulty.max_pass_rate` 时，通过率更高的题算太容易，仍算通过、可以当父题，但不计入份额，报告会要求出题会话在同一个题名下改难（改难后通过的修订替换它），它通过验证的轨迹照样导出，标明没有计入。`mode: rl` 时通过率要落在 `difficulty.rl_pass_rates`（默认 [0.25, 0.75]）里才计入，一次都没过或全部通过的题无论区间怎么设都不计入、不导出，因为模型从中学不到东西；太简单的要求改难，太难的要求改容易。RL 运行只收 Harbor 线的题，`harbor.attempts` 至少 2。
+9. **结论**：参考解通过、空操作不通过、至少一次尝试通过且轨迹干净，就是 **accepted**；否则 **rejected**；服务或容器故障导致某阶段没评出来是 **unscored**，再提交会从断点继续，已经评出结论的阶段不重跑（见第 8 节）。
 
-每个阶段的结果单独落盘；每个评出结论的阶段和每个提交的结论，都在哈希链账本 `evidence/ledger.jsonl` 里记一条。导出和 `status` 都会逐条校验，被改过的结论不计入。报告（附 solver 的完整转写）同步打印给会话。
+`trajevo check` 默认快跑参考解（`replay`）与空操作（`nop`），支持 `--replay-only` 仅看参考解与状态差异；加上 `--ablate` 时在参考解通过、空操作不通过之后，以有界并发逐步删掉参考解的每一步重放：删掉后导出状态不变的（只读步骤）和后续步骤依赖它而重放失败的跳过；状态变了而验证器仍然通过的，在 `advice` 里提醒出题会话检查验证器是否该要求这一步。建议首次 `submit` 前跑一次 `--ablate`，提交测评本身不跑消融。
+
+每个阶段的结果单独落盘；每个评出结论的阶段和每个提交的结论，都在哈希链账本 `evidence/ledger.jsonl` 里记一条。计数时校验链，用到一个结论时核对它的文件，最终导出逐个核对全部文件，被改过的结论不导出。报告（附每次尝试的完整转写）同步打印给会话。
 
 | 输出 | 内容 |
 | --- | --- |
@@ -88,7 +92,7 @@
 | `environments/<digest>/`、`bases/<digest>/` | 冻结的自建线环境、Harbor 基础镜像构建上下文 |
 | `submissions/<revision>.json` | 这次提交的结论和每个阶段的摘要 |
 | `evaluations/<revision>/` | 证据：`handed.json`（谁交的）、`review.json`、各阶段的结果和产物、`solver-001.md`（转写）、`report.json`（完整报告） |
-| `model-calls/` | 网关记下的评审、solver、student、模拟用户的每次模型调用，增量存储；轨迹从这里还原 |
+| `model-calls/` | 网关记下的评审、solver、模拟用户的每次模型调用，增量存储；轨迹从这里还原 |
 | `ledger.jsonl` | 结论哈希链 |
 
 测评进程自己的输出在 `logs/jobs/evaluate-<revision>.log`，Harbor 作业的日志也在 `logs/jobs/`。
@@ -115,11 +119,13 @@ environment/
 
 工具像真实系统那样设计：名字和参数像真实 API，列表和搜索有过滤和分页，失败时返回 agent 能据此改正的错误；规则和例外写在工具返回的数据里，由 agent 去发现。同样的状态和调用总得到同样的结果。`trajevo check --environment environment` 列出宿主看到的工具，并把每个自测的参考解跑两遍。
 
+环境可以和参考同类型：同样的接入方式（逐操作的工具、对文档化端点的通用请求、先搜索再调用的目录）、同样的工具名、参数和错误约定，一个世界也可以提供不止一种接入方式。记录、文档和题目要自己做，不能带原题的数据或题面：提交时环境的文本和题目一样对照原题查重，所以原题查重文本只写原题的请求、目标、输入和评分（task-texts skill），不写工具定义，否则复现同名接口会被误判为抄写。
+
 ### 题目
 
 ```text
 tasks/<name>/
-  task.json        {"mode": "tool_calling" | "conversation", 可选: tools, max_tool_calls, max_user_turns, reasoning, skills, end_tools, difficulty, language}
+  task.json        {"mode": "tool_calling" | "conversation", 可选: tools, max_tool_calls, max_user_turns, reasoning, reasoning_effort（模型尝试时的推理力度，取 `harness.efforts` 里的档位，默认 low/high/max；不写用模型默认）, skills, end_tools, difficulty, language}
   instruction.md   给 agent 的需求（tool_calling）
   persona.md       模拟用户的身份和目标（conversation；agent 看不到）
   system.md        可选：本题自己的系统提示，替换环境共用的那份
@@ -190,7 +196,7 @@ tasks/<name>/
 1. Harbor 为这道题构建并启动容器（加上 compose 里声明的服务），运行 agent：参考解跑 `solution/`，空操作什么都不做，solver 用配置的 harness 和模型。solver 的模型调用经过运行的网关，按 `export.max_tokens` 做上下文压缩，所以一次长运行可能拆成多段。
 2. 收集声明的产物，在独立的验证环境里判分：程序检查，或由 judge 模型按 rubric 打分。
 3. 验证器出错（不是 solver 的问题）时，用原生 regrade 对已有产物重新判分，不重跑 solver；同一个修订的同一个阶段（比如 `solver-001`）累计最多重评 `harbor.retries` 次，每次再提交额外允许一次。
-4. 已经有结论的作业永远复用；没结论的作业在提交内的重试或再提交时续上或重跑，重跑会重新购买（见第 8 节）。
+4. 已经有结论的作业永远复用；没结论的作业在提交内的重试或再提交时续上或重跑，重跑会重新调用模型（见第 8 节）。
 
 运行时镜像里的 Claude Code 和 Codex 版本是固定的，写在 `resources/images/runtime.Dockerfile`，TrajEvo 让 Harbor 安装同一版本。
 
@@ -210,25 +216,25 @@ evidence/evaluations/<revision>/
 监督进程每两分钟和运行结束时导出一次（`data/export.py`）：
 
 1. 只取结论和账本一致、状态为 accepted 的提交；一道题只取它最新通过的修订；种子题不导出（它属于做出它的那次运行）。
-2. 每次通过的 solver 尝试从网关记录还原完整的模型上下文（增量记录按原样还原），切成段：主对话 `main`，Harbor 线压缩后的续段 `continuation` 和压缩调用 `compaction`，子 agent `subagent`；模拟用户自己的调用不进训练数据。
-3. 丢掉有问题的：记录不完整或在测评后被改动、上下文里有凭据或来源标签、超出配置的长度（配置了 tokenizer 时）、和已导出的轨迹完全重复。被丢掉的按原因计数，写进 `summary.json` 的 `filtered`。
+2. 每次通过的尝试（一道题有几次就是几条）从网关记录还原完整的模型上下文（增量记录按原样还原），切成段：主对话 `main`，Harbor 线压缩后的续段 `continuation` 和压缩调用 `compaction`，子 agent `subagent`；模拟用户自己的调用不进训练数据。
+3. 丢掉有问题的：记录不完整或在测评后被改动、上下文里有凭据或来源标签、有一条回复的推理超过 `export.max_reasoning_chars`（配置了时）、和已导出的轨迹完全重复。被丢掉的按原因计数，写进 `summary.json` 的 `filtered`。
 4. 写出文件，最后写 `manifest.json`。没有 manifest，或文件和 manifest 对不上，说明导出还没写完。
 
 ```text
 export/
-  sft.jsonl            每行一段：{"messages", "tools", "meta"}，OpenAI 格式，assistant 消息带 reasoning_content
+  sft.jsonl            每行一段：{"messages", "tools", "meta"}，OpenAI 格式，assistant 消息带 reasoning_content；每次通过的尝试各一条
   trajectories.jsonl   每行一条轨迹：{"id", "meta", "segments": [{"index", "kind", "messages", "tools", ...}]}
-  rollouts.jsonl       被导出的题（accepted 并计入的修订）的每次 solver 尝试一行，包括其中没通过的：结束原因、调用次数、得分、用时、转写路径
+  rollouts.jsonl       被导出的题（accepted 的最新修订）的每次 solver 尝试一行，包括其中没通过的：结束原因、调用次数、得分、用时、转写路径
   tasks/<revision>/    记录用到的题目
   environments/<digest>/  自建线题目用到的环境
   bases/               Harbor 题目用到的基础镜像上下文
-  summary.json         题数和轨迹数、各方向的数量、过滤原因、账本问题
+  summary.json         计入的题数和轨迹数、没计入的轨迹数、轨迹的平均长度（`sizes`）、各方向的数量、过滤原因、账本问题
   manifest.json        TrajEvo 版本、运行格式、运行和配置指纹、harness 与运行时镜像、每个文件的大小和哈希
 ```
 
-`meta` 里有：`task`（修订号）、`direction`、`track`、`environment`、`assignment`、`parent`（派生自哪道题）、`attempt`、`model`、`tool_calls`、`user_turns`，sft 记录另有 `trajectory_id`、`segment`、`kind`。
+`meta` 里有：`task`（修订号）、`direction`、`track`、`environment`、`assignment`、`parent`（派生自哪道题）、`reused`（重用的项目库题，有时）、`counted`、`pass_rate`（模型在这道题上的通过率）、`attempt`、`model`、`tool_calls`、`user_turns`，sft 记录另有 `trajectory_id`、`segment`、`kind`、`sizes`，能判断时还有 `failed_call_turns`。
 
-`mode: rl` 的运行导出所有计入的题（不管 solver 轨迹能不能当 SFT 数据导出），另外写两个文件：`rl_tasks.jsonl`（每道导出的 Harbor 题一行：路径 `tasks/<revision>`、方向、student 模型、尝试次数、通过次数和通过率）和 `rl_rollouts.jsonl`（student 的每次尝试一行：奖励 0/1、得分、结束原因、工具调用数，以及能从录制还原时的完整上下文 `segments`；上下文里有凭据或来源标签的那次尝试只留奖励和原因，`segments` 为空）。`trajevo merge` 也会合并这两个文件，每行加上 `run`。题目本身就是原生 Harbor 格式，连同用到的基础镜像上下文一起在 `tasks/` 和 `bases/` 里，可以直接交给按 Harbor 跑 rollout 的训练框架。
+`mode: rl` 的运行导出所有计入的题（不管 solver 轨迹能不能当 SFT 数据导出），另外写两个文件：`rl_tasks.jsonl`（每道导出的 Harbor 题一行：路径 `tasks/<revision>`、方向、模型、尝试次数、通过次数和通过率）和 `rl_rollouts.jsonl`（模型的每次尝试一行：奖励 0/1、得分、结束原因、工具调用数，以及能从录制还原时的完整上下文 `segments`；上下文里有凭据或来源标签的那次尝试只留奖励和原因，`segments` 为空）。`trajevo merge` 也会合并这两个文件，每行加上 `run`。题目本身就是原生 Harbor 格式，连同用到的基础镜像上下文一起在 `tasks/` 和 `bases/` 里，可以直接交给按 Harbor 跑 rollout 的训练框架。
 
 几个运行要合成一份数据集时用 `trajevo merge <name> <run> <run> ...`：输出在 `exports/<name>/`，结构同上；每条记录的 `meta.run` 标明来源运行，跨运行重复的题被剔除并列在 `summary.json` 里，manifest 记下每个来源导出的 manifest 哈希。
 
@@ -262,17 +268,17 @@ export/
 
 - 只数结束为 accepted 或 unfinished 的派单，按结束时间排序；cancelled 不算。
 - **饱和**：最新父题通过之后（或总控最近一次对这个方向发话之后，取较晚的），连续 `assignments.saturation` 个 derive 结束为 unfinished。饱和时不派 derive，派 build 出新父题；新父题通过后重新计数。已经在跑的 derive 继续。
-- **暂停**：总控最近一次对这个方向发话之后，连续 `budget.unfinished_assignments` 个 build 结束为 unfinished。题已通过、只是因 student 通过率不计入的 build 不算在内：它做出了能派生的父题。暂停时这个方向不派新派单，已在跑的继续。
-- 题已通过但不计入的派单，版本用完时同样等总控决定；总控不表态时默认再给一版，并按 student 的结果要求改难或改容易。
+- **暂停**：总控最近一次对这个方向发话之后，连续 `budget.unfinished_assignments` 个 build 结束为 unfinished。题已通过、只是因模型的通过率不计入的 build 不算在内：它做出了能派生的父题。暂停时这个方向不派新派单，已在跑的继续。
+- 题已通过但不计入的派单，版本用完时同样等总控决定；总控不表态时默认再给一版，并按模型的通过率要求改难或改容易。
 - "对方向发话"指 `trajevo tell <run> <direction>`（写进方向的 `guidance.md`）或 `trajevo plan`（改 `plan/directions.json`）；对单个派单的 `tell` 不算。
 
 ### 派生的父题选择
 
 父题指被 derive 选来派生的题；方向的 `parents` 数的只是本运行 build 派单做出的第 0 代题，不含种子。
 
-- 可选的父题：方向里已通过的题（包括通过的种子），派生代数小于 `assignments.max_depth`，且没被 `--drop-parent` 排除。build 和 adopt 出的题是第 0 代，从它派生的是第 1 代，最多到第 3 代（默认）。
-- 排序：先选"家族"（有同一个第 0 代祖先的题）被派生次数最少的，再选这道题本身被派生次数最少的，再选代数小的，最后选最早通过的。派生次数数的是以它为父题的所有派单，不论结局。
-- 同一道题可以同时被几个派单派生，没有单独的上限。
+- 可选的父题：方向里已通过的题（包括通过的种子），派生代数小于 `assignments.max_depth`（默认 3），没被 `--drop-parent` 排除，且它所属第 0 代根父题家族下所有层级合计的已通过后代与在跑/已排队派生数未达到 `assignments.max_family_descendants`（默认 5，`null` 不限）。build 和 adopt 出的题是第 0 代，从它派生的是第 1 代；某家族满额后退出可派生池，若方向已无其他可派生家族则自动触发 build 出新父题。
+- 排序：先选"家族"（有同一个第 0 代祖先的题）被派生次数最少的，再按 `depth + 已被派生次数 + 未完成派生罚分 + 臃肿验证器(>35 KB)罚分` 升序，再选代数小的，最后选最早通过的。这样可以先把根节点展开为平衡多分支树再逐层生长，避免退化成 1→1→1 链式单传。
+- 同一道题可以同时被几个派单派生（在家族总上限内）。
 
 ### 预算
 
@@ -285,7 +291,7 @@ export/
 - 各阶段按顺序：查原题、查已通过的题、评审、参考解；参考解通过才跑空操作；空操作判为不通过才跑 solver。
 - solver 按配置的次数全部跑完（不会因为第一次通过就停）。只要有一个阶段没评出来（服务或容器故障），结论就是 unscored，即使另一次尝试通过了；再提交时只补没评出来的阶段。
 - 全部评出来以后：参考解通过、空操作不通过、至少一次尝试通过且轨迹能训练，是 accepted；否则 rejected。
-- 一次提交内，没评出来的阶段会退避重试（30 秒起，每次翻倍，共 `budget.infrastructure_retries` 次）。**重试会重新购买这个阶段**：比如 solver 试次中途模型服务故障，重试就是把这个试次从头再跑一遍。已经评出结论（不论通过与否）的阶段永远不重买。
+- 一次提交内，没评出来的阶段会退避重试（30 秒起，每次翻倍，共 `budget.infrastructure_retries` 次）。**重试会把这个阶段从头再跑一遍**：比如模型的一次尝试中途服务故障，重试就是把这次尝试从头再跑，模型调用要重新花费。已经评出结论（不论通过与否）的阶段永远不重跑。
 
 ### 原题查重（脚本）
 
@@ -302,7 +308,7 @@ export/
 
 ### 已通过题的查重
 
-- 比对对象：本运行其他已通过的题，和项目库里早先运行通过的题（退役的不算）。同一道题的其他修订不算；adopt 交的种子不和它自己在库里的原版比，但和其他题照常比。
+- 比对对象：本运行其他已通过的题，和项目库里早先运行通过的题（退役的不算）。同一道题的其他修订不算；adopt 交的种子和重用的题不和它自己在库里的原版比，但和其他题照常比。
 - 两项判定：参考解相同（自建线比 `solution.json` 的步骤，Harbor 线比 `solution/` 目录的内容哈希），或请求文本（`instruction.md` 加 `persona.md`）与某道题的包含度超过 `leakage.max_sibling_containment`（默认 0.6，按 n-gram 计算，两个方向都算）。
 - 两个修订同时在测评时，可能都先通过查重；先得出 accepted 的那个算数，后一个在定结论前会再查一次，被拒。
 
@@ -351,9 +357,11 @@ export/
 ### 导出的数据格式
 
 - `sft.jsonl` 每行：`messages`（OpenAI 格式的列表，assistant 消息可能带 `reasoning_content`，取决于上游是否返回）、`tools`（这一段可用的工具定义）、`meta`。
-- `meta`：`student_pass_rate`（配置了目标模型时，它在这道题上的通过率）、`task`（修订号，字符串）、`direction`、`track`（`harness` 或 `harbor`）、`environment`（自建线是环境 digest，Harbor 线为 null）、`assignment`、`parent`（派生题的父题修订号，非派生为 null）、`attempt`（第几次尝试，从 0 起）、`model`（solver 模型名）、`tool_calls`、`user_turns`；sft 每行另有 `trajectory_id`、`segment`（段序号）、`kind`（`main`、`continuation`、`compaction`、`subagent`）；合并后另有 `run`。
+- `meta`：`pass_rate`（模型在这道题上的通过率）、`counted`（这道题是否计入份额；太容易的题不计入，轨迹照样导出）、`task`（修订号，字符串）、`direction`、`track`（`harness` 或 `harbor`）、`environment`（自建线是环境 digest，Harbor 线为 null）、`assignment`、`parent`（派生题的父题修订号，非派生为 null）、`reused`（重用的项目库题 id，只有重用的题有）、`attempt`（第几次尝试，从 0 起）、`model`（solver 模型名）、`tool_calls`、`user_turns`；sft 每行另有 `trajectory_id`、`segment`（段序号）、`kind`（`main`、`continuation`、`compaction`、`subagent`）；合并后另有 `run`。
 - 一条轨迹的几段共享同一个 `trajectory_id`，按 `segment` 排序就是原来的顺序。
 - `tool_calls`、`user_turns` 是整次尝试的数，不是这一段的。
+- `sizes` 是这一段的字符数：`reasoning_chars`、`content_chars`、`tool_argument_chars`（模型写的）、`tool_result_chars`（模型读的），以及 `assistant_turns`、`tool_calls`。
+- `failed_call_turns` 是这一段 `messages` 里含有返回错误的工具调用的 assistant 消息下标，供训练时决定是否不计 loss；消息本身不改。自建线来自 runner 记下的出错调用（1.1.0 起的试次），Anthropic 协议的记录来自 `is_error`；判断不了时（例如 Codex 的记录）没有这个字段。
 
 ## 输出总表
 
