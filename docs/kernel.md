@@ -105,7 +105,21 @@ trajevo import ops-1 ops \
 
 `import` 逐道题打包、提交、等判分，返回每道题的结论和不通过的原因。不给 `--only` 就取整个目录，`--limit N` 取前 N 道。
 
+搬移类算子（Cast、Memcpy 之类）要逐位比对而不是按容差，用 `--non-compute 7_Cast,10_Ccopy` 点名。**默认不开**，而且不按名字猜：`AddRmsNormCast` 名字里有 Cast 但它是计算融合算子，`broadcast_tensors` 里的 "cast" 纯属巧合——把一个浮点算子当成逐位比对，等于拒掉每一个正确的 kernel；反过来漏标只是对少数几个算子宽松了一点。两种错的代价不对等，所以默认取安全的那边。
+
 种子目录里一道题是并排的两个文件：`<id>_<Name>.py`（PyTorch 参考实现，`Model` 和 `get_input_groups()` 定义了这个算子要做什么）和 `<id>_<Name>.json`（要支持的 shape 和 dtype）。配不成对的文件、以及 benchmark 放在旁边的 `*_all_case.json`，都不算题。
+
+### 用例文件怎么找到
+
+验证器要求参考实现叫 `model.py`，所以打包时会改名——而 benchmark 的参考用三种方式找自己的用例文件：
+
+- 写死 `<id>_<Name>.json`（约 700 个）——改名不影响。
+- 从自己的文件名推导（约 160 个）——改名后它要找的是 `model.json`。所以同一个用例文件**按两个名字各放一份**，两种写法都能找到，而参考代码原样不动。
+- 写死另一个名字，比如 `6_AngleV2.py` 读的是 `AngleV2.json`（10 条用例），不是旁边的 `6_AngleV2.json`（27 条）。这种**按它要的那个文件原样复制**——把我们的副本改名放过去，等于让它在它没要过的用例上被判分。
+
+**有些题 benchmark 自己就是坏的**：参考写死要读一个目录里根本没有的文件（例如 `11_CircularPad.py` 要 `CircularPad.json`，而实际文件叫 `11_CircularPad.json`）。这种题在上游也跑不起来。`import` 在打包前就按参考源码里的文件名检出它们：整目录导入时跳过并在结果的 `skipped` 里列出；用 `--only` 点名它们则直接报错说明缺哪个文件。**不这样做的话，它们会被判成 0 分，读起来像是 solver 写不出 kernel。**
+
+`CANN/level1` 的 76 道题里有 74 道是这种情况，`NPUKernelBench/level0` 的 20 道则全部可用。
 
 通过的题照常导出（`export/sft.jsonl` 等），`trajevo web` 上照常可见。
 

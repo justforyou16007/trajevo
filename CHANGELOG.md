@@ -21,6 +21,23 @@ Changes gather under `[Unreleased]`; a release is one `Release X.Y.Z` commit, ta
 
 ## [Unreleased]
 
+### Fixed
+- **算子用例文件在改名后找不到**。验证器要求参考叫 `model.py`，而 benchmark 里约 160 个参考从自己
+  的文件名推导用例文件名，改名后它们去找 `model.json`。现在同一个用例文件按两个名字各放一份，参考
+  代码原样不动。另有少数参考读的是另一个名字、内容也不同的用例文件（`6_AngleV2.py` 读 10 条的
+  `AngleV2.json`，不是旁边 27 条的 `6_AngleV2.json`），这种按它要的那份原样复制——把我们的副本改名
+  放过去等于让它在没要过的用例上被判分。在全部 1009 个算子上核对过：修复前打包会弄坏 2 个，修复后
+  为 0。
+- **benchmark 自带的坏题会被记成 solver 失败**。有些参考写死读一个目录里不存在的文件（`11_CircularPad.py`
+  要 `CircularPad.json`，实际文件叫 `11_CircularPad.json`），上游也跑不起来。`import` 现在按参考源码
+  里的文件名在打包前检出：整目录导入时跳过并列出，点名导入则报错说明缺哪个。静态规则在 1009 个算子
+  上零误杀、零漏网。
+
+### Changed
+- **逐位比对改成显式声明**（`trajevo import --non-compute <算子名>`），不再按算子名含 cast/copy 猜。
+  `AddRmsNormCast` 是计算融合算子，`broadcast_tensors` 里的 "cast" 纯属巧合；把浮点算子当成逐位比对
+  会拒掉每一个正确的 kernel，而漏标只是对少数算子宽松一点——两种错的代价不对等。
+
 ### Features
 - **原题直采**（`trajevo import`）：方向写 `"source": "import"` 就不派出题会话（下个版本给它自己的
   build 和 derive 派单），题由种子目录里的算子问题机械打包而来。一道题是并排的 `<id>_<Name>.py`

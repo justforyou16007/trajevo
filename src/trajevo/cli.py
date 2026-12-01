@@ -96,6 +96,9 @@ def parser() -> argparse.ArgumentParser:
     bring.add_argument("--base", required=True, help="the kernel base image its tasks build on (must be approved)")
     bring.add_argument("--only", help="comma-separated operator names, instead of the whole directory")
     bring.add_argument("--limit", type=int, help="take only the first N problems")
+    bring.add_argument("--non-compute", dest="non_compute",
+                       help="comma-separated operators that move data rather than compute with it "
+                            "(Cast, Memcpy and the like), judged bit for bit instead of within tolerances")
 
     base = commands.add_parser("base", help="a build assignment's Harbor base image")
     base.add_argument("action", choices=["build"])
@@ -482,8 +485,9 @@ async def dispatch(args: argparse.Namespace) -> dict | int:
         store = open_run(project, args.run)
         claim(store, args.take_over)
         only = [name.strip() for name in args.only.split(",") if name.strip()] if args.only else None
+        exact = [name.strip() for name in args.non_compute.split(",") if name.strip()] if args.non_compute else None
         return await import_tasks(store, config, args.direction, args.source.expanduser().resolve(),
-                                  args.base, only, args.limit)
+                                  args.base, only, args.limit, exact)
     if args.command == "gpud":
         from trajevo.devices.service import serve as serve_devices
         await serve_devices(config, project, args.port)

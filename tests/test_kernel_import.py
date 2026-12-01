@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from pathlib import Path
 import shutil
+import sys
 import tomllib
+import types
 
 import pytest
 
@@ -106,12 +108,18 @@ def test_both_sides_are_told_how_to_reach_the_broker(tmp_path):
         assert side["env"]["GPUD_TOKEN"] == "${TRAJEVO_GPUD_TOKEN}"
 
 
-def test_a_bit_exact_operator_is_marked_for_the_verifier(tmp_path):
-    directory = benchmark(tmp_path, names=("7_Cast", "10_Relu"))
-    packages = {o.name: kernel.package(o, tmp_path / "tasks", "b:1", ASSETS, config())
-                for o in kernel.operators(directory)}
+def test_bit_exact_judging_is_declared_not_guessed(tmp_path):
+    """The benchmark does not label its operators, and a name cannot be read for it: an
+    `AddRmsNormCast` computes, and a `broadcast_tensors` only holds `cast` by accident. Guessing it
+    wrong this way rejects every correct floating-point kernel."""
+    found = kernel.operators(benchmark(tmp_path, names=("7_Cast", "29_AddRmsNormCast", "10_Relu")))
+    assert not any(o.non_compute for o in found)  # nothing is bit-exact unless the import says so
+    picked = kernel.chosen(found, None, None, exact=["7_Cast"])
+    marked = {o.name: o.non_compute for o in picked}
+    assert marked == {"7_Cast": True, "29_AddRmsNormCast": False, "10_Relu": False}
+    packages = {o.name: kernel.package(o, tmp_path / "tasks", "b:1", ASSETS, config()) for o in picked}
     assert (packages["7_Cast"] / "tests/task/non-compute").is_file()
-    assert not (packages["10_Relu"] / "tests/task/non-compute").exists()
+    assert not (packages["29_AddRmsNormCast"] / "tests/task/non-compute").exists()
     assert "bit for bit" in (packages["7_Cast"] / "instruction.md").read_text()
 
 
@@ -316,3 +324,104 @@ def test_the_container_account_is_the_base_images_own(tmp_path):
     task = kernel.package(operator, tmp_path / "tasks", "b:1", ASSETS, config(kernel={"user": "builder"}))
     built = (task / "environment/Dockerfile").read_text()
     assert "USER builder" in built and "chown -R builder:builder" in built
+
+
+# A reference that derives its case file from its own filename, as 161 of the benchmark's do. The
+# verifier requires the reference to be called `model.py`, so the rename changes what it asks for.
+DERIVED = REFERENCE.replace(
+    'json_path = os.path.join(os.path.dirname(__file__), "10_Relu.json")',
+    "json_path = os.path.join(os.path.dirname(__file__),\n"
+    "                             os.path.splitext(os.path.basename(__file__))[0] + '.json')")
+
+
+def opened_case_file(model: Path) -> Path | None:
+    """Which case file this reference opens, without needing torch or a device."""
+    import builtins
+    import importlib.util
+
+    real_open, seen = builtins.open, []
+
+    class Opened(Exception):
+        pass
+
+    def tracing(file, *args, **kwargs):
+        if str(file).endswith(".json"):
+            seen.append(Path(file))
+            raise Opened()
+        return real_open(file, *args, **kwargs)
+
+    # The benchmark's references import torch at the top; what is under test is only which path
+    # they open, so a stand-in that accepts anything gets them that far without it.
+    stub = types.ModuleType("torch")
+    stub.__getattr__ = lambda name: (lambda *a, **k: None)  # type: ignore[attr-defined]
+    stub.nn = types.ModuleType("torch.nn")
+    stub.nn.Module = object
+    stub.nn.functional = types.ModuleType("torch.nn.functional")
+    builtins.open = tracing
+    for name, module_ in (("torch", stub), ("torch.nn", stub.nn), ("torch.nn.functional", stub.nn.functional)):
+        sys.modules.setdefault(name, module_)
+    try:
+        spec = importlib.util.spec_from_file_location(f"ref{id(model)}", model)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.get_input_groups()
+    except Exception:
+        pass
+    finally:
+        builtins.open = real_open
+        for name in ("torch", "torch.nn", "torch.nn.functional"):
+            if sys.modules.get(name) in (stub, stub.nn, stub.nn.functional):
+                del sys.modules[name]
+    return seen[0] if seen else None
+
+
+def test_a_reference_that_derives_its_case_file_still_finds_it(tmp_path):
+    """Renaming the reference to `model.py` changes what such a reference asks for, so the one case
+    file is written under both names."""
+    directory = tmp_path / "level0"
+    directory.mkdir()
+    (directory / "10_Relu.py").write_text(DERIVED, encoding="utf-8")
+    (directory / "10_Relu.json").write_text(CASES, encoding="utf-8")
+    operator = kernel.operators(directory)[0]
+    assert opened_case_file(operator.reference).name == "10_Relu.json"
+    task = kernel.package(operator, tmp_path / "tasks", "b:1", ASSETS, config())
+    wanted = opened_case_file(task / "environment" / kernel.REFERENCE)
+    assert wanted.name == "model.json" and wanted.is_file()  # the rename, served
+    assert (task / "environment/10_Relu.json").is_file()     # and the name most references use
+
+
+def test_a_case_file_under_another_name_is_shipped_as_it_is(tmp_path):
+    """Some references read a differently named file holding a different set of cases. Writing our
+    own file under that name would judge the operator on cases it never asked for."""
+    directory = tmp_path / "level1"
+    directory.mkdir()
+    (directory / "6_AngleV2.py").write_text(
+        REFERENCE.replace('"10_Relu.json"', '"AngleV2.json"'), encoding="utf-8")
+    (directory / "6_AngleV2.json").write_text(CASES * 27, encoding="utf-8")
+    (directory / "AngleV2.json").write_text(CASES * 10, encoding="utf-8")  # what it actually reads
+    operator = kernel.operators(directory)[0]
+    assert [p.name for p in operator.also] == ["AngleV2.json"] and not operator.absent
+    task = kernel.package(operator, tmp_path / "tasks", "b:1", ASSETS, config())
+    for side in ("environment", "tests/task"):
+        shipped = (task / side / "AngleV2.json").read_text()
+        assert len(shipped.splitlines()) == 10, "its own cases, not ours under its name"
+
+
+def test_a_problem_whose_cases_are_nowhere_is_refused_rather_than_judged(tmp_path):
+    """Judged as a task it would read as the solver being unable to write a kernel, which is not
+    what went wrong: the benchmark is missing the file its own reference reads."""
+    directory = tmp_path / "level1"
+    directory.mkdir()
+    (directory / "11_CircularPad.py").write_text(
+        REFERENCE.replace('"10_Relu.json"', '"CircularPad.json"'), encoding="utf-8")
+    (directory / "11_CircularPad.json").write_text(CASES, encoding="utf-8")
+    (directory / "10_Relu.py").write_text(REFERENCE, encoding="utf-8")
+    (directory / "10_Relu.json").write_text(CASES, encoding="utf-8")
+    found = kernel.operators(directory)
+    broken = [o for o in found if o.absent]
+    assert [o.name for o in broken] == ["11_CircularPad"]
+    assert broken[0].absent == ("CircularPad.json",)
+    # Taking the directory leaves it out; naming it says why.
+    assert [o.name for o in kernel.chosen(found, None, None)] == ["10_Relu"]
+    with pytest.raises(ConfigError, match="11_CircularPad cannot run: its reference reads CircularPad.json"):
+        kernel.chosen(found, ["11_CircularPad"], None)
