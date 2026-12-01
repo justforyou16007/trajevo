@@ -28,7 +28,7 @@ from trajevo.core.fsutil import read_json, write_json, write_text
 from trajevo.core.process import detached_process, hidden_process, host_env, live_processes, process_alive, process_created
 from trajevo.core.secrets import credentials, redact, run_secrets
 from trajevo.core.slots import slot
-from trajevo.core.state import Store, tree_digest
+from trajevo.core.state import SUBMISSION_FINAL as FINAL, Store, tree_digest
 from trajevo.data.export import make_record, record_path
 from trajevo.data.trajectory import TRAINABLE_KINDS, build_segments, load, render_transcript
 from trajevo.evaluation.harbor import Harbor, validate_task
@@ -38,7 +38,6 @@ from trajevo.harness.trial import Trials
 from trajevo.production import assignments, ledger, references
 from trajevo.production.review import review, skipped
 
-FINAL = ("accepted", "rejected")
 BACKOFF_S = 30
 TRANSCRIPT_HEAD, TRANSCRIPT_TAIL = 20_000, 180_000
 

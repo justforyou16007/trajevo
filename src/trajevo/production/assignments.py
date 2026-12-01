@@ -1,16 +1,22 @@
-"""Assignments: the unit the supervisor hands out. Each producer session takes one assignment and
-makes one task, in a fresh session with a deadline, so its context stays small and many run at once.
+"""Assignments: the unit the supervisor hands out. Each assignment produces one task with a revision
+budget and a hard backstop deadline; most start a fresh producer session, while warm Claude Code
+harness derive sessions may reuse one live host session across up to `assignments.tasks_per_session`
+tasks on the same frozen environment.
 
 - A **build** assignment works where the desk works: it reads the reference, collects material,
   builds or extends its direction's world (the harness environment in `work/<direction>/environment/`,
   or the Harbor base image in `work/<direction>/base/`) and makes one *parent* task, which passes the
   full check against the originals. One build assignment per direction runs at a time, so the
-  direction's world has one writer: while the direction has fewer parents than it wants
-  (`parents`), while it has nothing to derive from, and whenever its derivations stop working.
+  direction's world has one writer: while the direction has fewer parents than it wants (`parents`,
+  outside the final 5% tail window), while it has nothing to derive from, or whenever its derivations
+  stop working.
 - A **derive** assignment works offline on a copy of an accepted task (its parent) and the world it
   ran on, which it may not change, and turns it into a new, harder or different task. It never sees
   the reference; what it knows of it is the builders' `summary.md`, checked against the originals.
   Derivation starts with the first accepted task and runs beside the direction's build.
+- A **salvage** assignment works offline in a short, fresh-context session on an earlier unfinished
+  `build` or `derive` revision that already passed `oracle` (and failed `nop` with clean copy checks),
+  applying targeted fixes under the original task name.
 - An **adopt** assignment works offline on a copy of a seed, a task an earlier run accepted, from
   the project's library (`seeds` in directions.json), with the environment it ran on: it brings
   both up to date where TrajEvo changed and hands the task in again. Accepted, the seed is a parent
@@ -21,9 +27,9 @@ whose derivations keep failing is *saturated*: its derives wait for a new parent
 keep failing is *paused* for the desk. What they leave goes to the directions that produce, up to
 their `cap`.
 
-Every accepted task joins its direction's pool. The parent of a derive assignment comes from the
-family used least, then the task used least, then the one nearest its root; derivations go at most
-`assignments.max_depth` deep."""
+Every accepted task joins its direction's pool. The parent of a derive assignment balances family
+usage, tree breadth and depth (`depth + effective_uses`), going at most `assignments.max_depth` deep
+and at most `assignments.max_family_descendants` total descendants per root parent family."""
 from __future__ import annotations
 
 from collections import Counter
@@ -34,12 +40,9 @@ import time
 
 from trajevo.core.config import Config, ConfigError
 from trajevo.core.fsutil import copy_tree, read_json, write_text
-from trajevo.core.state import Store
+from trajevo.core.state import ASSIGNMENT_ENDED as ENDED, ASSIGNMENT_LIVE as LIVE, Store
 from trajevo.production import ledger
 
-# States that hold a place in a direction: nothing more is handed out for it than it still needs.
-LIVE = ("new", "running", "blocked", "evaluating")
-ENDED = ("accepted", "unfinished", "cancelled")
 SUFFIX = re.compile(r"(-a\d{3,})+$")
 
 
@@ -516,6 +519,34 @@ def environment_for(store: Store, assignment: str | None, direction: str, task: 
     return task.parent.parent / "environment"
 
 
+def _prepare_frozen_workspace(store: Store, work: Path, src_key: str, task_name: str, track: str | None,
+                              env_digest: str | None, notes_dir: str, evidence_files: tuple[str, ...]) -> None:
+    """Populate a derive or salvage workspace from a frozen task revision, its frozen harness
+    environment, selected evaluation evidence files, and generated compact context summaries."""
+    target = work / "tasks" / task_name
+    if not target.exists():
+        copy_tree(store.layout.tasks / src_key, target)
+    src_sub = store.submission(src_key) or {}
+    digest = env_digest or src_sub.get("environment")
+    if track == "harness" and digest and not (work / "environment").exists():
+        copy_tree(store.layout.environments / digest[:16], work / "environment")
+    evidence = store.layout.evaluations / src_key
+    notes = work / notes_dir
+    notes.mkdir(exist_ok=True)
+    for name in evidence_files:
+        if (evidence / name).is_file() and not (notes / name).exists():
+            (notes / name).write_bytes((evidence / name).read_bytes())
+    from trajevo.production.parent import solver_summary, tool_examples, world_index
+    if not (notes / "solver-summary.md").exists():
+        if summary_md := solver_summary(evidence, src_sub):
+            write_text(notes / "solver-summary.md", summary_md)
+    if track == "harness" and (work / "environment").is_dir():
+        if not (notes / "world-index.md").exists() and (idx_md := world_index(work / "environment")):
+            write_text(notes / "world-index.md", idx_md)
+        if not (notes / "tool-examples.md").exists() and (ex_md := tool_examples(store, digest)):
+            write_text(notes / "tool-examples.md", ex_md)
+
+
 def prepare(store: Store, assignment: dict) -> Path:
     """The assignment's workspace. A derived one starts with a copy of its parent, the environment
     the parent ran on and the parent's report and solver transcript (in `parent/`); a salvage one
@@ -526,50 +557,16 @@ def prepare(store: Store, assignment: dict) -> Path:
     if assignment["kind"] == "adopt":
         from trajevo.production.library import Library, project_of
         Library(project_of(store)).adopt(store, assignment, work)
-    if assignment["kind"] == "salvage":
-        src_key = assignment["salvage_key"]
-        target = work / "tasks" / assignment["salvage_task"]
-        if not target.exists():
-            copy_tree(store.layout.tasks / src_key, target)
-        src_sub = store.submission(src_key) or {}
-        digest = assignment.get("environment") or src_sub.get("environment")
-        if assignment.get("track") == "harness" and digest and not (work / "environment").exists():
-            copy_tree(store.layout.environments / digest[:16], work / "environment")
-        evidence = store.layout.evaluations / src_key
-        (work / "earlier").mkdir(exist_ok=True)
-        for name in ("report.json", "solver-001.md", "solver-002.md", "solver-003.md"):
-            if (evidence / name).is_file() and not (work / "earlier" / name).exists():
-                (work / "earlier" / name).write_bytes((evidence / name).read_bytes())
-        from trajevo.production.parent import solver_summary, tool_examples, world_index
-        if not (work / "earlier" / "solver-summary.md").exists():
-            if summary_md := solver_summary(evidence, src_sub):
-                write_text(work / "earlier" / "solver-summary.md", summary_md)
-        if assignment.get("track") == "harness" and (work / "environment").is_dir():
-            if not (work / "earlier" / "world-index.md").exists() and (idx_md := world_index(work / "environment")):
-                write_text(work / "earlier" / "world-index.md", idx_md)
-            if not (work / "earlier" / "tool-examples.md").exists() and (ex_md := tool_examples(store, digest)):
-                write_text(work / "earlier" / "tool-examples.md", ex_md)
-    if assignment["kind"] == "derive":
-        target = work / "tasks" / copy_name(assignment)
-        if not target.exists():
-            copy_tree(store.layout.tasks / assignment["parent"], target)
-        parent = store.submission(assignment["parent"]) or {}
-        if assignment.get("track") == "harness" and parent.get("environment") and not (work / "environment").exists():
-            copy_tree(store.layout.environments / parent["environment"][:16], work / "environment")
-        evidence = store.layout.evaluations / assignment["parent"]
-        (work / "parent").mkdir(exist_ok=True)
-        for name in ("report.json", "solver-001.md"):
-            if (evidence / name).is_file() and not (work / "parent" / name).exists():
-                (work / "parent" / name).write_bytes((evidence / name).read_bytes())
-        from trajevo.production.parent import solver_summary, tool_examples, world_index
-        if not (work / "parent" / "solver-summary.md").exists():
-            if summary_md := solver_summary(evidence, parent):
-                write_text(work / "parent" / "solver-summary.md", summary_md)
-        if assignment.get("track") == "harness" and (work / "environment").is_dir():
-            if not (work / "parent" / "world-index.md").exists() and (idx_md := world_index(work / "environment")):
-                write_text(work / "parent" / "world-index.md", idx_md)
-            if not (work / "parent" / "tool-examples.md").exists() and (ex_md := tool_examples(store, parent.get("environment"))):
-                write_text(work / "parent" / "tool-examples.md", ex_md)
+    elif assignment["kind"] == "salvage":
+        _prepare_frozen_workspace(
+            store, work, assignment["salvage_key"], assignment["salvage_task"], assignment.get("track"),
+            assignment.get("environment"), "earlier", ("report.json", "solver-001.md", "solver-002.md", "solver-003.md"),
+        )
+    elif assignment["kind"] == "derive":
+        _prepare_frozen_workspace(
+            store, work, assignment["parent"], copy_name(assignment), assignment.get("track"),
+            None, "parent", ("report.json", "solver-001.md"),
+        )
     return work
 
 

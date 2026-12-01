@@ -35,9 +35,13 @@ def _file_usage(path: Path) -> dict[str, dict]:
     return roles
 
 
+def _empty_usage_row() -> dict:
+    return {"calls": 0, "errors": 0, "latency_s": 0, "calls_without_usage": 0, "usage": {}}
+
+
 def _count(roles: dict[str, dict], entry: dict) -> None:
     role = entry.get("endpoint", "unknown")
-    row = roles.setdefault(role, {"calls": 0, "errors": 0, "latency_s": 0, "calls_without_usage": 0, "usage": {}})
+    row = roles.setdefault(role, _empty_usage_row())
     row["calls"] += 1
     # Claude Code asks for a token count the upstream may not offer; its 404 is no failure.
     if not str(entry.get("path", "")).endswith("count_tokens"):
@@ -76,7 +80,7 @@ def usage_report(store: Store) -> dict:
         except FileNotFoundError:
             continue  # a trial bought again renames its recording while this export reads it; its new name is counted next time
         for role, part in files[name]["roles"].items():
-            row = roles.setdefault(role, {"calls": 0, "errors": 0, "latency_s": 0, "calls_without_usage": 0, "usage": {}})
+            row = roles.setdefault(role, _empty_usage_row())
             for name in ("calls", "errors", "latency_s", "calls_without_usage"):
                 row[name] += part[name]
             for name, value in part["usage"].items():

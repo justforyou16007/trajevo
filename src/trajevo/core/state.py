@@ -22,6 +22,12 @@ from trajevo.core.fsutil import DIRECTORY, FILE, copy_tree, read_json, remove_tr
 RUN_FORMAT = 1
 DEBRIS = ("__pycache__", ".pytest_cache")  # left by running code, never part of a frozen snapshot
 
+# Canonical lifecycle status vocabularies shared across supervisor, archive, notify, submit and reuse.
+RUN_ENDED = ("completed", "incomplete", "budget_exhausted", "stopped", "interrupted")
+ASSIGNMENT_LIVE = ("new", "running", "blocked", "evaluating")
+ASSIGNMENT_ENDED = ("accepted", "unfinished", "cancelled")
+SUBMISSION_FINAL = ("accepted", "rejected")
+
 
 @dataclass(frozen=True)
 class Layout:
