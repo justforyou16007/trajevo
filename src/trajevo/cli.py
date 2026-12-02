@@ -93,7 +93,8 @@ def parser() -> argparse.ArgumentParser:
     bring.add_argument("direction")
     bring.add_argument("--from", dest="source", required=True, type=Path,
                        help="the seed directory of operator problems (`<id>_<Name>.py` with its cases beside it)")
-    bring.add_argument("--base", required=True, help="the kernel base image its tasks build on (must be approved)")
+    bring.add_argument("--image", help="the image its environments are started from (must be approved); "
+                                      "defaults to kernel.sandbox.image")
     bring.add_argument("--only", help="comma-separated operator names, instead of the whole directory")
     bring.add_argument("--limit", type=int, help="take only the first N problems")
 
@@ -483,7 +484,7 @@ async def dispatch(args: argparse.Namespace) -> dict | int:
         claim(store, args.take_over)
         only = [name.strip() for name in args.only.split(",") if name.strip()] if args.only else None
         return await import_tasks(store, config, args.direction, args.source.expanduser().resolve(),
-                                  args.base, only, args.limit)
+                                  args.image, only, args.limit)
     if args.command == "gpud":
         from trajevo.devices.service import serve as serve_devices
         await serve_devices(config, project, args.port)

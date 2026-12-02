@@ -18,10 +18,10 @@ be a second yardstick, and two yardsticks measure nothing.
 The order matters. An implementation that quietly falls back to torch passes the numbers perfectly
 and teaches a model to cheat, so it is refused before anything is measured.
 
-Neither script runs here: this container has no accelerator. It borrows one from the broker
-(`gpuctl`), sends the agent's sources into that lease, and runs them there. The lease is a fresh
-one, so nothing the agent installed while it worked can reach the judging — and the kernel is built
-again from source here, so a build the agent left behind is never what gets measured.
+Both run here. This environment is one the provider started for the judging alone, on a machine
+with an accelerator, so nothing the agent installed while it worked can reach it — and the kernel
+is built again from the sources it delivered, so a build it left behind is never what gets
+measured.
 
 A wrong or missing answer is a task failure and scores zero. A broker that cannot be reached, or a
 lease that will not come up, is not the agent's fault and must not be recorded as one: the task is
@@ -36,16 +36,13 @@ import shutil
 import subprocess
 import sys
 
-# `gpuctl` exits with the command's own code, except for this one, which is gpuctl itself failing.
-GPUCTL_OWN_FAILURE = 125
 INFRASTRUCTURE = 2  # no reward is written: Harbor records a verifier error, not a failed task
 REWARD = Path(os.environ.get("TRAJEVO_REWARD", "/logs/verifier/reward.json"))
 DETAILS = REWARD.with_name("reward-details.json")
 # The agent's work, as Harbor collected it, and the task's own reference files.
 ARTIFACTS = Path(os.environ.get("TRAJEVO_ARTIFACTS", "/logs/artifacts"))
-TASK = Path(os.environ.get("TRAJEVO_TASK", "/tests/task"))
-EVAL = Path(os.environ.get("TRAJEVO_EVAL", "/opt/trajevo/ascend-eval"))
-GPUCTL = os.environ.get("TRAJEVO_GPUCTL", "/opt/trajevo/gpuctl.py")
+TASK = Path(os.environ.get("TRAJEVO_TASK") or Path(__file__).resolve().parent / "task")
+EVAL = Path(os.environ.get("TRAJEVO_EVAL") or Path(__file__).resolve().parent / "eval")
 # What the agent must deliver. `kernel/build/` is deliberately not among them: it is rebuilt.
 DELIVERED = ("model_new_ascendc.py", "kernel")
 
@@ -57,14 +54,6 @@ class Infrastructure(Exception):
 def run(argv: list[str], timeout: float) -> tuple[int, str]:
     done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
     return done.returncode, (done.stdout or "") + (done.stderr or "")
-
-
-def gpuctl(*args: str, timeout: float = 7200) -> tuple[int, str]:
-    """One gpuctl call. Its own failure is ours, never the operator's."""
-    code, output = run([sys.executable, GPUCTL, *args], timeout)
-    if code == GPUCTL_OWN_FAILURE:
-        raise Infrastructure(f"gpuctl {args[0]}: {output.strip()[-800:]}")
-    return code, output
 
 
 def assemble(work: Path) -> str | None:
@@ -94,10 +83,19 @@ def assemble(work: Path) -> str | None:
 COMPARISONS = {"compute": [], "non_compute": ["--non-compute"]}
 
 
+def must_exist() -> None:
+    """The judging scripts are where they are expected. Without them `bash` and `python3` fail with
+    their own codes, which would be read as the kernel being wrong — a failure of ours recorded as
+    the agent's. This is the one check that has to happen before any verdict is possible."""
+    for name in ("validate_ascendc_impl.py", "evaluate_ascendc.sh"):
+        if not (EVAL / name).is_file():
+            raise Infrastructure(f"the judging script {name} is not in {EVAL}")
+
+
 def degraded(work: Path) -> str | None:
-    """Why this implementation does not really use an AscendC kernel, or None. The upstream check
-    reads the file and nothing else, so it runs here: an implementation that falls back to torch is
-    refused without a device ever being borrowed for it.
+    """Why this implementation does not really use an AscendC kernel, or None. It reads the file
+    and nothing else, so it runs before anything is built: an implementation that falls back to
+    torch matches the reference perfectly, and building it would prove nothing.
 
     The verdict is the exit code. What it printed only explains it, and a refusal that explained
     itself with nothing is still a refusal — reading emptiness as approval is how an implementation
@@ -110,31 +108,17 @@ def degraded(work: Path) -> str | None:
 
 
 def measure(work: Path, operator: str, kind: str) -> tuple[bool, str]:
-    """Build the delivered kernel on a device and compare its numbers against the reference.
-
-    This holds one lease across several commands, because they share a workspace: the scripts and
-    the sources have to be on the device the build runs on. Everything else borrows per command.
-    """
-    gpuctl("acquire")
-    try:
-        remote = f"/work/{operator}"
-        gpuctl("put", str(EVAL), "/work/eval")
-        gpuctl("put", str(work), remote)
-        code, output = gpuctl("exec", "--timeout", "5400", "--", "bash",
-                              "/work/eval/evaluate_ascendc.sh", remote, *COMPARISONS[kind])
-        return code == 0, output.strip()[-6000:]
-    finally:
-        # The device goes back even when the judging raised; the next task is already waiting.
-        try:
-            gpuctl("release")
-        except Exception:
-            pass
+    """Build the delivered kernel on this machine's device and compare its numbers against the
+    reference. The verdict is the script's exit code; its output only explains it."""
+    code, output = run(["bash", str(EVAL / "evaluate_ascendc.sh"), str(work), *COMPARISONS[kind]], 5400)
+    return code == 0, output.strip()[-6000:]
 
 
 def judge(work: Path, operator: str, kind: str) -> tuple[bool, str]:
     """What the upstream scripts say about this implementation. The order is the point: an
     implementation that computes with torch matches the reference perfectly, so measuring it would
     score one and teach a model to cheat."""
+    must_exist()
     if why := degraded(work):
         return False, f"the implementation does not use an AscendC kernel:\n{why}"
     return measure(work, operator, kind)

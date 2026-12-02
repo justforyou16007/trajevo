@@ -45,9 +45,9 @@ NAMED_CASES = re.compile(r"""["']([A-Za-z0-9_.-]+\.json)["']""")
 # while comparing a data-moving one within tolerances only accepts a kernel that is already exact.
 TYPES = {"compute": False, "non_compute": True}
 DEFAULT_TYPE = "compute"
-WORKDIR = "/app"
-EVAL_DIR = "/opt/trajevo/ascend-eval"
-GPUCTL = "/opt/trajevo/gpuctl.py"
+# Where the problem lands. Harbor uploads `environment/` into the environment's workdir, which the
+# provider owns (`~/workspace` by default), so the agent finds its work where it starts.
+EVAL_DIR = "eval"
 # The verifier reads the reference from this name, whatever the benchmark called the file.
 REFERENCE = "model.py"
 
@@ -129,38 +129,35 @@ def operators(directory: Path) -> list[Operator]:
     return found
 
 
-def dockerfile(base: str, lines: list[str]) -> str:
-    return "\n".join([f"FROM {base}", *lines, ""])
-
-
 def task_toml(operator: Operator, settings: Config) -> str:
-    """Native Harbor configuration. The broker's address reaches both the agent and the verifier
-    from the host, because each borrows a device of its own; neither is given one."""
-    broker = ('env = { GPUD_URL = "${TRAJEVO_GPUD_URL}", GPUD_TOKEN = "${TRAJEVO_GPUD_TOKEN}", '
-              'GPUD_KIND = "${TRAJEVO_GPUD_KIND}" }')
-    work = f"{WORKDIR}/{operator.name}"
+    """Native Harbor configuration. Both sides name a prebuilt image rather than a Dockerfile: the
+    environments are started by the provider on the machines that hold the accelerators, and
+    nothing here can build an image there. Harbor uploads each side's directory into the
+    environment it started, so the problem and the judging arrive without one."""
+    image = settings.kernel.sandbox.image
     return f"""schema_version = "1.4"
 artifacts = [
-    "{work}/model_new_ascendc.py",
+    "model_new_ascendc.py",
     # Sources only: the verifier builds the kernel again, so a build left here is never measured.
-    {{ source = "{work}/kernel", exclude = ["build", "dist", "*.so", "*.whl", "*.egg-info"] }},
+    {{ source = "kernel", exclude = ["build", "dist", "*.so", "*.whl", "*.egg-info"] }},
 ]
 
 [agent]
 timeout_sec = {settings.kernel.agent_timeout_s:.0f}
 
 [environment]
-{broker}
+docker_image = "{image}"
 
 [verifier]
 environment_mode = "separate"
 timeout_sec = {settings.kernel.verifier_timeout_s:.0f}
-{broker}
+
+[verifier.environment]
+docker_image = "{image}"
 """
 
 
 def instruction(operator: Operator) -> str:
-    work = f"{WORKDIR}/{operator.name}"
     exact = ("Its output is compared bit for bit: this operator moves data rather than computing "
              "with it." if operator.non_compute else
              "Its output is compared against the reference with the benchmark's tolerances, which "
@@ -168,47 +165,42 @@ def instruction(operator: Operator) -> str:
              "algorithm.")
     return f"""# Write the AscendC operator `{operator.name}`
 
-`{work}/model.py` holds a PyTorch model. It is the definition of what this operator must do, for
-every case in `{work}/{operator.cases.name}`. Write an AscendC implementation that does the same
-thing on the NPU.
+`model.py` holds a PyTorch model. It is the definition of what this operator must do, for every
+case in `{operator.cases.name}`. Write an AscendC implementation that does the same thing on the
+NPU of this machine.
 
 ## Deliver
 
-- `{work}/model_new_ascendc.py` — a `ModelNew` module whose `forward` takes the same arguments as
+- `model_new_ascendc.py` — a `ModelNew` module whose `forward` takes the same arguments as
   `Model.forward` and returns the same thing, by calling your own kernel.
-- `{work}/kernel/` — the kernel project: `op_host/` for tiling and launch, `op_kernel/` for the
-  device code, and whatever build files they need, registered so that `torch.ops.npu.<op>` reaches
-  it.
+- `kernel/` — the kernel project: `op_host/` for tiling and launch, `op_kernel/` for the device
+  code, and whatever build files they need, registered so that `torch.ops.npu.<op>` reaches it.
 
 Nothing else is collected. Build output is not: the kernel is compiled again from these sources
 when it is judged.
 
-## This container has no NPU
+## Checking your own work
 
-It has a client for one. Write and read your files here; build and run them on a device:
+This machine has the NPU and the CANN toolkit, already set up. Build and run here:
 
 ```bash
-gpuctl run {work} --cwd {work} -- bash {EVAL_DIR}/evaluate_ascendc.sh {work}
+python3 {EVAL_DIR}/validate_ascendc_impl.py model_new_ascendc.py   # does it really use your kernel?
+bash {EVAL_DIR}/evaluate_ascendc.sh .                               # compile, install, compare
 ```
 
-`gpuctl run` borrows a device, sends the directory to it, runs the command there and brings the
-files back, then hands the device straight back. Its exit code is the command's own and its output
-is the command's own, so read it as you would read a build. You need not take or return anything
-yourself: a device is held while something runs on it, and there are only so many of them.
-
-The device starts empty each time, which costs nothing here — the benchmark's script does a clean
-build anyway, and everything it needs is sent with it. If a sequence of commands must share state
-on one device, `gpuctl acquire` holds one until `gpuctl release`, and `run` then uses that one.
+Both are the scripts you will be judged by, so a run of them here tells you what the verdict will
+be. Read their output as you would read any build.
 
 ## How it is judged
 
-1. `{EVAL_DIR}/validate_ascendc_impl.py` reads `model_new_ascendc.py` and refuses an implementation
-   that computes with torch instead of your kernel. Run it yourself before you measure anything.
-2. `{EVAL_DIR}/evaluate_ascendc.sh` compiles the kernel, installs it and compares every case against
-   `model.py` on the device. {exact}
+1. `validate_ascendc_impl.py` refuses an implementation that computes with torch instead of your
+   kernel. Run it before you measure anything: an implementation that falls back to torch matches
+   the reference perfectly and is still wrong.
+2. `evaluate_ascendc.sh` compiles the kernel, installs it and compares every case against
+   `model.py`. {exact}
 
-Both must pass. The judging runs on a device of its own, from these sources, so what you leave
-installed on yours changes nothing.
+Both must pass. The judging runs on a fresh machine from what you deliver, so what you leave
+installed here changes nothing.
 
 ## Rules
 
@@ -221,45 +213,32 @@ installed on yours changes nothing.
 """
 
 
-def package(operator: Operator, destination: Path, base: str, resources: Path, settings: Config) -> Path:
-    """Write one task package, native Harbor plus the marker that says where it came from."""
+def package(operator: Operator, destination: Path, image: str, resources: Path, settings: Config) -> Path:
+    """Write one task package: native Harbor, plus the marker that says where it came from.
+
+    Neither side holds a Dockerfile. The environments are started by the provider on the machines
+    that hold the accelerators, from `image`, and Harbor uploads each side's directory into the one
+    it started — so the problem reaches the agent and the judging reaches the verifier without
+    anything being built here."""
     task = destination / operator.name
     if task.exists():
         shutil.rmtree(task)
     environment, tests = task / "environment", task / "tests"
-    (environment).mkdir(parents=True)
+    environment.mkdir(parents=True)
     (tests / "task").mkdir(parents=True)
-    work = f"{WORKDIR}/{operator.name}"
 
     write_text(task / "task.toml", task_toml(operator, settings))
     write_text(task / "instruction.md", instruction(operator))
     write_json(task / "trajevo.json", {"source": "benchmark", "operator": operator.name,
-                                       "type": operator.type})
+                                       "type": operator.type, "image": image})
 
+    # What the agent is given: the problem, and the scripts it checks its own work with.
     shutil.copy2(operator.reference, environment / REFERENCE)
     for name in operator.case_names():
         shutil.copy2(operator.cases, environment / name)
     for other in operator.also:
         shutil.copy2(other, environment / other.name)
-    # The agent's side carries its own tooling, so the base image needs nothing prepared in it: a
-    # requirement that can only be checked on the machine that has the accelerators is one that
-    # fails late and reads as the agent's fault.
-    shutil.copy2(resources / "devices/gpuctl.py", environment / "gpuctl.py")
-    shutil.copytree(resources / "kernel/eval", environment / "eval")
-    user = settings.kernel.user
-    write_text(environment / "Dockerfile", dockerfile(base, [
-        "USER root",
-        f"RUN mkdir -p {work} /opt/trajevo",
-        f"COPY {REFERENCE} {work}/{REFERENCE}",
-        *[f"COPY {name} {work}/{name}" for name in (*operator.case_names(), *(o.name for o in operator.also))],
-        f"COPY eval {EVAL_DIR}",
-        f"COPY gpuctl.py {GPUCTL}",
-        f"RUN printf '#!/bin/sh\\nexec python3 {GPUCTL} \"$@\"\\n' > /usr/local/bin/gpuctl"
-        " && chmod +x /usr/local/bin/gpuctl",
-        f"RUN chown -R {user}:{user} {WORKDIR}",
-        f"USER {user}",
-        f"WORKDIR {work}",
-    ]))
+    shutil.copytree(resources / "kernel/eval", environment / EVAL_DIR)
 
     # The verifier's own copy of the problem: what the agent delivered is compared against this,
     # not against anything the agent could have edited.
@@ -272,20 +251,13 @@ def package(operator: Operator, destination: Path, base: str, resources: Path, s
     # The verifier reads what the operator is, rather than a flag someone set for it.
     write_text(tests / "task/type", operator.type + "\n")
     shutil.copy2(resources / "kernel/verify.py", tests / "verify.py")
-    shutil.copytree(resources / "kernel/eval", tests / "eval")
-    shutil.copy2(resources / "devices/gpuctl.py", tests / "gpuctl.py")
+    shutil.copytree(resources / "kernel/eval", tests / EVAL_DIR)
     write_text(tests / "test.sh", "#!/bin/bash\n"
                "# Harbor's verifier entry point. Exit 2 means the judging itself could not run, so\n"
                "# Harbor records a verifier error instead of scoring the task zero.\n"
                "set -u\n"
-               f"export TRAJEVO_EVAL=/tests/eval TRAJEVO_GPUCTL=/tests/gpuctl.py TRAJEVO_TASK=/tests/task\n"
-               "exec python3 /tests/verify.py\n")
-    write_text(tests / "Dockerfile", dockerfile(base, [
-        "USER root",
-        "COPY . /tests/",
-        "RUN chmod +x /tests/test.sh",
-        f"WORKDIR {WORKDIR}",
-    ]))
+               'cd "$(dirname "$0")" || exit 2\n'
+               "exec python3 verify.py\n")
     return task
 
 
@@ -332,7 +304,7 @@ def trouble(report: dict) -> str:
     return report.get("error") or report.get("status", "")
 
 
-async def import_tasks(store, config: Config, direction: str, source: Path, base: str,
+async def import_tasks(store, config: Config, direction: str, source: Path, image: str | None = None,
                        only: list[str] | None = None, limit: int | None = None) -> dict:
     """Write a package per problem and hand each in. Each is evaluated on its own, so one that the
     solver cannot do leaves the rest alone, and the run's report reads the same as any other."""
@@ -343,9 +315,13 @@ async def import_tasks(store, config: Config, direction: str, source: Path, base
     if item.get("source") != "import":
         raise ConfigError(f"direction {direction} does not take imported tasks: give it "
                           '`"source": "import"` in the plan')
+    image = image or config.kernel.sandbox.image
+    if not image:
+        raise ConfigError("name the image these environments are started from (--image, or "
+                          "kernel.sandbox.image)")
     approved = set(config.harbor.approved_images)
-    if base not in approved:
-        raise ConfigError(f"the base image {base} is not approved; add it to harbor.approved_images "
+    if image not in approved:
+        raise ConfigError(f"the image {image} is not approved; add it to harbor.approved_images "
                           f"(now: {', '.join(sorted(approved))})")
     every = operators(source)
     picked = chosen(every, only, limit)
@@ -355,12 +331,12 @@ async def import_tasks(store, config: Config, direction: str, source: Path, base
     submission = Submission(store, config)
     results = []
     for operator in picked:
-        task = package(operator, workspace, base, ASSETS, config)
+        task = package(operator, workspace, image, ASSETS, config)
         report = await submission.submit(direction, task)
         results.append({"operator": operator.name, "type": operator.type,
                         "status": report.get("status"), "revision": report.get("key"),
                         "why": trouble(report)})
-    return {"direction": direction, "from": str(source), "base": base,
+    return {"direction": direction, "from": str(source), "image": image,
             "imported": len(results), "tasks": results,
             # Named rather than quietly dropped: judged as tasks they would read as the solver
             # being unable to write a kernel, which is not what went wrong.

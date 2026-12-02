@@ -3,43 +3,33 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 
 VERIFY = Path(__file__).resolve().parents[1] / "src/trajevo/resources/kernel/verify.py"
 INFRASTRUCTURE = 2
-GPUCTL_OWN_FAILURE = 125
 
 # What the two upstream scripts are asked, and what a stand-in for them is told to answer.
 AST_CHECK = "validate_ascendc_impl.py"
 EVALUATE = "evaluate_ascendc.sh"
 
 
-def fake_gpuctl(path: Path, answers: dict[str, int], acquire: int = 0) -> None:
-    """A gpuctl that records what it was asked and answers as the test says.
+def scripted(place: Path, name: str, code: int, log: Path) -> None:
+    """One of the upstream scripts, standing in: it records that it ran and exits as the test says.
 
-    It stands in for the broker, not for the judging: what is under test here is whether this
-    verifier tells a wrong kernel from a machine that would not come up.
+    Both are run directly now — this environment is the one with the device — so what is under test
+    is whether their verdicts are read correctly, not how they are reached.
     """
-    path.write_text(f'''#!/usr/bin/env python3
-import json, sys, pathlib
-log = pathlib.Path({str(path.parent / "calls.jsonl")!r})
-argv = sys.argv[1:]
-with log.open("a") as f:
-    f.write(json.dumps(argv) + "\\n")
-answers = {json.dumps(answers)}
-if argv and argv[0] == "acquire":
-    if {acquire} != 0:
-        print("gpuctl: no ascend device came free", file=sys.stderr)
-    raise SystemExit({acquire})
-if argv and argv[0] == "exec":
-    for name, code in answers.items():
-        if any(name in part for part in argv):
-            print(f"ran {{name}}")
-            raise SystemExit(code)
-raise SystemExit(0)
-''', encoding="utf-8")
-    path.chmod(0o755)
+    body = (f'import json, pathlib, sys\n'
+            f'pathlib.Path({str(log)!r}).open("a").write(json.dumps([{name!r}] + sys.argv[1:]) + "\\n")\n'
+            f'print("ran {name}")\n'
+            f'raise SystemExit({code})\n')
+    if name.endswith(".sh"):
+        place.write_text(f'#!/bin/sh\nexec python3 -c {shlex.quote(body)} "$@"\n', encoding="utf-8")
+    else:
+        place.write_text(body, encoding="utf-8")
+    place.chmod(0o755)
 
 
 def layout(tmp_path: Path, delivered: bool = True, kernel_files: bool = True,
@@ -52,11 +42,11 @@ def layout(tmp_path: Path, delivered: bool = True, kernel_files: bool = True,
     (task / "operator").write_text("10_Relu\n", encoding="utf-8")
     if kind is not None:
         (task / "type").write_text(kind + "\n", encoding="utf-8")
-    # The degradation check runs here, not on a device, so it is a real script a test can script.
+    # The degradation check reads the delivered file; `torch.relu` in it is what it refuses.
     (eval_dir / AST_CHECK).write_text(
-        "import sys\nraise SystemExit(int(open(sys.argv[1]).read().count('torch.relu') > 0))\n",
-        encoding="utf-8")
-    (eval_dir / EVALUATE).write_text("# upstream\n", encoding="utf-8")
+        f'import json, pathlib, sys\n'
+        f'pathlib.Path({str(tmp_path / "calls.jsonl")!r}).open("a").write(json.dumps([{AST_CHECK!r}]) + "\\n")\n'
+        f"raise SystemExit(int('torch.relu' in open(sys.argv[1]).read()))\n", encoding="utf-8")
     if delivered:
         # `torch.relu` in it is what the stand-in degradation check refuses.
         body = "class ModelNew: pass  # torch.relu\n" if degenerate else "class ModelNew: pass\n"
@@ -71,15 +61,15 @@ def layout(tmp_path: Path, delivered: bool = True, kernel_files: bool = True,
     return {"task": task, "artifacts": artifacts, "eval": eval_dir}
 
 
-def judge(tmp_path: Path, answers: dict[str, int], acquire: int = 0, **changes) -> tuple[int, str, dict | None]:
+def judge(tmp_path: Path, answers: dict[str, int], **changes) -> tuple[int, str, dict | None]:
     places = layout(tmp_path, **changes)
-    gpuctl = tmp_path / "gpuctl.py"
-    fake_gpuctl(gpuctl, answers, acquire)
+    for name, code in answers.items():
+        scripted(places["eval"] / name, name, code, tmp_path / "calls.jsonl")
     reward = tmp_path / "logs/verifier/reward.json"
     done = subprocess.run([sys.executable, str(VERIFY)], capture_output=True, text=True, timeout=120,
                           env={**os.environ, "TRAJEVO_TASK": str(places["task"]),
                                "TRAJEVO_ARTIFACTS": str(places["artifacts"]),
-                               "TRAJEVO_EVAL": str(places["eval"]), "TRAJEVO_GPUCTL": str(gpuctl),
+                               "TRAJEVO_EVAL": str(places["eval"]),
                                "TRAJEVO_REWARD": str(reward), "TRAJEVO_WORK": str(tmp_path / "work")})
     scored = json.loads(reward.read_text()) if reward.is_file() else None
     return done.returncode, done.stdout + done.stderr, scored
@@ -101,20 +91,38 @@ def test_a_kernel_whose_numbers_are_wrong_scores_zero(tmp_path):
     assert "failed" in output
 
 
-def test_an_implementation_that_falls_back_to_torch_is_refused_without_borrowing_a_device(tmp_path):
+def test_an_implementation_that_falls_back_to_torch_is_never_measured(tmp_path):
     """Such an implementation matches the reference perfectly, so measuring it proves nothing: it
-    would score one and teach a model to cheat. The check reads the file and nothing else."""
+    would score one and teach a model to cheat."""
     code, output, scored = judge(tmp_path, {EVALUATE: 0}, degenerate=True)
     assert code == 0 and scored["task_completed_correctly"] == 0
     assert "does not use an AscendC kernel" in output
-    assert not calls(tmp_path), "no device was borrowed to refuse it"
+    assert [c[0] for c in calls(tmp_path)] == [AST_CHECK]  # nothing was built
+
+
+def test_a_refusal_that_explains_itself_with_nothing_is_still_a_refusal(tmp_path):
+    """Reading an empty explanation as approval is how an implementation that computes with torch
+    would score one: the verdict is the exit code, and the output only explains it."""
+    places = layout(tmp_path, degenerate=True)
+    (places["eval"] / AST_CHECK).write_text("raise SystemExit(1)\n", encoding="utf-8")  # says nothing
+    scripted(places["eval"] / EVALUATE, EVALUATE, 0, tmp_path / "calls.jsonl")
+    reward = tmp_path / "logs/verifier/reward.json"
+    done = subprocess.run([sys.executable, str(VERIFY)], capture_output=True, text=True, timeout=120,
+                          env={**os.environ, "TRAJEVO_TASK": str(places["task"]),
+                               "TRAJEVO_ARTIFACTS": str(places["artifacts"]),
+                               "TRAJEVO_EVAL": str(places["eval"]),
+                               "TRAJEVO_REWARD": str(reward), "TRAJEVO_WORK": str(tmp_path / "work")})
+    assert done.returncode == 0
+    assert json.loads(reward.read_text())["task_completed_correctly"] == 0
+    assert "without saying why" in done.stdout + done.stderr
+    assert not calls(tmp_path)  # and nothing was built
 
 
 def test_delivering_nothing_is_a_failed_task_not_a_broken_one(tmp_path):
     code, output, scored = judge(tmp_path, {EVALUATE: 0}, delivered=False)
     assert code == 0 and scored["task_completed_correctly"] == 0
     assert "delivered no" in output
-    assert not calls(tmp_path)  # no device was borrowed to judge nothing
+    assert not calls(tmp_path)  # nothing was run to judge nothing
 
 
 def test_an_empty_kernel_directory_is_a_failed_task(tmp_path):
@@ -122,30 +130,27 @@ def test_an_empty_kernel_directory_is_a_failed_task(tmp_path):
     assert code == 0 and scored["task_completed_correctly"] == 0 and "empty kernel" in output
 
 
-def test_a_device_that_never_comes_free_leaves_the_task_unscored(tmp_path):
+def test_judging_that_could_not_run_leaves_the_task_unscored(tmp_path):
     """Our own trouble must not be recorded as the agent being unable to write a kernel."""
-    code, output, scored = judge(tmp_path, {}, acquire=GPUCTL_OWN_FAILURE)
-    assert code == INFRASTRUCTURE
-    assert scored is None  # no reward file: Harbor records a verifier error, not a failed task
-    assert "INFRASTRUCTURE ERROR" in output
+    places = layout(tmp_path)
+    assert not (places["eval"] / EVALUATE).exists()  # the script is not there to run
+    reward = tmp_path / "logs/verifier/reward.json"
+    done = subprocess.run([sys.executable, str(VERIFY)], capture_output=True, text=True, timeout=120,
+                          env={**os.environ, "TRAJEVO_TASK": str(places["task"]),
+                               "TRAJEVO_ARTIFACTS": str(places["artifacts"]),
+                               "TRAJEVO_EVAL": str(places["eval"]),
+                               "TRAJEVO_REWARD": str(reward), "TRAJEVO_WORK": str(tmp_path / "work")})
+    assert done.returncode == INFRASTRUCTURE
+    assert not reward.is_file()  # no reward: Harbor records a verifier error, not a failed task
+    assert "INFRASTRUCTURE ERROR" in done.stdout + done.stderr
 
 
-def test_a_broker_that_fails_mid_judging_leaves_the_task_unscored(tmp_path):
-    code, _, scored = judge(tmp_path, {EVALUATE: GPUCTL_OWN_FAILURE})
-    assert code == INFRASTRUCTURE and scored is None
-
-
-def test_the_agents_own_build_output_is_never_what_gets_measured(tmp_path):
+def test_the_kernel_is_built_again_from_the_delivered_sources(tmp_path):
     judge(tmp_path, {EVALUATE: 0})
     sent = tmp_path / "work/10_Relu"
     assert (sent / "kernel/op_host/relu.cpp").is_file()
-    assert not (sent / "kernel/build").exists()  # rebuilt from source in the lease
+    assert not (sent / "kernel/build").exists()  # whatever the agent built is not what is measured
     assert (sent / "model.py").is_file() and (sent / "10_Relu.json").is_file()
-
-
-def test_the_device_goes_back_even_when_judging_fails(tmp_path):
-    judge(tmp_path, {EVALUATE: 1})
-    assert ["release"] in calls(tmp_path)
 
 
 def test_a_wrong_answer_never_reads_as_the_grader_failing(tmp_path):
@@ -155,14 +160,10 @@ def test_a_wrong_answer_never_reads_as_the_grader_failing(tmp_path):
     assert "reason" in details and not {"error", "errors"} & set(details)
 
 
-def asked_of_the_device(tmp_path: Path) -> list[list[str]]:
-    return [c for c in calls(tmp_path) if c and c[0] == "exec"]
-
-
 def test_the_declared_type_chooses_the_comparison(tmp_path):
     """`non_compute` means bit for bit; the upstream verifier takes that as a flag."""
     judge(tmp_path, {EVALUATE: 0}, kind="non_compute")
-    measuring = [c for c in asked_of_the_device(tmp_path) if any(EVALUATE in part for part in c)][0]
+    measuring = [c for c in calls(tmp_path) if c[0] == EVALUATE][0]
     assert "--non-compute" in measuring
 
 
@@ -172,7 +173,7 @@ def test_without_that_type_the_comparison_is_within_tolerances(tmp_path):
         spot = tmp_path / str(kind)
         spot.mkdir()
         judge(spot, {EVALUATE: 0}, kind=kind)
-        measuring = [c for c in asked_of_the_device(spot) if any(EVALUATE in part for part in c)][0]
+        measuring = [c for c in calls(spot) if c[0] == EVALUATE][0]
         assert "--non-compute" not in measuring
 
 
@@ -181,22 +182,3 @@ def test_a_type_naming_no_comparison_leaves_the_task_unscored(tmp_path):
     code, output, scored = judge(tmp_path, {EVALUATE: 0}, kind="bitwise")
     assert code == INFRASTRUCTURE and scored is None
     assert "names no comparison" in output
-
-
-def test_a_refusal_that_explains_itself_with_nothing_is_still_a_refusal(tmp_path):
-    """Reading an empty explanation as approval is how an implementation that computes with torch
-    would score one: the verdict is the exit code, and the output only explains it."""
-    places = layout(tmp_path, degenerate=True)
-    (places["eval"] / AST_CHECK).write_text("raise SystemExit(1)\n", encoding="utf-8")  # says nothing
-    gpuctl = tmp_path / "gpuctl.py"
-    fake_gpuctl(gpuctl, {EVALUATE: 0})
-    reward = tmp_path / "logs/verifier/reward.json"
-    done = subprocess.run([sys.executable, str(VERIFY)], capture_output=True, text=True, timeout=120,
-                          env={**os.environ, "TRAJEVO_TASK": str(places["task"]),
-                               "TRAJEVO_ARTIFACTS": str(places["artifacts"]),
-                               "TRAJEVO_EVAL": str(places["eval"]), "TRAJEVO_GPUCTL": str(gpuctl),
-                               "TRAJEVO_REWARD": str(reward), "TRAJEVO_WORK": str(tmp_path / "work")})
-    assert done.returncode == 0
-    assert json.loads(reward.read_text())["task_completed_correctly"] == 0
-    assert "without saying why" in done.stdout + done.stderr
-    assert not calls(tmp_path)  # and still no device was borrowed

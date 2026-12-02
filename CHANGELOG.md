@@ -21,7 +21,25 @@ Changes gather under `[Unreleased]`; a release is one `Release X.Y.Z` commit, ta
 
 ## [Unreleased]
 
+### Changed
+- **算子任务的环境由外部 provider 起，agent 在里面干活**。这是数据保真的要求，不是优化：agent 跑在
+  有卡的机器上，它的 Bash 调用才是 `cmake`、`make`、`bash evaluate_ascendc.sh`——真正写算子的人敲的
+  那些。此前 agent 在本地容器里、靠 `gpuctl` 把编译送到远端，轨迹里于是出现一个只存在于这套流水线
+  里的工具，那份数据一文不值。
+  - 实现是给 Harbor 补一个环境类（`resources/harbor/leased_env.py`），用 Harbor 自己的 `import_path`
+    加载，**Harbor 一行不改**：它的 agent、产物、独立验证器、判分全部照旧，只有"容器从哪来"换了答案。
+    环境按镜像起停（REST API，目前是 placeholder，只在 `Provider` 这一个类里），文件和命令走 ssh。
+  - 该模块跑在 Harbor 的解释器里（和 trajevo 装在不同的虚拟环境），所以它**只依赖标准库和 Harbor
+    自己**，配置经环境变量传入；有测试盯着这条约束。
+  - 每个环境初始化时**清空工作区并装上这次运行记录的那个 Claude Code 版本**——准备而不是信任，
+    才能让同一道题跑两次是同一回事。
+  - 任务包两侧都不再有 Dockerfile（这边起不了那边的镜像），改为 `docker_image` + Harbor 上传目录。
+    `--base` 改名 `--image`，默认取 `kernel.sandbox.image`。
+  - 并发就是 provider 能同时给出的环境数：agent 必须待在有卡的机器上，这个绕不开。
+
 ### Fixed
+- **判分脚本不在时会被记成"kernel 不对"**。`bash` 和 `python3` 会用自己的错误码失败，于是我们这边
+  的故障被记成 agent 的。现在在任何判定之前单独检出。
 - **退化检测拒绝但没打印东西时会被当成通过**。判定取的是输出而不是退出码，空字符串是 falsy，于是
   偷用 torch 的实现会拿到 1 分——正是最该拦住的那一种。现在退出码是判定，输出只用来解释。
 - **ssh 租约归还时清不掉工作区会被静默忽略**。下一个使用者拿到的是新目录所以不会串，但上一个人的

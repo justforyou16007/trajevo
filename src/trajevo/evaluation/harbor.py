@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import json
 import math
+import os
 import shutil
 from pathlib import Path
 import re
@@ -15,7 +16,7 @@ import tomllib
 import yaml
 
 from trajevo.core.config import Config, ConfigError
-from trajevo.agents.deployment import Deployment
+from trajevo.agents.deployment import ASSETS, Deployment
 from trajevo.core.fsutil import read_json, write_json
 from trajevo.data.gateway import wait_drained
 from trajevo.core.process import host_env, process_alive, run
@@ -107,12 +108,29 @@ def judge_error(value: object) -> bool:
     return any(judge_error(v) for v in value) if isinstance(value, list) else False
 
 
-def gpud_token(store: Store, config: Config) -> str:
-    """The broker token a task container is given, read where the broker keeps it. None is written
-    here: a run whose tasks need no accelerator leaves no credential behind in the project."""
-    from trajevo.devices.service import token_of
-    from trajevo.production.library import project_of
-    return token_of(config, project_of(store), create=False)
+def leased_environment(config: Config) -> tuple[dict, dict[str, str]]:
+    """How Harbor is told to start environments through the sandbox provider, and what that needs.
+
+    Harbor runs in a process of its own, installed beside TrajEvo rather than inside it, so the
+    environment class reaches it as a file on the import path and its settings as variables. With
+    no provider configured this says nothing and Harbor keeps its own Docker."""
+    sandbox = config.kernel.sandbox
+    if not sandbox.url:
+        return dict(config.harbor.environment), {}
+    source = ASSETS / "harbor"
+    env = {"TRAJEVO_SANDBOX_URL": sandbox.url, "TRAJEVO_SANDBOX_IMAGE": sandbox.image,
+           "TRAJEVO_SANDBOX_WORKDIR": sandbox.workdir,
+           "TRAJEVO_SANDBOX_SSH_OPTS": " ".join(sandbox.ssh_options),
+           "TRAJEVO_SANDBOX_INSTALL": "\n".join(sandbox.install),
+           "TRAJEVO_SANDBOX_CREATE": json.dumps(sandbox.create_fields),
+           "TRAJEVO_SANDBOX_TIMEOUT": str(sandbox.timeout_s),
+           "TRAJEVO_SANDBOX_READY": str(sandbox.ready_timeout_s),
+           "PYTHONPATH": os.pathsep.join(filter(None, [str(source), os.environ.get("PYTHONPATH", "")]))}
+    if sandbox.key:
+        env["TRAJEVO_SANDBOX_KEY"] = str(Path(sandbox.key).expanduser())
+    if sandbox.token is not None:
+        env["TRAJEVO_SANDBOX_TOKEN"] = sandbox.token.get_secret_value()
+    return {"import_path": "leased_env:LeasedEnvironment"}, env
 
 
 def read_trial(path: Path) -> dict:
@@ -227,9 +245,11 @@ class Harbor:
         if agent is None:
             agent, model_env = self.agent("student" if name.startswith("student-") else "solver", job_id)
         judge_env = self.deployment.model_env("judge", job_id + "-judge")
+        environment, sandbox_env = leased_environment(self.config)
+        model_env.update(sandbox_env)
         payload = {"job_name": name, "jobs_dir": str(root), "n_attempts": 1, "n_concurrent_trials": 1,
             "retry": {"max_retries": self.config.harbor.retries}, "quiet": True,
-            "environment": self.config.harbor.environment,
+            "environment": environment,
             "agents": [agent], "tasks": [{"path": str(task)}],
             "verifier": {"env": {"LITELLM_DROP_PARAMS": "true", **self.config.role("judge").options.get("env", {}),
                 "ANTHROPIC_BASE_URL": judge_env["ANTHROPIC_BASE_URL"],
@@ -239,11 +259,6 @@ class Harbor:
                 "REWARDKIT_MODEL": self.config.role("judge").model}},
         }
         model_env["TRAJEVO_JUDGE_KEY"] = judge_env["ANTHROPIC_API_KEY"]
-        # A task that needs an accelerator borrows one; the address of the broker is what its
-        # `${TRAJEVO_GPUD_*}` resolve from. The agent and the verifier each take a lease of their
-        # own, so both sides are told, and neither is given a device.
-        model_env.update(TRAJEVO_GPUD_URL=self.config.kernel.url, TRAJEVO_GPUD_KIND=self.config.kernel.kind,
-                         TRAJEVO_GPUD_TOKEN=gpud_token(self.store, self.config))
         control = self.store.layout.jobs / f"{job_id}.json"
         write_json(control, payload)
         logs = self.store.layout.job_logs

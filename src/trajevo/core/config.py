@@ -262,15 +262,33 @@ class GpudSettings(Settings):
     acquire_timeout_s: float = Field(default=1800, gt=0)  # how long a client waits for a free device
 
 
+class SandboxProviderSettings(Settings):
+    """The service that runs environments on the machines holding the accelerators. It starts them
+    from a Docker image and is asked over HTTP, so TrajEvo's own machine needs no Docker and no
+    device; files move over SSH to the address it hands back.
+
+    Its API is a placeholder (`devices/provider.py`): the shape is settled, the endpoints are not."""
+    url: str = ""  # the provider's base URL; empty means no leased environments are configured
+    token: SecretStr | None = None
+    image: str = ""  # the image environments are started from, when a task names none
+    workdir: str = "~/workspace"  # emptied and filled again for every environment
+    key: str | None = None  # private key (PEM) for reaching them over ssh
+    ssh_options: list[str] = Field(default_factory=list)
+    timeout_s: float = Field(default=120, gt=0)  # one API call
+    ready_timeout_s: float = Field(default=600, gt=0)  # waiting for a started environment to answer
+    create_fields: dict[str, Any] = Field(default_factory=dict)  # passed through to the create call
+    # The agent is installed into every environment, because one left over from an earlier task is
+    # not the version this run records against. Empty skips it (the image already holds it).
+    install: list[str] = Field(default_factory=list)
+
+
 class KernelSettings(Settings):
-    """Operator problems imported from a benchmark (`trajevo import`). The agent and the verifier
-    each borrow a device from the broker, so both need to reach it: `url` is the broker as a task
-    container sees it, which is not how the host sees it when the containers have their own network."""
-    url: str = "http://host.docker.internal:8790"
-    kind: str = "ascend"  # the device kind such a task asks the broker for
-    user: str = "agent"  # the non-root account its containers run as, as the base image names it
+    """Operator problems imported from a benchmark (`trajevo import`). Their environments come from
+    the sandbox provider, on the machines that hold the accelerators: the agent works inside one,
+    so what its trajectory records is the build commands an operator developer actually types."""
     agent_timeout_s: float = Field(default=7200, gt=0)  # one solving attempt, builds and runs included
     verifier_timeout_s: float = Field(default=7200, gt=0)  # building the delivered kernel again and measuring it
+    sandbox: SandboxProviderSettings = Field(default_factory=SandboxProviderSettings)
 
 
 class ExportSettings(Settings):

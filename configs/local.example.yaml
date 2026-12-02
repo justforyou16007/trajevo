@@ -107,11 +107,23 @@ gpud:                           # the device broker (`trajevo gpud`): it owns th
   #       - {host: root@npu-2,   key: ~/.ssh/npu-2.pem, workdir: /scratch/trajevo-leases}
   #     # first host ever: add `options: ["-o", "StrictHostKeyChecking=accept-new"]` or know it already
 kernel:                         # operator problems imported from a benchmark (`trajevo import`)
-  url: http://host.docker.internal:8790   # the broker as a task container sees it, not as the host does
-  kind: ascend                  # the device kind such a task asks the broker for
-  user: agent                   # the non-root account its containers run as, as the base image names it
-  agent_timeout_s: 7200         # one solving attempt, builds and runs on a leased device included
+  agent_timeout_s: 7200         # one solving attempt, builds and runs included
   verifier_timeout_s: 7200      # building the delivered kernel again and measuring it
+  sandbox:                      # the service that runs environments on the machines with the
+                                # accelerators. The agent works inside one, on the machine with the
+                                # device, so its trajectory records cmake and make and nothing of ours.
+    url: ""                     # the provider's base URL; empty leaves Harbor on its own Docker
+    token: null
+    image: ""                   # what environments are started from (also needs harbor.approved_images)
+    workdir: ~/workspace        # emptied and filled again for every environment
+    key: null                   # private key (PEM) for reaching them over ssh
+    ssh_options: []             # e.g. ["-o", "StrictHostKeyChecking=accept-new"] for a first contact
+    install:                    # run in every new environment: the agent at this run's version,
+      []                        # never whatever the image happens to hold
+      # - npm install -g @anthropic-ai/claude-code@2.1.153
+    create_fields: {}           # passed through to the provider's create call
+    timeout_s: 120              # one API call
+    ready_timeout_s: 600        # waiting for a started environment to answer
 export:
   max_tokens: 131072            # Harbor Claude Code solver context window; it compacts at it (100000 at least)
   tokenizer: null                # optional local tokenizer JSON to check segment lengths
