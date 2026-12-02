@@ -155,35 +155,18 @@ class Supervisor:
         env_digest = (rnd.subs.get(item.get("parent") or "") or {}).get("environment")
         if not env_digest:
             return None
-        # Check target and direction room without exceeding either.
+        # Check target and direction room without exceeding either, reusing the shared planner helpers.
         members = planner.pool(self.store)
-        live_all = [a for k, a in self.assignments.items() if k != name and a["status"] in planner.LIVE and a["kind"] != "adopt"]
-        from trajevo.production.reuse import pending
-        waiting = {d["id"]: pending(self.store, d["id"]) for d in self.store.directions()}
-        left = self.store.target() - sum(len(planner.made(self.store, items)) for items in members.values()) - len(live_all) - sum(waiting.values())
+        _, _, live_by_dir, waiting, _, left = planner.run_capacity(self.store, members, self.assignments, exclude=name)
         direction = self.store.direction(item["direction"])
         mine = members.get(item["direction"], [])
         own = planner.made(self.store, mine)
-        live_dir = [a for a in live_all if a["direction"] == item["direction"]]
-        room = planner.cap(direction, self.config) - len(own) - len(live_dir) - waiting[item["direction"]]
+        room = planner.cap(direction, self.config) - len(own) - len(live_by_dir.get(item["direction"], [])) - waiting[item["direction"]]
         if left <= 0 or room <= 0 or planner.paused(self.store, self.config, item["direction"]):
             return None
         if planner.saturated(self.store, self.config, item["direction"], mine, rnd.subs):
             return None
-        existing = self.assignments
-        dropped = set(self.store.data.get("dropped_parents", []))
-        fam_limit = settings.max_family_descendants
-        fam_counts = planner.family_descendants(self.store, mine, existing, rnd.subs)
-        same_env = []
-        for key, sub in mine:
-            if (sub.get("environment") or "")[:16] != env_digest[:16] or key in dropped:
-                continue
-            root, depth = planner.lineage(self.store, key, existing, rnd.subs)
-            if depth >= settings.max_depth:
-                continue
-            if fam_limit is not None and fam_counts[root] >= fam_limit:
-                continue
-            same_env.append((key, sub))
+        same_env, _, _ = planner.derivable_parents(self.store, self.config, mine, self.assignments, rnd.subs, env_digest=env_digest)
         if not same_env:
             return None
         follow = planner.new_assignment(self.store, self.config, item["direction"], "derive", same_env, [], rnd.now, subs=rnd.subs)

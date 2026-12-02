@@ -312,14 +312,14 @@ def recorded_with_defaults(recorded: dict) -> dict:
 
 
 class Store:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, texts_cache: dict[str, tuple[tuple[int, int], str]] | None = None):
         self.root = root.resolve()
         self.layout = Layout(self.root)
         self.path = self.layout.run_json
         self.data = read_json(self.path)
         # Each submission file's text by name, with the size and modification time it was read at:
         # a long-lived process (the supervisor, the progress page) reads only what changed.
-        self._texts: dict[str, tuple[tuple[int, int], str]] = {}
+        self._texts: dict[str, tuple[tuple[int, int], str]] = {} if texts_cache is None else texts_cache
         if self.data.get("format") != RUN_FORMAT:
             raise ConfigError(f"{self.root.name} is not a run of this TrajEvo (run format {RUN_FORMAT}); create a new run")
 
