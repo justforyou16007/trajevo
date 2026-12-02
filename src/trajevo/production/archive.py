@@ -22,10 +22,7 @@ import time
 
 from trajevo.core.config import ConfigError
 from trajevo.core.process import live_processes
-from trajevo.core.state import Layout, Store
-
-ENDED = ("completed", "stopped", "incomplete", "interrupted", "budget_exhausted")
-ASSIGNMENT_ENDED = ("accepted", "unfinished", "cancelled")
+from trajevo.core.state import ASSIGNMENT_ENDED, Layout, RUN_ENDED as ENDED, Store
 
 
 def _long(path: Path) -> str:

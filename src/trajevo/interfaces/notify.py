@@ -25,9 +25,8 @@ from trajevo.core.config import Config
 from trajevo.core.fsutil import append_jsonl, read_json, read_jsonl, write_json, write_text
 from trajevo.core.process import host_env, run
 from trajevo.core.secrets import redact, run_secrets, scrub
-from trajevo.core.state import Layout, Store
+from trajevo.core.state import Layout, RUN_ENDED as ENDED, Store
 
-ENDED = ("completed", "incomplete", "budget_exhausted", "stopped", "interrupted")
 GONE = ("archived", "deleted")
 # A closed conversation wakes up when it is sent a message; one that errored takes the next one.
 READY = ("idle", "closed", "error")

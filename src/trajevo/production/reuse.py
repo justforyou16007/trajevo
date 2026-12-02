@@ -23,10 +23,9 @@ import time
 
 from trajevo.core.config import Config, ConfigError
 from trajevo.core.fsutil import copy_tree, read_json, remove_tree, write_json
-from trajevo.core.state import Store
+from trajevo.core.state import SUBMISSION_FINAL as FINAL, Store
 from trajevo.production.library import Library, project_of
 
-FINAL = ("accepted", "rejected")
 RETRY_S = 600  # after an evaluation ended without a verdict, the wait before the next, doubling up to an hour
 
 

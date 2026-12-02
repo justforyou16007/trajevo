@@ -527,6 +527,53 @@ async def check_command(args: argparse.Namespace, config: Config, project: Path)
         _prune_checks(store.layout.checks, active_dir=target)
 
 
+async def submit_command(args: argparse.Namespace, config: Config, config_path: Path, project: Path) -> int:
+    from trajevo.production.submit import Submission, spawn, wait
+    store, direction = producer_place(args, project)
+    submission = Submission(store, config)
+    key, _, _ = await submission.hand_in(direction, task_path(args), args.environment, assignment(store))
+    report = submission.finished(key)
+    if report is None:
+        report = await wait(store, key, spawn(store, key, config_path, project))
+    print(report["text"])
+    return 0 if report["status"] in ("accepted", "rejected") else 3
+
+
+def producer_command(args: argparse.Namespace, project: Path) -> dict:
+    name = os.environ.get("TRAJEVO_RUN")
+    if not os.environ.get("TRAJEVO_ASSIGNMENT"):
+        raise ConfigError(f"`{args.command}` is for producer sessions (TRAJEVO_ASSIGNMENT is not set)")
+    store = open_run(project, name)
+    me = assignment(store)
+    if not me:
+        raise ConfigError(f"`{args.command}` is for producer sessions (TRAJEVO_ASSIGNMENT is not set)")
+    text = " ".join(args.note.split())[:2000]
+    if not text:
+        raise ConfigError("say it in a few words")
+    if args.command in PRODUCER_STATUS:
+        write_json(store.assignment_dir(me) / ".trajevo/status.json", {"status": args.command, "note": text, "at": time.time()})
+        return {"status": args.command, "assignment": me}
+    shared = store.workspace(store.assignments()[me]["direction"]) / ("claims.md" if args.command == "claim" else "notes.md")
+    if args.command == "claim" and getattr(args, "check", False):
+        import re
+        existing = [line for line in shared.read_text(encoding="utf-8").splitlines() if line.startswith("- ")] if shared.is_file() else []
+        words = {w for w in re.findall(r"[a-z0-9_-]{3,}", text.lower())}
+        scored = []
+        for line in existing:
+            lw = {w for w in re.findall(r"[a-z0-9_-]{3,}", line.lower())}
+            overlap = len(words & lw) / max(len(words), 1)
+            if overlap > 0:
+                scored.append((overlap, line))
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return {"query": text, "total_claims": len(existing),
+                "closest": [line for _, line in scored[:12]], "recent": existing[-10:]}
+    runs.append_shared(shared, f"- [{me}] {text}")
+    if args.command == "claim":
+        others = [line for line in shared.read_text(encoding="utf-8").splitlines() if line.startswith("- ") and f"[{me}]" not in line]
+        return {"recorded": str(shared), "claims_of_others": others[-30:]}
+    return {"recorded": str(shared)}
+
+
 async def dispatch(args: argparse.Namespace) -> dict | int:
     project = args.project.resolve()
     if args.command == "web":
@@ -576,51 +623,12 @@ async def dispatch(args: argparse.Namespace) -> dict | int:
     if args.command == "merge":
         from trajevo.production.merge import merge
         return await asyncio.to_thread(merge, project, args.name, args.runs, config)
-    if args.command in ("submit", "check"):
-        if args.command == "check":
-            return await check_command(args, config, project)
-        from trajevo.production.submit import Submission, spawn, wait
-        store, direction = producer_place(args, project)
-        submission = Submission(store, config)
-        key, _, _ = await submission.hand_in(direction, task_path(args), args.environment, assignment(store))
-        report = submission.finished(key)
-        if report is None:
-            report = await wait(store, key, spawn(store, key, config_path, project))
-        print(report["text"])
-        return 0 if report["status"] in ("accepted", "rejected") else 3
+    if args.command == "check":
+        return await check_command(args, config, project)
+    if args.command == "submit":
+        return await submit_command(args, config, config_path, project)
     if args.command in PRODUCER_STATUS + PRODUCER_SHARED:
-        name = os.environ.get("TRAJEVO_RUN")
-        if not os.environ.get("TRAJEVO_ASSIGNMENT"):
-            raise ConfigError(f"`{args.command}` is for producer sessions (TRAJEVO_ASSIGNMENT is not set)")
-        store = open_run(project, name)
-        me = assignment(store)
-        if not me:
-            raise ConfigError(f"`{args.command}` is for producer sessions (TRAJEVO_ASSIGNMENT is not set)")
-        text = " ".join(args.note.split())[:2000]
-        if not text:
-            raise ConfigError("say it in a few words")
-        if args.command in PRODUCER_STATUS:
-            write_json(store.assignment_dir(me) / ".trajevo/status.json", {"status": args.command, "note": text, "at": time.time()})
-            return {"status": args.command, "assignment": me}
-        shared = store.workspace(store.assignments()[me]["direction"]) / ("claims.md" if args.command == "claim" else "notes.md")
-        if args.command == "claim" and getattr(args, "check", False):
-            import re
-            existing = [line for line in shared.read_text(encoding="utf-8").splitlines() if line.startswith("- ")] if shared.is_file() else []
-            words = {w for w in re.findall(r"[a-z0-9_-]{3,}", text.lower())}
-            scored = []
-            for line in existing:
-                lw = {w for w in re.findall(r"[a-z0-9_-]{3,}", line.lower())}
-                overlap = len(words & lw) / max(len(words), 1)
-                if overlap > 0:
-                    scored.append((overlap, line))
-            scored.sort(key=lambda pair: pair[0], reverse=True)
-            return {"query": text, "total_claims": len(existing),
-                    "closest": [line for _, line in scored[:12]], "recent": existing[-10:]}
-        runs.append_shared(shared, f"- [{me}] {text}")
-        if args.command == "claim":
-            others = [line for line in shared.read_text(encoding="utf-8").splitlines() if line.startswith("- ") and f"[{me}]" not in line]
-            return {"recorded": str(shared), "claims_of_others": others[-30:]}
-        return {"recorded": str(shared)}
+        return producer_command(args, project)
     store = open_run(project, args.run)
     if args.command == "supervise":
         return await supervise(store, config, config_path)
