@@ -12,8 +12,8 @@
 | `agents/` | 出题会话的 CLI 进程（`local.py`）、会话的 home 与令牌（`host.py`）、网关服务（`deployment.py`）、消息线程 |
 | `harness/` | 自建线：环境与任务格式（`package.py`）、测评容器（`container.py`）、试次与验证（`trial.py`） |
 | `evaluation/` | Harbor lint 与试次（`harbor.py`）、原题查重（`leakage.py`） |
-| `production/` | 提交测评（`submit.py`）、合并多个运行的导出（`merge.py`）、评审（`review.py`）、原题库（`references.py`）、方向（`directions.py`）、派单（`assignments.py`，派生页与环境摘要 `parent.py`）、项目库重用（`reuse.py`）、账本（`ledger.py`）、监督进程（`supervisor.py`）、知识库（`wiki.py`）、项目库（`library.py`）、归档（`archive.py`） |
-| `data/` | 网关、协议归一化、轨迹重建与质检、增量记录（`compact.py`）、导出分布画像（`profile.py`）、训练导出 |
+| `production/` | 提交测评（`submit.py`）、合并多个运行的导出（`merge.py`）、评审（`review.py`）、原题库（`references.py`）、方向（`directions.py`）、派单调度（`assignments.py`）、派单页渲染（`briefing.py`）、派生环境摘要（`parent.py`）、项目库重用（`reuse.py`）、账本（`ledger.py`）、监督进程（`supervisor.py`）、知识库（`wiki.py`）、项目库（`library.py`）、归档（`archive.py`） |
+| `data/` | 网关、协议归一化、轨迹重建与质检、增量记录（`compact.py`）、模型用量统计（`usage.py`）、导出分布画像（`profile.py`）、训练导出 |
 | `interfaces/` | 运行操作（`runs.py`）、总控的准备与 Paseo 注册（`desk.py`）、事件推送（`notify.py`）、运行概况（`digest.py`）、只读网页 |
 | `resources/` | `roles/`（desk、builder、deriver、salvager、adopter）、`skills/`、`harness/`（runner、launch、`trajevo_verify`、评审提示）、`images/`、`web/` |
 

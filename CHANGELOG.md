@@ -27,6 +27,28 @@ Changes gather under `[Unreleased]`; a release is one `Release X.Y.Z` commit, ta
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-02
+Run format 1, library format 1.
+
+### Refactors & Cleanup
+- **Unified lifecycle status constants.** Consolidated duplicated `RUN_ENDED`, `ASSIGNMENT_LIVE`,
+  `ASSIGNMENT_ENDED`, and `SUBMISSION_FINAL` vocabularies in `core/state.py` and imported them from
+  `assignments`, `archive`, `notify`, `submit`, and `reuse`.
+- **Shared planning & frozen-workspace helpers.** Deduplicated `derive`/`salvage` workspace staging
+  into `_prepare_frozen_workspace()`, shared `run_capacity()` and `derivable_parents()` between
+  `plan_next()` and live-session reuse (`supervisor.can_continue_session()`), and extracted
+  `_direction_state()` with per-call direction grouping.
+- **Cleaner module boundaries.** Split assignment page rendering and direction text/coverage helpers
+  into `production/briefing.py` (re-exported from `assignments.py` for compatibility) and split
+  streaming model usage accounting into `data/usage.py` (re-exported from `export.py`).
+- **Explicit cache sharing & lighter dashboard polling.** Added an explicit `texts_cache` parameter
+  to `Store` so `interfaces/web.py` no longer reaches into `store._texts`, split revision/node
+  serialization into helpers, and skipped building unused revision/node payloads on overview polls.
+- **Smaller quick wins.** Consolidated Windows `GlobalMemoryStatusEx` probing into
+  `core/process._win_memory_status()`, extracted `submit_command()` and `producer_command()` out of
+  `cli.dispatch()`, updated `assignments.py`'s module docstring, and formatted `resources/web/style.css`
+  into readable multi-line blocks with identical rules.
+
 ## [1.1.0] - 2026-12-01
 Run format 1, library format 1.
 
