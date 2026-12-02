@@ -39,8 +39,6 @@ def parser() -> argparse.ArgumentParser:
     web = commands.add_parser("web", help="open the read-only progress dashboard")
     web.add_argument("--port", type=int, default=8787)
     web.add_argument("--no-open", action="store_true")
-    gpud = commands.add_parser("gpud", help="serve this machine's accelerators as leases (`gpuctl` is the client)")
-    gpud.add_argument("--port", type=int, help="override gpud.port")
 
     def run_command(name: str, help: str, positional: bool = True) -> argparse.ArgumentParser:
         command = commands.add_parser(name, help=help)
@@ -289,9 +287,11 @@ def machine(store: Store, config: Config) -> dict:
     """What the desk judges the load from."""
     import subprocess
     from trajevo.core.process import host_commit_gb, host_memory_gb
-    from trajevo.core.slots import busy
-    result: dict = {"trials_running": busy(store.layout.slots, "trial", store.load(config)["trials"]),
-                    "harbor_running": busy(store.layout.slots, "harbor", store.load(config)["harbor"])}
+    from trajevo.core.slots import busy, queued
+    load = store.load(config)
+    result: dict = {"trials_running": busy(store.layout.slots, "trial", load["trials"]),
+                    # Every Harbor job waits here, whichever kind of environment it starts.
+                    "harbor_queue": queued(store.layout.slots, "harbor", load["harbor"])}
     if memory := host_memory_gb():
         result.update(host_memory_free_gb=memory[0], host_memory_gb=memory[1])
     if commit := host_commit_gb():
@@ -485,10 +485,6 @@ async def dispatch(args: argparse.Namespace) -> dict | int:
         only = [name.strip() for name in args.only.split(",") if name.strip()] if args.only else None
         return await import_tasks(store, config, args.direction, args.source.expanduser().resolve(),
                                   args.image, only, args.limit)
-    if args.command == "gpud":
-        from trajevo.devices.service import serve as serve_devices
-        await serve_devices(config, project, args.port)
-        return {}
     if args.command == "wiki":
         return wiki_command(args, config, project)
     if args.command == "library":

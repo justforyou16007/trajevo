@@ -22,6 +22,14 @@ Changes gather under `[Unreleased]`; a release is one `Release X.Y.Z` commit, ta
 ## [Unreleased]
 
 ### Changed
+- **一条作业队列管住所有 Harbor 作业**，不管它起的是本机 docker 容器还是 provider 起的环境：两者
+  抢的是同一批机器，分成两个上限的话各自都满足、加起来却是机器数的两倍。上限还是
+  `trajevo load --harbor N`（初值 `harbor.concurrency`）。队列不是一条队伍而是一组位置——作业按
+  完成顺序离开，参考解几秒、solver 几小时，等待者抢的是任何一个空出来的位置。`trajevo status` 的
+  `harbor_queue` 和运行概况现在列出队列里有什么、各是哪种环境。注意**一个作业峰值占两个容器**：
+  Harbor 在验证阶段才停掉 agent 环境，独立验证器起来时它还活着。
+- **删掉设备租借中间件**（`trajevo gpud` 和 `gpuctl`）。agent 现在就在有卡的机器上干活，不再需要
+  从别处租一张卡来编译，那套调度连同它的配置（`gpud.*`）一起移除。
 - **算子任务的环境由外部 provider 起，agent 在里面干活**。这是数据保真的要求，不是优化：agent 跑在
   有卡的机器上，它的 Bash 调用才是 `cmake`、`make`、`bash evaluate_ascendc.sh`——真正写算子的人敲的
   那些。此前 agent 在本地容器里、靠 `gpuctl` 把编译送到远端，轨迹里于是出现一个只存在于这套流水线

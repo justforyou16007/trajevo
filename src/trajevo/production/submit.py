@@ -203,7 +203,7 @@ class Submission:
             # unalterable copy under `tests/`: that copy is the same public text, not a leaked secret.
             # The problem it showed the agent, and the tooling both sides use: public by design,
             # kept under `tests/` only so the agent cannot edit what judges it.
-            public = ("tests/task", "tests/eval", "tests/gpuctl.py") if (meta or {}).get("imported") else ()
+            public = ("tests/task", "tests/eval") if (meta or {}).get("imported") else ()
             check = check_task(task, index, self.config.leakage, public_paths=public)
             # The base images it builds on are what its agent sees too, whoever made them.
             from trajevo.production.library import run_bases
@@ -241,7 +241,12 @@ class Submission:
             def stage(name, mode):
                 async def job():
                     await self.harbor.preflight()
-                    async with slot(self.store.layout.slots, "harbor", lambda: self.store.load(self.config)["harbor"]):
+                    # One queue for every Harbor job, whichever kind of environment it starts: what
+                    # they compete for is the same machines. Two limits, one per kind, would each be
+                    # satisfied while together asking for twice what there is.
+                    async with slot(self.store.layout.slots, "harbor",
+                                    lambda: self.store.load(self.config)["harbor"],
+                                    what=f"{key}-{name}", label=self.harbor.environment_kind()):
                         result = await self.harbor.job(key, task, name)
                     saved = self.store.layout.evaluations / key / f"{name}.json"
                     if result.get("graded") and saved.is_file():

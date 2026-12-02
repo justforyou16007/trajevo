@@ -29,7 +29,9 @@ desk:
   review_minutes: 30            # between the run reports a producing run sends the desk
 harbor:
   version: 0.25.0
-  concurrency: 2                # Harbor jobs at once in a run, at first
+  concurrency: 2                # Harbor jobs at once, over every kind of environment (`trajevo load
+                                # --harbor`). A job holds two containers at its peak: Harbor stops the
+                                # agent's only during verification, so a separate verifier overlaps it.
   attempts: 1                   # solver samples per Harbor task
   retries: 1                    # Harbor retries eligible infrastructure errors
   timeout_s: null                # no host command deadline; task.toml controls native phases
@@ -77,35 +79,6 @@ leakage:
   source_labels: []              # optional names/aliases to reject in final tasks
   max_containment: 0.3
   max_sibling_containment: 0.6  # of another accepted task's request in the same run
-gpud:                           # the device broker (`trajevo gpud`): it owns the accelerators and
-                                # leases them, so no task container is ever given a device of its own
-  host: 127.0.0.1
-  port: 8790
-  token: null                   # required to acquire a lease; without one, a token is kept in .trajevo/
-  lease_ttl_s: 3600             # a lease whose holder stops calling is reclaimed after this
-  exec_timeout_s: 3600          # the longest one command may run on a leased device
-  acquire_timeout_s: 1800       # how long a client waits for a device to come free
-  kinds: {}                     # nothing is leased until a kind is named; one place is one device
-  # kinds:                      # a kind offers `devices` (containers here) or `hosts` (over ssh), not both
-  #   ascend:                   # container leases: `{index}` becomes the leased device's index
-  #     devices: [0, 1, 2, 3]   # the indices this machine has
-  #     visible_env: ASCEND_RT_VISIBLE_DEVICES   # how this vendor pins work to a device
-  #     image: trajevo-kernel-base:cann8
-  #     probe: ascend           # a shipped script that says where the machine's toolchain is
-  #     device_paths: ["/dev/davinci{index}", "/dev/davinci_manager", "/dev/devmm_svm", "/dev/hisi_hdc"]
-  #     mounts: ["/usr/local/Ascend/driver:/usr/local/Ascend/driver:ro"]
-  #   cuda:
-  #     devices: [0, 1]
-  #     visible_env: CUDA_VISIBLE_DEVICES
-  #     image: trajevo-kernel-base:cu124
-  #     docker_args: ["--gpus", "device={index}"]
-  #   remote-ascend:            # ssh leases: one entry is one device on one machine,
-  #     visible_env: ASCEND_RT_VISIBLE_DEVICES   # each with its own login and its own key
-  #     probe: ascend           # so no machine's toolkit path has to be written down here
-  #     hosts:                  # a machine with several devices is listed once per `device`
-  #       - {host: ubuntu@npu-1, key: ~/.ssh/npu-1.pem, workdir: /scratch/trajevo-leases}
-  #       - {host: root@npu-2,   key: ~/.ssh/npu-2.pem, workdir: /scratch/trajevo-leases}
-  #     # first host ever: add `options: ["-o", "StrictHostKeyChecking=accept-new"]` or know it already
 kernel:                         # operator problems imported from a benchmark (`trajevo import`)
   agent_timeout_s: 7200         # one solving attempt, builds and runs included
   verifier_timeout_s: 7200      # building the delivered kernel again and measuring it

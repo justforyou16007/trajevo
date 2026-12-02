@@ -189,79 +189,6 @@ class LeakageConfig(Settings):
     secret_min_field_tokens: int = Field(default=4, ge=1)
 
 
-class SshTarget(Settings):
-    """One machine the broker reaches over OpenSSH, holding one device. Leases on it are directories
-    there, not containers: the accelerator belongs to that host and its toolchain is installed on it.
-
-    A host with several devices is listed once per device, each entry naming its own `device`, so a
-    place in the pool is always one device whichever backend serves it."""
-    host: str  # user@host as ssh takes it
-    key: str | None = None  # private key file (PEM); ssh refuses one others can read
-    device: int = 0  # which device on that host this entry stands for
-    workdir: str = "/tmp/trajevo-leases"  # one directory per lease, removed when it is released
-    options: list[str] = Field(default_factory=list)  # extra ssh arguments, e.g. ["-p", "2222"]
-
-    def argv(self) -> list[str]:
-        """What `ssh` needs to reach it without ever asking a human anything, and without talking
-        over the command it carries: ssh's own notices share the command's error stream, and a
-        client reads that stream to tell a failed build from a working one.
-
-        ssh takes the first value given for a setting, so `BatchMode` cannot be overridden (a
-        password prompt would hang a job until its deadline) while `LogLevel` can."""
-        key = ["-i", str(Path(self.key).expanduser())] if self.key else []
-        return ["-o", "BatchMode=yes", *key, *self.options, "-o", "LogLevel=ERROR", self.host]
-
-
-class DeviceKind(Settings):
-    """One kind of accelerator the broker hands out. Nothing here names a vendor: what a device is,
-    how it reaches a lease and which variable pins a process to it are all configuration, so another
-    accelerator needs new settings, not new code.
-
-    A kind is served one of two ways, and names exactly one of them: `devices` with an `image` makes
-    container leases on the broker's own machine, one per device index; `hosts` makes ssh leases, one
-    per entry."""
-    devices: list[int] = Field(default_factory=list)  # container leases: the device indices this machine has
-    hosts: list[SshTarget] = Field(default_factory=list)  # ssh leases: one machine and device each
-    visible_env: str = ""  # the variable a lease sets to its index (ASCEND_RT_VISIBLE_DEVICES, CUDA_VISIBLE_DEVICES, ...)
-    env: dict[str, str] = Field(default_factory=dict)  # added to every lease of this kind
-    # A script run in a new lease that says where this machine's toolchain is, as `NAME=value` lines
-    # which become the lease's environment. A bare name is one TrajEvo ships
-    # (`resources/devices/probes/<name>.sh`, e.g. `ascend`); a path is read from disk. What it finds
-    # is a default: `env` above, being what the operator asked for, wins over it.
-    probe: str = ""
-    workdir: str = "/work"
-    image: str = ""  # container leases: the image they run
-    # `{index}` in any of these becomes the leased device's index.
-    device_paths: list[str] = Field(default_factory=list)  # container leases: --device arguments
-    mounts: list[str] = Field(default_factory=list)  # container leases: -v arguments, e.g. a read-only driver tree
-    docker_args: list[str] = Field(default_factory=list)  # container leases: anything else, e.g. --gpus device={index}
-
-    @model_validator(mode="after")
-    def check_backend(self) -> DeviceKind:
-        if bool(self.hosts) == bool(self.devices):
-            raise ValueError("a device kind offers either `devices` (with an `image`, leased as containers "
-                             "on this machine) or `hosts` (leased over ssh, one device each), not both and not neither")
-        if self.devices and not self.image:
-            raise ValueError("container leases need the `image` they run")
-        if len(set(self.devices)) != len(self.devices):
-            raise ValueError("device indices are distinct")
-        if len({(target.host, target.device) for target in self.hosts}) != len(self.hosts):
-            raise ValueError("each host entry stands for one device: name a distinct `device` per entry of a host")
-        return self
-
-
-class GpudSettings(Settings):
-    """The device broker (`trajevo gpud`): it owns the accelerators and hands out leases, so no task
-    container is ever given a device of its own. Clients acquire, use and release (`gpuctl`)."""
-    host: str = "127.0.0.1"
-    port: int = Field(default=8790, ge=1, le=65535)
-    token: SecretStr | None = None  # required to acquire a lease; each lease then gets a token of its own
-    kinds: dict[str, DeviceKind] = Field(default_factory=dict)
-    lease_ttl_s: float = Field(default=3600, gt=0)  # a lease whose holder stops calling is reclaimed after this
-    exec_timeout_s: float = Field(default=3600, gt=0)  # the longest one command may run; a lease cannot hold a device forever
-    acquire_timeout_s: float = Field(default=1800, gt=0)  # how long a client waits for a free device
-
-
 class SandboxProviderSettings(Settings):
     """The service that runs environments on the machines holding the accelerators. It starts them
     from a Docker image and is asked over HTTP, so TrajEvo's own machine needs no Docker and no
@@ -316,7 +243,6 @@ class Config(Settings):
     assignments: AssignmentSettings = Field(default_factory=AssignmentSettings)
     budget: Budget = Field(default_factory=Budget)
     leakage: LeakageConfig = Field(default_factory=LeakageConfig)
-    gpud: GpudSettings = Field(default_factory=GpudSettings)
     kernel: KernelSettings = Field(default_factory=KernelSettings)
     export: ExportSettings = Field(default_factory=ExportSettings)
 

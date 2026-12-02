@@ -115,7 +115,7 @@ def test_the_agent_works_where_the_device_is(tmp_path):
     operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
     task = kernel.package(operator, tmp_path / "tasks", "cann:8", ASSETS, settings())
     told = (task / "instruction.md").read_text()
-    assert "gpuctl" not in told and "borrow" not in told
+    assert "borrow" not in told and "gpuctl" not in told  # nothing of ours in the trajectory
     assert "bash eval/evaluate_ascendc.sh ." in told
     assert "This machine has the NPU" in told
 

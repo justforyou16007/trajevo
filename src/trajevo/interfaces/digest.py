@@ -104,7 +104,7 @@ def machine_facts(store: Store) -> list[str]:
 
 
 def report(store: Store, config: Config, since: float, calls_before: dict[str, dict]) -> str:
-    from trajevo.core.slots import busy
+    from trajevo.core.slots import busy, queued
     from trajevo.production import assignments as planner
     minutes = max(1, round((time.time() - since) / 60))
     members = planner.pool(store)
@@ -178,7 +178,10 @@ def report(store: Store, config: Config, since: float, calls_before: dict[str, d
     except Exception as exc:  # the report goes out without them
         machine.append(f"(processes could not be measured: {type(exc).__name__})")
     slots = store.layout.slots
-    machine.append(f"trials {busy(slots, 'trial', load['trials'])}/{load['trials']}, Harbor jobs {busy(slots, 'harbor', load['harbor'])}/{load['harbor']}")
+    jobs = queued(slots, "harbor", load["harbor"])
+    by_kind = ", ".join(f"{count} {name}" for name, count in sorted(jobs["labels"].items()))
+    machine.append(f"trials {busy(slots, 'trial', load['trials'])}/{load['trials']}, "
+                   f"Harbor jobs {jobs['running']}/{jobs['limit']}" + (f" ({by_kind})" if by_kind else ""))
     unscored = sum(item.get("status") == "unscored" and item.get("finished_at", 0) >= since for item in store.submissions().values())
     if unscored:
         machine.append(f"{unscored} submissions unscored")

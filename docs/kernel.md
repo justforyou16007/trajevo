@@ -57,7 +57,11 @@ review:
   enabled: false                # 题是固定的，没有可审的
 ```
 
-**并发就是机器数**。一道题的 solver 占一个环境（它在里面从头干到尾），验证器再占一个新的，所以 `harbor.concurrency` 要按 provider 能同时给出多少个环境来设。这是绕不开的：agent 必须待在有卡的机器上，否则数据就不保真了。
+**`harbor.concurrency` 是作业队列的长度**，本机 docker 容器和 provider 起的环境都在这同一条队列里——两者抢的是同一批机器，分成两个上限的话各自都满足、加起来却是机器数的两倍。
+
+按**容器数**算的话要注意：一个作业峰值占两个容器。Harbor 在验证阶段才停掉 agent 环境，所以独立验证器起来的时候 agent 环境还活着。provider 能同时给 8 个环境，就设 `concurrency: 4`。
+
+`trajevo status` 的 `harbor_queue` 和运行概况里能看到队列里有什么、各是哪种环境。
 
 ## 3. 跑起来
 

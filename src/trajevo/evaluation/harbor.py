@@ -168,6 +168,12 @@ class Harbor:
         self.store, self.config, self.deployment = store, config, deployment
         self.retry_failed = False
 
+    def environment_kind(self) -> str:
+        """Which kind of environment this run's jobs start: containers here, or ones a provider
+        starts for us. Both wait in the same queue; this only says which is which in a report."""
+        return "provider" if self.config.kernel.sandbox.url else str(
+            self.config.harbor.environment.get("type", "docker"))
+
     async def preflight(self) -> None:
         if getattr(self, "checked_version", False):
             return
