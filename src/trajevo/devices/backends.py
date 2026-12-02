@@ -239,7 +239,11 @@ class SshLease(Backend):
         await self._call(f"mkdir -p {shlex.quote(self.root)}", None, 120, "cannot create the lease directory")
 
     async def destroy(self) -> None:
-        await run(self._ssh(f"rm -rf {shlex.quote(self.root)}"), env=host_env(), check=False, timeout=300)
+        """Hand the machine back empty. A wipe that failed is said rather than swallowed: the next
+        holder gets a directory of its own either way, but what this one left is still on the
+        machine, and only an operator can deal with that."""
+        await self._call(f"rm -rf {shlex.quote(self.root)}", None, 300,
+                         f"the lease workspace on {self.target.host} could not be cleared")
 
     async def reset(self) -> None:
         await self._call(f"rm -rf {shlex.quote(self.root)} && mkdir -p {shlex.quote(self.root)}", None, 300,

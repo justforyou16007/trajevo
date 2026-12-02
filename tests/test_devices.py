@@ -484,3 +484,55 @@ async def test_a_kind_without_a_probe_asks_the_machine_nothing(fake_leases):
     held = await pool.acquire("npu")
     assert held.backend.discovered == {} and held.backend.calls == []
     await pool.release(held)
+
+
+async def test_run_borrows_a_device_for_the_command_and_hands_it_straight_back(fake_leases, tmp_path):
+    """A device is the scarce thing: held while something runs on it, not while a client thinks."""
+    cfg = pool_config(devices=(0,))
+    work = tmp_path / "task"
+    work.mkdir()
+    (work / "build.sh").write_text("echo built\n", encoding="utf-8")
+    async with Serving(cfg, tmp_path) as serving:
+        env = {"GPUD_URL": serving.url, "GPUD_TOKEN": serving.service.token, "GPUD_KIND": "npu",
+               "GPUD_LEASE_FILE": str(tmp_path / "lease.json"), "PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
+
+        async def gpuctl(*argv) -> tuple[int, str]:
+            process = await asyncio.create_subprocess_exec(
+                "python3", str(GPUCTL), *argv, env=env,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            out, _ = await process.communicate()
+            return process.returncode or 0, out.decode()
+
+        pool = serving.service.pool
+        assert pool.free["npu"] == [Place(index=0)]
+        code, out = await gpuctl("run", str(work), "--cwd", "/work", "--", "sh", "build.sh")
+        assert code == 0, out
+        assert pool.free["npu"] == [Place(index=0)] and pool.leases == {}  # given back at once
+        # A failing command still hands the device back, and still reports its own code.
+        code, _ = await gpuctl("run", str(work), "--", "fail", "now")
+        assert code == 3 and pool.free["npu"] == [Place(index=0)] and pool.leases == {}
+
+
+async def test_a_lease_of_your_own_is_kept_across_commands(fake_leases, tmp_path):
+    """Commands that must share state hold one deliberately; `run` then uses that one."""
+    cfg = pool_config(devices=(0,))
+    work = tmp_path / "task"
+    work.mkdir()
+    (work / "x").write_text("x\n", encoding="utf-8")
+    async with Serving(cfg, tmp_path) as serving:
+        env = {"GPUD_URL": serving.url, "GPUD_TOKEN": serving.service.token, "GPUD_KIND": "npu",
+               "GPUD_LEASE_FILE": str(tmp_path / "lease.json"), "PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
+
+        async def gpuctl(*argv) -> int:
+            process = await asyncio.create_subprocess_exec(
+                "python3", str(GPUCTL), *argv, env=env,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            await process.communicate()
+            return process.returncode or 0
+
+        assert await gpuctl("acquire", "--kind", "npu") == 0
+        mine = next(iter(serving.service.pool.leases))
+        assert await gpuctl("run", str(work), "--", "make") == 0
+        assert list(serving.service.pool.leases) == [mine]  # the same one, still held
+        assert await gpuctl("release") == 0
+        assert serving.service.pool.leases == {}

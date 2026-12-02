@@ -185,18 +185,20 @@ when it is judged.
 
 ## This container has no NPU
 
-It has a client for one. Borrow a device, send your work to it, build and run there, read the
-results back:
+It has a client for one. Write and read your files here; build and run them on a device:
 
 ```bash
-gpuctl acquire                                   # take a device
 gpuctl run {work} --cwd {work} -- bash {EVAL_DIR}/evaluate_ascendc.sh {work}
-gpuctl release                                   # when you are done with it
 ```
 
-`gpuctl run` sends the directory, runs the command on the device and brings the files back, so you
-edit here and build there. Its exit code is the command's own, and its output is the command's own.
-Someone else is waiting for the device: release it when you stop needing it.
+`gpuctl run` borrows a device, sends the directory to it, runs the command there and brings the
+files back, then hands the device straight back. Its exit code is the command's own and its output
+is the command's own, so read it as you would read a build. You need not take or return anything
+yourself: a device is held while something runs on it, and there are only so many of them.
+
+The device starts empty each time, which costs nothing here — the benchmark's script does a clean
+build anyway, and everything it needs is sent with it. If a sequence of commands must share state
+on one device, `gpuctl acquire` holds one until `gpuctl release`, and `run` then uses that one.
 
 ## How it is judged
 

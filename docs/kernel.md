@@ -68,12 +68,12 @@ kernel:
 ```yaml
 harbor:
   approved_images: [trajevo-runtime:24.04, <你的 kernel 基础镜像>]
-  concurrency: 2                # 同时跑几个 Harbor 作业；别超过池子里的设备数
+  concurrency: 4                # 同时跑几道题；不受设备数限制
 review:
   enabled: false                # 题是固定的，没有可审的
 ```
 
-**并发要对齐**：一道题的 solver 和验证器各要一个租约，所以 `harbor.concurrency` 超过设备数只会让作业互相排队。
+**并发不受设备数限制**。solver 容器没有设备，只在真正编译和跑精度的那几分钟借一张卡，用完立刻还。所以 `harbor.concurrency` 按"想同时推进几道题"来设就行，设备不够时各次构建会在中间件那里排队，而不是把整道题堵住。
 
 ## 3. 跑起来
 
@@ -145,21 +145,33 @@ benchmark 自带的 1009 个算子都没有声明 `type`，所以全部按容差
 ## 4. 判分怎么工作
 
 ```
-solver 容器（无卡）            租约（有卡）                验证器容器（无卡）
-  写 model_new_ascendc.py  ──▶  编译、跑、看报错  ──▶  改
-  和 kernel/                    （gpuctl，agent 自己借自己还）
+solver 容器（无卡，整个会话都在）
+  写 model_new_ascendc.py 和 kernel/
+  gpuctl run ... ──▶ 借一张卡：编译、跑 ──▶ 还卡        ← 每次只占这一段
+  看报错，改，再来一次
         │ 交付
         ▼
    artifacts: model_new_ascendc.py + kernel/（build/ 被排除）
         │
-        ▼                     另一个全新租约
-   验证器 ─────────────────▶ 重新编译 + 逐 case 比对 ──▶ reward.json
+        ▼
+   验证器容器（无卡）
+     1. 退化检测：读文件，不借卡
+     2. 借一张全新的卡：重新编译 + 逐 case 比对 ──▶ 还卡
+        │
+        ▼
+     reward.json
 ```
+
+**卡只在跑东西的时候被占用。** `gpuctl run` 自己借、自己还——agent 不用管借还，也就不会在思考和写代码的一两个小时里攥着一张卡。要连续几条命令共用同一个工作区时才显式 `gpuctl acquire` ... `gpuctl release`，验证器的编译+比对就是这种情况（脚本和源码必须在同一张卡的工作区里）。
+
+**归还即清空**：租约的工作区在归还时整个删掉，所以上一个使用者的东西不会留在机器上；清不掉会报错，而不是悄悄留下。
 
 两个脚本决定对错，原样不改（`resources/kernel/eval/`，出处和许可见其中的 `upstream.json`）：
 
-1. `validate_ascendc_impl.py`——实现有没有退化成 torch 兜底。这种实现数值上会**完美通过**精度，测它等于教模型糊弄，所以它一票决定要不要往下测。
-2. `evaluate_ascendc.sh`——编译、安装、逐个 case 和参考比对。
+1. `validate_ascendc_impl.py`——实现有没有退化成 torch 兜底。这种实现数值上会**完美通过**精度，测它等于教模型糊弄，所以它一票决定要不要往下测。它只读文件，所以**在验证器容器里本地跑，连卡都不借**。
+2. `evaluate_ascendc.sh`——编译、安装、逐个 case 和参考比对。这一步借一张全新的卡。
+
+两步都只看**退出码**，不看输出。退化检测被拒但什么都没打印时，仍然算拒绝——把"没解释"读成"通过"，正是一个偷用 torch 的实现会拿到 1 分的方式。
 
 判定读**退出码**，不解析输出：上游一次真实运行里，一行会被另一条流从中间劈开（多进程共用输出流），他们自己的 verifier 也为此加过 `--json-file`；退出码劈不开。
 

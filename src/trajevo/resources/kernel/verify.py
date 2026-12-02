@@ -94,17 +94,32 @@ def assemble(work: Path) -> str | None:
 COMPARISONS = {"compute": [], "non_compute": ["--non-compute"]}
 
 
-def judge(work: Path, operator: str, kind: str) -> tuple[bool, str]:
-    """Borrow a device, run the upstream scripts there, and say what they said."""
+def degraded(work: Path) -> str | None:
+    """Why this implementation does not really use an AscendC kernel, or None. The upstream check
+    reads the file and nothing else, so it runs here: an implementation that falls back to torch is
+    refused without a device ever being borrowed for it.
+
+    The verdict is the exit code. What it printed only explains it, and a refusal that explained
+    itself with nothing is still a refusal — reading emptiness as approval is how an implementation
+    that computes with torch would score one."""
+    code, output = run([sys.executable, str(EVAL / "validate_ascendc_impl.py"),
+                        str(work / "model_new_ascendc.py")], 600)
+    if code == 0:
+        return None
+    return output.strip()[-2000:] or f"the check refused it without saying why (exit {code})"
+
+
+def measure(work: Path, operator: str, kind: str) -> tuple[bool, str]:
+    """Build the delivered kernel on a device and compare its numbers against the reference.
+
+    This holds one lease across several commands, because they share a workspace: the scripts and
+    the sources have to be on the device the build runs on. Everything else borrows per command.
+    """
     gpuctl("acquire")
     try:
         remote = f"/work/{operator}"
         gpuctl("put", str(EVAL), "/work/eval")
         gpuctl("put", str(work), remote)
-        code, output = gpuctl("exec", "--", "python3",
-                              "/work/eval/validate_ascendc_impl.py", f"{remote}/model_new_ascendc.py")
-        if code != 0:
-            return False, f"the implementation does not use an AscendC kernel:\n{output.strip()[-2000:]}"
         code, output = gpuctl("exec", "--timeout", "5400", "--", "bash",
                               "/work/eval/evaluate_ascendc.sh", remote, *COMPARISONS[kind])
         return code == 0, output.strip()[-6000:]
@@ -114,6 +129,15 @@ def judge(work: Path, operator: str, kind: str) -> tuple[bool, str]:
             gpuctl("release")
         except Exception:
             pass
+
+
+def judge(work: Path, operator: str, kind: str) -> tuple[bool, str]:
+    """What the upstream scripts say about this implementation. The order is the point: an
+    implementation that computes with torch matches the reference perfectly, so measuring it would
+    score one and teach a model to cheat."""
+    if why := degraded(work):
+        return False, f"the implementation does not use an AscendC kernel:\n{why}"
+    return measure(work, operator, kind)
 
 
 def write(passed: bool, reason: str) -> None:

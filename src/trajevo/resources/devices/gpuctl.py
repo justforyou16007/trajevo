@@ -79,10 +79,16 @@ def call(method: str, path: str, token: str, body: object = None, raw: bytes | N
 
 
 def held() -> dict:
-    path = lease_file()
-    if not path.is_file():
+    lease = holding()
+    if lease is None:
         fail("no lease here: run `gpuctl acquire` first")
-    return json.loads(path.read_text(encoding="utf-8"))
+    return lease
+
+
+def holding() -> dict | None:
+    """The lease this shell holds, if it holds one."""
+    path = lease_file()
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
 
 
 def pack(source: Path) -> bytes:
@@ -103,14 +109,27 @@ def unpack(data: bytes, destination: Path) -> None:
         archive.extractall(destination, filter="data")
 
 
-def acquire(args: argparse.Namespace) -> int:
+def take(kind: str | None = None, ttl: float | None = None) -> dict:
+    """Borrow a device. Waits while every one of them is held: the pool is the size of the machines
+    there are, not of the work waiting for them."""
     token = os.environ.get("GPUD_TOKEN")
     if not token:
         fail("GPUD_TOKEN is not set: this environment may not acquire a device")
-    body: dict = {"kind": args.kind or os.environ.get("GPUD_KIND") or None}
-    if args.ttl:
-        body["ttl_s"] = args.ttl
+    body: dict = {"kind": kind or os.environ.get("GPUD_KIND") or None}
+    if ttl:
+        body["ttl_s"] = ttl
     lease, _ = call("POST", "/leases", token, {k: v for k, v in body.items() if v is not None})
+    return lease
+
+
+def give_back(lease: dict) -> dict:
+    """Hand the device back. Its workspace is wiped, so nothing of this work is left on it."""
+    result, _ = call("DELETE", f"/leases/{lease['lease']}", lease["token"])
+    return result
+
+
+def acquire(args: argparse.Namespace) -> int:
+    lease = take(args.kind, args.ttl)
     path = lease_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(lease), encoding="utf-8")
@@ -169,13 +188,27 @@ def run_there(args: argparse.Namespace) -> int:
     """The working loop in one command: send the directory, run in it, read it back. Editing happens
     here, building and running happen on the device, and both sides end up with the same files.
 
+    Without a lease of your own this borrows one for the command and hands it straight back, so a
+    device is held while something runs on it and not while you think about what to run next. A
+    device is the scarce thing; holding one across a whole session would keep it idle for most of
+    it. Hold one deliberately (`gpuctl acquire`) when a sequence of commands must share state, and
+    this uses that one instead.
+
     What moved is said on stderr, so stdout stays the command's own output."""
-    lease = held()
+    lease = holding()
+    borrowed = lease is None
+    if lease is None:
+        lease = take()
     source = Path(args.local).resolve()
     target = remote_path(lease, args.remote)
-    print(json.dumps(send(lease, source, target)), file=sys.stderr, flush=True)
-    code = invoke(lease, args.argv, args.cwd or target, args.timeout)
-    print(json.dumps(read_back(lease, target, source)), file=sys.stderr, flush=True)
+    try:
+        print(json.dumps(send(lease, source, target)), file=sys.stderr, flush=True)
+        code = invoke(lease, args.argv, args.cwd or target, args.timeout)
+        print(json.dumps(read_back(lease, target, source)), file=sys.stderr, flush=True)
+    finally:
+        if borrowed:
+            # Someone else is waiting. The workspace goes with it, so nothing of this is left there.
+            print(json.dumps(give_back(lease)), file=sys.stderr, flush=True)
     return code
 
 
@@ -188,7 +221,7 @@ def reset(_args: argparse.Namespace) -> int:
 
 def release(_args: argparse.Namespace) -> int:
     lease = held()
-    result, _ = call("DELETE", f"/leases/{lease['lease']}", lease["token"])
+    result = give_back(lease)
     lease_file().unlink(missing_ok=True)
     print(json.dumps(result))
     return 0
