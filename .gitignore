@@ -15,3 +15,5 @@ build/
 dist/
 .claude/
 .playwright-mcp/
+.tmp/
+.ruff_cache/

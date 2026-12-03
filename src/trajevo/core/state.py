@@ -22,6 +22,12 @@ from trajevo.core.fsutil import DIRECTORY, FILE, copy_tree, read_json, remove_tr
 RUN_FORMAT = 1
 DEBRIS = ("__pycache__", ".pytest_cache")  # left by running code, never part of a frozen snapshot
 
+# Canonical lifecycle status vocabularies shared across supervisor, archive, notify, submit and reuse.
+RUN_ENDED = ("completed", "incomplete", "budget_exhausted", "stopped", "interrupted")
+ASSIGNMENT_LIVE = ("new", "running", "blocked", "evaluating")
+ASSIGNMENT_ENDED = ("accepted", "unfinished", "cancelled")
+SUBMISSION_FINAL = ("accepted", "rejected")
+
 
 @dataclass(frozen=True)
 class Layout:
@@ -118,7 +124,7 @@ class Layout:
 
     @property
     def trial_calls(self) -> Path:
-        """Model calls of solver, student, simulated user and judge: what trajectories are made of."""
+        """Model calls of solver, simulated user and judge: what trajectories are made of."""
         return self.evidence / "model-calls"
 
     @property
@@ -239,11 +245,15 @@ def run_dirs(project: Path) -> list[Path]:
 
 
 # Limits that may change when a run continues; nothing they produce depends on them.
-ADJUSTABLE = {"paseo": ("max_runs",), "sessions": ("max_running", "poll_s"), "harbor": ("timeout_s", "concurrency"),
+ADJUSTABLE = {"paseo": ("max_runs",), "sessions": ("max_running", "poll_s", "autocompact_tokens"),
+              "harbor": ("timeout_s", "concurrency"),
               "harness": ("timeout_s", "concurrency"),
               "budget": ("seconds", "evaluations", "author_nudges", "infrastructure_retries", "unfinished_assignments"),
               "assignments": ("max_revisions", "extra_revisions", "decide_minutes", "remind_minutes", "backstop_minutes",
-                              "grace_minutes", "max_depth", "saturation", "over_share")}
+                              "grace_minutes", "max_depth", "max_family_descendants", "saturation", "over_share",
+                              "salvage_enabled", "salvage_max_revisions", "salvage_backstop_minutes",
+                              "tasks_per_session", "session_reuse_max_tokens"),
+              "export": ("max_reasoning_chars",)}  # what the export holds of the tries; production is the same
 
 
 def tree_digest(root: Path, skip: tuple[str, ...] = ()) -> str:
@@ -302,14 +312,14 @@ def recorded_with_defaults(recorded: dict) -> dict:
 
 
 class Store:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, texts_cache: dict[str, tuple[tuple[int, int], str]] | None = None):
         self.root = root.resolve()
         self.layout = Layout(self.root)
         self.path = self.layout.run_json
         self.data = read_json(self.path)
         # Each submission file's text by name, with the size and modification time it was read at:
         # a long-lived process (the supervisor, the progress page) reads only what changed.
-        self._texts: dict[str, tuple[tuple[int, int], str]] = {}
+        self._texts: dict[str, tuple[tuple[int, int], str]] = {} if texts_cache is None else texts_cache
         if self.data.get("format") != RUN_FORMAT:
             raise ConfigError(f"{self.root.name} is not a run of this TrajEvo (run format {RUN_FORMAT}); create a new run")
 
@@ -445,11 +455,17 @@ class Store:
 
     def submission(self, key: str) -> dict | None:
         path = self.layout.submissions / f"{key}.json"
-        try:
-            stat = path.stat()
-            return json.loads(self._text(path.name, str(path), (stat.st_size, stat.st_mtime_ns)))
-        except FileNotFoundError:
-            return None
+        for attempt in range(20):
+            try:
+                stat = path.stat()
+                return json.loads(self._text(path.name, str(path), (stat.st_size, stat.st_mtime_ns)))
+            except FileNotFoundError:
+                return None
+            except PermissionError:  # Windows: another process is replacing it this instant
+                if os.name != "nt" or attempt == 19:
+                    raise
+                time.sleep(0.05)
+        return None
 
     def save_submission(self, key: str, data: dict) -> None:
         write_json(self.layout.submissions / f"{key}.json", data)

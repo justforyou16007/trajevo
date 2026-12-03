@@ -4,6 +4,7 @@ Runs are started and steered through the desk (`trajevo`); this page only shows 
 from __future__ import annotations
 
 import asyncio
+import math
 from pathlib import Path
 import secrets
 import time
@@ -15,7 +16,7 @@ from trajevo.interfaces import runs
 from trajevo.core.config import ConfigError
 from trajevo.agents.deployment import ASSETS
 from trajevo.core.fsutil import is_link, read_json, read_jsonl
-from trajevo.core.secrets import run_secrets, scrub
+from trajevo.core.secrets import credentials, run_secrets
 from trajevo.core.state import Store
 from trajevo.agents.threads import Thread
 
@@ -24,6 +25,9 @@ class Dashboard:
     def __init__(self, cwd: Path):
         self.cwd = cwd.resolve()
         self.roots: dict[str, Path] = {}
+        # Each run's submission texts, kept between requests: a request reads again only the
+        # verdicts that changed, and has a Store (one state of the run) of its own.
+        self.texts: dict[str, dict] = {}
 
     def discover(self) -> None:
         for store in runs.runs(self.cwd):
@@ -35,13 +39,14 @@ class Dashboard:
     def store(self, identity: str) -> Store:
         if identity not in self.roots:
             raise web.HTTPNotFound(text="unknown run")
+        cache = self.texts.setdefault(identity, {})
         try:
-            return Store(self.roots[identity])
+            return Store(self.roots[identity], texts_cache=cache)
         except ValueError:  # run.json caught while the supervisor replaced it: read it again
             time.sleep(0.2)
-            return Store(self.roots[identity])
+            return Store(self.roots[identity], texts_cache=cache)
 
-    def describe(self, store: Store, *, detail: bool = False) -> dict:
+    def describe(self, store: Store, *, detail: bool = False, tree: bool = False) -> dict:
         data = store.data
         summary = store.layout.export / "summary.json"
         result = {"id": data["id"], "name": store.root.name, "out": str(store.root),
@@ -49,64 +54,106 @@ class Dashboard:
             "status": data["status"], "active": runs.active(store), "target": store.target() or None,
             "elapsed_s": runs.elapsed(store), "summary": read_json(summary) if summary.exists() else None}
         if detail:
-            result.update(production(store))
+            result.update(production(store, tree))
             result["load"] = read_json(store.layout.load) if (store.layout.load).is_file() else None
             reports = [event for event in read_jsonl(store.layout.events) if event.get("kind") == "report"]
             result["report"] = {"ts": reports[-1]["ts"], "text": runs.redact(store, reports[-1]["text"])} if reports else None
         return result
 
 
-def production(store: Store) -> dict:
-    """What the page shows of production: each direction's progress, and its assignments as a
-    tree, a derived task under the assignment whose task it derives from, each with its revisions."""
-    import math
+def _serialize_revision(key: str, item: dict, counted: set[str], clean, trouble) -> dict:
+    attempts = item.get("attempts") or []
+    return {
+        "key": key, "task": item.get("task"), "direction": item.get("direction"), "status": item.get("status"),
+        "counted": key in counted, "seed": bool(item.get("seed")),
+        "why": clean(trouble(item)) if item.get("status") == "rejected" else clean(item.get("uncounted") or ""),
+        "passed": (item.get("difficulty") or {}).get("passed"), "tries": (item.get("difficulty") or {}).get("tries"),
+        "reused": bool(item.get("reused")), "golden": (item.get("oracle") or {}).get("agent_tool_calls"),
+        "attempts": [{"passed": attempt.get("passed"), "graded": attempt.get("graded"), "score": attempt.get("score"),
+                      "tool_calls": attempt.get("agent_tool_calls"), "stop_reason": attempt.get("stop_reason"),
+                      "reasoning_chars": attempt.get("reasoning_chars"), "assistant_turns": attempt.get("assistant_turns"),
+                      "transcript": f"evidence/evaluations/{key}/solver-{index + 1:03}.md"}
+                     for index, attempt in enumerate(attempts)],
+        "error": clean(item.get("error") or "")[:300],
+    }
+
+
+def _build_node(name: str, item: dict, own: list[dict], submissions: dict, actors: dict, clean) -> dict:
+    parent_key = item.get("parent")
+    kind = "reuse" if item.get("kind") == "desk" and any(r["reused"] for r in own) else item.get("kind")
+    host_id = item.get("session_host") or name
+    return {
+        "id": name, "direction": item.get("direction"), "kind": kind, "status": item.get("status"),
+        "parent": (submissions.get(parent_key) or {}).get("assignment") if parent_key else None,
+        "parent_task": item.get("parent_task"), "seed": item.get("seed"),
+        "salvage_from": item.get("salvage_from"), "session_actor": host_id,
+        "note": clean(item.get("note") or ""),
+        "task": next((r["task"] for r in reversed(own)), None) or item.get("seed_task") or item.get("salvage_task"),
+        "accepted": any(r["counted"] for r in own), "revisions": own, "session": bool((actors.get(host_id) or {}).get("session")),
+        "workspace": (actors.get(host_id) or {}).get("workspace"), "created_at": item.get("created_at", 0),
+        "minutes_left": round((item["deadline"] - time.time()) / 60) if item.get("deadline") and item.get("status") in ("running", "blocked") else None,
+    }
+
+
+def production(store: Store, tree: bool = True) -> dict:
+    """What the page shows of production: each direction's progress and, with `tree`, its
+    assignments as a tree, a derived task under the assignment whose task it derives from, each
+    with its revisions and the model's tries. The overview, polled every few seconds, asks for the
+    progress only."""
     from trajevo.production import assignments as planner
     submissions, work = store.submissions(), store.assignments()
     members = planner.pool(store)
     counted = {key for items in members.values() for key, item in items if not item.get("uncounted")}
     over_share = ((store.data.get("config") or {}).get("assignments") or {}).get("over_share", 2.0)
-    actors = store.data.get("actors", {})
-    held = run_secrets(store.root)  # read once: every revision is redacted with them
 
-    def clean(text: str) -> str:
-        return scrub(text, held)
-    revisions: dict[str, list[dict]] = {}
+    # Lightweight per-assignment and per-direction tallies shared by both overview and tree views.
+    accepted_owners: set[str] = set()
+    rejected_by_dir: dict[str, int] = {}
     for key, item in submissions.items():
-        attempts = item.get("attempts") or []
-        revisions.setdefault(item.get("assignment") or f"desk:{key}", []).append({
-            "key": key, "task": item.get("task"), "direction": item.get("direction"), "status": item.get("status"), "counted": key in counted,
-            "seed": bool(item.get("seed")), "why": clean(planner.trouble(item)) if item.get("status") == "rejected" else clean(item.get("uncounted") or ""),
-            "student_pass_rate": (item.get("student") or {}).get("pass_rate"),
-            "tool_calls": attempts[0].get("agent_tool_calls") if attempts else None,
-            "error": clean(item.get("error") or "")[:300]})
-    nodes = []
-    for name, item in [*work.items(), *((ident, {"id": ident, "direction": items[0]["direction"], "kind": "desk"})
-                                         for ident, items in revisions.items() if ident.startswith("desk:"))]:
-        own = revisions.get(name, [])
-        parent_key = item.get("parent")
-        nodes.append({
-            "id": name, "direction": item.get("direction"), "kind": item.get("kind"), "status": item.get("status"),
-            "parent": (submissions.get(parent_key) or {}).get("assignment") if parent_key else None,
-            "parent_task": item.get("parent_task"), "seed": item.get("seed"), "note": clean(item.get("note") or ""),
-            "task": next((r["task"] for r in reversed(own)), None) or item.get("seed_task"),
-            "accepted": any(r["counted"] for r in own), "revisions": own, "session": bool((actors.get(name) or {}).get("session")),
-            "workspace": (actors.get(name) or {}).get("workspace"), "created_at": item.get("created_at", 0),
-            "minutes_left": round((item["deadline"] - time.time()) / 60) if item.get("deadline") and item.get("status") in ("running", "blocked") else None})
+        owner = item.get("assignment") or f"desk:{key}"
+        if key in counted:
+            accepted_owners.add(owner)
+        if item.get("status") == "rejected" and item.get("direction"):
+            rejected_by_dir[item["direction"]] = rejected_by_dir.get(item["direction"], 0) + 1
+
+    work_by_dir: dict[str, list[dict]] = {}
+    for item in work.values():
+        work_by_dir.setdefault(item.get("direction") or "", []).append(item)
+
     directions = []
     for direction in store.directions():
-        mine = [node for node in nodes if node["direction"] == direction["id"]]
-        own = planner.made(store, members.get(direction["id"], []))
+        did = direction["id"]
+        mine = work_by_dir.get(did, [])
+        own = planner.made(store, members.get(did, []))
         directions.append({
-            "id": direction["id"], "title": direction.get("title"), "count": direction["count"],
+            "id": did, "title": direction.get("title"), "count": direction["count"],
             "cap": direction.get("cap") or math.ceil(direction["count"] * over_share), "accepted": len(own),
-            "parents": sum(node["accepted"] and node["kind"] in ("build", "adopt") for node in mine),
-            "rejected": sum(r["status"] == "rejected" for node in mine for r in node["revisions"]),
-            "live": {kind: sum(node["kind"] == kind and node["status"] in planner.LIVE for node in mine) for kind in ("build", "derive", "adopt")},
-            "saturated": ((store.data.get("saturated") or {}).get(direction["id"]) or {}).get("reason"),
-            "paused": ((store.data.get("paused") or {}).get(direction["id"]) or {}).get("reason")})
+            "parents": sum(item["id"] in accepted_owners and item.get("kind") in ("build", "adopt") for item in mine),
+            "rejected": rejected_by_dir.get(did, 0),
+            "live": {kind: sum(item.get("kind") == kind and item.get("status") in planner.LIVE for item in mine)
+                     for kind in ("build", "derive", "salvage", "adopt")},
+            "saturated": ((store.data.get("saturated") or {}).get(did) or {}).get("reason"),
+            "paused": ((store.data.get("paused") or {}).get(did) or {}).get("reason"),
+        })
+
     finished = [item.get("finished_at") or 0 for items in members.values() for _, item in planner.made(store, items)]
-    return {"directions": directions, "nodes": sorted(nodes, key=lambda node: node["created_at"]),
-            "pace": pace(finished, runs.elapsed(store), store.target(), runs.active(store))}
+    found = {"directions": directions, "pace": pace(finished, runs.elapsed(store), store.target(), runs.active(store)),
+             "live": sum(item.get("status") in planner.LIVE for item in work.values()),
+             "accepted_nodes": len(accepted_owners)}
+    if not tree:
+        return found
+
+    actors = store.data.get("actors", {})
+    clean = credentials(run_secrets(store.root)).scrub  # read once for every revision
+    revisions: dict[str, list[dict]] = {}
+    for key, item in submissions.items():
+        revisions.setdefault(item.get("assignment") or f"desk:{key}", []).append(
+            _serialize_revision(key, item, counted, clean, planner.trouble)
+        )
+    entries = [*work.items(), *((ident, {"id": ident, "direction": items[0]["direction"], "kind": "desk"})
+                                for ident, items in revisions.items() if ident.startswith("desk:"))]
+    nodes = [_build_node(name, item, revisions.get(name, []), submissions, actors, clean) for name, item in entries]
+    return {**found, "nodes": sorted(nodes, key=lambda node: node["created_at"])}
 
 
 PACE_WINDOW_S = 2 * 3600
@@ -179,6 +226,11 @@ def create_app(cwd: Path) -> web.Application:
         store = dashboard.store(request.match_info["id"])
         return web.json_response(await asyncio.to_thread(dashboard.describe, store, detail=True))
 
+    async def tree(request):
+        store = dashboard.store(request.match_info["id"])
+        found = await asyncio.to_thread(production, store, True)
+        return web.json_response({"nodes": found["nodes"], "directions": found["directions"]})
+
     async def thread(request):
         store = dashboard.store(request.match_info["id"])
         actor_id = request.match_info["actor"]
@@ -246,7 +298,7 @@ def create_app(cwd: Path) -> web.Application:
             return web.json_response({"text": timeline_cache[key][1]})
 
     app.add_routes([web.get("/", index), web.get("/assets/{name}", assets), web.get("/api/runs", listing),
-        web.get("/api/runs/{id}", detail), web.get("/api/runs/{id}/files", files), web.get("/api/runs/{id}/console", console),
+        web.get("/api/runs/{id}", detail), web.get("/api/runs/{id}/tree", tree), web.get("/api/runs/{id}/files", files), web.get("/api/runs/{id}/console", console),
         web.get("/api/runs/{id}/actors/{actor}/thread", thread),
         web.get("/api/runs/{id}/actors/{actor}/timeline", timeline)])
     return app

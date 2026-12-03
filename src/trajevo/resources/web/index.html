@@ -1,72 +1,224 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>TrajEvo · 轨迹工作台</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23193731'/%3E%3Cpath d='M8 9h16M16 9v15' stroke='%23d9ef94' stroke-width='3'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/assets/style.css"><script src="/assets/app.js" defer></script>
+  <link rel="stylesheet" href="/assets/style.css">
+  <script src="/assets/app.js" defer></script>
 </head>
 <body>
   <aside class="sidebar">
-    <a class="brand" href="/" aria-label="TrajEvo 首页"><span class="brand-icon">T<span>↗</span></span><span>TrajEvo<small>轨迹工作台</small></span></a>
+    <a class="brand" href="/" aria-label="TrajEvo 首页">
+      <span class="brand-icon">T<span>↗</span></span>
+      <span>TrajEvo<small>轨迹工作台</small></span>
+    </a>
     <div class="side-heading">生产记录</div>
     <input id="search" class="search" placeholder="搜索名称或需求…" aria-label="搜索生产记录">
     <nav id="runs" aria-label="生产记录"></nav>
-    <footer class="sidebar-footer"><span class="live-dot"></span> 本地运行 <span id="connection-status">已连接</span><p id="cwd" title="相对路径的基准目录"></p></footer>
+    <footer class="sidebar-footer">
+      <span class="live-dot"></span> 本地运行
+      <span id="connection-status">已连接</span>
+      <p id="cwd" title="相对路径的基准目录"></p>
+    </footer>
   </aside>
+
   <main>
-    <header class="topbar"><div><span class="eyebrow">WORKSPACE</span><span class="top-label">从场景到训练数据</span></div><span class="local-pill">● Local</span></header>
+    <header class="topbar">
+      <div>
+        <span class="eyebrow">WORKSPACE</span>
+        <span class="top-label">从场景到训练数据</span>
+      </div>
+      <span class="local-pill">● Local</span>
+    </header>
+
     <section id="empty" class="welcome">
-      <div class="welcome-art" aria-hidden="true"><span>输入</span><i>→</i><span>任务</span><i>→</i><span class="accent">轨迹 ↗</span></div>
+      <div class="welcome-art" aria-hidden="true">
+        <span>输入</span><i>→</i><span>任务</span><i>→</i><span class="accent">轨迹 ↗</span>
+      </div>
       <span class="eyebrow">CREATE · VERIFY · LEARN</span>
       <h1>让下一个场景，<br>成为可训练的轨迹。</h1>
-      <p>在终端运行 <code>trajevo</code>，在 Paseo 里和总控对话：说明要什么数据、基于什么材料，总控会规划并开始生产。<br>这里只读展示进度、题目、出题会话、文件和日志。</p>
+      <p>
+        在终端运行 <code>trajevo</code>，在 Paseo 里和总控对话：说明要什么数据、基于什么材料，总控会规划并开始生产。<br>
+        这里只读展示进度、题目、出题会话、文件和日志。
+      </p>
     </section>
+
     <section id="detail" hidden>
-      <div class="run-header"><div><div class="run-meta"><span class="eyebrow">PRODUCTION RUN</span><span id="run-badge" class="badge"></span></div><h1 id="run-name"></h1><button class="path-copy" id="copy-out" title="复制输出目录"></button></div></div>
-      <div class="stats">
-        <article><span>通过的题目</span><strong id="stat-tasks">0 <small>/ —</small></strong><div class="progress"><i id="progress"></i></div><small id="stat-export">　</small></article>
-        <article><span>在跑的派单</span><strong id="stat-live">0</strong><small id="stat-load">负载 —</small></article>
-        <article><span id="pace-title">速度</span><strong id="stat-pace">—</strong><small id="stat-rate">　</small><small id="stat-eta">　</small></article>
-        <article><span>运行耗时</span><strong id="stat-time">—</strong><small id="stat-started">　</small></article>
+      <div class="run-header">
+        <div>
+          <div class="run-meta">
+            <span class="eyebrow">PRODUCTION RUN</span>
+            <span id="run-badge" class="badge"></span>
+          </div>
+          <h1 id="run-name"></h1>
+          <button class="path-copy" id="copy-out" title="复制输出目录"></button>
+        </div>
       </div>
-      <div class="tabs" role="tablist" aria-label="运行详情"><button class="tab active" data-tab="overview" role="tab">总览</button><button class="tab" data-tab="tasks" role="tab">题目与会话 <span id="task-count">0</span></button><button class="tab" data-tab="files" role="tab">训练数据与文件</button><button class="tab" data-tab="logs" role="tab">监督进程日志</button></div>
+
+      <div class="stats">
+        <article>
+          <span>通过的题目</span>
+          <strong id="stat-tasks">0 <small>/ —</small></strong>
+          <div class="progress"><i id="progress"></i></div>
+          <small id="stat-export">　</small>
+        </article>
+        <article>
+          <span>在跑的派单</span>
+          <strong id="stat-live">0</strong>
+          <small id="stat-load">负载 —</small>
+        </article>
+        <article>
+          <span id="pace-title">速度</span>
+          <strong id="stat-pace">—</strong>
+          <small id="stat-rate">　</small>
+          <small id="stat-eta">　</small>
+        </article>
+        <article>
+          <span>运行耗时</span>
+          <strong id="stat-time">—</strong>
+          <small id="stat-started">　</small>
+        </article>
+      </div>
+
+      <div class="tabs" role="tablist" aria-label="运行详情">
+        <button class="tab active" data-tab="overview" role="tab">总览</button>
+        <button class="tab" data-tab="tasks" role="tab">题目与会话 <span id="task-count">0</span></button>
+        <button class="tab" data-tab="files" role="tab">训练数据与文件</button>
+        <button class="tab" data-tab="logs" role="tab">监督进程日志</button>
+      </div>
+
       <section id="overview" class="tab-panel">
-        <article class="panel"><div class="panel-heading"><h2>各方向</h2><span>份额 · 上限 · 父题 · 在跑 · 被拒</span></div><div id="directions" class="directions"></div></article>
-        <article class="panel"><div class="panel-heading"><h2>最新运行概况</h2><span id="report-time"></span></div><pre id="report" class="report">生产中每隔一段时间推给总控一份运行概况，最新一份会显示在这里。</pre></article>
-        <details class="panel prompt-panel"><summary>本次需求</summary><p id="run-prompt" class="prompt-text"></p></details>
-        <div class="quick-links"><button data-file="plan/directions.json">查看方向 ↗</button><button data-file="export/summary.json">查看导出统计 ↗</button><button data-file="logs/usage.json">查看模型用量 ↗</button></div>
+        <article class="panel">
+          <div class="panel-heading">
+            <h2>各方向</h2>
+            <span>份额 · 上限 · 父题 · 在跑 · 被拒</span>
+          </div>
+          <div id="directions" class="directions"></div>
+        </article>
+
+        <article class="panel" id="profile-panel" hidden>
+          <div class="panel-heading">
+            <h2>产出细节</h2>
+            <span id="profile-note">按已导出的训练记录统计</span>
+          </div>
+          <div id="profile-sources" class="profile-sources"></div>
+          <div id="profile-table"></div>
+          <div id="profile-charts" class="profile-charts"></div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-heading">
+            <h2>最新运行概况</h2>
+            <span id="report-time"></span>
+          </div>
+          <pre id="report" class="report">生产中每隔一段时间推给总控一份运行概况，最新一份会显示在这里。</pre>
+        </article>
+
+        <details class="panel prompt-panel">
+          <summary>本次需求</summary>
+          <p id="run-prompt" class="prompt-text"></p>
+        </details>
+
+        <div class="quick-links">
+          <button data-file="plan/directions.json">查看方向 ↗</button>
+          <button data-file="export/summary.json">查看导出统计 ↗</button>
+          <button data-file="logs/usage.json">查看模型用量 ↗</button>
+        </div>
       </section>
+
       <section id="tasks" class="tab-panel" hidden>
         <div class="task-layout">
           <div class="panel tree-panel">
-            <div class="panel-heading"><h2>题目</h2><label class="filter"><input type="checkbox" id="only-accepted"> 只看通过的</label></div>
-            <p class="muted legend">派生题挂在它的父题下面；✓ 通过 · ⟳ 进行中 · … 等测评 · ⏸ 等总控 · ✗ 未通过 · — 已取消</p>
+            <div class="tree-header">
+              <div class="panel-heading">
+                <h2>题目</h2>
+                <div class="filters">
+                  <label class="filter"><input type="checkbox" id="only-running"> 只看运行中的</label>
+                  <label class="filter"><input type="checkbox" id="only-accepted"> 只看通过的</label>
+                  <label class="filter"><input type="checkbox" id="hide-cancelled" checked> 隐藏已取消</label>
+                </div>
+              </div>
+              <p class="muted legend">
+                派生题挂在它的父题下面；重用的旧题没有出题会话；✓ 通过 · ⟳ 进行中 · … 等测评 · ⏸ 等总控 · ✗ 未通过 · — 已取消
+              </p>
+            </div>
             <div id="tree" class="tree"></div>
           </div>
+
           <div class="task-detail">
             <p class="muted" id="task-hint">在左边选一道题，查看它的提交、出题会话和消息往来。</p>
             <article class="panel" id="task-panel" hidden>
-              <div class="panel-heading"><h2 id="task-title"></h2><span id="task-kind" class="badge"></span></div>
+              <div class="panel-heading">
+                <h2 id="task-title"></h2>
+                <span id="task-kind" class="badge"></span>
+              </div>
               <p class="muted" id="task-meta"></p>
               <div id="revisions" class="revisions"></div>
             </article>
-            <div class="subtabs" id="session-tabs" hidden><button class="subtab active" data-view="timeline">会话记录</button><button class="subtab" data-view="thread">消息往来</button></div>
+            <p class="muted" id="no-session" hidden></p>
+            <div class="subtabs" id="session-tabs" hidden>
+              <button class="subtab active" data-view="timeline">会话记录</button>
+              <button class="subtab" data-view="thread">消息往来</button>
+            </div>
             <pre id="actor-log" class="console" hidden></pre>
             <article class="panel thread-panel" id="thread-panel" hidden>
-              <div class="panel-heading"><h2>消息往来</h2><span id="thread-status"></span></div>
+              <div class="panel-heading">
+                <h2>消息往来</h2>
+                <span id="thread-status"></span>
+              </div>
               <ol id="thread" class="thread"></ol>
               <p class="muted">给出题会话带话、调整方向等操作请在总控对话里说。</p>
             </article>
           </div>
         </div>
       </section>
+
       <section id="files" class="tab-panel" hidden>
-        <div class="panel outputs"><div class="panel-heading"><h2>训练数据</h2><span>运行中每 2 分钟导出一次</span></div><div id="outputs" class="output-list"></div></div>
-        <div class="file-layout panel"><div class="file-browser"><div class="panel-heading"><h2>运行目录</h2><button id="files-root" class="text-button">根目录</button></div><div id="breadcrumbs" class="breadcrumbs"></div><div id="file-list"></div></div><div class="file-view"><div class="panel-heading"><span id="file-name">选择文件预览</span><button id="copy-file" class="text-button" hidden>复制路径</button></div><p class="muted" id="file-note">左边是运行目录，按用途分开：plan/ 总控的规划，references/、shared/、work/ 可供参考，evidence/ 是导出依据，export/ 训练数据，logs/ 执行日志（不展示 private/）。选一个文件在这里预览。</p><pre id="file-content"></pre></div></div>
+        <div class="panel outputs">
+          <div class="panel-heading">
+            <h2>训练数据</h2>
+            <span>运行中每 2 分钟导出一次</span>
+          </div>
+          <div id="outputs" class="output-list"></div>
+        </div>
+
+        <div class="file-layout panel">
+          <div class="file-browser">
+            <div class="panel-heading">
+              <h2>运行目录</h2>
+              <button id="files-root" class="text-button">根目录</button>
+            </div>
+            <div id="breadcrumbs" class="breadcrumbs"></div>
+            <div id="file-list"></div>
+          </div>
+          <div class="file-view">
+            <div class="panel-heading">
+              <span id="file-name">选择文件预览</span>
+              <button id="copy-file" class="text-button" hidden>复制路径</button>
+            </div>
+            <p class="muted" id="file-note">
+              左边是运行目录，按用途分开：plan/ 总控的规划，references/、shared/、work/ 可供参考，evidence/ 是导出依据，export/ 训练数据，logs/ 执行日志（不展示 private/）。选一个文件在这里预览。
+            </p>
+            <pre id="file-content"></pre>
+          </div>
+        </div>
       </section>
-      <section id="logs" class="tab-panel" hidden><div class="panel-heading log-heading"><h2>监督进程日志</h2><label class="filter"><input type="checkbox" id="only-problems"> 只看出错和警告</label></div><p class="muted log-note">监督进程在后台按轮次调度：这里记录每个派单何时启动、从哪道题派生、何时结束及原因，哪些派单在等总控决定，以及调度、给总控发消息和导出时遇到的错误。出题会话自己的记录在"题目与会话"里，测评的结论在每道题的证据里。自动更新，关闭网页不会停止生产。</p><pre id="console" class="console">等待进程输出…</pre></section>
+
+      <section id="logs" class="tab-panel" hidden>
+        <div class="panel-heading log-heading">
+          <h2>监督进程日志</h2>
+          <label class="filter"><input type="checkbox" id="only-problems"> 只看出错和警告</label>
+        </div>
+        <p class="muted log-note">
+          监督进程在后台按轮次调度：这里记录每个派单何时启动、从哪道题派生、何时结束及原因，哪些派单在等总控决定，以及调度、给总控发消息和导出时遇到的错误。出题会话自己的记录在"题目与会话"里，测评的结论在每道题的证据里。自动更新，关闭网页不会停止生产。
+        </p>
+        <pre id="console" class="console">等待进程输出…</pre>
+      </section>
     </section>
   </main>
+
   <div id="toast" role="status" hidden></div>
-</body></html>
+</body>
+</html>

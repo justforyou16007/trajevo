@@ -251,7 +251,7 @@ class Harbor:
         model_env = {}
         agent = {"name": name} if name in ("oracle", "nop") else None
         if agent is None:
-            agent, model_env = self.agent("student" if name.startswith("student-") else "solver", job_id)
+            agent, model_env = self.agent("solver", job_id)
         judge_env = self.deployment.model_env("judge", job_id + "-judge")
         environment, sandbox_env = leased_environment(self.config)
         model_env.update(sandbox_env)

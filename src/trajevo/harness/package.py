@@ -30,7 +30,8 @@ from trajevo.core.fsutil import read_json
 MODES = ("tool_calling", "conversation")
 SIDES = ("agent", "user")
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
-TASK_FIELDS = ("mode", "tools", "max_tool_calls", "max_user_turns", "reasoning", "skills", "end_tools", "difficulty", "language")
+TASK_FIELDS = ("mode", "tools", "max_tool_calls", "max_user_turns", "reasoning", "reasoning_effort", "skills", "end_tools",
+               "difficulty", "language")
 
 
 def argv(value: object, what: str) -> list[str]:
@@ -130,6 +131,13 @@ def load_task(task: Path, environment: Path, data: dict, config: Config) -> dict
             raise ConfigError(f"task.json: {field} is a whole number from 1 to {limit}")
     if settings.get("reasoning", "on") not in ("on", "off"):
         raise ConfigError("task.json: reasoning is on or off")
+    if settings.get("reasoning_effort") is not None:
+        levels = config.harness.effort_levels()
+        if settings["reasoning_effort"] not in levels:
+            raise ConfigError(f"task.json: reasoning_effort is one of {', '.join(levels)} (the levels this run's model takes), "
+                              "or left out for the model's default")
+        if settings.get("reasoning") == "off":
+            raise ConfigError("task.json: reasoning_effort needs reasoning on")
     skills = settings.get("skills") or []
     if not isinstance(skills, list) or not all(isinstance(skill, dict) and isinstance(skill.get("name"), str) for skill in skills):
         raise ConfigError('task.json: skills is a list of {"name", "description", "path"}')

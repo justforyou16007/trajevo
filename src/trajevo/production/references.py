@@ -42,11 +42,27 @@ def declare(store: Store, config: Config, texts: Path | None, reason: str) -> di
     return references
 
 
+_CORPUS: dict[str, tuple[tuple, str]] = {}  # texts dir -> (its files' sizes and times, digest)
+_INDEXES: dict[str, tuple[tuple[int, int], LeakageIndex]] = {}  # cache file -> (its size and time, index)
+
+
+def _corpus_digest(texts: Path) -> str:
+    """The digest of the reference texts, computed again only when a file's size or time changed."""
+    stamp = tuple(sorted((str(path), stat.st_size, stat.st_mtime_ns) for path in texts.rglob("*")
+                         for stat in [path.stat()] if path.is_file()))
+    known = _CORPUS.get(str(texts))
+    if known and known[0] == stamp:
+        return known[1]
+    digest = tree_digest(texts)
+    _CORPUS[str(texts)] = (stamp, digest)
+    return digest
+
+
 def _checked(store: Store) -> dict:
     references = store.references()
     if not references:
         raise ConfigError("the run's references are not declared yet: `trajevo references` first")
-    if references["status"] == "ready" and tree_digest(store.layout.reference_texts) != references["sha256"]:
+    if references["status"] == "ready" and _corpus_digest(store.layout.reference_texts) != references["sha256"]:
         raise ConfigError("the reference corpus changed after it was declared; fork the run")
     return references
 
@@ -62,9 +78,16 @@ def _cached(cache: Path):
 
 
 def _publish(cache: Path, value) -> None:
+    from trajevo.core.fsutil import _replace_file
     temporary = cache.with_name(f"{cache.name}.{os.getpid()}.tmp")
-    temporary.write_bytes(pickle.dumps(value))
-    os.replace(temporary, cache)
+    try:
+        temporary.write_bytes(pickle.dumps(value))
+        _replace_file(temporary, cache)
+    except PermissionError:
+        temporary.unlink(missing_ok=True)  # cache only: another process holds it on Windows
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def index(store: Store, config: Config) -> LeakageIndex:
@@ -73,7 +96,16 @@ def index(store: Store, config: Config) -> LeakageIndex:
     if references["status"] == "not_applicable":
         return LeakageIndex.build([], config.leakage.ngram)
     cache = store.layout.references / f".index-{references['sha256'][:16]}-{config.leakage.ngram}.pickle"
+    try:
+        stat = cache.stat()
+        stamp = (stat.st_size, stat.st_mtime_ns)
+        if (known := _INDEXES.get(str(cache))) and known[0] == stamp:
+            return known[1]
+    except FileNotFoundError:
+        stamp = None
     if (built := _cached(cache)) is not None:
+        if stamp:
+            _INDEXES[str(cache)] = (stamp, built)
         return built
     built = LeakageIndex.from_texts_dir(store.layout.reference_texts, config.leakage.ngram, config.leakage.min_shared_file_bytes)
     _publish(cache, built)

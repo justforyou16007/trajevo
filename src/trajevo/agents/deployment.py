@@ -26,13 +26,14 @@ ASSETS = PACKAGE / "resources"
 GATEWAY_IMAGE = "trajevo-gateway:1.0.0"
 RUNTIME_IMAGE = "trajevo-runtime:24.04"
 # Where each role's model calls are kept: how producers (and the desk) worked is a log; what
-# solvers, students, simulated users and judges did is evidence that trajectories are made of.
+# solvers, simulated users and judges did is evidence that trajectories are made of.
 LOG_GROUPS = {"producer": "sessions", "desk": "sessions"}
 MOUNTS = ("/config", "/records/sessions", "/records/trials")
 # Build assignments read the reference and collect material; derive assignments work offline.
 BUILD_SKILLS = ("produce", "harness-task", "harbor-task", "ascendc-testcase-design", "collect", "task-texts")
 DERIVE_SKILLS = ("derive", "harness-task", "harbor-task", "ascendc-testcase-design")
 ADOPT_SKILLS = ("adopt", "harness-task", "harbor-task", "ascendc-testcase-design")
+SALVAGE_SKILLS = ("harness-task", "harbor-task", "ascendc-testcase-design")
 
 
 def free_port() -> int:
@@ -72,6 +73,10 @@ async def setup(config: Config) -> dict:
     return {"host_paseo": host, **{kind: {"tag": tag, "id": (await inspect(tag))["Id"]} for kind, tag in images}}
 
 
+class DockerUnavailable(ConfigError):
+    """Docker did not answer: the machine's to fix, never the task's."""
+
+
 class Deployment:
     def __init__(self, store: Store, config: Config, persistent: bool = False, roles: tuple[str, ...] | None = None):
         """`persistent` keeps the gateway running across reboots and restarts on one fixed port (the
@@ -85,7 +90,7 @@ class Deployment:
         with FileLock(str(access) + ".lock", timeout=30):  # several processes of a run may start at once
             tokens = read_json(access) if access.exists() else {}
             missing = [role for role in [*ROLES, *config.roles] if role not in tokens]
-            if missing:  # a role added since the run started (the student) gets its token now
+            if missing:  # a role added since the run started gets its token now
                 tokens.update({role: secrets.token_urlsafe(32) for role in missing})
                 write_json(access, tokens)
         self.tokens = tokens
@@ -100,7 +105,7 @@ class Deployment:
         try:
             await run(["docker", "version", "--format", "{{.Server.Version}}"], timeout=20)
         except (RuntimeError, asyncio.TimeoutError) as exc:
-            raise ConfigError("Docker engine is unavailable or did not respond within 20s; check Docker before resuming") from exc
+            raise DockerUnavailable("Docker engine is unavailable or did not respond within 20s; check Docker before resuming") from exc
         if not await inspect(self.network):
             await run(["docker", "network", "create", "--label", f"trajevo.run={self.store.data['id']}", self.network])
         directory = self.store.layout.gateway_config

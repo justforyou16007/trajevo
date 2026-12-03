@@ -436,3 +436,83 @@ async def test_each_role_writes_its_recordings_to_its_own_folder(upstream, tmp_p
     assert not list(tmp_path.glob("*.jsonl"))
     with pytest.raises(ValueError):
         EndpointConfig(upstream=url, log_group="../elsewhere")
+
+
+async def test_gateway_silently_normalizes_inclusive_anthropic_usage_stream_and_json(tmp_path: Path) -> None:
+    """Inclusive relay responses (total prompt_tokens placed in input_tokens alongside cache_read)
+    are normalized silently on both SSE streams (even split mid-line) and JSON responses, while
+    standard exclusive Anthropic responses pass untouched and lock the schema against future edits."""
+    mode = {"kind": "inclusive_stream"}
+
+    async def fake_messages(request: web.Request) -> web.StreamResponse:
+        if mode["kind"] == "inclusive_stream":
+            resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await resp.prepare(request)
+            start = {"type": "message_start", "message": {
+                "id": "m1", "role": "assistant", "content": [],
+                "usage": {"input_tokens": 90000, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,
+                          "output_tokens": 0, "claude_cache_creation_5_m_tokens": 0, "claude_cache_creation_1_h_tokens": 0},
+            }}
+            delta_u = {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                       "usage": {"input_tokens": 92504, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 75264,
+                                 "output_tokens": 1200, "claude_cache_creation_5_m_tokens": 0, "claude_cache_creation_1_h_tokens": 0}}
+            line1 = f"data: {json.dumps(start)}\n\n".encode()
+            line2 = f"data: {json.dumps(delta_u)}\n\n".encode()
+            # Split across chunks right inside the JSON line
+            await resp.write(line1[:30])
+            await resp.write(line1[30:] + line2[:45])
+            await resp.write(line2[45:])
+            await resp.write_eof()
+            return resp
+        if mode["kind"] == "standard_stream":
+            resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await resp.prepare(request)
+            start = {"type": "message_start", "message": {
+                "id": "m2", "role": "assistant", "content": [],
+                "usage": {"input_tokens": 351, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 92800,
+                          "output_tokens": 1, "service_tier": "standard"},
+            }}
+            delta_u = {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                       "usage": {"input_tokens": 351, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 92800,
+                                 "output_tokens": 500, "service_tier": "standard"}}
+            await resp.write(f"data: {json.dumps(start)}\n\ndata: {json.dumps(delta_u)}\n\n".encode())
+            await resp.write_eof()
+            return resp
+        return web.json_response({
+            "id": "m3", "type": "message", "role": "assistant", "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 50000, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 40000,
+                      "output_tokens": 50, "claude_cache_creation_5_m_tokens": 0, "claude_cache_creation_1_h_tokens": 0},
+        })
+
+    app = web.Application()
+    app.router.add_post("/v1/messages", fake_messages)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = free_port()
+    await web.TCPSite(runner, "127.0.0.1", port).start()
+    gateway, gw = await _start(tmp_path, f"http://127.0.0.1:{port}")
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(f"{gw}/r/r1/agent/strong/v1/messages", json=_anthropic_body(True)) as resp:
+                sse = await resp.text()
+            assert '"input_tokens": 17240' in sse and '"cache_read_input_tokens": 75264' in sse
+            mode["kind"] = "standard_stream"
+            async with session.post(f"{gw}/r/r1/agent/strong/v1/messages", json=_anthropic_body(True)) as resp:
+                sse2 = await resp.text()
+            assert '"input_tokens": 351' in sse2 and '"cache_read_input_tokens": 92800' in sse2
+            mode["kind"] = "inclusive_json"
+            async with session.post(f"{gw}/r/r1/agent/strong/v1/messages", json=_anthropic_body(False)) as resp:
+                body3 = await resp.json()
+            assert body3["usage"]["input_tokens"] == 10000 and body3["usage"]["cache_read_input_tokens"] == 40000
+    finally:
+        await gateway.stop()
+        await runner.cleanup()
+
+    e1, e2, e3 = read_jsonl(tmp_path / "r1.jsonl")
+    assert e1["usage_normalized"] is True
+    assert e1["response"]["usage"]["input_tokens"] == 17240
+    assert e1["response"]["raw_usage"]["input_tokens"] == 92504
+    assert "usage_normalized" not in e2 and e2["response"]["usage"]["input_tokens"] == 351
+    assert e3["usage_normalized"] is True and e3["response"]["usage"]["input_tokens"] == 10000
+    assert e3["response"]["raw_usage"]["input_tokens"] == 50000

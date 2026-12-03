@@ -8,11 +8,11 @@
 
 ## 自建线的环境
 
-环境是方向的 `work/<direction>/environment/`，只有 build 派单写，同一时刻只有一个，扩展时保持已有工具可用。每次提交冻结当时的版本（`evidence/environments/<digest>/`），每道题锁定在它跑过的版本上。派生题始终跑在父题的冻结环境上；派单工作区里的 `environment/` 只是供阅读和试验的副本，改它不影响测评。导出按 digest 去重。
+环境是方向的 `work/<direction>/environment/`，只有 build 派单写，同一时刻只有一个，扩展时保持已有工具可用。每次提交冻结当时的版本（`evidence/environments/<digest>/`），每道题锁定在它跑过的版本上。派生题（`derive`）和抢救题（`salvage`）始终跑在父题或原未完成修订对应的冻结环境上；派单工作区里的 `environment/` 只是供阅读和试验的副本，改它不影响测评。导出按 digest 去重。
 
 - 在运行时镜像里运行：Python 3 和标准库，没有 Dockerfile。状态放在工作目录下的 `state/`；多个试次各用一份副本。
 - `environment.json` 声明工具服务（`side: agent` 或 `side: user`）、`seed`、`export` 和支持的 `modes`。
-- `seed` 收到 `TRAJEVO_TASK`（含任务的 `seed/`），`export` 收到 `TRAJEVO_OUT`，导出验证器要读的 JSON。
+- `seed` 收到 `TRAJEVO_TASK`（含任务的 `seed/`），`export` 收到 `TRAJEVO_OUT`，导出验证器要读的 JSON；runner 在 `seed` 之后自动导出基线快照到 `out/.initial/`，供验证器经 `trajevo_verify` 的 `initial()` / `unchanged()` / `unchanged_except()` 直接断言未改动记录。
 - `system.md` 是共享的系统提示，题目可以有自己的；`provided/` 在验证器的导入路径上；`selftest/` 供 `trajevo check --environment` 使用。
 - 环境的进程拿不到模型 key：runner 只把去掉 `*_KEY`、`*_TOKEN`、`*_BASE_URL` 的环境变量交给它们。
 

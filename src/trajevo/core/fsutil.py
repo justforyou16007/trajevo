@@ -22,16 +22,16 @@ def read_json(path: Path) -> Any:
 
 
 def _replace_file(source: str | Path, destination: Path) -> None:
-    # Windows readers and virus scanners can briefly deny delete sharing.
-    # Retain the atomic replacement instead of exposing partially written JSON.
-    for attempt in range(10):
+    # Windows readers and virus scanners can briefly deny delete sharing (larger exports can be held
+    # open for a second or two by dashboard reads or AV scanning). Retry up to ~3s atomically.
+    for attempt in range(30):
         try:
             os.replace(source, destination)
             return
         except PermissionError:
-            if os.name != "nt" or attempt == 9:
+            if os.name != "nt" or attempt == 29:
                 raise
-            time.sleep(min(0.02 * (attempt + 1), 0.1))
+            time.sleep(min(0.02 * (attempt + 1), 0.12))
 
 
 def write_json(path: Path, data: Any) -> None:
@@ -75,19 +75,20 @@ def read_jsonl(path: Path) -> list[dict]:
     it), skipping a line torn by an interrupted append."""
     if not path.is_file():
         return []
+    rows = []
     if path.suffix == ".gz":
         import gzip
-        text = gzip.decompress(path.read_bytes()).decode("utf-8-sig", errors="replace")
+        stream = gzip.open(path, "rt", encoding="utf-8-sig", errors="replace")
     else:
-        text = path.read_text(encoding="utf-8-sig", errors="replace")
-    rows = []
-    for line in text.splitlines():
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(row, dict):
-            rows.append(row)
+        stream = path.open("r", encoding="utf-8-sig", errors="replace")
+    with stream:
+        for line in stream:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict):
+                rows.append(row)
     return rows
 
 
@@ -128,19 +129,27 @@ def append_jsonl(path: Path, rows: Iterable[Any]) -> None:
         fh.write("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode("utf-8"))
 
 
-def write_jsonl(path: Path, rows: Iterable[Any]) -> int:
+def write_jsonl(path: Path, rows: Iterable[Any], digest: dict | None = None) -> int:
+    """Atomic; with `digest`, fills in the size and SHA-256 of what was written, hashed as it was
+    written rather than read back."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    count = 0
+    count, hashed, size = 0, hashlib.sha256(), 0
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+        with os.fdopen(fd, "wb") as fh:
             for row in rows:
-                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                line = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+                fh.write(line)
+                if digest is not None:
+                    hashed.update(line)
+                    size += len(line)
                 count += 1
         _replace_file(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+    if digest is not None:
+        digest.update(bytes=size, sha256=hashed.hexdigest())
     return count
 
 

@@ -35,8 +35,8 @@ class Endpoint(Settings):
 
 
 # The desk talks to the operator and plans; producers write tasks; the rest evaluate them. The
-# student, the model the data is for, is optional: only a run that configures it measures it.
-ROLES = ("desk", "producer", "solver", "user", "judge", "student")
+# solver is the run's model: its tries are the data, and how often they pass is how hard a task is.
+ROLES = ("desk", "producer", "solver", "user", "judge")
 
 
 class Role(Settings):
@@ -68,6 +68,9 @@ class SessionSettings(Settings):
     codex: list[str] = Field(default_factory=lambda: ["codex"], min_length=1)
     max_running: int = Field(default=8, ge=1)  # sessions at once at first; the desk changes it with `trajevo load`
     poll_s: float = Field(default=3, gt=0)
+    # Optional producer context auto-compaction window (tokens), independent of `export.max_tokens`.
+    # Passed to Claude Code via CLAUDE_CODE_AUTO_COMPACT_WINDOW so CLI upgrades cannot shift it.
+    autocompact_tokens: int | None = Field(default=None, ge=100000)
 
 
 class HarborSettings(Settings):
@@ -76,7 +79,7 @@ class HarborSettings(Settings):
     gateway_host: str = "host.docker.internal"
     environment: dict[str, Any] = Field(default_factory=lambda: {"type": "docker"})
     concurrency: int = Field(default=2, ge=1)  # Harbor jobs at once in a run, at first; see `trajevo load`
-    attempts: int = Field(default=1, ge=1)  # solver attempts per task
+    attempts: int = Field(default=1, ge=1)  # the model's tries of a task; every one that passes is data
     retries: int = Field(default=1, ge=0)
     timeout_s: float | None = Field(default=None, gt=0)
     approved_images: list[str] = Field(default_factory=lambda: ["trajevo-runtime:24.04"])
@@ -89,6 +92,11 @@ class HarborSettings(Settings):
         return self
 
 
+# The reasoning efforts a harness task may ask of the model when `harness.efforts` names none: sent
+# as they are in the protocol's own field. Models differ; `harness.efforts` sets a run's own levels.
+DEFAULT_EFFORTS = ("low", "high", "max")
+
+
 class HarnessSettings(Settings):
     """The self-built tool-calling harness. A task may lower these limits, never raise them."""
     protocol: Literal["anthropic", "openai"] = "openai"
@@ -97,30 +105,51 @@ class HarnessSettings(Settings):
     max_tool_result_chars: int = Field(default=20000, ge=1000)
     max_output_tokens: int = Field(default=8192, ge=1)
     concurrency: int = Field(default=8, ge=1)  # trials at once in the run's evaluation container, at first
-    attempts: int = Field(default=1, ge=1)  # solver attempts per task
+    attempts: int = Field(default=1, ge=1)  # the model's tries of a task; every one that passes is data
     timeout_s: float | None = Field(default=3600, gt=0)  # one trial; a stuck trial must not hold production
     # Fields added to a model request when a task turns reasoning on or off; provider specific.
     reasoning_on: dict[str, Any] = Field(default_factory=dict)
     reasoning_off: dict[str, Any] = Field(default_factory=dict)
+    # The reasoning efforts a task's `reasoning_effort` may ask of the model, each with the fields it
+    # adds to the model's requests (provider specific; `{}` sends the level as it is in the protocol's
+    # own field: `reasoning_effort` (OpenAI) or `output_config.effort` (Anthropic)). Empty: the
+    # levels of DEFAULT_EFFORTS, sent as they are.
+    efforts: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def check_efforts(self) -> HarnessSettings:
+        if any(not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", level) for level in self.efforts):
+            raise ValueError("harness.efforts: levels are short names of letters, digits, '_' or '-'")
+        return self
+
+    def effort_levels(self) -> list[str]:
+        return list(self.efforts) or list(DEFAULT_EFFORTS)
+
+    def effort_fields(self, level: str | None) -> dict[str, Any]:
+        """The request fields that ask the model for a reasoning effort (none for the model's default)."""
+        if level is None:
+            return {}
+        if self.efforts.get(level):
+            return self.efforts[level]
+        return {"output_config": {"effort": level}} if self.protocol == "anthropic" else {"reasoning_effort": level}
 
 
-class StudentSettings(Settings):
-    """The model the data is made for (`roles.student`), when the run has one. On a task the solver
-    passed, it tries `attempts` times; a task it passes more often than `max_pass_rate` teaches it
-    little. `easy` says what such a task does: `uncounted` (it stays a parent but does not count
-    towards the target and is not exported, and its producer is asked for a harder one) or
-    `counted` (it counts and is exported, marked with its pass rate)."""
-    attempts: int = Field(default=4, ge=1)
-    max_pass_rate: float = Field(default=0.5, ge=0, le=1)
-    easy: Literal["uncounted", "counted"] = "uncounted"
+class DifficultySettings(Settings):
+    """How hard a task is, by the run's model (`roles.solver`): the share of its tries
+    (`harness.attempts`, `harbor.attempts`) that passed. In SFT mode a task counts once a try passed;
+    with `max_pass_rate` set, one the model passes more often does not count (it stays a parent and
+    its producer is asked for a harder one) and its verified tries are exported all the same. In RL
+    mode a task counts only within `rl_pass_rates`, never when the model passes none or all of its
+    tries: it gives the model nothing to learn from."""
+    max_pass_rate: float | None = Field(default=None, ge=0, le=1)
     # RL data (`mode: rl`): the pass rates a task must fall within to count, both ends included.
     rl_pass_rates: tuple[float, float] = (0.25, 0.75)
 
     @model_validator(mode="after")
-    def check_band(self) -> StudentSettings:
+    def check_band(self) -> DifficultySettings:
         low, high = self.rl_pass_rates
         if not 0 <= low <= high <= 1:
-            raise ValueError("student.rl_pass_rates is [low, high] with 0 <= low <= high <= 1")
+            raise ValueError("difficulty.rl_pass_rates is [low, high] with 0 <= low <= high <= 1")
         return self
 
 
@@ -149,11 +178,31 @@ class AssignmentSettings(Settings):
     backstop_minutes: float = Field(default=180, gt=0)  # a hard stop for a session that never ends, not a pace
     grace_minutes: float = Field(default=10, ge=0)  # after the backstop warning, to hand in what it has
     max_depth: int = Field(default=3, ge=1)  # derivations between a task and its parent task
+    # Maximum total descendants (all depths combined, accepted + live) a single root parent family
+    # may produce before it stops being derived from (null = unlimited). Protects diversity when
+    # derivations make smaller incremental edits.
+    max_family_descendants: int | None = Field(default=5, ge=1)
     # Derive assignments of a direction ending in a row without an accepted task, since its newest
     # parent: the direction is saturated, derives wait and a build assignment makes a new parent.
     saturation: int = Field(default=3, ge=1)
     # How far a direction may go past its share while others fall short (its `cap`, if the desk sets none).
     over_share: float = Field(default=2.0, ge=1)
+    # Salvage unfinished assignments whose last revision already passed oracle (and clean copy checks)
+    # with a short fresh-context handoff session instead of discarding hours of sunk work.
+    salvage_enabled: bool = True
+    salvage_max_revisions: int = Field(default=2, ge=1)
+    salvage_backstop_minutes: float = Field(default=60, gt=0)
+    # Optional same-environment session reuse: a live Claude Code derive session that finishes its
+    # task with context still light may take up to this many tasks in one session (1 = off, fresh
+    # session per assignment as before; e.g. 2 or 3 to amortize environment warmup and prefix cache).
+    tasks_per_session: int = Field(default=2, ge=1, le=5)
+    session_reuse_max_tokens: int = Field(default=150000, ge=20000)
+
+    @model_validator(mode="after")
+    def check_timings(self) -> AssignmentSettings:
+        if self.remind_minutes > self.backstop_minutes:
+            raise ValueError("assignments.remind_minutes must not exceed assignments.backstop_minutes")
+        return self
 
 
 class DeskSettings(Settings):
@@ -221,15 +270,17 @@ class KernelSettings(Settings):
 
 class ExportSettings(Settings):
     max_tokens: int = Field(default=131072, ge=1)  # solver context in tokens; Claude Code compacts at it (100000 at least)
-    tokenizer: str | None = None
     compaction_markers: list[str] = Field(default_factory=lambda: [
         "Your task is to create a detailed summary of the conversation so far",
     ])
+    # A try with an assistant message reasoning longer than this many characters is not exported as
+    # training data (sft.jsonl, trajectories.jsonl); RL rollouts keep every try, with its reward.
+    max_reasoning_chars: int | None = Field(default=None, ge=1)
 
 
 class Config(Settings):
     # What the run makes: `sft` trajectories (both tracks), or `rl` tasks, Harbor tasks only, kept
-    # when the student's pass rate falls within `student.rl_pass_rates`.
+    # when the model's pass rate falls within `difficulty.rl_pass_rates`.
     mode: Literal["sft", "rl"] = "sft"
     model: str = DEFAULT_MODEL
     endpoints: dict[str, Endpoint] = Field(min_length=1)
@@ -240,7 +291,7 @@ class Config(Settings):
     harbor: HarborSettings = Field(default_factory=HarborSettings)
     harness: HarnessSettings = Field(default_factory=HarnessSettings)
     review: ReviewSettings = Field(default_factory=ReviewSettings)
-    student: StudentSettings = Field(default_factory=StudentSettings)
+    difficulty: DifficultySettings = Field(default_factory=DifficultySettings)
     assignments: AssignmentSettings = Field(default_factory=AssignmentSettings)
     budget: Budget = Field(default_factory=Budget)
     leakage: LeakageConfig = Field(default_factory=LeakageConfig)
@@ -257,18 +308,12 @@ class Config(Settings):
                 raise ValueError(f"{name}: unknown endpoint {role.endpoint!r}")
         if self.role("desk").harness != "claude-code":
             raise ValueError("desk: only Claude Code is supported")
-        if self.mode == "rl" and not self.has_student():
-            raise ValueError("mode rl measures each task on the model it trains: set roles.student")
-        low, high = self.student.rl_pass_rates
-        tries = self.student.attempts
-        if self.mode == "rl" and not any(low <= passes / tries <= high for passes in range(tries + 1)):
-            raise ValueError(f"student.rl_pass_rates {low}-{high} holds no pass rate of {tries} tries (k/{tries}): "
-                             "no task could count; widen it or raise student.attempts")
+        low, high = self.difficulty.rl_pass_rates
+        tries = self.harbor.attempts
+        if self.mode == "rl" and not any(low <= passes / tries <= high for passes in range(1, tries)):
+            raise ValueError(f"difficulty.rl_pass_rates {low}-{high} holds no pass rate of {tries} tries between none and all "
+                             f"(k/{tries}, 0 < k < {tries}): no task could count; widen it or raise harbor.attempts")
         return self
-
-    def has_student(self) -> bool:
-        """Whether the run measures its tasks on the model the data is for."""
-        return "student" in self.roles
 
     def role(self, name: str) -> Role:
         role = self.roles.get(name, Role())

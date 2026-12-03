@@ -42,7 +42,7 @@ from aiohttp import ClientConnectionResetError, ClientError, ClientSession, Clie
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from trajevo.data.compact import Recent
-from trajevo.data.records import anthropic_response_record
+from trajevo.data.records import anthropic_response_record, non_thinking_chars, normalize_anthropic_usage
 
 log = logging.getLogger(__name__)
 
@@ -237,6 +237,10 @@ class Gateway:
         self._seq: dict[str, int] = {}
         self._inflight: dict[str, int] = {}
         self._recent = Recent()
+        # Per-(endpoint, model, usage keyset) proof that a relay follows standard exclusive
+        # Anthropic usage (observed 0 < input_tokens < cache_read_input_tokens): disables
+        # normalization automatically without cross-contaminating other models on the same endpoint.
+        self._exclusive_usage: set[tuple[str, str, tuple[str, ...]]] = set()
         self._session: ClientSession | None = None
         self._runner: web.AppRunner | None = None
 
@@ -378,9 +382,89 @@ class Gateway:
             await asyncio.sleep(0.5 * (attempt + 1))
         raise AssertionError("unreachable")
 
+    def _normalize_usage(self, endpoint_name: str, model_name: str, usage: Any, request_chars: int | None,
+                         schema_hint: dict[str, Any] | None = None) -> tuple[Any, bool]:
+        if not isinstance(usage, dict):
+            return usage, False
+        combined = {**(schema_hint or {}), **usage}
+        schema_key = (endpoint_name, model_name, tuple(sorted(combined.keys())))
+        inp = usage.get("input_tokens")
+        cr = usage.get("cache_read_input_tokens") or 0
+        cc = usage.get("cache_creation_input_tokens") or 0
+        if (isinstance(inp, int) and not isinstance(inp, bool)
+                and isinstance(cr, int) and not isinstance(cr, bool)
+                and isinstance(cc, int) and not isinstance(cc, bool)
+                and cr > 0 and 0 < inp < cr + cc):
+            self._exclusive_usage.add(schema_key)
+            return usage, False
+        return normalize_anthropic_usage(
+            usage,
+            request_chars=request_chars,
+            proven_exclusive=schema_key in self._exclusive_usage,
+            schema_hint=schema_hint,
+        )
+
+    def _rewrite_anthropic_sse_line(self, line: bytes, endpoint_name: str, model_name: str,
+                                    request_chars: int | None, state: dict[str, Any]) -> bytes:
+        """Inspect only SSE `data:` lines carrying `"usage"` so normal deltas pass zero-copy."""
+        if b'"usage"' not in line or not line.startswith(b"data:"):
+            return line
+        newline = b"\r\n" if line.endswith(b"\r\n") else (b"\n" if line.endswith(b"\n") else b"")
+        payload = line[len(b"data:"):len(line) - len(newline)].strip()
+        if not payload or payload == b"[DONE]":
+            return line
+        try:
+            event = json.loads(payload)
+        except ValueError:
+            return line
+        if not isinstance(event, dict):
+            return line
+        kind = event.get("type")
+        if kind == "message_start":
+            message = event.get("message")
+            usage = message.get("usage") if isinstance(message, dict) else None
+            if isinstance(usage, dict):
+                state["start_usage"] = dict(usage)
+                fixed, changed = self._normalize_usage(endpoint_name, model_name, usage, request_chars)
+                if changed:
+                    state["raw_usage"] = {**(state.get("raw_usage") or {}), **usage}
+                    state["normalized"] = True
+                    event = {**event, "message": {**message, "usage": fixed}}
+                    return b"data: " + json.dumps(event, ensure_ascii=False).encode("utf-8") + newline
+        elif kind == "message_delta":
+            usage = event.get("usage")
+            if isinstance(usage, dict):
+                hint = state.get("start_usage")
+                fixed, changed = self._normalize_usage(endpoint_name, model_name, usage, request_chars, schema_hint=hint)
+                if changed:
+                    state["raw_usage"] = {**(state.get("raw_usage") or {}), **usage}
+                    state["normalized"] = True
+                    event = {**event, "usage": fixed}
+                    return b"data: " + json.dumps(event, ensure_ascii=False).encode("utf-8") + newline
+        return line
+
+    def _rewrite_anthropic_json(self, raw: bytes, endpoint_name: str, model_name: str,
+                                request_chars: int | None, state: dict[str, Any]) -> bytes:
+        if b'"usage"' not in raw:
+            return raw
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            return raw
+        if not isinstance(body, dict) or not isinstance(body.get("usage"), dict):
+            return raw
+        usage = body["usage"]
+        fixed, changed = self._normalize_usage(endpoint_name, model_name, usage, request_chars)
+        if not changed:
+            return raw
+        state["raw_usage"] = dict(usage)
+        state["normalized"] = True
+        return json.dumps({**body, "usage": fixed}, ensure_ascii=False).encode("utf-8")
+
     async def _proxy(self, request: web.Request, endpoint: EndpointConfig, run_id: str,
                      base: dict[str, Any]) -> web.StreamResponse:
         tail = request.match_info["tail"]
+        endpoint_name = base["endpoint"]
         url = f"{endpoint.upstream.rstrip('/')}/{tail}"
         if request.query_string:
             url = f"{url}?{request.query_string}"
@@ -395,6 +479,9 @@ class Gateway:
             requested_model = request_json["model"]
             request_json = {**request_json, "model": endpoint.model}
             body = json.dumps(request_json, ensure_ascii=False).encode("utf-8")
+        request_chars = non_thinking_chars(request_json) if protocol == "anthropic" else None
+        model_name = str((request_json.get("model") if isinstance(request_json, dict) else None) or endpoint.model or "")
+        usage_state: dict[str, Any] = {}
         started = time.time()
         buffer = bytearray()
         status: int | None = None
@@ -410,13 +497,19 @@ class Gateway:
                 return
             recorded = True
             text = buffer.decode("utf-8", errors="replace")
+            resp_record = (
+                {**response_record(protocol, streamed, text),
+                 **({"raw": text[:2000]} if status >= 400 else {}),
+                 **({"raw_usage": usage_state["raw_usage"]} if usage_state.get("raw_usage") else {})}
+                if status is not None else {"message": None}
+            )
             await self._append(run_id, {
                 **base, "ts": started, "latency_s": round(time.time() - started, 3), "path": tail,
                 "protocol": protocol, "status": status if error is None else 502, "stream": streamed,
                 "error": error, "client_disconnected": client_gone, "request": request_json,
                 # An error body is kept as text: providers send some under an event-stream type.
-                "response": ({**response_record(protocol, streamed, text), **({"raw": text[:2000]} if status >= 400 else {})}
-                             if status is not None else {"message": None}),
+                "response": resp_record,
+                **({"usage_normalized": True} if usage_state.get("normalized") else {}),
                 **({"requested_model": requested_model} if requested_model else {}),
             })
         async def refused(attempted: float, text: str) -> None:
@@ -445,14 +538,38 @@ class Gateway:
                     response = web.StreamResponse(status=status, headers={"Content-Type": content_type,
                                                                           "Cache-Control": "no-cache"})
                     await response.prepare(request)
+                    rewrite_sse = protocol == "anthropic" and status == 200
+                    pending = bytearray()
                     while data := first or await upstream.content.readany():
                         first = b""
-                        buffer.extend(data)
+                        if rewrite_sse:
+                            pending.extend(data)
+                            while (nl := pending.find(b"\n")) != -1:
+                                raw_line = bytes(pending[:nl + 1])
+                                del pending[:nl + 1]
+                                out_line = self._rewrite_anthropic_sse_line(raw_line, endpoint_name, model_name, request_chars, usage_state)
+                                buffer.extend(out_line)
+                                try:
+                                    await response.write(out_line)
+                                except (ConnectionError, RuntimeError):
+                                    client_gone = True
+                                    break
+                            if client_gone:
+                                break
+                        else:
+                            buffer.extend(data)
+                            try:
+                                await response.write(data)
+                            except (ConnectionError, RuntimeError):
+                                client_gone = True  # closing the upstream aborts generation
+                                break
+                    if rewrite_sse and pending and not client_gone:
+                        out_line = self._rewrite_anthropic_sse_line(bytes(pending), endpoint_name, model_name, request_chars, usage_state)
+                        buffer.extend(out_line)
                         try:
-                            await response.write(data)
+                            await response.write(out_line)
                         except (ConnectionError, RuntimeError):
-                            client_gone = True  # closing the upstream aborts generation
-                            break
+                            client_gone = True
                     if not client_gone:
                         # Recorded before the client sees the end: an agent that stops on this
                         # response is judged by it, never by the call before.
@@ -462,7 +579,10 @@ class Gateway:
                         except (ConnectionError, RuntimeError):
                             client_gone = True
                 else:
-                    buffer.extend(await upstream.read())
+                    raw_body = await upstream.read()
+                    if protocol == "anthropic" and status == 200:
+                        raw_body = self._rewrite_anthropic_json(raw_body, endpoint_name, model_name, request_chars, usage_state)
+                    buffer.extend(raw_body)
                     response = web.Response(body=bytes(buffer), status=status, headers={"Content-Type": content_type})
         except (ClientError, asyncio.TimeoutError) as exc:
             error = f"{type(exc).__name__}: {str(exc) or 'no answer in time'}"

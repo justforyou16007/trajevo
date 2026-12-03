@@ -8,7 +8,7 @@
 
 | 进程 | 由谁启动 | 做什么 |
 | --- | --- | --- |
-| 监督进程 `trajevo supervise` | `trajevo start`（`interfaces/runs.py` 的 `launch`），脱离启动它的终端 | 每 `sessions.poll_s`（3 秒）一轮：处理各派单、起新派单、每 120 秒导出一次（每一轮只读一次全部提交，各派单的检查共用；提交文件按大小和修改时间缓存，只重读变了的）；同一进程里的事件循环每 5 秒检查一次要推给总控的事件 |
+| 监督进程 `trajevo supervise` | `trajevo start`（`interfaces/runs.py` 的 `launch`），脱离启动它的终端 | 每 `sessions.poll_s`（3 秒）一轮：处理各派单、起新派单、每 120 秒看一次导出要不要重写（账本、方向、目标或导出设置变了才重写，最多 30 分钟也重写一次；重用题的提交在单独的进程里做）（每一轮只读一次全部提交，各派单的检查共用；提交文件按大小和修改时间缓存，只重读变了的）；同一进程里的事件循环每 5 秒检查一次要推给总控的事件 |
 | 出题会话 | 监督进程 | Claude Code：一个转发进程 `agents/relay.py` 加一个常驻的 `claude -p --input-format stream-json`；Codex：每一轮一个 `codex exec --json` |
 | 测评进程 `trajevo evaluate <key>` | 出题会话里的 `trajevo submit` | 测评一个修订，结束后退出 |
 | 网关容器 `trajevo-<run-id>-gateway` | 第一次需要时（`agents/deployment.py` 的 `gateway`） | 转发并记录模型调用 |
@@ -33,8 +33,8 @@ Windows 上，测评进程通过一个立即退出的中间进程启动（`produ
 | `references/` | 原题文本 `texts/`、`scope.json`、总控的分析 `analysis.md`、查重索引缓存 | 总控 | 查重、build 派单；derive 和 adopt 派单不读 | 否 | 不公开（含原题） | 保留 |
 | `shared/` | build 派单收集的 `materials/`（附 `sources.md`）、可复用的 `components/` | build 派单 | 所有派单 | 否 | 可以（材料按来源许可） | 保留 |
 | `work/` | 各方向的世界（`environment/` 或 `base/`）和笔记（summary、notes、claims、guidance）、每个派单的工作区 | 出题会话、`tell`/`note`/`claim` | 出题会话；项目库收世界和笔记 | 否 | 可以 | 保留 |
-| `evidence/` | `tasks/`、`environments/`、`bases/` 冻结快照，`submissions/` 结论，`evaluations/` 各阶段证据、报告和转写，`model-calls/` solver、student、模拟用户、评审的模型调用，`ledger.jsonl` | 测评进程和 `trajevo submit`，写入后不改 | 计数、导出、项目库、进度页 | 是（唯一来源） | 可以，但 `model-calls/` 里是完整上下文 | 原样保留 |
-| `export/` | 训练数据、它用到的题目、环境和基础镜像上下文、`summary.json`、`manifest.json` | 监督进程（每 120 秒）和 `trajevo export` | 使用数据的人、`trajevo merge` | — | 可以 | 保留 |
+| `evidence/` | `tasks/`、`environments/`、`bases/` 冻结快照，`submissions/` 结论，`evaluations/` 各阶段证据、报告和转写，`model-calls/` solver、模拟用户、评审的模型调用，`ledger.jsonl` | 测评进程和 `trajevo submit`，写入后不改 | 计数、导出、项目库、进度页 | 是（唯一来源） | 可以，但 `model-calls/` 里是完整上下文 | 原样保留 |
+| `export/` | 训练数据、它用到的题目、环境和基础镜像上下文、`summary.json`、`manifest.json` | 监督进程（输入变了时，见上）和 `trajevo export` | 使用数据的人、`trajevo merge` | — | 可以 | 保留 |
 | `logs/` | `supervisor.log`、`events.jsonl`（推给总控的事件）、`threads/`、`sessions/<assignment>/`（CLI 事件流和转发进程状态）、`model-calls/`（出题会话的模型调用）、`jobs/`（测评与 Harbor 作业日志）、`failed-trials/`、`builds/`、`checks/`、`usage.json` | 各进程 | 进度页、`status`、运行概况、排查问题的人 | 否 | 可以（已脱敏的才给总控和网页） | 事件流 gzip；`checks/` 删除 |
 | `private/` | `access.json`、`issued.json` 网关令牌，`gateway/` 网关配置（含上游 key），`homes/`、`env/` 会话的 home 和环境，`launch.json`、`stop`、`slots/`、`jobs/`（进程记录和 Harbor 作业配置）、`decisions/`、`names/`、`revisions/`、`outbox/`、`desk/`（通知状态）、`locks/`、`empty-task/` | 各进程 | 只有宿主 | 否 | 不分享 | home、env、作业记录删除 |
 
@@ -73,8 +73,9 @@ Windows 上，测评进程通过一个立即退出的中间进程启动（`produ
 - 端点配置了 `model` 时，请求里的模型名被改成它，原名记在 `requested_model`。
 - 流式请求在 600 秒内（`FIRST_BYTE_TIMEOUT_S`）收不到第一个字节就返回 502。
 - 两种情况自动重发（都确定上游没有处理过这个请求）：复用的连接已被上游关闭，最多 2 次；上游返回特定的"换一条路由就能服务"的 400，最多 3 次，每次被拒都单独记一条 `retried: true`。
+- Anthropic `usage` 静默归一化（`data/records.py` 的 `normalize_anthropic_usage`）：部分上游中转把包含缓存读取在内的总 prompt token 误填入 `input_tokens`，导致 Claude Code 上下文估算虚高而频繁触发自动压缩；网关在透传回客户端与落盘前将其静默修正为真实的非缓存 `input_tokens`。
 
-**记录位置**：网关配置里每个角色带一个 `log_group`，记录按它分开放：producer 和 desk 的调用写进 `logs/model-calls/<record-id>.jsonl`（出题过程，属于日志）；solver、student、模拟用户和 judge 的调用写进 `evidence/model-calls/<record-id>.jsonl`（轨迹从这里还原，属于导出依据）。宿主把这两个目录分别挂到网关容器的 `/records/sessions` 和 `/records/trials`；容器的挂载和这个不一致时（比如旧版建的网关），`Deployment.gateway()` 删掉它，在原端口重建。
+**记录位置**：网关配置里每个角色带一个 `log_group`，记录按它分开放：producer 和 desk 的调用写进 `logs/model-calls/<record-id>.jsonl`（出题过程，属于日志）；solver、模拟用户和 judge 的调用写进 `evidence/model-calls/<record-id>.jsonl`（轨迹从这里还原，属于导出依据）。宿主把这两个目录分别挂到网关容器的 `/records/sessions` 和 `/records/trials`；容器的挂载和这个不一致时（比如旧版建的网关），`Deployment.gateway()` 删掉它，在原端口重建。
 
 **记录格式**：每条记录一个文件，每次调用一行：`seq`、`ts`、`kind`、`endpoint`、`path`、`protocol`（`openai_chat`、`anthropic`、`openai_responses` 等）、`status`、`stream`、`error`、`latency_s`、`client_disconnected`、`request`、`response`（流式响应会被重新拼成完整消息）。流式响应在发出最后一个字节之前就落盘，所以调用方一旦拿到完整回复，记录里一定已经有它。`GET /_inflight/<record-id>` 返回这条记录还有几个请求在途，测评读记录前会等它归零。
 
@@ -88,7 +89,7 @@ Windows 上，测评进程通过一个立即退出的中间进程启动（`produ
 
 `agents/local.py` 管理会话进程，`agents/threads.py` 管理消息。
 
-**会话的 home**：每个会话有自己的 home 目录（`private/homes/<assignment>/`，环境变量另存在 `private/env/<assignment>.json`），里面是 CLI 的设置和它自己保存的对话历史；环境变量里只有网关地址和这个会话的令牌（`agents/host.py`）。derive 和 adopt 会话禁用联网工具（Claude Code 的 `WebFetch`、`WebSearch`）。
+**会话的 home 与热复用**：每个会话有自己的 home 目录（`private/homes/<assignment>/`，环境变量另存在 `private/env/<assignment>.json`），里面是 CLI 的设置和它自己保存的对话历史；环境变量里只有网关地址和这个会话的令牌（`agents/host.py`）；若配置了 `sessions.autocompact_tokens`，同步注入 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`。derive、salvage 和 adopt 会话禁用联网工具（Claude Code 的 `WebFetch`、`WebSearch`）。自建线使用 Claude Code 的 derive 会话在通过后，若未达 `assignments.tasks_per_session` 且上下文未超 `session_reuse_max_tokens`，监督进程不退出该进程，而是向宿主工作区的 `.trajevo/current.json` 写入新派单号并把后续派单的 `session_host` 指向宿主，后续 `trajevo submit/check/claim/note` 自动路由到新派单，同时复用已有前缀缓存。
 
 **消息线程**：宿主发给会话的每条消息（brief、总控的话、提醒、到期、结束、续接）先追加到 `logs/threads/<assignment>.jsonl`。投递时，所有待发消息合并、脱敏成一个文件放进 `private/outbox/<assignment>/inbox/`，再让会话去读：
 - Claude Code：转发进程一直握着它的标准输入，看到 inbox 里有新文件就写进去，Claude Code 在下一步读到，不必等它这一轮结束。文件写进标准输入之后才从 inbox 删除，所以转发进程中途重启也不会丢消息。
@@ -112,7 +113,7 @@ Windows 上，测评进程通过一个立即退出的中间进程启动（`produ
 1. 为这次调用挑一个 uid：在 20000–60000 里随机取一个，用"创建 `/trials/.uids/<uid>` 目录"来占用，创建成功的才算拿到，所以并发的调用不会拿到同一个 uid。
 2. 把输入解包到 `/trials/<id>/`，整个目录改成这个 uid 所有，其他 uid 读不到。
 3. 以这个 uid 运行 runner（`setgid`、`setuid` 后执行）。模型令牌只在 root 进程的内存里，经标准输入交给 runner，不写盘。runner 起环境的工具服务时，从环境变量里去掉 `*_KEY`、`*_TOKEN`、`*_BASE_URL`。
-4. runner 结束或超时（宿主调 `launch.py kill <id>`）时，杀掉这个 uid 的所有进程，包括工具服务留下的后台进程，然后把 `out/` 打包传回。
+4. runner 在执行 `seed.py` 后会自动导出初始基线快照到 `out/.initial/`，供验证器经 `trajevo_verify` 的 `initial()`、`unchanged()`、`unchanged_except()` 直接比对未改动的记录，不必手写哈希。runner 结束或超时（宿主调 `launch.py kill <id>`）时，杀掉这个 uid 的所有进程，包括工具服务留下的后台进程，然后把 `out/` 打包传回。
 5. 验证是另一次调用、另一个 uid：输入只有 `out/`、`tests/` 和环境的 `provided/`，看不到环境本身和 solver 的工作目录。
 
 runner（`resources/harness/runner.py`）只用标准库：通过 stdio 和环境的 MCP 服务通信（`mcpclient.py`），通过 `model.py` 调网关（OpenAI 或 Anthropic 格式，对 408、409、429、5xx 重试 4 次）。
@@ -126,7 +127,7 @@ runner（`resources/harness/runner.py`）只用标准库：通过 stdio 和环�
 ```
 第一条的 `prev` 是 64 个 0。记录的对象是评审、参考解、空操作、每次 solver 的结论文件和提交的结论文件。
 
-校验（`ledger.trusted`）：从头检查 `prev` 和 `hash` 是否连得上，链断的地方之后的都不信；再对每个被记录的文件重新算哈希，和记录的不一致或文件不见了，就不信这个文件。链的校验结果按账本的（大小、修改时间）缓存，文件哈希按各文件的（大小、修改时间）缓存，长期运行的进程不必每轮重读账本、重算上千个文件。导出、`status`、计数都只用通过校验的结论。
+校验分两层。计数（`status`、进度页、定期导出、查重）只检查链（`ledger.trusted`）：从头检查 `prev` 和 `hash` 是否连得上，链断的地方之后的都不信。用到一个已有结论时（`ledger.ensure`）核对这一个文件的哈希。运行结束时的最终导出（`trusted(files=True)`）再对每个被记录的文件重新算哈希，和记录的不一致或文件不见了就不导出。以前每次计数都重算全部文件，运行到 6,000 多个结论时，新进程里一次要一两分钟。链的校验结果按账本的（大小、修改时间）缓存。
 
 这只能发现改动，挡不住有人把整条链重写一遍。
 
@@ -175,13 +176,17 @@ runner（`resources/harness/runner.py`）只用标准库：通过 stdio 和环�
 ## 11. 导出和合并
 
 `data/export.py` 的 `export_run`：
-1. 校验账本，取每道题计入的那个修订，跳过种子。
-2. 对每次通过的尝试：核对记录文件的哈希和测评时记下的一致，读一遍记录，还原分段，检查凭据、来源标签和长度（配置了 tokenizer 时）。
-3. 去重：把每段消息去掉 tool call id 后序列化、哈希，得到轨迹指纹（也就是 `trajectory_id`），重复的只留一条。
+1. 校验账本，取每道题最新通过的修订，跳过种子。SFT 模式下模型常过、没计入份额的题照样导出，`meta.counted` 为 false，`meta.pass_rate` 是模型的通过率；RL 模式下区间外的题不导出 SFT 记录。
+2. 对每次通过的尝试（一道题 `attempts` 次里通过的每一次）：直接读测评时做好的训练记录 `evaluations/<修订>/solver-NNN.record.json`，不再检查。记录是在评测判定这次尝试时做的（`export.make_record`，只做一次）：核对网关录制的哈希和测评时记下的一致，还原分段，检查凭据和来源标签（上下文长度在 rollout 时已经按模型自己的 token 数控制）；有问题的尝试记下 `trajectory_problems`，没有记录，也不导出。记录里还有：
+   - 轨迹指纹（每段消息去掉 tool call id 后序列化、哈希，也就是 `trajectory_id`），导出据此去重；
+   - 每段的 `sizes`（`data/trajectory.py` 的 `sizes`）和能判断时的 `failed_call_turns`：出错调用的 id 来自自建线试次 `out/result.json` 的 `failed_calls`（runner 记下返回错误或参数不是合法 JSON 的调用）和 Anthropic 记录里 `is_error` 的 tool_result；两者都没有时不写这个字段；
+   - `tokens`：rollout 模型的服务在每次调用的 `usage` 里报的数（`trajectory.usage_tokens`）：`context` 是调用达到的最大上下文，`output`、`reasoning` 是生成的总量。导出时放进 `meta.tokens`。
+   1.1.0 之前判定的尝试没有记录，下一次导出给它做一次、存下来。
+3. 导出只做两项不需要读录制的筛选：每条回复的推理长度（配置了 `export.max_reasoning_chars` 时）和按指纹去重。记录写 `sft.jsonl` 和 `trajectories.jsonl`，`summary.json` 的 `profile` 由 `data/profile.py` 统计。
 4. 先删掉旧的 `manifest.json`，再写各文件，最后写 manifest（每个文件的大小和 SHA-256）。manifest 不在或对不上，说明导出没写完。
 5. 用量统计（`logs/usage.json`）逐行读两处的记录，不把整份记录读进内存；每个记录文件的统计按（大小、修改时间）缓存在 `logs/.usage-files.json`。
 
-`production/merge.py` 的 `merge`：先逐个核对来源导出和它的 manifest，再按命令行顺序找出后面运行里与前面重复的题，然后逐行流式合并三个 jsonl（给 `meta` 加 `run`），按内容名复制任务、环境和基础镜像上下文；从来源 manifest 直接带过来已复制文件的哈希，只为合并后新写的文件重新算。
+`production/merge.py` 的 `merge`：先逐个核对来源导出和它的 manifest，再按命令行顺序找出后面运行里与前面重复的题，然后逐行流式合并三个 jsonl 和存在时的 RL 文件（给 `meta` 加 `run`），按内容名复制任务、环境和基础镜像上下文；从来源 manifest 直接带过来已复制文件的哈希，只为合并后新写的文件重新算。
 
 ## 12. 推给总控
 
@@ -189,7 +194,7 @@ runner（`resources/harness/runner.py`）只用标准库：通过 stdio 和环�
 
 ## 13. 归档
 
-`production/archive.py`：只处理已经结束的派单（运行结束后是全部）。删掉会话的 home 和环境文件，会话事件流改成 gzip（读取时自动解压）；运行结束后再删掉 `logs/checks/`、作业记录和 `private/empty-task/`。模型调用记录原样保留：网关写的时候就是增量形式，`evidence/` 里的更是导出要核对哈希的。会话 home 很深，超过 Windows 的路径长度限制，删除时用 `\\?\` 长路径。
+`production/archive.py`：只处理已经结束的派单（运行结束后是全部；生产中若某已结束宿主派单正被热复用的后续派单以 `session_host` 占用，则跳过其 home、env 和事件流压缩直到热复用会话全部结束）。删掉会话的 home 和环境文件，会话事件流改成 gzip（读取时自动解压）；运行结束后再删掉 `logs/checks/`、作业记录和 `private/empty-task/`。模型调用记录原样保留：网关写的时候就是增量形式，`evidence/` 里的更是导出要核对哈希的。会话 home 很深，超过 Windows 的路径长度限制，删除时用 `\\?\` 长路径。
 
 ## 14. 版本与格式
 
@@ -197,14 +202,14 @@ TrajEvo 从 1.0.0 起按下面的规则编号（之前的 0.6 – 2.10.1 是测�
 
 | 位 | 什么时候升 |
 | --- | --- |
-| 主版本 | 运行格式或项目库格式变了（旧运行不能继续），或旧配置必须修改才能用 |
-| 次版本 | 新功能、新配置项、新命令、新导出文件，旧运行能继续 |
+| 主版本 | 运行格式或项目库格式变了：已有的数据（运行目录、项目库里的题和环境）不能再被原样使用 |
+| 次版本 | 新功能、新命令、新导出文件，以及配置项的增加、删除或改名；必须改的配置在 CHANGELOG 的 Notes & Caveats 里逐条写明 |
 | 补丁 | 修 bug、调 skills 或提示词、改文档、重构、网页小改 |
 
 两个格式号和版本号分开：
 
-- **运行格式**（`core/state.py` 的 `RUN_FORMAT`，写在 `run.json` 的 `format`）：运行目录的布局和各文件的含义。只在已有的运行不能被新代码原样接着跑时加 1；`Store` 只打开 `format` 相等的运行。
-- **项目库格式**（`production/library.py` 的 `LIBRARY_FORMAT`，写在每个条目的 `item.json`）：条目和其中题目、环境的布局。格式不等的条目不能用作世界或种子。
+- **运行格式**（`core/state.py` 的 `RUN_FORMAT`，写在 `run.json` 的 `format`）：运行目录的布局和各文件的含义。只在已有的运行目录不能被新代码原样读取时加 1；`Store` 只打开 `format` 相等的运行。
+- **项目库格式**（`production/library.py` 的 `LIBRARY_FORMAT`，写在每个条目的 `item.json`）：保证项目库里的题能在新代码下原样再测评、再 rollout。它覆盖的是复用一道题要用到的全部约定：条目和其中题目、环境的布局（`item.json`、`task/`、`environments/`、`bases/`）；题目包（`task.json` 的字段、`solution.json` 的步骤、`instruction.md`/`persona.md`、`seed/`）；环境（`servers/`、`seed.py`、`export.py`、`environment.json`、`provided/`）和 runner 启动它、调用工具、导出状态的方式；验证器能用的 `trajevo_verify` 接口（`finish`、`state`、`initial`、`unchanged`、`unchanged_except`、`actions`、`answer`、`replies`、`mentions_amount`、`judge`，只能加可选参数）；验证器调评审模型用的环境变量 `JUDGE_BASE_URL`/`JUDGE_MODEL`/`JUDGE_API_KEY` 和网关的 Anthropic Messages 协议。其中任何一项不再兼容就加 1；格式不等的条目不能用作世界、种子或重用的题。
 
 | 运行格式 | 起始版本 | 内容 |
 | --- | --- | --- |
@@ -212,6 +217,6 @@ TrajEvo 从 1.0.0 起按下面的规则编号（之前的 0.6 – 2.10.1 是测�
 
 | 项目库格式 | 起始版本 | 内容 |
 | --- | --- | --- |
-| 1 | 1.0.0 | `references/`、`worlds/`、`tasks/`、`environments/`、`bases/`，每个条目一个 `item.json` |
+| 1 | 1.0.0 | `references/`、`worlds/`、`tasks/`、`environments/`、`bases/`，每个条目一个 `item.json`；上面列出的复用约定 |
 
-不加格式号的改动必须能让旧运行接着跑：新字段和新文件可以缺省，新配置项有默认值（比对配置时由 `recorded_with_defaults` 补上），并配一条"旧运行能接着跑"的测试。平常的提交记在 CHANGELOG 的 `[Unreleased]` 下，发版时一个 `Release X.Y.Z` 提交加 `vX.Y.Z` tag；每个版本条目写明当时的运行格式和项目库格式。
+不加格式号的改动必须让已有的数据照样能用：新字段和新文件可以缺省，新配置项有默认值（比对配置时由 `recorded_with_defaults` 补上），并配一条"旧运行能接着跑"的测试。删掉或改名的配置项不加格式号：用了它的配置要按 CHANGELOG 改过才能加载，记录了它的运行不保证还能接着跑（用原来的版本跑完、导出），但运行目录和项目库里的数据仍然能读、能复用。发版前从项目库按来源版本和世界各抽一道题，在新代码下回放参考解和空操作（`trajevo check`），确认复用约定没有被改坏。平常的提交记在 CHANGELOG 的 `[Unreleased]` 下，发版时一个 `Release X.Y.Z` 提交加 `vX.Y.Z` tag；每个版本条目写明当时的运行格式和项目库格式。

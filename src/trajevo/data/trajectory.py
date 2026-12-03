@@ -196,7 +196,7 @@ def load(logs: LogPaths) -> Loaded:
 
 
 def load_entries(logs: LogPaths) -> list[dict[str, Any]]:
-    """Entries of several gateway logs merged in time order (e.g. student log + local sim log)."""
+    """Entries of several gateway logs merged in time order (e.g. solver log + local sim log)."""
     return load(logs)
 
 
@@ -546,6 +546,71 @@ def rollout_issues(segments: list[Segment]) -> list[str]:
             if s.messages[-1].get("tool_calls") and (s is last or s.kind == SUBAGENT):
                 issues.append(f"segment {s.index}: ended mid-action (last turn is an unanswered tool call)")
     return issues
+
+
+def _argument_text(arguments: Any) -> str:
+    return arguments if isinstance(arguments, str) else json.dumps(arguments, ensure_ascii=False)
+
+
+def sizes(messages: list[dict[str, Any]] | tuple[dict[str, Any], ...]) -> dict[str, int]:
+    """How a conversation's text divides: the assistant's reasoning, its replies and its tool
+    arguments (what a model learns to write), and the tool results (what it reads), in characters."""
+    assistants = [m for m in messages if m.get("role") == "assistant"]
+    calls = [tc for m in assistants for tc in m.get("tool_calls") or []]
+    return {"assistant_turns": len(assistants), "tool_calls": len(calls),
+            "reasoning_chars": sum(len(m.get("reasoning_content") or "") for m in assistants),
+            "content_chars": sum(len(text_of(m.get("content"))) for m in assistants),
+            "tool_argument_chars": sum(len(_argument_text((tc.get("function") or {}).get("arguments", ""))) for tc in calls),
+            "tool_result_chars": sum(len(text_of(m.get("content"))) for m in messages if m.get("role") == "tool")}
+
+
+def usage_tokens(logs: LogPaths) -> dict[str, int] | None:
+    """The tokens of a try as its model's service counted them, from the recorded responses: the
+    largest context a call reached (`context`, prompt and completion), and what the model wrote
+    (`output`) and of it reasoned (`reasoning`, when the service says). None when no response
+    carries usage."""
+    context = output = reasoning = 0
+    found = False
+    for entry in load(logs):
+        usage = (entry.get("response") or {}).get("usage") if isinstance(entry.get("response"), dict) else None
+        if entry.get("kind") != "agent" or not isinstance(usage, dict):
+            continue
+        found = True
+        if entry.get("protocol") == "anthropic":
+            if not entry.get("usage_normalized"):
+                from trajevo.data.records import non_thinking_chars, normalize_anthropic_usage
+                usage, _ = normalize_anthropic_usage(usage, request_chars=non_thinking_chars(entry.get("request")))
+            prompt = sum(usage.get(name) or 0 for name in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+            completion, thought = usage.get("output_tokens") or 0, 0
+        else:  # OpenAI chat or responses
+            prompt = usage.get("prompt_tokens", usage.get("input_tokens")) or 0
+            completion = usage.get("completion_tokens", usage.get("output_tokens")) or 0
+            details = usage.get("completion_tokens_details") or usage.get("output_tokens_details") or {}
+            thought = details.get("reasoning_tokens") or 0
+        context, output, reasoning = max(context, prompt + completion), output + completion, reasoning + thought
+    return {"context": context, "output": output, "reasoning": reasoning} if found else None
+
+
+def failed_call_ids(logs: LogPaths) -> set[str]:
+    """Tool calls a recording shows to have failed: Anthropic tool results marked `is_error` (other
+    protocols do not say)."""
+    failed = set()
+    for entry in load(logs):
+        if entry.get("protocol") != "anthropic":
+            continue
+        for message in (entry.get("request") or {}).get("messages") or []:
+            content = message.get("content") if isinstance(message, dict) else None
+            for block in content if isinstance(content, list) else []:
+                if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error"):
+                    failed.add(str(block.get("tool_use_id")))
+    return failed
+
+
+def failed_turns(messages: list[dict[str, Any]] | tuple[dict[str, Any], ...], failed: set[str]) -> list[int]:
+    """Positions of the assistant messages holding a failed tool call, for a trainer that leaves
+    them out of the loss."""
+    return [index for index, message in enumerate(messages) if message.get("role") == "assistant"
+            and any(str(tc.get("id")) in failed for tc in message.get("tool_calls") or [])]
 
 
 def sim_replies(segments: list[Segment]) -> list[str]:

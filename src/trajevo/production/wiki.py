@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable
+import hashlib
 from pathlib import Path
 import re
 import time
@@ -349,6 +350,8 @@ def reason_of(item: dict) -> str:
     """Why a rejected submission was rejected, in a few words."""
     if not (item.get("check") or {}).get("passed", True):
         return "copy check"
+    if not (item.get("siblings") or {}).get("passed", True):
+        return "repeats an accepted task"
     review = item.get("review") or {}
     if review.get("graded") and not review.get("passed"):
         return "review: " + ", ".join(entry["criterion"] for entry in review.get("failed", []))
@@ -364,7 +367,6 @@ def original_text_guard(project: Path, config: Config | LeakageConfig) -> Callab
     read by later analyses and the desk without carrying source questions further. Runs share their
     texts (a fork, the library's copy), so each text is indexed once; the index is kept on disk until
     a corpus changes, and each verdict once per process."""
-    import hashlib
     from trajevo.evaluation.leakage import LeakageIndex
     from trajevo.production.references import _cached, _publish
     cfg = config.leakage if isinstance(config, Config) else config

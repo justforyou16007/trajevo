@@ -1,5 +1,5 @@
 # Copy to configs/local.yaml (Git-ignored). Paths resolve from the command's cwd.
-mode: sft                       # sft: training trajectories; rl: Harbor tasks kept by the student's pass rate (needs roles.student)
+mode: sft                       # sft: training trajectories; rl: Harbor tasks kept by the model's pass rate (see difficulty)
 model: deepseek-v4.1-flash-1017
 endpoints:
   main:
@@ -10,10 +10,9 @@ endpoints:
 roles:
   desk: {harness: claude-code, endpoint: main}      # the agent you talk to; Claude Code only; a new conversation picks up a changed model
   producer: {harness: claude-code, endpoint: main}  # one CLI session per assignment (build or derive), making one task
-  solver: {harness: claude-code, endpoint: main}    # Harbor tasks use the harness; harness tasks only the model
+  solver: {harness: claude-code, endpoint: main}    # the run's model: its tries are the data; Harbor tasks use the harness, harness tasks only the model
   user: {harness: claude-code, endpoint: main}      # the simulated user of harness conversations; only model and endpoint
   judge: {harness: claude-code, endpoint: main}     # reviews every submission
-  # student: {harness: claude-code, endpoint: main, model: your-target-model}  # optional: the model the data is for (see student)
 paseo:                          # the desk's host Paseo; producer sessions do not use it
   command: [paseo]               # installed public CLI; Windows npm shims resolve automatically
   home: null                    # optional host Paseo home; default uses your existing daemon
@@ -23,6 +22,7 @@ sessions:                       # producer sessions: Claude Code / Codex run as 
   codex: [codex]
   max_running: 8                # sessions at once at first; the desk changes it with `trajevo load`
   poll_s: 3                     # seconds between checks on the sessions
+  autocompact_tokens: null      # optional producer auto-compact window (tokens, >=100000); independent of export.max_tokens
 desk:
   home: ~/.trajevo/desk          # desk directory written by `trajevo setup`; must be outside any git repository
   title: trajevo-desk            # its project name in Paseo
@@ -32,16 +32,15 @@ harbor:
   concurrency: 2                # Harbor jobs at once, over every kind of environment (`trajevo load
                                 # --harbor`). A job holds two containers at its peak: Harbor stops the
                                 # agent's only during verification, so a separate verifier overlaps it.
-  attempts: 1                   # solver samples per Harbor task
+  attempts: 1                   # the model's tries of a Harbor task; every one that passes is exported (mode rl: at least 2)
   retries: 1                    # Harbor retries eligible infrastructure errors
   timeout_s: null                # no host command deadline; task.toml controls native phases
   approved_images: [trajevo-runtime:24.04]
   lint_ignore: []               # harbor lint rules to skip; any other finding refuses a task
-student:                        # used only when roles.student is set: the target model tries each accepted task
-  attempts: 4                   # its tries on a task the solver passed
-  max_pass_rate: 0.5            # a task it passes more often than this teaches it little
-  easy: uncounted               # such a task stays a parent but does not count nor export (or: counted, marked)
-  rl_pass_rates: [0.25, 0.75]   # mode rl: a task counts when the student's pass rate is within these, ends included
+difficulty:                     # how hard a task is, by the share of the model's tries that passed
+  max_pass_rate: null           # sft: a task passed more often does not count (it stays a parent; exported, marked)
+  rl_pass_rates: [0.25, 0.75]   # mode rl: a task counts when the model's pass rate is within these, ends included,
+                                # and never when it passes none or all of its tries
 harness:                        # the self-built tool-calling harness; a task may lower these limits
   protocol: openai              # openai returns the solver's reasoning; or anthropic
   max_tool_calls: 50
@@ -49,10 +48,13 @@ harness:                        # the self-built tool-calling harness; a task ma
   max_tool_result_chars: 20000
   max_output_tokens: 8192
   concurrency: 8                # trials at once in the run's evaluation container, at first
-  attempts: 1                   # solver samples per harness task
+  attempts: 1                   # the model's tries of a harness task, at once; every one that passes is exported
   timeout_s: 3600               # one trial
   reasoning_on: {}              # request fields when a task turns reasoning on, provider specific
   reasoning_off: {}             # and when it is off; the simulated user always uses these
+  efforts: {}                   # the model's reasoning-effort levels a task may pick, each with the request
+                                # fields it sends ({} sends the level as it is: reasoning_effort in openai
+                                # form, output_config.effort in anthropic form); empty: low, high, max
 assignments:                    # one fresh session per assignment, one task each
   max_revisions: 3              # evaluated revisions an assignment may hand in; unscored ones do not count
   extra_revisions: 2            # when they are used up, how many more the desk may grant in all
@@ -61,8 +63,14 @@ assignments:                    # one fresh session per assignment, one task eac
   backstop_minutes: 180         # a hard stop for a session that never ends, not a pace
   grace_minutes: 10             # after the backstop warning, to hand in what it has
   max_depth: 3                  # derivations between a task and its parent task
+  max_family_descendants: 5     # max total descendants (all depths combined) per root parent family (null = unlimited)
   saturation: 3                 # derive assignments failing in a row before a direction's derives wait for a new parent
   over_share: 2.0               # how far past its share a direction may go while others fall short (its cap)
+  salvage_enabled: true         # rescue unfinished assignments whose last revision already passed oracle/nop
+  salvage_max_revisions: 2      # revision budget of a salvage handoff assignment
+  salvage_backstop_minutes: 60  # hard stop for a salvage handoff assignment
+  tasks_per_session: 2          # live Claude Code derive sessions may take up to N tasks on the same frozen environment (1 = off)
+  session_reuse_max_tokens: 150000  # only reuse a live derive session whose last prompt context is at most this many tokens
 review:
   enabled: true
   required: [behavior_in_task_description, behavior_in_tests, not_a_variant]  # the rest is feedback
@@ -99,4 +107,4 @@ kernel:                         # operator problems imported from a benchmark (`
     ready_timeout_s: 600        # waiting for a started environment to answer
 export:
   max_tokens: 131072            # Harbor Claude Code solver context window; it compacts at it (100000 at least)
-  tokenizer: null                # optional local tokenizer JSON to check segment lengths
+  max_reasoning_chars: null     # a try with a reply reasoning longer than this is not SFT data (RL rollouts keep every try)

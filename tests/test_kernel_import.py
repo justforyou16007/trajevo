@@ -480,8 +480,8 @@ class Jobs:
         monkeypatch.setattr(sub.harbor, "preflight", nothing)
         monkeypatch.setattr(sub.harbor, "job", job)
         monkeypatch.setattr("trajevo.production.submit.review", review)
-        monkeypatch.setattr("trajevo.production.submit.trajectory",
-                            lambda attempt, cfg, secrets, loaded=None, track="harbor": ([{"messages": []}], []))
+        monkeypatch.setattr("trajevo.production.submit.make_record",
+                            lambda attempt, cfg, secrets, loaded=None, track="harbor": ({"messages": []}, []))
         monkeypatch.setattr("trajevo.production.submit.BACKOFF_S", 0)
 
 

@@ -11,18 +11,19 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import json
+from pathlib import Path
 import sys
 import time
 
-from trajevo.agents.deployment import ADOPT_SKILLS, ASSETS, BUILD_SKILLS, DERIVE_SKILLS, Deployment
+from trajevo.agents.deployment import ADOPT_SKILLS, ASSETS, BUILD_SKILLS, DERIVE_SKILLS, SALVAGE_SKILLS, Deployment
 from trajevo.agents.host import host_session
 from trajevo.agents.local import LocalSession
 from trajevo.agents.threads import Thread, deliver, log_name, observe, resume_after_error, resume_after_failure
 from trajevo.core.config import Config, ConfigError
-from trajevo.core.fsutil import read_json, remove_tree, write_inside, write_text
+from trajevo.core.fsutil import last_jsonl, read_json, remove_tree, write_inside, write_json, write_text
 from trajevo.core.secrets import redact
 from trajevo.core.state import Store
-from trajevo.data.export import export_run
+from trajevo.data.export import export_inputs, export_run, usage_report
 from trajevo.production import assignments as planner
 from trajevo.production.submit import evaluating
 
@@ -39,10 +40,17 @@ class Round:
     states: dict[str, dict | BaseException]
     subs: dict[str, dict]
 # What each kind of assignment's session gets: its skills and its role (CLAUDE.md / AGENTS.md).
-SESSIONS = {"build": (BUILD_SKILLS, "builder"), "derive": (DERIVE_SKILLS, "deriver"), "adopt": (ADOPT_SKILLS, "adopter")}
+SESSIONS = {"build": (BUILD_SKILLS, "builder"), "derive": (DERIVE_SKILLS, "deriver"),
+            "adopt": (ADOPT_SKILLS, "adopter"), "salvage": (SALVAGE_SKILLS, "salvager")}
 # Rounds in a row a session may fail to answer (a busy machine) before its assignment is ended.
 SLOW_ROUNDS = 10
 EXPORT_EVERY_S = 120
+# When most sessions' model calls fail at once, the model service is down, not the sessions: they
+# wait instead of being cancelled, one is tried again this often, and they are cancelled after all
+# when the service has not answered for OUTAGE_GIVE_UP_S.
+OUTAGE_PROBE_S = 600
+OUTAGE_GIVE_UP_S = 4 * 3600
+EXPORT_REFRESH_S = 1800  # an export of unchanged inputs is written again this often all the same
 BRIEF = ("Your role is in CLAUDE.md / AGENTS.md in this workspace and your assignment in assignment.md. "
          "Read them, then make the task the assignment asks for, check it and submit it.")
 
@@ -53,6 +61,7 @@ class Supervisor:
         self.deployment = Deployment(store, config)
         self.clients: dict[str, LocalSession] = {}
         self.exported_at = 0.0
+        self.export_made: tuple[str, float] = ("", 0.0)  # the inputs of the last export written, and when
         self.counted: tuple[tuple | None, dict[str, int], set[str]] = (None, {}, set())
 
     def redact(self, text: str) -> str:
@@ -65,7 +74,7 @@ class Supervisor:
     def accepted(self) -> tuple[dict[str, int], set[str]]:
         """Tasks this run made per direction (seeds handed in again are not counted) and the
         assignments whose work is done: a task accepted and counted, or a seed handed in again (a
-        task the student found easy leaves its assignment at work); counted again when the ledger
+        task the model's pass rate leaves uncounted keeps its assignment at work); counted again when the ledger
         grows."""
         path = self.store.layout.ledger
         stamp = (path.stat().st_size, path.stat().st_mtime_ns) if path.is_file() else None
@@ -97,9 +106,113 @@ class Supervisor:
         return data if isinstance(data, dict) and data.get("status") in ("done", "blocked") else None
 
     def tell(self, assignment: str, kind: str, body: str) -> None:
-        Thread(self.store.root, assignment).queue(kind, body, 1)
+        Thread(self.store.root, self.actor_id_of(assignment)).queue(kind, body, 1)
 
     # Starting and ending assignments
+
+    def actor_id_of(self, name: str) -> str:
+        """The live session/actor owning `name` (its own id, or the host session it reused)."""
+        return self.assignments.get(name, {}).get("session_host") or name
+
+    def last_context_tokens(self, actor_id: str) -> int | None:
+        """Last observed prompt token size of `actor_id`'s producer session, for deciding whether
+        its context is still light enough to take a follow-up task on the same environment."""
+        record = last_jsonl(
+            self.store.layout.session_calls / f"{log_name(actor_id)}.jsonl",
+            lambda row: row.get("status") == 200 and row.get("path") == "v1/messages",
+        )
+        if not record:
+            return None
+        usage = (record.get("response") or {}).get("usage")
+        if not isinstance(usage, dict):
+            return None
+        if not record.get("usage_normalized"):
+            from trajevo.data.records import normalize_anthropic_usage
+            usage, _ = normalize_anthropic_usage(usage)
+        return sum(usage.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+
+    def can_continue_session(self, name: str, item: dict, rnd: Round) -> dict | None:
+        """When a live Claude Code derive session finishes its task with room left in
+        `assignments.tasks_per_session` and context under `session_reuse_max_tokens`, plan one
+        follow-up derive assignment on the exact same frozen environment so the warm session
+        skips cold start and reuses its prefix cache."""
+        settings = self.config.assignments
+        if settings.tasks_per_session <= 1 or item.get("kind") != "derive" or item.get("track") != "harness":
+            return None
+        if self.config.role("producer").harness != "claude-code" or self.store.data.get("outage"):
+            return None
+        if item["direction"] not in rnd.open_ids:
+            return None
+        host_id = self.actor_id_of(name)
+        client = self.clients.get(host_id)
+        if client is None or not client.live or not client.alive():
+            return None
+        actor = self.store.data["actors"].get(host_id) or {}
+        if actor.get("tasks_done", 0) + 1 >= settings.tasks_per_session:
+            return None
+        ctx = self.last_context_tokens(host_id)
+        if ctx is not None and ctx > settings.session_reuse_max_tokens:
+            return None
+        env_digest = (rnd.subs.get(item.get("parent") or "") or {}).get("environment")
+        if not env_digest:
+            return None
+        # Check target and direction room without exceeding either, reusing the shared planner helpers.
+        members = planner.pool(self.store)
+        _, _, live_by_dir, waiting, _, left = planner.run_capacity(self.store, members, self.assignments, exclude=name)
+        direction = self.store.direction(item["direction"])
+        mine = members.get(item["direction"], [])
+        own = planner.made(self.store, mine)
+        room = planner.cap(direction, self.config) - len(own) - len(live_by_dir.get(item["direction"], [])) - waiting[item["direction"]]
+        if left <= 0 or room <= 0 or planner.paused(self.store, self.config, item["direction"]):
+            return None
+        if planner.saturated(self.store, self.config, item["direction"], mine, rnd.subs):
+            return None
+        same_env, _, _ = planner.derivable_parents(self.store, self.config, mine, self.assignments, rnd.subs, env_digest=env_digest)
+        if not same_env:
+            return None
+        follow = planner.new_assignment(self.store, self.config, item["direction"], "derive", same_env, [], rnd.now, subs=rnd.subs)
+        follow["session_host"] = host_id
+        return follow
+
+    async def handoff_to_next(self, prev_name: str, follow: dict) -> None:
+        """Settle `prev_name` as accepted while keeping its live Claude Code process running to work
+        on `follow` (same direction, same frozen environment)."""
+        host_id = self.actor_id_of(prev_name)
+        prev = self.assignments[prev_name]
+        prev["status"] = "accepted"
+        prev["ended_at"] = time.time()
+        prev.pop("deciding", None)
+        print(f"Assignment {prev_name} ended accepted (reusing live session {host_id} for {follow['id']})", flush=True)
+
+        name = follow["id"]
+        self.assignments[name] = follow
+        work = planner.prepare(self.store, follow)
+        follow["started_at"] = time.time()
+        follow["deadline"] = follow["started_at"] + follow["minutes"] * 60
+        follow["status"] = "running"
+        write_text(work / "assignment.md", planner.render(self.store, self.config, follow, self.command))
+        # Point the running session's CLI commands (`submit`, `check`, `claim`, `note`, `done`, `blocked`)
+        # at the new assignment id via `.trajevo/current.json` in the host workspace.
+        write_json(self.store.assignment_dir(host_id) / ".trajevo/current.json", {"assignment": name, "at": time.time()})
+        actor = self.store.data["actors"][host_id]
+        actor["assignment"] = name
+        actor["tasks_done"] = actor.get("tasks_done", 0) + 1
+        actor.pop("nudges", None)
+        actor.pop("model_errors", None)
+        self.store.save()
+        copy = planner.copy_name(follow)
+        self.tell(
+            host_id, "user",
+            f"Your previous task (`{prev_name}`) was ACCEPTED! Because your session already knows this frozen "
+            f"environment well, you are taking one follow-up derive assignment `{name}` on the SAME environment "
+            f"(your `trajevo` commands now automatically target `{name}`).\n\n"
+            f"- New workspace: `{work}`\n"
+            f"- New assignment page: `{work / 'assignment.md'}` (read it once)\n"
+            f"- New task directory: `{work / 'tasks' / copy}` (edit this directory and pass its full path to `trajevo check` and `trajevo submit`)\n\n"
+            f"Make a distinct task (different workflow/rule/tool branch from `{prev_name}`), check it, and submit it.",
+        )
+        await self.deliver_now(host_id)
+        print(f"Assignment {name} (derive, from {follow['parent_task']}, reused session {host_id}): {work}", flush=True)
 
     async def launch(self, item: dict) -> None:
         name = item["id"]
@@ -121,19 +234,22 @@ class Supervisor:
             self.tell(name, "brief", BRIEF)
         item["status"] = "running"
         self.store.save()
-        origin = f", from {item['parent_task']}" if item.get("parent") else f", seed {item['seed']}" if item.get("seed") else ""
+        origin = (f", rescue {item['salvage_from']}" if item.get("salvage_from")
+                  else f", from {item['parent_task']}" if item.get("parent")
+                  else f", seed {item['seed']}" if item.get("seed") else "")
         print(f"Assignment {name} ({item['kind']}{origin}): {actor['workspace']}", flush=True)
 
     async def retire(self, name: str) -> bool:
         """Stop an assignment's session; whether it stopped."""
-        if name not in self.clients and name not in self.store.data["actors"]:
+        host_id = self.actor_id_of(name)
+        if host_id not in self.clients and host_id not in self.store.data["actors"]:
             return True  # its session was never made
-        client = self.clients.pop(name, None) or LocalSession(self.store, self.config, name)
+        client = self.clients.pop(host_id, None) or LocalSession(self.store, self.config, host_id)
         try:
             await client.stop()
             return True
         except Exception as exc:
-            self.clients[name] = client
+            self.clients[host_id] = client
             print(f"Could not stop the session of {name} ({exc}); trying again.", file=sys.stderr)
             return False
 
@@ -166,10 +282,11 @@ class Supervisor:
             item["note"] = note[:300]
         if status in planner.ENDED:
             item["ended_at"] = time.time()
+            item.pop("deciding", None)  # an ended assignment waits for no decision
             print(f"Assignment {name} ended {status}" + (f": {note[:200]}" if note else ""), flush=True)
             # Its session's home (CLI settings, the CLI's own copy of the conversation) only served
             # to resume it; the session's events stay in logs/sessions/.
-            remove_tree(self.store.layout.homes / name)
+            remove_tree(self.store.layout.homes / self.actor_id_of(name))
 
     async def hold(self, name: str, now: float) -> None:
         """An assignment that used its revisions waits for the desk, its place and its session's
@@ -232,7 +349,14 @@ class Supervisor:
                 elif not reason:
                     record.pop(direction["id"], None)
         started = 0
-        for item in planner.plan_next(self.store, self.config, members=members):
+        # An assignment the desk answered resumes at the next free place: those places are not
+        # handed to new assignments, or answered ones could wait behind new work for hours.
+        answered = sum(item["status"] == "blocked" and bool(Thread(self.store.root, self.actor_id_of(name)).pending())
+                       for name, item in self.assignments.items())
+        free = self.store.load(self.config)["producers"] - planner.working(self.store) - answered
+        if self.store.data.get("outage"):
+            free = 0  # a new session would only fail too; those waiting go on first when it is over
+        for item in planner.plan_next(self.store, self.config, members=members, free=free):
             try:
                 await self.launch(item)
                 await self.deliver_now(item["id"])  # it starts working now, not after every launch of the round
@@ -243,15 +367,47 @@ class Supervisor:
                 self.store.save()
                 break  # the rest of the round waits for the next one
             started += 1
+        started += await self.reuse()
         self.store.save()
         return started
 
+    async def reuse(self) -> int:
+        """Hand in the directions' library tasks still to be tried again (`reuse` in the plan) and
+        evaluate again those whose evaluation ended without a verdict, each in an evaluator of its
+        own, as many at once as there are trial places. Returns how many it started."""
+        from trajevo.production import reuse
+        from trajevo.production.submit import spawn
+        for line in reuse.merge(self.store):
+            print(line, flush=True)
+        fresh, again, busy = reuse.due(self.store)
+        room = self.store.load(self.config)["trials"] - busy
+        if room <= 0 or not (fresh or again):
+            return 0
+        config_path, project = Path(self.env["TRAJEVO_CONFIG"]), Path(self.env["TRAJEVO_PROJECT"])
+        started = 0
+        for key in again[:max(0, room)]:
+            reuse.unscored(self.store, key)
+            spawn(self.store, key, config_path, project)
+            started += 1
+        for direction, ident in fresh[:max(0, room - started)]:
+            try:
+                reuse.start(self.store, direction, ident, config_path, project)
+            except ConfigError as exc:  # the library item no longer loads here; it is not tried again
+                print(f"Reused {ident} was refused: {exc}", file=sys.stderr)
+                continue
+            except (RuntimeError, OSError) as exc:  # the machine failed: next round
+                print(f"Reused {ident} could not be handed in ({type(exc).__name__}: {exc}).", file=sys.stderr)
+                break
+            started += 1
+        return started
+
     async def deliver_now(self, name: str) -> None:
-        actor, client = self.store.data["actors"].get(name), self.clients.get(name)
+        host_id = self.actor_id_of(name)
+        actor, client = self.store.data["actors"].get(host_id), self.clients.get(host_id)
         if actor is None or client is None:
             return
         try:
-            await deliver(Thread(self.store.root, name), client, actor, self.store.layout.outbox / name, redact=self.redact)
+            await deliver(Thread(self.store.root, host_id), client, actor, self.store.layout.outbox / host_id, redact=self.redact)
         except (RuntimeError, asyncio.TimeoutError) as exc:
             print(f"A message to {name} did not go out ({exc}); it is sent again later.", file=sys.stderr)
 
@@ -273,18 +429,20 @@ class Supervisor:
                 "fix it and submit again, or submit your task if you have not. If only the desk can decide, use `blocked`.")
 
     async def poll_all(self) -> dict[str, dict | BaseException]:
-        """Every working session's state."""
-        names = [name for name, item in self.assignments.items()
-                 if item["status"] in ("running", "blocked") and self.store.data["actors"].get(name, {}).get("session")]
-        for name in names:
-            self.clients.setdefault(name, LocalSession(self.store, self.config, name))
+        """Every working session's state, keyed by assignment name."""
+        pairs = [(name, self.actor_id_of(name)) for name, item in self.assignments.items()
+                 if item["status"] in ("running", "blocked")
+                 and self.store.data["actors"].get(self.actor_id_of(name), {}).get("session")]
+        for _, host_id in pairs:
+            self.clients.setdefault(host_id, LocalSession(self.store, self.config, host_id))
 
-        async def one(name: str) -> dict | BaseException:
+        async def one(host_id: str) -> dict | BaseException:
             try:
-                return await self.clients[name].poll()
+                return await self.clients[host_id].poll()
             except (asyncio.TimeoutError, RuntimeError) as exc:
                 return exc
-        return dict(zip(names, await asyncio.gather(*(one(name) for name in names))))
+        results = await asyncio.gather(*(one(host_id) for _, host_id in pairs))
+        return dict(zip((name for name, _ in pairs), results))
 
     async def tend(self) -> bool:
         """Poll every running assignment; returns whether any is working. The run's submissions are
@@ -305,8 +463,9 @@ class Supervisor:
     async def tend_one(self, name: str, item: dict, rnd: Round) -> bool:
         """One assignment's round, in order: ended or set to wait for the desk, warned, its session
         polled, its wait for the desk, its turn's outcome. Returns whether it is working."""
-        actor = self.store.data["actors"].setdefault(name, {})
-        self.clients.setdefault(name, LocalSession(self.store, self.config, name))
+        host_id = self.actor_id_of(name)
+        actor = self.store.data["actors"].setdefault(host_id, {})
+        self.clients.setdefault(host_id, LocalSession(self.store, self.config, host_id))
         if await self.settled(name, item, rnd):
             return False
         self.remind(name, item, rnd)
@@ -315,10 +474,10 @@ class Supervisor:
             return await self.unanswered(name, actor, state)
         actor.pop("slow_rounds", None)
         if observe(actor, state) == "running":
-            if self.clients[name].live and Thread(self.store.root, name).pending():
+            if self.clients[host_id].live and Thread(self.store.root, host_id).pending():
                 await self.deliver_now(name)  # it reads it at its next step
             return True
-        thread = Thread(self.store.root, name)
+        thread = Thread(self.store.root, host_id)
         waiting = await self.waiting(name, item, thread, rnd)
         if waiting is not None:
             return waiting
@@ -330,6 +489,9 @@ class Supervisor:
         grace after the backstop is over. Returns whether it did."""
         settings = self.config.assignments
         if name in rnd.accepted:
+            if follow := self.can_continue_session(name, item, rnd):
+                await self.handoff_to_next(name, follow)
+                return True
             await self.finish(name, "done", "Your task was accepted: this assignment is complete. Stop now; the session ends.",
                               "accepted")
             return True
@@ -395,10 +557,12 @@ class Supervisor:
             item["granted"] = item.get("granted", 0) + 1
         if item["status"] != "blocked":
             return None
+        if item.get("outage"):
+            return await self.outage_wait(name, item, rnd)
         # The desk answered: the same session works on, with its time back, once a place is free.
         if thread.pending() and planner.working(self.store) < self.store.load(self.config)["producers"]:
             (self.store.assignment_dir(name) / ".trajevo/status.json").unlink(missing_ok=True)
-            self.store.data["actors"][name].pop("declared", None)
+            self.store.data["actors"][self.actor_id_of(name)].pop("declared", None)
             item["deadline"] += rnd.now - item.pop("blocked_at", rnd.now)
             item["status"] = "running"
             await self.deliver_now(name)
@@ -409,11 +573,23 @@ class Supervisor:
         """An idle session after its turn: resumed after a failure, ended when it gave up or failed
         again and again, set to wait when it asked the desk, nudged when it went quiet. Returns
         whether it is working."""
-        resumed = resume_after_failure(thread, self.store.root, name, actor)
+        host_id = self.actor_id_of(name)
+        resumed = resume_after_failure(thread, self.store.root, host_id, actor)
         if resumed is None and state["status"] == "error":  # the turn's process ended without a result
             resumed = resume_after_error(thread, actor, state.get("turn"), state.get("last_error"))
         if resumed is None and state["status"] == "idle":
             actor.pop("model_errors", None)  # a turn ended well: the count is of failures in a row
+            outage = self.store.data.get("outage")
+            if outage and actor.pop("probe", None):  # the session tried again since it began did well
+                self.store.data.pop("outage")
+                print(f"The model service answers again ({name}'s turn ended well); waiting sessions go on.", flush=True)
+        if resumed == "exhausted" and self.outage(name, rnd.now):
+            # Most sessions fail at once: the service is down. This one waits, its place freed.
+            await self.retire(name)
+            actor.pop("model_errors", None)
+            actor.pop("probe", None)
+            item.update(status="blocked", blocked_at=rnd.now, outage=True)
+            return False
         if resumed == "exhausted":
             # The model service or the session's process failed, not the producer: it is not
             # counted against the direction (no pause, no saturation), and its place is offered again.
@@ -446,11 +622,74 @@ class Supervisor:
             return True
         return False
 
+    def outage(self, name: str, now: float) -> bool:
+        """Whether the model service is down: another session already waits for it, or most of
+        the running sessions' last model calls failed. Marks the run (`outage`) when it is."""
+        if self.store.data.get("outage"):
+            return True
+        actors = self.store.data["actors"]
+        running = [other for other, item in self.assignments.items() if item["status"] == "running"]
+        failing = [other for other in running if other == name or actors.get(self.actor_id_of(other), {}).get("model_errors")]
+        if len(failing) < 2 or len(failing) * 2 <= len(running):  # a strict majority, of two at least
+            return False
+        self.store.data["outage"] = {"since": now, "probe_at": now + OUTAGE_PROBE_S}
+        print(f"Model calls fail in {len(failing)} of {len(running)} sessions: the model service is down. Sessions "
+              "that fail again wait for it, and no new assignment starts.", flush=True)
+        return True
+
+    async def outage_wait(self, name: str, item: dict, rnd: Round) -> bool:
+        """A session waiting for the model service: it goes on when the service answers again (one
+        of them is tried every OUTAGE_PROBE_S), with the time it waited given back, and is cancelled
+        when the service stays down."""
+        outage = self.store.data.get("outage")
+        if outage and rnd.now - outage["since"] >= OUTAGE_GIVE_UP_S:
+            await self.end(name, "cancelled", "the model service did not answer for hours")
+            if not any(item.get("outage") and item["status"] == "blocked" for item in self.assignments.values()):
+                self.store.data.pop("outage", None)  # none waits any more: new assignments try again
+            return False
+        probe = bool(outage) and rnd.now >= outage["probe_at"]
+        if outage and not probe:
+            return False
+        if planner.working(self.store) >= self.store.load(self.config)["producers"]:
+            return False
+        host_id = self.actor_id_of(name)
+        if probe:
+            outage["probe_at"] = rnd.now + OUTAGE_PROBE_S
+            self.store.data["actors"].setdefault(host_id, {})["probe"] = True
+        item["deadline"] += rnd.now - item.pop("blocked_at", rnd.now)
+        item.pop("outage")
+        item["status"] = "running"
+        self.store.data["actors"].get(host_id, {}).pop("nudges", None)  # quiet while the service was down, not idle
+        thread = Thread(self.store.root, host_id)
+        thread.queue("resume", "The model service failed for a while and this session waited for it. Nothing you did "
+                     "caused it and your work so far is kept: continue where you left off.",
+                     self.store.data["actors"].get(host_id, {}).get("epoch", 1))
+        await self.deliver_now(name)
+        return True
+
     def export(self, force: bool = False) -> dict:
-        if force or time.monotonic() - self.exported_at > EXPORT_EVERY_S:
-            self.exported_at = time.monotonic()
-            return export_run(self.store, self.config)
+        """Every EXPORT_EVERY_S the export is brought up to date: written again when what it is made
+        of changed (`export_inputs`), else only the usage counts are. `force` (the run stopping)
+        writes the final export, every verdict file checked against the ledger."""
         path = self.store.layout.export / "summary.json"
+        now = time.monotonic()
+        if force or now - self.exported_at > EXPORT_EVERY_S:
+            self.exported_at = now
+            inputs = export_inputs(self.store, self.config)
+            if force or not path.is_file() or inputs != self.export_made[0] or now - self.export_made[1] > EXPORT_REFRESH_S:
+                try:
+                    summary = export_run(self.store, self.config, final=force)
+                except PermissionError as exc:
+                    if force:
+                        raise
+                    print(f"Periodic export deferred ({type(exc).__name__}: {exc}); will retry next round.", file=sys.stderr)
+                    return read_json(path) if path.is_file() else {}
+                self.export_made = (inputs, now)
+                return summary
+            try:
+                usage_report(self.store)
+            except PermissionError as exc:
+                print(f"Periodic usage update deferred ({type(exc).__name__}: {exc}); will retry next round.", file=sys.stderr)
         return read_json(path) if path.is_file() else export_run(self.store, self.config)
 
     def adopt(self) -> None:
@@ -460,7 +699,8 @@ class Supervisor:
         for name, item in self.assignments.items():
             if item["status"] not in ("new", "running", "blocked"):
                 continue
-            actor = self.store.data["actors"].get(name)
+            host_id = self.actor_id_of(name)
+            actor = self.store.data["actors"].get(host_id)
             if actor is None:  # its launch never got as far as a session: the place is offered again
                 self.settle(name, "cancelled", "its launch was cut off")
                 continue
@@ -472,7 +712,7 @@ class Supervisor:
                 item["status"] = "running"
             for field in ("model_errors", "failed", "nudges"):
                 actor.pop(field, None)
-            self.clients[name] = LocalSession(self.store, self.config, name)
+            self.clients[host_id] = LocalSession(self.store, self.config, host_id)
 
     async def run(self) -> dict:
         started, before = time.monotonic(), self.store.data.get("elapsed_s", 0)
@@ -507,11 +747,12 @@ class Supervisor:
             completed = self.store.data["status"] == "completed"
             for name in list(self.clients):
                 await self.retire(name)
-                if self.assignments.get(name, {}).get("status") in ("running", "blocked"):
-                    if completed:  # nothing is left for it: it does not wait to be resumed
-                        self.settle(name, "cancelled", "the run was complete")
-                    else:
-                        self.assignments[name]["stopped_at"] = time.time()
+                for asgn_id, asgn in self.assignments.items():
+                    if self.actor_id_of(asgn_id) == name and asgn.get("status") in ("running", "blocked"):
+                        if completed:  # nothing is left for it: it does not wait to be resumed
+                            self.settle(asgn_id, "cancelled", "the run was complete")
+                        else:
+                            asgn["stopped_at"] = time.time()
             self.store.data["elapsed_s"] = before + time.monotonic() - started
             self.store.save()
             self.keep()  # also when the run is stopped or interrupted: what it accepted so far is kept

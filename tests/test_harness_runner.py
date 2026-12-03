@@ -165,3 +165,10 @@ def test_a_task_can_offer_only_some_of_the_environments_tools(tmp_path):
     result, _ = run_trial(tmp_path, "tool_calling", model, agent_tools=["ledger_list_entries", "ledger_update_entry"])
     assert {t["name"] for t in model.requests[0][1]["tools"]} == {"ledger_list_entries", "ledger_update_entry"}
     assert result["actions"][0] == {"side": "agent", "tool": "notice_send", "arguments": {"to": "x", "subject": "s", "body": "b"}, "error": True}
+
+
+def test_failed_calls_are_listed_by_id_without_changing_the_actions(tmp_path):
+    model = Scripted({"agent": [[tool("a", "notice_send", {"to": "x", "subject": "s", "body": "b"}),
+                                 tool("b", "ledger_list_entries", {"status": "OPEN"})], text("done")]})
+    result, _ = run_trial(tmp_path, "tool_calling", model, agent_tools=["ledger_list_entries"])
+    assert result["failed_calls"] == ["a"] and [a["error"] for a in result["actions"]] == [True, False]

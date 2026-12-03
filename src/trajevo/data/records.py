@@ -14,6 +14,78 @@ FINISH_MAP = {
 }
 
 
+def non_thinking_chars(request: Any) -> int:
+    """Approximate character count of an Anthropic request excluding historical thinking blocks."""
+    if not isinstance(request, dict):
+        return 0
+    total = 0
+    if system := request.get("system"):
+        total += len(system) if isinstance(system, str) else len(json.dumps(system, ensure_ascii=False))
+    if tools := request.get("tools"):
+        total += len(json.dumps(tools, ensure_ascii=False))
+    for message in request.get("messages") or ():
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            total += len(content)
+        elif isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") in ("thinking", "redacted_thinking"):
+                    continue
+                total += len(json.dumps(block, ensure_ascii=False))
+    return total
+
+
+def normalize_anthropic_usage(
+    usage: Any,
+    *,
+    request_chars: int | None = None,
+    proven_exclusive: bool = False,
+    schema_hint: dict[str, Any] | None = None,
+) -> tuple[Any, bool]:
+    """Fix relays that put total prompt_tokens into Anthropic `input_tokens` alongside
+    `cache_read_input_tokens` (double-counting cached tokens and halving effective context).
+
+    Returns ``(normalized_usage, changed)``. Safe for standard Anthropic upstreams:
+    - requires `cache_read_input_tokens > 0` and `input_tokens >= cache_read + cache_creation`;
+    - stops immediately once a schema has ever shown standard exclusive semantics (`proven_exclusive`);
+    - fires only when physical char/token density proves double-counting OR the known inclusive
+      relay schema signature is matched (with significant cache overlap).
+    """
+    if not isinstance(usage, dict):
+        return usage, False
+    inp = usage.get("input_tokens")
+    cache_read = usage.get("cache_read_input_tokens") or 0
+    cache_create = usage.get("cache_creation_input_tokens") or 0
+    if (isinstance(inp, bool) or not isinstance(inp, int)
+            or isinstance(cache_read, bool) or not isinstance(cache_read, int)
+            or isinstance(cache_create, bool) or not isinstance(cache_create, int)):
+        return usage, False
+    if cache_read <= 0 or inp < cache_read + cache_create or proven_exclusive:
+        return usage, False
+
+    combined = {**(schema_hint or {}), **usage}
+    known_inclusive_schema = (
+        ("claude_cache_creation_5_m_tokens" in combined or "claude_cache_creation_1_h_tokens" in combined)
+        and "billing_usage" not in combined
+        and "service_tier" not in combined
+    )
+    total_if_exclusive = inp + cache_read + cache_create
+    physics_double = (
+        request_chars is not None
+        and request_chars > 0
+        and cache_read * 5 >= inp  # >=20% cache overlap so density separation is decisive
+        and (request_chars / total_if_exclusive) < 2.9
+        and (request_chars / max(inp, 1)) >= 3.2
+    )
+    if not (known_inclusive_schema or physics_double):
+        return usage, False
+    fixed = dict(usage)
+    fixed["input_tokens"] = inp - cache_read - cache_create
+    return fixed, True
+
+
 def _sse_events(raw: str) -> list[dict[str, Any]]:
     events = []
     for line in raw.splitlines():

@@ -5,6 +5,7 @@ the load, the plan, which direction to guide or drop."""
 from __future__ import annotations
 
 from collections import Counter
+import statistics
 import time
 
 from trajevo.core.config import Config
@@ -40,6 +41,71 @@ def demand(store: Store, config: Config, most: int = 50) -> int:
     return max(0, len(planner.plan_next(store, config, free=free + most)) - free)
 
 
+def style(accepted: list[dict], direction: str) -> str:
+    """How the model went about a direction's newly accepted tasks: reasoning a reply and tool calls
+    a try, over its tries that passed."""
+    done = [t for sub in accepted if sub.get("direction") == direction for t in sub.get("attempts") or []
+            if t.get("passed") and t.get("assistant_turns") and t.get("reasoning_chars") is not None]
+    if not done:
+        return ""
+    reasoning = sum(t["reasoning_chars"] for t in done) / sum(t["assistant_turns"] for t in done)
+    calls = sum(t.get("agent_tool_calls") or 0 for t in done) / len(done)
+    return f"passing tries: {reasoning:.0f} characters of reasoning a reply, {calls:.0f} tool calls a try"
+
+
+def reuse_line(store: Store, direction: str) -> str:
+    """How a direction's library tasks evaluated again as they are have fared."""
+    from trajevo.production import reuse
+    found = reuse.progress(store, direction)
+    if not found["named"]:
+        return ""
+    return (f"library tasks tried again: {found['accepted']} accepted, {found['rejected']} rejected, {found['refused']} refused, "
+            f"{found['waiting']} waiting of {found['named']}" + (f" (rejected for {found['reasons']})" if found["reasons"] else ""))
+
+
+def efficiency_line(store: Store, now: float | None = None) -> str:
+    """Pure new-task throughput (excluding library reuse), producer slot-hour efficiency,
+    median time to first submit, and unfinished slot-hour share."""
+    now = time.time() if now is None else now
+    subs = store.submissions()
+    work = store.assignments()
+    # 2h pure new-task pace (exclude reuse and adopt seeds)
+    cutoff = now - 2 * 3600
+    recent_new = sum(
+        1 for s in subs.values()
+        if s.get("status") == "accepted" and not s.get("reused") and not s.get("seed")
+        and (s.get("finished_at") or 0) >= cutoff
+    )
+    # Slot-hours across ended producer assignments (excluding adopt)
+    slot_h = {"accepted": 0.0, "unfinished": 0.0, "cancelled": 0.0}
+    n_acc = 0
+    subs_by_asgn: dict[str, list[float]] = {}
+    for s in subs.values():
+        if asgn := s.get("assignment"):
+            if ts := s.get("submitted_at"):
+                subs_by_asgn.setdefault(asgn, []).append(ts)
+    first_sub_mins = []
+    for aid, item in work.items():
+        if item.get("kind") == "adopt":
+            continue
+        st = item.get("status")
+        s0, s1 = item.get("started_at"), item.get("ended_at")
+        if st in slot_h and s0 and s1 and s1 > s0:
+            slot_h[st] += (s1 - s0) / 3600.0
+            if st == "accepted":
+                n_acc += 1
+            if aid in subs_by_asgn:
+                t_first = min(subs_by_asgn[aid])
+                if t_first > s0:
+                    first_sub_mins.append((t_first - s0) / 60.0)
+    tot_h = sum(slot_h.values())
+    parts = [f"new-task 2h pace: {recent_new / 2:.1f}/h ({recent_new} in 2h)"]
+    if tot_h > 0:
+        parts.append(f"yield: {100 * n_acc / tot_h:.1f} tasks/100 slot-h ({n_acc} in {tot_h:.1f}h)")
+        parts.append(f"unfinished waste: {100 * slot_h['unfinished'] / tot_h:.0f}%")
+    if first_sub_mins:
+        parts.append(f"median time to 1st submit: {statistics.median(first_sub_mins):.0f} min")
+    return "Efficiency: " + "; ".join(parts) + "."
 def model_calls(store: Store) -> dict[str, dict[str, int]]:
     """Model calls and failed calls so far per role (a token count the upstream does not offer is
     no failure)."""
@@ -127,25 +193,27 @@ def report(store: Store, config: Config, since: float, calls_before: dict[str, d
         name = direction["id"]
         parts = [f"{made.get(name, 0)}/{direction['count']} (cap {planner.cap(direction, config)})",
                  f"+{accepted[name]} -{rejected[name]}"]
-        rates = [sub["student"]["pass_rate"] for sub in recent if sub.get("direction") == name
-                 and (sub.get("student") or {}).get("pass_rate") is not None]
-        if rates:
-            verdicts = Counter(sub["student"].get("verdict") for sub in recent if sub.get("direction") == name
-                               and (sub.get("student") or {}).get("pass_rate") is not None)
+        measured = [sub["difficulty"] for sub in recent if sub.get("direction") == name
+                    and (sub.get("difficulty") or {}).get("pass_rate") is not None]
+        if measured:
+            verdicts = Counter(found.get("verdict") for found in measured)
             off = [f"{verdicts[v]} {v.replace('_', ' ')}" for v in ("too_easy", "too_hard") if verdicts[v]]
-            counted_anyway = config.mode == "sft" and config.student.easy == "counted"
-            parts.append(f"the student passed {sum(rates) / len(rates):.0%} of its tries on {len(rates)} accepted tasks"
-                         + (f", {', '.join(off)}" + ("" if counted_anyway else " (not counted)") if off else ""))
+            parts.append(f"the model passed {sum(f['passed'] for f in measured)} of {sum(f['tries'] for f in measured)} tries "
+                         f"on {len(measured)} accepted tasks" + (f", {', '.join(off)} (not counted)" if off else ""))
+        if reused := reuse_line(store, name):
+            parts.append(reused)
+        if shapes := style(recent, name):
+            parts.append(shapes)
         if reasons.get(name):
             parts.append("rejected for " + ", ".join(f"{reason} ×{count}" for reason, count in reasons[name].most_common(2)))
-        at_work = [f"{live[(name, kind)]} {kind}" for kind in ("build", "derive", "adopt") if live[(name, kind)]]
+        at_work = [f"{live[(name, kind)]} {kind}" for kind in ("build", "derive", "salvage", "adopt") if live[(name, kind)]]
         parts.append("at work: " + (", ".join(at_work) or "none"))
         if name in saturated:
             parts.append(f"saturated: {saturated[name].get('reason', '')}")
         if name in paused:
             parts.append(f"PAUSED: {paused[name].get('reason', '')}")
         lines.append(f"- {name}: " + "; ".join(parts))
-    waiting = [(name, item) for name, item in store.assignments().items() if item.get("deciding")]
+    waiting = [(name, item) for name, item in store.assignments().items() if item.get("deciding") and item["status"] == "blocked"]
     if waiting:
         lines.append("Waiting for your decision (their revisions are used; their places are free meanwhile). "
                      f"`trajevo tell {store.root.name} <assignment> \"...\"` lets the same session hand in one more, with your "
@@ -161,13 +229,20 @@ def report(store: Store, config: Config, since: float, calls_before: dict[str, d
                          + (f"; {item['deciding']['near_miss']}" if item["deciding"].get("near_miss") else "")
                          + f"; default {item['deciding']['default']} in {left} min")
     load = store.load(config)
+    wanting: int | None
     try:
         wanting = demand(store, config)
     except Exception as exc:  # the report goes out without it
-        wanting, lines = 0, [*lines, f"(places wanted could not be counted: {type(exc).__name__}: {exc})"]
-    lines.append(f"Places: {planner.working(store)} sessions at work under a load of {load['producers']}; "
-                 + (f"{'at least ' if wanting >= 50 else ''}{wanting} more assignments would start with more places, so "
-                    "the load is what limits the pace." if wanting else "every assignment that can start has a place."))
+        wanting, lines = None, [*lines, f"(places wanted could not be counted: {type(exc).__name__}: {exc})"]
+    if wanting is None:
+        places_tail = "waiting assignments could not be measured."
+    elif wanting:
+        places_tail = (f"{'at least ' if wanting >= 50 else ''}{wanting} more assignments would start with more places, so "
+                       "the load is what limits the pace.")
+    else:
+        places_tail = "every assignment that can start has a place."
+    lines.append(f"Places: {planner.working(store)} sessions at work under a load of {load['producers']}; {places_tail}")
+    lines.append(efficiency_line(store))
     machine = []
     if memory := host_memory_gb():
         machine.append(f"host memory {memory[0]} GB free of {memory[1]} GB")

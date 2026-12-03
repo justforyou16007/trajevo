@@ -31,12 +31,18 @@ from trajevo.core.state import Store
 OFFLINE_TOOLS = ("WebFetch", "WebSearch")
 # Turns this process started, so an ended one is reaped instead of lingering as a zombie.
 _CHILDREN: dict[int, subprocess.Popen] = {}
+_RESOLVED: dict[tuple[str, ...], list[str]] = {}
 _SHIM = re.compile(r'"%dp0%\\([^"]+\.(exe|js|cjs|mjs))"', re.I)
 
 
 def resolve(argv: list[str]) -> list[str]:
     """The command of a CLI as an argv a process can start: npm's Windows `.cmd` shims are read for
-    the program they run, since a shim cannot be started detached without a console."""
+    the program they run, since a shim cannot be started detached without a console. Cached once
+    resolved while the binary still exists, so transient PATH glitches never cancel an assignment."""
+    key = tuple(argv)
+    cached = _RESOLVED.get(key)
+    if cached and Path(cached[0]).is_file():
+        return list(cached)
     result = list(argv)
     found = shutil.which(result[0])
     if not found:
@@ -49,6 +55,8 @@ def resolve(argv: list[str]) -> list[str]:
         program = Path(found).parent / match.group(1)
         node = shutil.which("node")
         result = ([str(program)] if match.group(2).lower() == "exe" else [node or "node", str(program)]) + result[1:]
+    if Path(result[0]).is_file():
+        _RESOLVED[key] = list(result)
     return result
 
 

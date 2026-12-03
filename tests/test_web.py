@@ -94,9 +94,13 @@ async def test_a_derived_task_sits_under_the_assignment_whose_task_it_derives_fr
                                          "attempts": [{"graded": True, "passed": False, "problem": "wrong total"}]})
     await runs_of(client)
     detail = await (await client.get(f'/api/runs/{store.data["id"]}')).json()
-    nodes = {node["id"]: node for node in detail["nodes"]}
+    # The overview, polled every few seconds, has the progress only; the tree comes with the tasks tab.
+    assert "nodes" not in detail and detail["live"] == 1 and detail["accepted_nodes"] == 1
+    tree = await (await client.get(f'/api/runs/{store.data["id"]}/tree')).json()
+    nodes = {node["id"]: node for node in tree["nodes"]}
     assert nodes["s1-a002"]["parent"] == "s1-a001" and nodes["s1-a001"]["accepted"] and not nodes["s1-a002"]["accepted"]
-    assert nodes["s1-a001"]["revisions"][0]["tool_calls"] == 9 and "wrong total" in nodes["s1-a002"]["revisions"][0]["why"]
+    assert nodes["s1-a001"]["revisions"][0]["attempts"][0]["tool_calls"] == 9 and "wrong total" in nodes["s1-a002"]["revisions"][0]["why"]
+    assert tree["directions"] == detail["directions"]
     (direction,) = detail["directions"]
     assert direction["accepted"] == 1 and direction["parents"] == 1 and direction["live"]["derive"] == 1 and direction["rejected"] == 1
 
@@ -169,3 +173,23 @@ def test_the_recent_pace_and_the_time_left():
     assert pace(finished, 3600, 20, True, now)["window_h"] == 1.0  # a young run: its whole time so far
     assert pace(finished, 10 * 3600, 20, False, now)["eta_s"] is None  # not producing: no estimate
     assert pace([now - 5 * 3600], 10 * 3600, 20, True, now)["eta_s"] is None  # nothing lately: no estimate
+
+
+async def test_tree_exposes_salvage_and_session_actor_fields(dashboard):
+    client, root = dashboard
+    store = saved_run(root)
+    store.data["actors"]["s1-a001"] = {"session": "sess-1", "workspace": str(store.root / "work/s1/s1-a001")}
+    store.data["assignments"] = {
+        "s1-a001": {"id": "s1-a001", "direction": "s1", "kind": "derive", "status": "accepted", "created_at": 1},
+        "s1-a002": {"id": "s1-a002", "direction": "s1", "kind": "derive", "status": "running", "created_at": 2,
+                    "session_host": "s1-a001"},
+        "s1-a003": {"id": "s1-a003", "direction": "s1", "kind": "salvage", "status": "running", "created_at": 3,
+                    "salvage_from": "s1-a000", "salvage_task": "broken-task"},
+    }
+    store.save()
+    await runs_of(client)
+    tree = await (await client.get(f'/api/runs/{store.data["id"]}/tree')).json()
+    nodes = {node["id"]: node for node in tree["nodes"]}
+    assert nodes["s1-a002"]["session_actor"] == "s1-a001" and nodes["s1-a002"]["session"] is True
+    assert nodes["s1-a003"]["salvage_from"] == "s1-a000" and nodes["s1-a003"]["task"] == "broken-task"
+    assert tree["directions"][0]["live"]["salvage"] == 1

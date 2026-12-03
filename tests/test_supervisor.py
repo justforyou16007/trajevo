@@ -62,7 +62,7 @@ def wired(tmp_path, monkeypatch, directions, seed=True, **overrides):
     monkeypatch.setattr(supervisor_module, "LocalSession", Session)
     sup = Supervisor(store, cfg, '"python" -m trajevo.cli', {"TRAJEVO_PROJECT": "p"})
     monkeypatch.setattr(sup.deployment, "gateway", nothing)
-    monkeypatch.setattr(supervisor_module, "export_run", lambda *args: {"n_trajectories": 0})
+    monkeypatch.setattr(supervisor_module, "export_run", lambda *args, **kwargs: {"n_trajectories": 0})
     return store, cfg, sup
 
 
@@ -77,6 +77,7 @@ async def test_assignments_start_up_to_the_load_each_in_its_own_workspace(tmp_pa
     work = store.assignment_dir("ops-a001")
     page = (work / "assignment.md").read_text(encoding="utf-8")
     assert "Ledger work" in page and "claim" in page and (work / "CLAUDE.md").is_file()
+    assert "`reasoning_effort` (task.json) takes the levels this run's model has: `low`, `high`, `max`" in page
     assert store.data["actors"]["ops-a001"]["env"]["TRAJEVO_ASSIGNMENT"] == "ops-a001"
     assert store.data["actors"]["ops-a001"]["offline"] and "TrajEvo deriver" in (work / "CLAUDE.md").read_text(encoding="utf-8")
     await sup.tend()
@@ -105,10 +106,16 @@ async def test_an_accepted_task_ends_its_assignment_and_becomes_a_parent(tmp_pat
     await sup.tend()
     assert store.assignments()["ops-a001"]["status"] == "accepted"
     assert Session.sessions["ops-a001"].stopped == 1 and "was accepted" in Session.sessions["ops-a001"].sent[-1]
+    # Balanced fan-out prefers depth-0 `seed` (0 + 1 = 1) over depth-1 `clear-dupes` (1 + 0 = 1)
+    # on tie (depth 0 < 1) for the 2nd child, then picks `clear-dupes` once `seed` has 2 children.
     await sup.fill()
     nxt = store.assignments()["ops-a002"]
-    assert nxt["kind"] == "derive" and nxt["parent_task"] == "clear-dupes"
-    assert (store.assignment_dir("ops-a002") / "tasks/clear-dupes-a002/instruction.md").is_file()
+    assert nxt["kind"] == "derive" and nxt["parent_task"] == "seed"
+    store.assignments()["ops-a002"]["status"] = "accepted"
+    await sup.fill()
+    third = store.assignments()["ops-a003"]
+    assert third["kind"] == "derive" and third["parent_task"] == "clear-dupes"
+    assert (store.assignment_dir("ops-a003") / "tasks/clear-dupes-a003/instruction.md").is_file()
 
 
 async def test_the_deadline_warns_then_ends_the_session(tmp_path, monkeypatch):
@@ -144,13 +151,13 @@ async def test_a_blocked_assignment_gives_its_place_up_and_a_desk_answer_resumes
     assert store.assignments()["ops-a001"]["status"] == "running" and "A retail bank." in Session.sessions["ops-a001"].sent[-1]
 
 
-async def test_a_task_the_student_found_easy_leaves_its_assignment_at_work(tmp_path, monkeypatch):
+async def test_a_task_the_model_found_easy_leaves_its_assignment_at_work(tmp_path, monkeypatch):
     store, cfg, sup = wired(tmp_path, monkeypatch, ONE)
     store.set_load(cfg, producers=1)
     await sup.fill()
     await sup.tend()
     Session.sessions["ops-a001"].status = "running"  # at work on a harder version
-    accept(store, "ops", "clear-dupes", assignment="ops-a001", at=2, uncounted="the student passed 4 of 4 tries")
+    accept(store, "ops", "clear-dupes", assignment="ops-a001", at=2, uncounted="the model passed 4 of 4 tries")
     await sup.tend()
     assert store.assignments()["ops-a001"]["status"] == "running" and sup.progress()["ops"] == 1  # the parent it derived from
     accept(store, "ops", "clear-dupes", assignment="ops-a001", at=3)  # a harder revision, counted, replaces it
@@ -317,6 +324,50 @@ async def test_a_turn_that_crashed_is_resumed_once_and_then_given_up(tmp_path, m
     assert planner_paused(store, cfg) is None  # a failing service does not count against the direction
 
 
+async def test_when_most_sessions_fail_at_once_they_wait_for_the_service(tmp_path, monkeypatch):
+    store, cfg, sup = wired(tmp_path, monkeypatch, [{"id": "ops", "title": "Ops", "brief": "Ledger work", "count": 9}])
+    store.set_load(cfg, producers=3)
+    await sup.fill()
+    await sup.tend()
+    names = sorted(store.assignments())
+    assert len(names) == 3
+    turn = {"n": 0, "status": "error"}
+
+    async def poll(self):
+        return {"status": turn["status"], "pending_permissions": [], "last_error": "upstream 400", "turn": turn["n"]}
+
+    monkeypatch.setattr(Session, "poll", poll)
+    for n in range(1, 6):  # every session's turns fail, again and again
+        turn["n"] = n
+        await sup.tend()
+    items = store.assignments()
+    assert all(items[name]["status"] == "blocked" and items[name].get("outage") for name in names)
+    assert store.data["outage"] and await sup.fill() == 0  # no new session while the service is down
+    store.data["outage"]["probe_at"] = 0  # time to try one again
+    turn["status"] = "idle"
+    await sup.tend()
+    running = [name for name in names if store.assignments()[name]["status"] == "running"]
+    assert len(running) == 1 and "model service failed for a while" in "\n".join(Session.sessions[running[0]].sent)
+    await sup.tend()  # its turn ended well: the service answers, and the others go on
+    turn["status"] = "running"
+    await sup.tend()
+    found = {name: (store.assignments()[name]["status"], store.assignments()[name].get("note")) for name in names}
+    assert "outage" not in store.data and all(status == "running" for status, _ in found.values()), found
+
+
+async def test_sessions_waiting_for_the_service_are_cancelled_when_it_stays_down(tmp_path, monkeypatch):
+    store, cfg, sup = wired(tmp_path, monkeypatch, ONE)
+    store.set_load(cfg, producers=2)
+    await sup.fill()
+    await sup.tend()
+    for name, item in store.assignments().items():
+        item.update(status="blocked", blocked_at=time.time(), outage=True)
+    store.data["outage"] = {"since": time.time() - supervisor_module.OUTAGE_GIVE_UP_S, "probe_at": time.time() + 600}
+    await sup.tend()
+    assert all(item["status"] == "cancelled" for item in store.assignments().values())
+    assert "outage" not in store.data  # none waits any more: new assignments try again
+
+
 async def test_a_session_that_will_not_stop_keeps_its_place(tmp_path, monkeypatch):
     store, cfg, sup = wired(tmp_path, monkeypatch, ONE, assignments={"grace_minutes": 0})
     store.set_load(cfg, producers=1)
@@ -437,3 +488,71 @@ async def test_a_live_session_hears_the_desk_while_it_works(tmp_path, monkeypatc
     await sup.tend()
     assert "refunds above 500" in client.sent[-1]  # delivered mid-turn, not when it goes idle
 
+
+
+async def test_a_place_freed_goes_to_an_assignment_the_desk_answered_before_new_work(tmp_path, monkeypatch):
+    store, cfg, sup = wired(tmp_path, monkeypatch, [{"id": "ops", "title": "Ops", "brief": "Ledger work", "count": 5}])
+    store.set_load(cfg, producers=2)
+    assert await sup.fill() == 2
+    waiting = sup.assignments["ops-a001"]
+    waiting.update(status="blocked", blocked_at=time.time())  # it asked the desk; its place went to other work
+    assert await sup.fill() == 1  # nobody answered yet: the place is used
+    Thread(store.root, "ops-a001").queue("user", "Go on with the second check.", 1)
+    sup.assignments["ops-a003"]["status"] = "unfinished"  # a place frees up
+    assert await sup.fill() == 0  # kept for the answered assignment, not handed to new work
+    await sup.tend()
+    assert sup.assignments["ops-a001"]["status"] == "running"
+
+
+async def test_live_derive_session_reuses_same_env_and_stops_at_cap_or_high_context(tmp_path, monkeypatch):
+    store, cfg, sup = wired(tmp_path, monkeypatch, [{"id": "ops", "title": "Ops", "brief": "Ledger work", "count": 6}],
+                            assignments={"tasks_per_session": 2, "session_reuse_max_tokens": 100000})
+    store.set_load(cfg, producers=1)
+    await sup.fill()
+    await sup.tend()
+    client = Session.sessions["ops-a001"]
+    client.live = True
+    client.alive = lambda: True
+    # Seed's environment digest is shared by accepted task so handoff can derive on same env
+    seed_key = next(iter(store.submissions()))
+    seed_env = store.submission(seed_key)["environment"]
+    k1 = accept(store, "ops", "first-derived", assignment="ops-a001", at=2)
+    store.save_submission(k1, {**store.submission(k1), "environment": seed_env})
+    await sup.tend()
+    assert store.assignments()["ops-a001"]["status"] == "accepted"
+    assert client.stopped == 0  # live session stayed alive and handed off
+    assert "ops-a002" in store.assignments()
+    follow = store.assignments()["ops-a002"]
+    assert follow["kind"] == "derive" and follow["session_host"] == "ops-a001" and follow["status"] == "running"
+    current = (store.assignment_dir("ops-a001") / ".trajevo/current.json").read_text(encoding="utf-8")
+    assert '"ops-a002"' in current
+    assert "follow-up derive assignment `ops-a002`" in client.sent[-1]
+
+    # Second accepted task hits tasks_per_session=2 cap -> session stops cleanly
+    k2 = accept(store, "ops", "second-derived", assignment="ops-a002", at=3)
+    store.save_submission(k2, {**store.submission(k2), "environment": seed_env})
+    await sup.tend()
+    assert store.assignments()["ops-a002"]["status"] == "accepted"
+    assert client.stopped == 1
+
+
+async def test_live_derive_session_does_not_reuse_above_token_limit(tmp_path, monkeypatch):
+    import json
+    store, cfg, sup = wired(tmp_path, monkeypatch, [{"id": "ops", "title": "Ops", "brief": "Ledger work", "count": 6}],
+                            assignments={"tasks_per_session": 3, "session_reuse_max_tokens": 50000})
+    store.set_load(cfg, producers=1)
+    await sup.fill()
+    await sup.tend()
+    client = Session.sessions["ops-a001"]
+    client.live = True
+    client.alive = lambda: True
+    calls_log = store.layout.session_calls / "ops-a001-producer.jsonl"
+    calls_log.parent.mkdir(parents=True, exist_ok=True)
+    calls_log.write_text(json.dumps({
+        "status": 200, "path": "v1/messages",
+        "response": {"usage": {"input_tokens": 5000, "cache_read_input_tokens": 60000}},
+    }) + "\n", encoding="utf-8")
+    accept(store, "ops", "big-ctx-task", assignment="ops-a001", at=2)
+    await sup.tend()
+    assert store.assignments()["ops-a001"]["status"] == "accepted"
+    assert "ops-a002" not in store.assignments() and client.stopped == 1

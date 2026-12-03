@@ -176,13 +176,18 @@ def tell(store: Store, target: str, text: str) -> list[str]:
     body = user_body(redact(store, text))
     work = store.assignments()
     if target in work:
-        Thread(store.root, target).queue("user", body, 1)
+        host_id = work[target].get("session_host") or target
+        Thread(store.root, host_id).queue("user", body, 1)
         return [target]
     store.direction(target)
     append_shared(store.workspace(target) / "guidance.md", f"- {time.strftime('%Y-%m-%d %H:%M')}: {redact(store, text).strip()}")
     live = [name for name, item in work.items() if item["direction"] == target and item["status"] in ("running", "blocked")]
+    seen_hosts: set[str] = set()
     for name in live:
-        Thread(store.root, name).queue("user", body, 1)
+        host_id = work[name].get("session_host") or name
+        if host_id not in seen_hosts:
+            seen_hosts.add(host_id)
+            Thread(store.root, host_id).queue("user", body, 1)
     return live
 
 

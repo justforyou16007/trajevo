@@ -64,7 +64,8 @@ class Fake:
         monkeypatch.setattr(sub.trials, "tools", tools)
         monkeypatch.setattr(sub.trials, "trial", trial)
         monkeypatch.setattr(submit_module, "review", review)
-        monkeypatch.setattr(submit_module, "trajectory", lambda attempt, cfg, secrets, loaded=None, track="harbor": ([{"messages": []}], []))
+        monkeypatch.setattr(submit_module, "make_record", lambda attempt, cfg, secrets, loaded, track: (
+            {"fingerprint": attempt.get("trial", "f"), "segments": [{"messages": []}], "tokens": None}, []))
         monkeypatch.setattr(submit_module, "BACKOFF_S", 0)
 
 
@@ -190,7 +191,7 @@ async def test_a_kept_verdict_is_recorded_if_a_crash_lost_it_and_refused_if_edit
     Fake(monkeypatch, sub3, {})
     with pytest.raises(ConfigError, match="changed after the host wrote it"):
         await sub3.submit("ops", work / "tasks/clear-duplicates")
-    assert ledger.accepted(store) == {}
+    assert ledger.accepted(store, ledger.trusted(store, files=True)[0]) == {}  # and a final export leaves it out
 
 
 async def test_the_evaluation_budget_admits_new_submissions_only(tmp_path, monkeypatch):
@@ -435,79 +436,73 @@ def test_revisions_handed_in_at_once_cannot_pass_the_limit_together(tmp_path):
 
 
 
-STUDENT = config(roles={"student": {"model": "qwen3.5-35b-a3b"}})
+THREE = config(harness={"attempts": 3})
 
 
-async def test_without_a_student_nothing_more_is_bought(tmp_path, monkeypatch):
-    store = run_at(tmp_path)
-    sub = Submission(store, config())
-    fake = Fake(monkeypatch, sub, {"oracle": PASS, "nop": FAIL, "solver-001": PASS})
-    report = await sub.submit("ops", workspace(store) / "tasks/clear-duplicates")
-    assert report["status"] == "accepted" and "student" not in report and not any(n.startswith("student") for n in fake.bought)
-
-
-async def test_a_task_the_student_finds_hard_counts_with_its_pass_rate(tmp_path, monkeypatch):
+async def test_the_models_tries_run_at_once_and_their_pass_rate_labels_the_task(tmp_path, monkeypatch):
+    import asyncio
     from trajevo.production import assignments
-    store = run_at(tmp_path, STUDENT)
-    sub = Submission(store, STUDENT)
-    tries = [PASS, FAIL, FAIL, FAIL]
-    fake = Fake(monkeypatch, sub, {"oracle": PASS, "nop": FAIL, "solver-001": PASS,
-                                   **{f"student-{i:03}": tries[i - 1] for i in range(1, 5)}})
+    store = run_at(tmp_path, THREE)
+    sub = Submission(store, THREE)
+    fake = Fake(monkeypatch, sub, {"oracle": PASS, "nop": FAIL, "solver-001": PASS, "solver-002": FAIL, "solver-003": PASS})
+    scripted, running, most = sub.trials.trial, 0, 0
+
+    async def slow(*args, **kwargs):
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        await asyncio.sleep(0.01)
+        running -= 1
+        return await scripted(*args, **kwargs)
+
+    monkeypatch.setattr(sub.trials, "trial", slow)
     report = await sub.submit("ops", workspace(store) / "tasks/clear-duplicates")
-    assert report["status"] == "accepted" and fake.bought[-4:] == [f"student-{i:03}" for i in range(1, 5)]
-    assert {fake.roles[f"student-{i:03}"] for i in range(1, 5)} == {"student"} and fake.roles["solver-001"] == "solver"
-    assert report["student"]["pass_rate"] == 0.25 and not report["student"]["easy"] and "uncounted" not in report
-    assert "passed 1 of 4 tries" in report["text"]
-    assert len(assignments.made(store, assignments.pool(store)["ops"])) == 1
+    assert most == 3 and sorted(fake.bought) == ["nop", "oracle", "review", "solver-001", "solver-002", "solver-003"]
+    assert report["status"] == "accepted" and "uncounted" not in report  # SFT asks nothing of the pass rate by default
+    assert report["difficulty"] == {"model": THREE.role("solver").model, "tries": 3, "passed": 2, "pass_rate": 2 / 3, "verdict": None}
+    assert "passed 2 of 3 tries" in report["text"] and len(assignments.made(store, assignments.pool(store)["ops"])) == 1
 
 
-async def test_a_task_the_student_finds_easy_stays_a_parent_but_does_not_count(tmp_path, monkeypatch):
+async def test_a_task_the_model_passes_too_often_stays_a_parent_but_does_not_count(tmp_path, monkeypatch):
     from trajevo.data.export import collect
     from trajevo.production import assignments
-    store = run_at(tmp_path, STUDENT)
-    sub = Submission(store, STUDENT)
-    monkeypatch.setattr("trajevo.data.export.trajectory", lambda *a, **k: ([{"messages": [], "tools": []}], []))
-    Fake(monkeypatch, sub, {"oracle": PASS, "nop": FAIL, "solver-001": PASS, **{f"student-{i:03}": PASS for i in range(1, 5)}})
+    cfg = config(harness={"attempts": 3}, difficulty={"max_pass_rate": 0.5})
+    store = run_at(tmp_path, cfg)
+    sub = Submission(store, cfg)
+    monkeypatch.setattr("trajevo.data.export.trajectory", lambda attempt, *a, **k: (
+        [{"messages": [{"role": "user", "content": attempt["trial"]}], "tools": []}], []))
+    Fake(monkeypatch, sub, {"oracle": PASS, "nop": FAIL, **{f"solver-{i:03}": PASS for i in range(1, 4)}})
     report = await sub.submit("ops", workspace(store) / "tasks/clear-duplicates")
-    assert report["status"] == "accepted" and report["student"]["easy"] and "4 of 4" in report["uncounted"]
+    assert report["status"] == "accepted" and report["difficulty"]["verdict"] == "too_easy" and "3 of 3" in report["uncounted"]
     assert "does not count" in report["text"] and "harder" in report["text"]
     members = assignments.pool(store)["ops"]
     assert len(members) == 1 and assignments.made(store, members) == []  # a parent, not one of the run's tasks
-    records, _, rejected, _ = collect(store, STUDENT)
-    assert records == [] and rejected["easy for the student"] == 1
+    records, _, rejected, *_ = collect(store, cfg)  # not counted, yet every verified try is data, labelled
+    assert len(records) == 3 and not rejected
+    assert all(r["meta"]["counted"] is False and r["meta"]["pass_rate"] == 1.0 for r in records)
 
 
-async def test_a_student_easy_task_may_count_when_configured(tmp_path, monkeypatch):
-    cfg = config(roles={"student": {"model": "qwen3.5-35b-a3b"}}, student={"easy": "counted"})
-    store = run_at(tmp_path, cfg)
-    sub = Submission(store, cfg)
-    Fake(monkeypatch, sub, {"oracle": PASS, "nop": FAIL, "solver-001": PASS, **{f"student-{i:03}": PASS for i in range(1, 5)}})
-    report = await sub.submit("ops", workspace(store) / "tasks/clear-duplicates")
-    assert report["status"] == "accepted" and report["student"]["easy"] and "uncounted" not in report
+RL = config(mode="rl", harbor={"attempts": 4})
 
 
-async def test_a_student_try_lost_to_a_service_leaves_the_task_unscored_until_handed_in_again(tmp_path, monkeypatch):
-    cfg = config(roles={"student": {"model": "qwen3.5-35b-a3b"}}, student={"attempts": 2}, budget={"infrastructure_retries": 0})
-    store = run_at(tmp_path, cfg)
-    sub = Submission(store, cfg)
-    down = {"graded": False, "passed": False, "problem": "HTTP 502"}
-    Fake(monkeypatch, sub, {"oracle": PASS, "nop": FAIL, "solver-001": PASS, "student-001": FAIL, "student-002": down})
-    task = workspace(store) / "tasks/clear-duplicates"
-    assert (await sub.submit("ops", task))["status"] == "unscored"
-    sub2 = Submission(store, cfg)
-    fake = Fake(monkeypatch, sub2, {"student-002": FAIL})
-    again = await sub2.submit("ops", task)
-    assert again["status"] == "accepted" and fake.bought == ["student-002"] and again["student"]["pass_rate"] == 0.0
-
-
-RL = config(mode="rl", roles={"student": {"model": "qwen3.5-35b-a3b"}})
-
-
-def test_rl_mode_needs_a_student_and_a_band_in_order():
-    with pytest.raises(ValueError, match="roles.student"):
-        config(mode="rl")
+def test_rl_mode_needs_tries_that_can_land_in_its_band():
+    with pytest.raises(ValueError, match="holds no pass rate"):
+        config(mode="rl")  # one try passes none or all
     with pytest.raises(ValueError, match="rl_pass_rates"):
-        config(student={"rl_pass_rates": [0.8, 0.2]})
+        config(difficulty={"rl_pass_rates": [0.8, 0.2]})
+    with pytest.raises(ValueError, match="holds no pass rate"):
+        config(mode="rl", harbor={"attempts": 2}, difficulty={"rl_pass_rates": [0.3, 0.4]})
+    config(mode="rl", harbor={"attempts": 2})  # 1 of 2 is within 0.25-0.75
+    for band in ([0, 0], [1, 1]):
+        with pytest.raises(ValueError, match="between none and all"):
+            config(mode="rl", harbor={"attempts": 4}, difficulty={"rl_pass_rates": band})
+
+
+def test_the_student_role_and_its_settings_are_gone():
+    for stale in ({"roles": {"student": {"model": "q"}}}, {"student": {"attempts": 4}}, {"length": {"bounds": [0.4, 0.8]}},
+                  {"export": {"student": "on"}}):
+        with pytest.raises(ValueError):
+            config(**stale)
 
 
 async def test_an_rl_run_takes_harbor_tasks_only(tmp_path, monkeypatch):
@@ -519,45 +514,46 @@ async def test_an_rl_run_takes_harbor_tasks_only(tmp_path, monkeypatch):
     assert fake.bought == []
 
 
-@pytest.mark.parametrize("passes, verdict, counts", [(0, "too_hard", False), (1, "fits", True), (3, "fits", True), (4, "too_easy", False)])
-def test_an_rl_task_counts_when_the_student_passes_it_sometimes(passes, verdict, counts):
-    tries = [PASS] * passes + [FAIL] * (4 - passes)
-    summary = submit_module.student_summary(tries, RL)
-    assert summary["verdict"] == verdict and (submit_module.uncounted(summary, RL) is None) == counts
+@pytest.mark.parametrize("passes, verdict", [(1, "too_hard"), (2, "fits"), (3, "fits"), (5, "too_easy")])
+def test_an_rl_task_counts_when_the_model_passes_it_sometimes(passes, verdict):
+    summary = submit_module.difficulty([PASS] * passes + [FAIL] * (5 - passes), RL)  # 1 of 5 is below 0.25
+    assert summary["verdict"] == verdict and (submit_module.uncounted(summary, RL) is None) == (verdict == "fits")
 
 
-def test_an_rl_task_the_student_never_solves_asks_for_an_easier_one():
-    summary = submit_module.student_summary([FAIL] * 4, RL)
-    text = submit_module.render("k", {"task": "t", "track": "harbor", "status": "accepted", "student": summary,
+@pytest.mark.parametrize("passes, verdict", [(1, "fits"), (3, "fits"), (4, "too_easy")])
+def test_an_rl_task_the_model_passes_always_never_counts_whatever_the_band(passes, verdict):
+    wide = config(mode="rl", harbor={"attempts": 4}, difficulty={"rl_pass_rates": [0, 1]})
+    summary = submit_module.difficulty([PASS] * passes + [FAIL] * (4 - passes), wide)
+    reason = submit_module.uncounted(summary, wide)
+    assert summary["verdict"] == verdict and (reason is None) == (verdict == "fits")
+    if reason:
+        assert "nothing to learn from" in reason
+
+
+def test_an_rl_task_the_model_rarely_solves_asks_for_an_easier_one():
+    summary = submit_module.difficulty([PASS, FAIL, FAIL, FAIL, FAIL], config(mode="rl", harbor={"attempts": 5}))
+    text = submit_module.render("k", {"task": "t", "track": "harbor", "status": "accepted", "difficulty": summary,
                                       "uncounted": submit_module.uncounted(summary, RL), "progress": {}})
-    assert "never solved it" in text and "easier" in text and "solver must still pass" in text
+    assert "rarely solves it" in text and "easier" in text and "passed 1 of 5 tries" in text
 
 
-def test_the_rl_export_lists_tasks_and_every_student_try(tmp_path):
+def test_the_rl_export_lists_tasks_and_every_try(tmp_path):
     from trajevo.data.export import rl_data
     store = run_at(tmp_path, RL)
     tries = [{**PASS, "log": str(tmp_path / "missing.jsonl")}, {**FAIL, "log": str(tmp_path / "missing.jsonl")}]
     store.save_submission("ops-t-1", {"direction": "ops", "task": "t", "track": "harbor", "status": "accepted",
-                                      "student": submit_module.student_summary(tries, RL)})
+                                      "attempts": tries, "difficulty": submit_module.difficulty(tries, RL)})
     tasks, rollouts, issues = rl_data(store, RL, ["ops-t-1"])
     assert tasks == [{"task": "ops-t-1", "path": "tasks/ops-t-1", "direction": "ops", "track": "harbor",
-                      "student_model": "qwen3.5-35b-a3b", "tries": 2, "passed": 1, "pass_rate": 0.5}]
+                      "model": RL.role("solver").model, "tries": 2, "passed": 1, "pass_rate": 0.5}]
     assert [r["reward"] for r in rollouts] == [1, 0] and issues["missing recorded model context"] == 2
-
-
-def test_an_rl_band_no_pass_rate_can_reach_is_refused():
-    with pytest.raises(ValueError, match="holds no pass rate"):
-        config(mode="rl", roles={"student": {"model": "s"}}, student={"attempts": 1})
-    with pytest.raises(ValueError, match="holds no pass rate"):
-        config(mode="rl", roles={"student": {"model": "s"}}, student={"attempts": 2, "rl_pass_rates": [0.3, 0.4]})
-    config(mode="rl", roles={"student": {"model": "s"}}, student={"attempts": 2})  # 1 of 2 is within 0.25-0.75
 
 
 def test_an_rl_rollout_with_a_credential_in_its_context_keeps_its_reward_but_not_its_context(tmp_path, monkeypatch):
     from trajevo.data import export
     store = run_at(tmp_path, RL)
     store.save_submission("ops-t-1", {"direction": "ops", "task": "t", "track": "harbor", "status": "accepted",
-                                      "student": submit_module.student_summary([PASS, FAIL], RL)})
+                                      "attempts": [PASS, FAIL], "difficulty": submit_module.difficulty([PASS, FAIL], RL)})
     leaked = [{"messages": [{"role": "tool", "content": "sk-secret"}]}]
     monkeypatch.setattr(export, "trajectory", lambda *a, **k: (leaked, ["credential in model context"]))
     _, rollouts, issues = export.rl_data(store, RL, ["ops-t-1"])
@@ -565,18 +561,193 @@ def test_an_rl_rollout_with_a_credential_in_its_context_keeps_its_reward_but_not
     assert "credential in model context" in rollouts[0]["problems"]
 
 
-def test_an_rl_export_holds_every_counted_task_whatever_became_of_its_solver_trajectory(tmp_path, monkeypatch):
+def test_an_rl_export_holds_every_counted_task_whatever_became_of_its_trajectories(tmp_path, monkeypatch):
     from test_assignments import accept
     from trajevo.data import export
     store = run_at(tmp_path, RL)
     key = accept(store, "ops", "audit", at=1, track="harbor")
     item = store.submission(key)
-    item["student"] = submit_module.student_summary([PASS, FAIL, FAIL, FAIL], RL)
+    item["difficulty"] = submit_module.difficulty([PASS, FAIL, FAIL, FAIL], RL)
     store.save_submission(key, item)
-    from trajevo.production import ledger as ledger_module
-    ledger_module.record(store, key, "submission", store.layout.submissions / f"{key}.json")
+    ledger.record(store, key, "submission", store.layout.submissions / f"{key}.json")
     monkeypatch.setattr(export, "trajectory", lambda *a, **k: ([], ["model recording changed after evaluation"]))
     summary = export.export_run(store, RL)
     out = store.layout.export
     assert summary["n_trajectories"] == 0 and summary["rl_tasks"] == 1  # no SFT trajectory, still an RL task
     assert (out / "tasks" / key).is_dir() and json.loads((out / "rl_tasks.jsonl").read_text(encoding="utf-8"))["task"] == key
+
+
+def accepted_with_tries(store, tmp_path, task, at, tries, uncounted=None):
+    """An accepted task whose model tried it len(tries) times, every verdict in the ledger."""
+    from test_assignments import accept
+    key = accept(store, "ops", task, at=at, uncounted=uncounted)
+    item = store.submission(key)
+    log = tmp_path / "solver.jsonl"
+    log.write_text(json.dumps({"seq": 0, "protocol": "openai_chat", "request": {"messages": []}, "response": {}}) + "\n", encoding="utf-8")
+    item["attempts"] = []
+    for index, outcome in enumerate(tries):
+        trial = tmp_path / f"{key}-solver-{index}"
+        write_json(trial / "out/result.json", {"failed_calls": ["c1"]})
+        item["attempts"].append({**outcome, "trial": str(trial), "log": str(log)})
+        write_json(store.layout.evaluations / key / f"solver-{index + 1:03}.json", outcome)
+        ledger.record(store, key, f"solver-{index + 1:03}", store.layout.evaluations / key / f"solver-{index + 1:03}.json")
+    item["difficulty"] = submit_module.difficulty(tries, config())
+    store.save_submission(key, item)
+    ledger.record(store, key, "submission", store.layout.submissions / f"{key}.json")
+    return key
+
+
+def test_an_sft_export_holds_every_passing_try_labelled(tmp_path, monkeypatch):
+    from trajevo.data import export
+    store = run_at(tmp_path, THREE)
+    hard = accepted_with_tries(store, tmp_path, "hard", 1, [PASS, FAIL, FAIL])
+    easy = accepted_with_tries(store, tmp_path, "easy", 2, [PASS, PASS, PASS], uncounted="the model passed 3 of 3 tries")
+    messages = lambda attempt, reasoning="": [
+        {"role": "user", "content": attempt.get("trial")},
+        {"role": "assistant", "content": None, "reasoning_content": reasoning,
+         "tool_calls": [{"id": "c1", "function": {"name": "x", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "error"}, {"role": "assistant", "content": "done"}]
+    monkeypatch.setattr(export, "trajectory", lambda attempt, *a, **k: ([{"messages": messages(attempt), "tools": [], "kind": "main"}], []))
+    summary = export.export_run(store, THREE)
+    out = store.layout.export
+    sft = [json.loads(line) for line in (out / "sft.jsonl").open(encoding="utf-8")]
+    assert sorted((r["meta"]["task"], r["meta"]["attempt"], r["meta"]["counted"]) for r in sft) == [
+        (easy, 0, False), (easy, 1, False), (easy, 2, False), (hard, 0, True)]
+    assert {r["meta"]["pass_rate"] for r in sft if r["meta"]["task"] == hard} == {1 / 3}
+    assert all(r["meta"]["failed_call_turns"] == [1] and r["meta"]["sizes"]["tool_calls"] == 1 for r in sft)
+    assert summary["accepted_tasks"] == 1 and summary["uncounted_trajectories"] == 3 and summary["n_trajectories"] == 4
+    assert summary["sizes"]["tool_calls"] == 1 and not (out / "student_sft.jsonl").exists()
+    profile = summary["profile"]
+    assert profile["sources"]["records"] == {"other": 4} and profile["sources"]["records_per_task"] == 2.0
+    assert profile["spreads"]["tool_calls"]["bins"][:2] == [["0", 0], ["1–10", 4]] and profile["spreads"]["tokens"] is None
+    assert profile["spreads"]["tool_calls"]["max"] == 1
+    assert profile["spreads"]["reasoning_per_reply"]["n"] == 8  # two replies a record
+    for made in store.layout.evaluations.glob("*/solver-*.record.json"):
+        made.unlink()  # the same tries, judged as having reasoned more
+    monkeypatch.setattr(export, "trajectory", lambda attempt, *a, **k: (
+        [{"messages": messages(attempt, "x" * (900 if attempt["trial"].endswith("-0") else 100)), "tools": [], "kind": "main"}], []))
+    capped = config(harness={"attempts": 3}, export={"max_reasoning_chars": 500})
+    summary = export.export_run(store, capped)
+    assert summary["n_trajectories"] == 2 and summary["filtered"]["reasoning longer than export.max_reasoning_chars"] == 2
+
+
+def test_the_manifest_holds_the_hashes_of_what_was_written(tmp_path, monkeypatch):
+    import hashlib
+    from trajevo.data import export
+    store = run_at(tmp_path, THREE)
+    accepted_with_tries(store, tmp_path, "hard", 1, [PASS, FAIL, FAIL])
+    monkeypatch.setattr(export, "trajectory", lambda attempt, *a, **k: (
+        [{"messages": [{"role": "user", "content": "x"}, {"role": "assistant", "content": "done"}], "tools": [], "kind": "main"}], []))
+    out = store.layout.export
+    for _ in range(2):  # the second export takes the copied files' hashes from the first
+        export.export_run(store, THREE)
+        files = json.loads((out / "manifest.json").read_text(encoding="utf-8"))["files"]
+        for name, entry in files.items():
+            data = (out / name).read_bytes()
+            assert entry == {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}, name
+    assert "sft.jsonl" in files and any(name.startswith("tasks/") for name in files)
+
+
+async def test_the_supervisor_writes_an_export_again_only_when_its_inputs_change(tmp_path, monkeypatch):
+    from test_assignments import accept
+    from test_supervisor import wired
+    from trajevo.production import supervisor as supervisor_module
+    store, cfg, sup = wired(tmp_path, monkeypatch, [{"id": "ops", "title": "Ops", "brief": "b", "count": 3}])
+    written = []
+    monkeypatch.setattr(supervisor_module, "export_run", lambda store_, config_, final=False: written.append(final) or
+                        write_json(store_.layout.export / "summary.json", {"n": len(written)}) or {"n": len(written)})
+    monkeypatch.setattr(supervisor_module, "usage_report", lambda store_: None)
+    sup.export()
+    sup.exported_at = 0
+    sup.export()
+    assert written == [False]  # nothing new: not written again
+    accept(store, "ops", "another", at=3)  # a verdict recorded in the ledger
+    sup.exported_at = 0
+    sup.export()
+    sup.export(force=True)
+    assert written == [False, False, True]  # the final one checks every verdict file
+
+def test_the_tokens_of_a_try_are_its_model_services_count(tmp_path):
+    from trajevo.data.trajectory import usage_tokens
+    log = tmp_path / "calls.jsonl"
+    calls = [{"usage": {"prompt_tokens": 1000, "completion_tokens": 50, "completion_tokens_details": {"reasoning_tokens": 30}}},
+             {"usage": {"prompt_tokens": 1400, "completion_tokens": 80, "completion_tokens_details": {"reasoning_tokens": 60}}}]
+    log.write_text("".join(json.dumps({"seq": i, "ts": i, "kind": "agent", "protocol": "openai_chat", "status": 200, "response": c}) + "\n"
+                           for i, c in enumerate(calls)), encoding="utf-8")
+    assert usage_tokens(log) == {"context": 1480, "output": 130, "reasoning": 90}
+    log.write_text(json.dumps({"seq": 0, "ts": 0, "kind": "agent", "protocol": "openai_chat", "status": 200, "response": {}}) + "\n", encoding="utf-8")
+    assert usage_tokens(log) is None
+
+
+def test_the_export_trusts_the_record_made_when_the_try_was_judged(tmp_path, monkeypatch):
+    from trajevo.data import export
+    store = run_at(tmp_path, THREE)
+    key = accepted_with_tries(store, tmp_path, "kept", 1, [PASS, FAIL, FAIL])
+    made = {"fingerprint": "abc", "tokens": {"context": 900, "output": 40, "reasoning": 20},
+            "segments": [{"kind": "main", "tools": [], "messages": [{"role": "user", "content": "hi"}], "sizes": {"tool_calls": 0}}]}
+    write_json(export.record_path(store, key, 0), made)
+    def checked(*a, **k):
+        raise AssertionError("a judged try is not checked again")
+    monkeypatch.setattr(export, "trajectory", checked)
+    monkeypatch.setattr(export, "run_secrets", checked)
+    summary = export.export_run(store, THREE)
+    line = json.loads((store.layout.export / "sft.jsonl").read_text(encoding="utf-8"))
+    assert summary["n_trajectories"] == 1 and line["meta"]["tokens"]["context"] == 900 and line["meta"]["trajectory_id"] == "abc"
+    assert summary["profile"]["spreads"]["tokens"]["median"] == 900
+
+
+def test_a_training_record_edited_after_its_verdict_is_not_exported(tmp_path):
+    import hashlib
+    from trajevo.data import export
+    store = run_at(tmp_path, THREE)
+    key = accepted_with_tries(store, tmp_path, "kept", 1, [PASS, FAIL, FAIL])
+    path = export.record_path(store, key, 0)
+    write_json(path, {"fingerprint": "abc", "tokens": None, "segments": [{"kind": "main", "tools": [], "messages": []}]})
+    item = store.submission(key)
+    item["attempts"][0]["training_record_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    store.save_submission(key, item)
+    ledger.record(store, key, "submission", store.layout.submissions / f"{key}.json")
+    assert export.export_run(store, THREE, final=True)["n_trajectories"] == 1
+    write_json(path, {"fingerprint": "abc", "tokens": None, "segments": [{"kind": "main", "tools": [], "messages": [{"role": "user", "content": "edited"}]}]})
+    summary = export.export_run(store, THREE, final=True)
+    assert summary["n_trajectories"] == 0 and summary["filtered"]["training record changed after evaluation"] == 1
+
+
+def asyncio_value(value):
+    import asyncio
+    future = asyncio.get_event_loop().create_future()
+    future.set_result(value)
+    return future
+
+
+async def test_the_effort_a_task_asks_is_in_its_report_and_every_record(tmp_path, monkeypatch):
+    from trajevo.data.export import collect
+    store = run_at(tmp_path)
+    task = workspace(store) / "tasks/clear-duplicates"
+    settings = read_json(task / "task.json")
+    write_json(task / "task.json", {**settings, "reasoning_effort": "low"})
+    sub = Submission(store, config())
+    monkeypatch.setattr("trajevo.data.export.trajectory", lambda attempt, *a, **k: (
+        [{"messages": [{"role": "user", "content": attempt["trial"]}], "tools": []}], []))
+    Fake(monkeypatch, sub, {"oracle": PASS, "nop": FAIL, "solver-001": PASS})
+    report = await sub.submit("ops", task)
+    assert report["status"] == "accepted" and report["reasoning_effort"] == "low" and "at reasoning effort low" in report["text"]
+    records, *_ = collect(store, config())
+    assert [r["meta"]["reasoning_effort"] for r in records] == ["low"]
+
+
+def test_salvage_assignment_can_take_over_original_task_name(tmp_path):
+    store = run_at(tmp_path)
+    store.data["assignments"] = {
+        "ops-a001": {"id": "ops-a001", "direction": "ops", "kind": "derive", "status": "unfinished"},
+        "ops-a002": {"id": "ops-a002", "direction": "ops", "kind": "salvage", "salvage_from": "ops-a001", "status": "running"},
+        "ops-a003": {"id": "ops-a003", "direction": "ops", "kind": "derive", "status": "running"},
+    }
+    store.save()
+    sub = Submission(store, config())
+    sub.own_name("ops", "rescued-task", "ops-a001")
+    with pytest.raises(ConfigError, match="belongs to assignment ops-a001"):
+        sub.own_name("ops", "rescued-task", "ops-a003")
+    # Salvage assignment takes ownership cleanly
+    sub.own_name("ops", "rescued-task", "ops-a002")
+    assert read_json(store.layout.private / "names/ops/rescued-task.json")["assignment"] == "ops-a002"

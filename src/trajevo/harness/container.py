@@ -9,7 +9,7 @@ import io
 from pathlib import Path
 import tarfile
 
-from filelock import FileLock
+from filelock import FileLock, Timeout
 
 from trajevo.agents.deployment import ASSETS, RUNTIME_IMAGE, Deployment, inspect
 from trajevo.core.fsutil import walk_tree, FILE
@@ -54,7 +54,27 @@ class EvalContainer:
 
     async def ensure(self) -> None:
         """Start the container if it is not running; several submissions may ask at once."""
-        with FileLock(str(self.store.layout.lock("eval-container")), timeout=300):
+        item = await inspect(self.name)
+        if item and item.get("Config", {}).get("Labels", {}).get("trajevo.run") != self.store.data["id"]:
+            raise ContainerError(f"container name collision: {self.name}")
+        if item and item["State"]["Running"]:
+            return
+        # Never wait for the lock on the loop: a synchronous `with FileLock` here stalls every
+        # coroutine of the process, including the one holding the lock, until the wait times out.
+        # Trials of one evaluation run gathered in a single loop, so that stall is the common
+        # case, not a corner case. Try without waiting, and let the loop breathe between tries.
+        lock = FileLock(str(self.store.layout.lock("eval-container")), timeout=0)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 300
+        while True:
+            try:
+                lock.acquire()
+                break
+            except Timeout:
+                if loop.time() >= deadline:
+                    raise
+                await asyncio.sleep(0.5)
+        try:
             item = await inspect(self.name)
             if item and item.get("Config", {}).get("Labels", {}).get("trajevo.run") != self.store.data["id"]:
                 raise ContainerError(f"container name collision: {self.name}")
@@ -67,6 +87,8 @@ class EvalContainer:
                            RUNTIME_IMAGE, "sleep", "infinity"], timeout=120)
             elif not item["State"]["Running"]:
                 await run(["docker", "start", self.name], timeout=120)
+        finally:
+            lock.release()
 
     async def call(self, mode: str, label: str, payload: bytes, env: dict[str, str] | None = None,
                    timeout: float | None = None) -> tuple[bytes, str]:
