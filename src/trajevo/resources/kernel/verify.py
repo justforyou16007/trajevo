@@ -7,13 +7,14 @@ that the output of a run can be polluted (several processes share the stream, an
 back cut in half), which is why their verifier writes JSON to a file instead. An exit code cannot
 be cut in half.
 
-    validate_ascendc_impl.py    does the implementation really use an AscendC kernel?
-    evaluate_ascendc.sh         does it compile, and do its numbers match the reference?
+    eval/validate_ascendc_impl.py   does the implementation really use an AscendC kernel?
+    measure.py                      does it compile, and does it compute what the reference does?
 
-Both are kept verbatim in `eval/` beside this file, with their upstream origin and licence
-(`eval/upstream.json`, `eval/LICENSE.ascendopgensft`). Judging with the same scripts that made the
-data this work follows means its results can be told against that data; a reimplementation would
-be a second yardstick, and two yardsticks measure nothing.
+The degradation check is the benchmark's own, kept verbatim in `eval/` with its origin and licence
+(`eval/upstream.json`, `eval/LICENSE.ascendopgensft`). The comparison is ours, following CANN Bench
+(arXiv:2607.20518): a bound on the mean relative error and one ten times it on the largest. The
+benchmark's own comparison is left unused because its thresholds were widened by ten to fifty times
+what its documentation states, with nothing recorded about why.
 
 The order matters. An implementation that quietly falls back to torch passes the numbers perfectly
 and teaches a model to cheat, so it is refused before anything is measured.
@@ -78,18 +79,23 @@ def assemble(work: Path) -> str | None:
     return None
 
 
-# What each operator type asks the upstream verifier for. The type is declared by the case data;
-# nothing here reads an operator's name.
-COMPARISONS = {"compute": [], "non_compute": ["--non-compute"]}
+# What each operator type means for the comparison. The type is declared by the case data; nothing
+# here reads an operator's name. `non_compute` moves data rather than computing with it, so its
+# integer outputs are exact rather than within a quantisation step.
+COMPARISONS = {"compute": [], "non_compute": []}
+
+
+MEASURE = Path(os.environ.get("TRAJEVO_MEASURE") or Path(__file__).resolve().parent / "measure.py")
 
 
 def must_exist() -> None:
-    """The judging scripts are where they are expected. Without them `bash` and `python3` fail with
-    their own codes, which would be read as the kernel being wrong — a failure of ours recorded as
-    the agent's. This is the one check that has to happen before any verdict is possible."""
-    for name in ("validate_ascendc_impl.py", "evaluate_ascendc.sh"):
-        if not (EVAL / name).is_file():
-            raise Infrastructure(f"the judging script {name} is not in {EVAL}")
+    """The judging scripts are where they are expected. Without them `python3` fails with its own
+    code, which would be read as the kernel being wrong — a failure of ours recorded as the agent's.
+    This is the one check that has to happen before any verdict is possible."""
+    if not (EVAL / "validate_ascendc_impl.py").is_file():
+        raise Infrastructure(f"the degradation check is not in {EVAL}")
+    if not MEASURE.is_file():
+        raise Infrastructure(f"the comparison is not at {MEASURE}")
 
 
 def degraded(work: Path) -> str | None:
@@ -108,10 +114,45 @@ def degraded(work: Path) -> str | None:
 
 
 def measure(work: Path, operator: str, kind: str) -> tuple[bool, str]:
-    """Build the delivered kernel on this machine's device and compare its numbers against the
-    reference. The verdict is the script's exit code; its output only explains it."""
-    code, output = run(["bash", str(EVAL / "evaluate_ascendc.sh"), str(work), *COMPARISONS[kind]], 5400)
-    return code == 0, output.strip()[-6000:]
+    """Build the delivered kernel on this machine's device and compare it against the reference,
+    case by case. Exit 2 means judging could not happen, which is ours and not the kernel's."""
+    environment = {**os.environ, "TRAJEVO_WORK_DIR": str(work),
+                   "TRAJEVO_OP": operator,
+                   "TRAJEVO_NON_COMPUTE": "1" if kind == "non_compute" else ""}
+    done = subprocess.run([sys.executable, str(MEASURE)], capture_output=True, text=True,
+                          timeout=5400, env=environment)
+    if done.returncode == INFRASTRUCTURE:
+        raise Infrastructure((report_of(done.stdout) or {}).get("why") or done.stderr.strip()[-800:])
+    report = report_of(done.stdout)
+    if report is None:
+        raise Infrastructure(f"the comparison said nothing readable: {(done.stdout + done.stderr)[-800:]}")
+    return bool(report.get("passed")), explain(report)
+
+
+def report_of(output: str) -> dict | None:
+    for line in reversed(output.strip().splitlines()):
+        try:
+            found = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(found, dict):
+            return found
+    return None
+
+
+def explain(report: dict) -> str:
+    """What happened, for whoever reads the report: the counts, then the cases that failed."""
+    if not report.get("compiled"):
+        return "the kernel did not compile\n" + str(report.get("build_log", ""))[-4000:]
+    head = (f"{report.get('cases', 0)} cases ran, {report.get('proved', 0)} compared something, "
+            f"{report.get('failed', 0)} failed")
+    lines = [head]
+    if dropped := report.get("dropped"):
+        lines.append(f"{len(dropped)} dropped before judging: " + "; ".join(dropped[:3]))
+    for item in report.get("results", []):
+        if item.get("status") != "passed" and item.get("why"):
+            lines.append(f"  case {item['case']} ({item['origin']}): {item['why']}")
+    return "\n".join(lines)[-6000:]
 
 
 def judge(work: Path, operator: str, kind: str) -> tuple[bool, str]:

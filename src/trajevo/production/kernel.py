@@ -1,25 +1,21 @@
 """Operator problems from a benchmark directory, as native Harbor tasks.
 
-A kernel direction does not write its own tasks: a benchmark already holds them, and the point of
-the run is the trajectories of solving them, not the problems themselves. So each problem is turned
-into a task package mechanically, and `trajevo import` hands them in.
+A kernel direction does not write new operators yet: a benchmark already holds them, and the point
+of the run is the trajectories of solving them. During task preparation (`trajevo import`), each
+existing operator has its hidden verification test suite constructed once following CANN Bench
+(arXiv:2607.20518 §2) and bound to the operator in `.trajevo/kernel_cases/<op>/` so every future
+run reuses the exact same test suite without regenerating it or looping with a producer agent.
 
-A problem is two files beside each other: `<id>_<Name>.py`, a PyTorch reference whose `Model` and
-`get_input_groups()` define what the operator must do, and `<id>_<Name>.json`, the cases it must do
-it for. The agent is given both and must deliver an AscendC implementation; judging compiles that
-implementation and compares its numbers against the same reference.
+What the solver agent receives vs. what the verifier holds:
 
-The reference is placed twice on purpose. The agent's copy is the problem statement, which it may
-read and must not need to change. The verifier's copy, under `tests/`, is what its numbers are
-compared against, and the agent never touches it: a reference it could edit would decide its own
-verdict.
-
-`trajevo.json` marks a package as one of these. What it changes is only what cannot apply: there is
-no reference solution to run (nobody has a correct AscendC kernel for a thousand operators, and the
-run exists to get them), and problems from one benchmark resemble each other by construction, so
-the check that refuses an assignment for repeating another's request would refuse the benchmark
-after its first task. Doing nothing must still fail, and the solver must still pass with a clean
-recording: those are what an accepted task means here.
+- **Agent (`environment/`)**: receives `model.py` containing only the PyTorch `Model` specification
+  (all `.json` case-loading code stripped), plus `eval/validate_ascendc_impl.py` so it can check
+  that its wrapper calls a custom AscendC kernel rather than PyTorch ops. It receives **no test
+  case files** and **no evaluation harness**. `instruction.md` states the problem, input dtypes and
+  ranks, and guides the agent on how to design its own tests and self-verify reliability on the NPU.
+- **Verifier (`tests/`)**: holds the full reference (`tests/task/model.py`), the operator-bound
+  prepared test suite (`tests/task/prepared_cases.json` and the filenames `get_input_groups()`
+  reads), and `verify.py` + `measure.py` + `cases.py` + `compare.py`.
 """
 from __future__ import annotations
 
@@ -31,24 +27,15 @@ from pathlib import Path
 
 from trajevo.core.config import Config, ConfigError
 from trajevo.core.fsutil import write_json, write_text
+from trajevo.production import kernel_cases
 
 # `<id>_<Name>.py` beside `<id>_<Name>.json`; `<id>_<Name>_all_case.json` is the unreduced case list
 # the benchmark keeps next to the one its reference actually reads.
 OPERATOR = re.compile(r"^(\d+)_([A-Za-z][A-Za-z0-9_]*)$")
-# A reference names its case file in its own source, or derives it from its own filename. The
-# literals are what can be read without running it, and running it needs torch and a device.
 NAMED_CASES = re.compile(r"""["']([A-Za-z0-9_.-]+\.json)["']""")
-# How an operator's output is compared, declared by its case file in a top-level `type`. The two
-# are the comparison methods the benchmark's verifier has: within tolerances that depend on the
-# dtype, or bit for bit. A case file that says nothing is compared within tolerances, which is the
-# forgiving direction: judging a computing operator bit for bit would reject every correct kernel,
-# while comparing a data-moving one within tolerances only accepts a kernel that is already exact.
 TYPES = {"compute": False, "non_compute": True}
 DEFAULT_TYPE = "compute"
-# Where the problem lands. Harbor uploads `environment/` into the environment's workdir, which the
-# provider owns (`~/workspace` by default), so the agent finds its work where it starts.
 EVAL_DIR = "eval"
-# The verifier reads the reference from this name, whatever the benchmark called the file.
 REFERENCE = "model.py"
 
 
@@ -56,17 +43,9 @@ REFERENCE = "model.py"
 class Operator:
     name: str  # `10_Relu`, as the benchmark names it
     reference: Path  # the PyTorch model the result is compared against
-    cases: Path  # the shapes and dtypes it must handle
-    # Case files this reference names besides its own, which exist in the seed directory. Some of
-    # the benchmark's references read a differently named file holding a different set of cases;
-    # copying our own file under that name would judge the operator on cases it never asked for.
+    cases: Path  # the seed shapes and dtypes used to construct the verifier's hidden suite
     also: tuple[Path, ...] = ()
-    # Case files it names that are nowhere in the seed directory. Such a problem cannot run at all,
-    # here or in the benchmark it came from.
     absent: tuple[str, ...] = ()
-    # What its case file says it is, which decides how its output is compared. Never read from the
-    # operator's name: an `AddRmsNormCast` computes, and a `broadcast_tensors` holds `cast` by
-    # accident.
     type: str = DEFAULT_TYPE
 
     @property
@@ -74,17 +53,12 @@ class Operator:
         return TYPES[self.type]
 
     def case_names(self) -> list[str]:
-        """What to call this operator's own case file. A reference that names it asks for
-        `<id>_<Name>.json`; one that derives it from its own filename asks for `model.json`, because
-        the verifier requires the reference to be called `model.py`. Writing the one file under both
-        names serves either without editing a reference we keep verbatim."""
+        """Filenames `get_input_groups()` in the unmodified reference may open inside `tests/task/`."""
         return sorted({self.cases.name, Path(REFERENCE).with_suffix(".json").name})
 
 
 def declared_type(cases: Path) -> str:
-    """What the case file says this operator is. Every case must say the same thing, or nothing:
-    the comparison is chosen once for the whole run of them, so two answers have no meaning and
-    picking one of them would be the guess this field exists to remove."""
+    """What the case file says this operator is (`compute` or `non_compute`)."""
     said = set()
     for number, line in enumerate(cases.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
         if not line.strip():
@@ -130,10 +104,7 @@ def operators(directory: Path) -> list[Operator]:
 
 
 def task_toml(operator: Operator, settings: Config) -> str:
-    """Native Harbor configuration. Both sides name a prebuilt image rather than a Dockerfile: the
-    environments are started by the provider on the machines that hold the accelerators, and
-    nothing here can build an image there. Harbor uploads each side's directory into the
-    environment it started, so the problem and the judging arrive without one."""
+    """Native Harbor configuration."""
     image = settings.kernel.sandbox.image
     return f"""schema_version = "1.4"
 artifacts = [
@@ -157,101 +128,138 @@ docker_image = "{image}"
 """
 
 
-def instruction(operator: Operator) -> str:
-    exact = ("Its output is compared bit for bit: this operator moves data rather than computing "
-             "with it." if operator.non_compute else
-             "Its output is compared against the reference with the benchmark's tolerances, which "
-             "differ by dtype; FP16 and BF16 are looser than FP32, but none of them forgive a wrong "
-             "algorithm.")
+def instruction(operator: Operator, domain: list[str] | None = None) -> str:
+    precision_note = (
+        "This operator moves or reinterprets data rather than computing arithmetic: outputs must "
+        "match `Model` bit for bit across all supported dtypes."
+        if operator.non_compute else
+        "Outputs are compared on the NPU against `Model` across both mean and maximum elementwise "
+        "relative error (FP16, BF16, FP32 each have strict precision bounds; integer and boolean "
+        "outputs must match exactly; NaN and ±Inf positions and signs must agree with `Model`)."
+    )
+    domain_block = ""
+    if domain:
+        bullets = "\n".join(f"- {item}" for item in domain)
+        domain_block = f"\n## Input Domain\n\nYour implementation must handle the full parameter domain of `Model`, including:\n\n{bullets}\n"
+
     return f"""# Write the AscendC operator `{operator.name}`
 
-`model.py` holds a PyTorch model. It is the definition of what this operator must do, for every
-case in `{operator.cases.name}`. Write an AscendC implementation that does the same thing on the
-NPU of this machine.
+`model.py` defines a PyTorch `Model` class. It is the specification of what this operator must
+compute. Write a custom AscendC operator that implements the exact same semantics on the NPU of
+this machine.
 
+No test dataset is provided in this workspace: your kernel must implement the general operator
+semantics rather than fitting fixed shapes or inputs.{domain_block}
 ## Deliver
 
-- `model_new_ascendc.py` — a `ModelNew` module whose `forward` takes the same arguments as
-  `Model.forward` and returns the same thing, by calling your own kernel.
-- `kernel/` — the kernel project: `op_host/` for tiling and launch, `op_kernel/` for the device
-  code, and whatever build files they need, registered so that `torch.ops.npu.<op>` reaches it.
+- `model_new_ascendc.py` — defines `ModelNew(nn.Module)` with the same `__init__` and `forward`
+  signature and return structure as `Model`, invoking your compiled AscendC operator.
+- `kernel/` — the AscendC kernel source project (`op_host/` for tiling and host launch,
+  `op_kernel/` for device kernel code, plus `CMakeLists.txt` and `setup.py` so the project builds a
+  Python wheel that registers and binds the operator).
 
-Nothing else is collected. Build output is not: the kernel is compiled again from these sources
-when it is judged.
+Only `model_new_ascendc.py` and the sources under `kernel/` are collected; build artifacts (`build/`,
+`dist/`, `*.whl`, `*.so`) are discarded and rebuilt from scratch in an isolated environment.
 
-## Checking your own work
+## Verifying Your Own Implementation
 
-This machine has the NPU and the CANN toolkit, already set up. Build and run here:
+This machine has an Ascend NPU and the CANN toolkit ready to use. Before finishing, construct your
+own self-test script to compile, run, and compare `ModelNew` against `Model` on the NPU:
 
-```bash
-python3 {EVAL_DIR}/validate_ascendc_impl.py model_new_ascendc.py   # does it really use your kernel?
-bash {EVAL_DIR}/evaluate_ascendc.sh .                               # compile, install, compare
-```
-
-Both are the scripts you will be judged by, so a run of them here tells you what the verdict will
-be. Read their output as you would read any build.
-
-## How it is judged
-
-1. `validate_ascendc_impl.py` refuses an implementation that computes with torch instead of your
-   kernel. Run it before you measure anything: an implementation that falls back to torch matches
-   the reference perfectly and is still wrong.
-2. `evaluate_ascendc.sh` compiles the kernel, installs it and compares every case against
-   `model.py`. {exact}
-
-Both must pass. The judging runs on a fresh machine from what you deliver, so what you leave
-installed here changes nothing.
+1. **Check for PyTorch fallback first**:
+   ```bash
+   python3 {EVAL_DIR}/validate_ascendc_impl.py model_new_ascendc.py
+   ```
+   Ensure `model_new_ascendc.py` delegates computation to your AscendC kernel rather than calling
+   PyTorch compute ops.
+2. **Test diverse shapes and alignments**:
+   - Small, medium, and multi-million-element tensors across 1D to high-dimensional shapes, plus
+     scalar (`[]`) and zero-length (`0` in a dimension) edge cases where `Model` supports them.
+   - **Unaligned tail tiles**: test prime and odd innermost dimensions (for example `1009`, `1021`,
+     `1537`, `4097`) whose row byte-lengths are not multiples of 32B or 512B, so tail-tile masking
+     and `DataCopyPad` paths are exercised.
+   - Multi-core tiling boundaries where total elements do not divide evenly across AI Cores.
+3. **Test diverse value distributions**:
+   - Standard small/medium/large positive and negative ranges (`[-1, 1]`, `[-10, 10]`, `[-1000, 1000]`)
+     and asymmetric ranges (`[-1, 2]`).
+   - All-zero tensors, values near dtype limits (such as `±65504` for FP16, where widening
+     intermediate accumulation to FP32 avoids overflow), and `±Inf` / `NaN` at tensor boundaries.
+   - Operator-specific constraints (valid index bounds, non-contiguous views if applicable, and
+     in-place safety by cloning inputs before comparing `Model` and `ModelNew`).
+4. **Check numerical accuracy**:
+   - {precision_note}
+   - Call `torch.npu.synchronize()` and verify that returned tensors reside on the NPU and match
+     `Model` in shape, dtype, and values.
 
 ## Rules
 
-- `model_new_ascendc.py` must not compute with torch. Creating tensors, reshaping and calling your
-  own operator are what it is for; `torch.add`, `torch.exp` and the like are the implementation it
-  is supposed to replace.
-- Fuse the work into one operator rather than several.
-- No element-at-a-time Python loops: use block and vector operations.
-- Do not change `model.py` or the case file. They are the problem, not your working copy.
+- `model_new_ascendc.py` must not perform the operator's computation with PyTorch ops (`torch.add`,
+  `torch.exp`, `F.*`, `torch_npu.*`, etc.); tensor allocation, shape/contiguous preparation, and
+  invoking your custom AscendC operator are permitted.
+- Implement a single fused AscendC kernel project under `kernel/` using vector/cube block primitives
+  (no element-by-element Python loops).
+- Do not modify `model.py`. Remove temporary large files if needed, keeping `model_new_ascendc.py`
+  and `kernel/` clean and reproducible from a fresh `cmake` + `make` + `python3 setup.py bdist_wheel`.
 """
 
 
-def package(operator: Operator, destination: Path, image: str, resources: Path, settings: Config) -> Path:
-    """Write one task package: native Harbor, plus the marker that says where it came from.
+def package(operator: Operator, destination: Path, image: str, resources: Path, settings: Config,
+            project_root: Path | None = None) -> Path:
+    """Construct (or reuse) the operator's bound test suite and write one native Harbor task package.
 
-    Neither side holds a Dockerfile. The environments are started by the provider on the machines
-    that hold the accelerators, from `image`, and Harbor uploads each side's directory into the one
-    it started — so the problem reaches the agent and the judging reaches the verifier without
-    anything being built here."""
+    The prepared test suite lives in `<project_root>/.trajevo/kernel_cases/<operator>/` so once an
+    operator's suite is constructed during task preparation, subsequent imports and runs reuse the
+    exact same suite. When `project_root` is omitted (e.g. standalone unit tests), the suite cache
+    is placed beside `destination`.
+    """
+    cache_base = project_root if project_root is not None else destination.parent
+    suite_dir, manifest = kernel_cases.prepare_operator_cases(
+        cache_base, operator.name, operator.reference, operator.cases, operator.also
+    )
+
     task = destination / operator.name
     if task.exists():
         shutil.rmtree(task)
     environment, tests = task / "environment", task / "tests"
-    environment.mkdir(parents=True)
+    (environment / EVAL_DIR).mkdir(parents=True)
     (tests / "task").mkdir(parents=True)
+    (tests / EVAL_DIR).mkdir(parents=True)
 
     write_text(task / "task.toml", task_toml(operator, settings))
-    write_text(task / "instruction.md", instruction(operator))
-    write_json(task / "trajevo.json", {"source": "benchmark", "operator": operator.name,
-                                       "type": operator.type, "image": image})
+    write_text(task / "instruction.md", instruction(operator, manifest.get("domain")))
+    write_json(task / "trajevo.json", {
+        "source": "benchmark",
+        "operator": operator.name,
+        "type": operator.type,
+        "image": image,
+        "cases_digest": manifest["seed_digest"],
+        "prepared_cases": manifest["prepared_cases"],
+    })
 
-    # What the agent is given: the problem, and the scripts it checks its own work with.
-    shutil.copy2(operator.reference, environment / REFERENCE)
-    for name in operator.case_names():
-        shutil.copy2(operator.cases, environment / name)
-    for other in operator.also:
-        shutil.copy2(other, environment / other.name)
-    shutil.copytree(resources / "kernel/eval", environment / EVAL_DIR)
+    # Agent workspace (`environment/`): ONLY the clean `Model` specification (stripped of all
+    # `.json` test-case loaders) and the static AST fallback validator. Zero test data or verifier
+    # harnesses are placed here.
+    raw_reference = operator.reference.read_text(encoding="utf-8", errors="replace")
+    write_text(environment / REFERENCE, kernel_cases.agent_reference_source(raw_reference))
+    shutil.copy2(resources / "kernel/eval/validate_ascendc_impl.py",
+                 environment / EVAL_DIR / "validate_ascendc_impl.py")
 
-    # The verifier's own copy of the problem: what the agent delivered is compared against this,
-    # not against anything the agent could have edited.
+    # Verifier workspace (`tests/`): full unmodified reference, the operator-bound prepared test
+    # suite, and the CANN Bench verification scripts (`verify.py`, `measure.py`, `cases.py`,
+    # `compare.py`).
     shutil.copy2(operator.reference, tests / "task" / REFERENCE)
+    shutil.copy2(suite_dir / "prepared_cases.json", tests / "task/prepared_cases.json")
     for name in operator.case_names():
-        shutil.copy2(operator.cases, tests / "task" / name)
+        shutil.copy2(suite_dir / name, tests / "task" / name)
     for other in operator.also:
-        shutil.copy2(other, tests / "task" / other.name)
+        shutil.copy2(suite_dir / other.name, tests / "task" / other.name)
     write_text(tests / "task/operator", operator.name + "\n")
-    # The verifier reads what the operator is, rather than a flag someone set for it.
     write_text(tests / "task/type", operator.type + "\n")
-    shutil.copy2(resources / "kernel/verify.py", tests / "verify.py")
-    shutil.copytree(resources / "kernel/eval", tests / EVAL_DIR)
+
+    for script in ("verify.py", "measure.py", "cases.py", "compare.py"):
+        shutil.copy2(resources / "kernel" / script, tests / script)
+    shutil.copy2(resources / "kernel/eval/validate_ascendc_impl.py",
+                 tests / EVAL_DIR / "validate_ascendc_impl.py")
     write_text(tests / "test.sh", "#!/bin/bash\n"
                "# Harbor's verifier entry point. Exit 2 means the judging itself could not run, so\n"
                "# Harbor records a verifier error instead of scoring the task zero.\n"
@@ -306,9 +314,9 @@ def trouble(report: dict) -> str:
 
 async def import_tasks(store, config: Config, direction: str, source: Path, image: str | None = None,
                        only: list[str] | None = None, limit: int | None = None) -> dict:
-    """Write a package per problem and hand each in. Each is evaluated on its own, so one that the
-    solver cannot do leaves the rest alone, and the run's report reads the same as any other."""
+    """Prepare each operator's bound test suite, write its task package, and submit it."""
     from trajevo.agents.deployment import ASSETS
+    from trajevo.production.library import project_of
     from trajevo.production.submit import Submission
 
     item = store.direction(direction)
@@ -328,18 +336,16 @@ async def import_tasks(store, config: Config, direction: str, source: Path, imag
     unusable = [op.name for op in every if op.absent and op not in picked]
     workspace = store.workspace(direction) / "tasks"
     workspace.mkdir(parents=True, exist_ok=True)
+    project = project_of(store)
     submission = Submission(store, config)
     results = []
     for operator in picked:
-        task = package(operator, workspace, image, ASSETS, config)
+        task = package(operator, workspace, image, ASSETS, config, project_root=project)
         report = await submission.submit(direction, task)
         results.append({"operator": operator.name, "type": operator.type,
                         "status": report.get("status"), "revision": report.get("key"),
                         "why": trouble(report)})
     return {"direction": direction, "from": str(source), "image": image,
             "imported": len(results), "tasks": results,
-            # Named rather than quietly dropped: judged as tasks they would read as the solver
-            # being unable to write a kernel, which is not what went wrong.
             **({"skipped": {"reason": "their reference reads a case file the benchmark does not hold",
                             "operators": unusable}} if unusable else {})}
-

@@ -2,9 +2,9 @@
 
 这条分支让 solver 写昇腾 AscendC 算子，产出的是解题轨迹。和别的方向有三处不同，其余完全一样（同一个运行、同一套测评、同一份导出）：
 
-- **题不是出出来的**。算子 benchmark 已经有上千道题，运行的价值在于解它们的轨迹，而不是题本身。这样的方向不派出题会话，题由 `trajevo import` 从种子目录机械打包进来。
-- **环境由外部 provider 起**，起在有加速器的机器上，用 REST API 要、用 ssh 连。agent 就在里面干活，所以轨迹里记的是真实的编译命令。
-- **判分用上游 benchmark 自己的脚本**，原样不改，这样产出的数据和那套脚本量出来的数据是同一把尺子。
+- **题不是新编算子，但隐藏测试集在出题准备阶段一次构造并绑定算子复用**。算子本身来自 benchmark，准备任务（`trajevo import`）时按 CANN Bench（arXiv:2607.20518）的方法扩展质数非对齐 shape 与多种极端值域，结果固化到 `.trajevo/kernel_cases/<op>/` 随算子复用；solver 环境里**不给任何测试数据**，只给纯 PyTorch `Model` 定义与自测方法指引。
+- **环境由外部 provider 起**，起在有加速器的机器上，用 REST API 要、用 ssh 连。agent 就在里面干活，所以轨迹里记的是真实的编译与自测命令。
+- **判分结合上游退化检测与 CANN Bench 精度闸**：退化检测沿用上游 `validate_ascendc_impl.py`；数值比对在 NPU 上跑参考实现与候选 kernel，按每个 case 独立隔离执行，用 `mean(e) < τ` 且 `max(e) < 10τ` 判定，并拒绝空张量白送分。
 
 流程中的位置见 [workflow.md](workflow.md) 第 5b 节。
 
@@ -99,8 +99,8 @@ trajevo import ops-1 ops \
 
 | `type` | 比对方法 |
 | --- | --- |
-| `compute`（不写时的默认） | 三项容差判定：逐元素 allclose、分桶匹配率、平均相对误差，阈值按 dtype 取 |
-| `non_compute` | 逐位完全一致 |
+| `compute`（不写时的默认） | CANN Bench 相对误差判定：`mean(e) < τ` 且 `max(e) < 10τ`（FP16 `2⁻¹⁰`、BF16 `2⁻⁷`、FP32 `2⁻¹³`），整数/布尔精确一致 |
+| `non_compute` | 逐位完全一致（含浮点数的二进制位模式） |
 
 一个算子的所有用例行要么都不写，要么写同一个值——比对方法是对整组用例选一次的，两个答案没有意义，从中挑一个就又变成猜了。写了不认识的值会在导入时报错，不会悄悄按默认处理。
 
@@ -126,40 +126,48 @@ benchmark 自带的 1009 个算子都没有声明 `type`，所以全部按容差
 
 通过的题照常导出（`export/sft.jsonl` 等），`trajevo web` 上照常可见。
 
-## 4. 判分怎么工作
+## 4. 判分与防过拟合怎么工作
 
 ```
+出题准备阶段（trajevo import）
+  读种子算子 <op>.py + <op>.json
+  ──▶ 按 CANN Bench 规则扩展质数非对齐尾块 shape + 7 类极端值域
+  ──▶ 固化到 .trajevo/kernel_cases/<op>/（绑定算子，后续运行直接复用，不反馈给任何出题 agent）
+  ──▶ 剥离 .json 读取函数得到纯净 Model 定义，写入 environment/model.py（零测试数据下发给 solver）
+
 环境 A（provider 起的，有卡）              环境 B（另起的，有卡）
   初始化：清空 ~/workspace、装 Claude Code
-  Harbor 上传 environment/：model.py、用例、eval/
+  Harbor 上传 environment/：
+    纯 Model 定义 + validate_ascendc_impl.py（无任何 .json 用例）
   agent 在这里从头干到尾：
     写 model_new_ascendc.py 和 kernel/
-    bash eval/evaluate_ascendc.sh .     ← 本地，真卡
-    看报错，改，再来
+    自己构造多样 shape / 非对齐尾块 / 边界值自测
   交付 ──▶ artifacts: model_new_ascendc.py + kernel/（build/ 排除）
-  销毁（里面的东西一起没了）
+  销毁
                                           初始化：清空、装
-                                          Harbor 上传 tests/ 和 artifacts
-                                          1. 退化检测：读文件，不编译
-                                          2. 重新编译 + 逐 case 比对
+                                          Harbor 上传 tests/（含隐藏 prepared_cases.json）和 artifacts
+                                          1. 退化检测（validate_ascendc_impl.py）：读文件，不编译
+                                          2. 重新编译安装 + 加载隐藏测试集（参考实现先自检剔除坏 case）
+                                          3. 每个 case 独立 try，NPU 同精度对比（compare.py）
                                           ──▶ reward.json
                                           销毁
 ```
 
 两个环境都是 provider 现起的，各自独占一台有卡的机器。**验证器从 agent 交付的源码从头编译**，所以 agent 在自己环境里装过什么、留下什么构建产物，都不是被测的对象（`kernel/build` 在产物收集时就排除了）。
 
-两个脚本决定对错，原样不改（`resources/kernel/eval/`，出处和许可见其中的 `upstream.json`）：
+判分分两步：
 
-1. `validate_ascendc_impl.py`——实现有没有退化成 torch 兜底。这种实现数值上会**完美通过**精度，测它等于教模型糊弄，所以它一票决定要不要往下编译。它只读文件。
-2. `evaluate_ascendc.sh`——编译、安装、逐个 case 和参考比对。
-
-两步都只看**退出码**，不看输出。退化检测被拒但什么都没打印时，仍然算拒绝——把"没解释"读成"通过"，正是一个偷用 torch 的实现会拿到 1 分的方式。
+1. `validate_ascendc_impl.py`（`resources/kernel/eval/`，出处见 `upstream.json`）——实现有没有退化成 torch 兜底。这种实现数值上会**完美通过**精度，测它等于教模型糊弄，所以它一票决定要不要往下编译。
+2. `measure.py` + `cases.py` + `compare.py`——从源码重编译 wheel，按算子名确定性种子实例化隐藏测试集（含质数非对齐尾块和 `symmetric_small`/`type_boundary`/`special_values` 等分布），先用参考实现在 NPU 上跑通筛掉自身异常的坏用例，再逐个 case 独立 `try` 对比：
+   - 浮点按 CANN Bench 公式 `e_i = |ŷ_i - y_i| / (|y_i| + 1e-7)`，要求 `mean(e) < τ` 且 `max(e) < 10τ`；NaN 和 ±Inf 位置与符号必须一致。
+   - 空张量（`numel == 0`）和全非有限张量只校验形状与类型，**不计入有效通过证据**；如果所有用例都是空输出，不能通过。
+   - 输出张量必须真实落在 NPU 上（拒绝 meta 张量或挪回 CPU 的输出）。
 
 | 情况 | 结果 |
 | --- | --- |
-| 两个脚本都退 0 | `task_completed_correctly: 1` |
-| 退化检测不过 / 编译挂 / 精度挂 / 没交付产物 | `0` |
-| 判分脚本不在、环境起不来、provider 够不到 | **不写 reward，exit 2**——记为未评分 |
+| 退化检测通过，且全部有效隐藏用例通过（且至少 1 个非空有效证据） | `task_completed_correctly: 1` |
+| 退化检测不过 / 编译挂 / 任一 case 精度或运行挂 / 全是空张量 / 没交付产物 | `0` |
+| 判分脚本不在、所有隐藏用例连参考实现都跑不通、环境起不来 | **不写 reward，exit 2**——记为未评分 |
 
 最后一行是分界：记错了会把基础设施问题写成"solver 写不出 kernel"，污染整个数据集的质量信号。判分脚本缺失会让 `bash` 返回它自己的错误码，所以它在任何判定之前就被单独检出。
 

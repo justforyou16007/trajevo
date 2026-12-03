@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import shutil
 import sys
@@ -12,7 +13,7 @@ from conftest import config, run_at
 
 from trajevo.core.config import ConfigError
 from trajevo.evaluation.harbor import validate_task
-from trajevo.production import kernel
+from trajevo.production import kernel, kernel_cases
 
 ASSETS = Path(__file__).resolve().parents[1] / "src/trajevo/resources"
 
@@ -21,6 +22,8 @@ def settings(image: str = "cann:8", **extra):
     """A configuration whose environments come from `image`, started by a provider."""
     return config(harbor={"approved_images": [image]},
                   kernel={"sandbox": {"url": "https://sandbox.invalid/api", "image": image}, **extra})
+
+
 REFERENCE = '''import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -43,7 +46,7 @@ def get_input_groups():
 def get_init_inputs():
     return []
 '''
-CASES = '{"inputs": [{"name": "x", "type": "tensor", "required": true, "dtype": "float16", "shape": [3]}]}\n'
+CASES = '{"inputs": [{"name": "x", "type": "tensor", "required": true, "dtype": "float16", "shape": [256]}]}\n'
 
 
 def benchmark(tmp_path: Path, names=("10_Relu", "11_Sigmoid", "3_LogicalNot")) -> Path:
@@ -53,7 +56,6 @@ def benchmark(tmp_path: Path, names=("10_Relu", "11_Sigmoid", "3_LogicalNot")) -
     for name in names:
         (directory / f"{name}.py").write_text(REFERENCE.replace("10_Relu", name), encoding="utf-8")
         (directory / f"{name}.json").write_text(CASES, encoding="utf-8")
-        # The benchmark keeps the unreduced case list beside the one the reference reads.
         (directory / f"{name}_all_case.json").write_text(CASES * 50, encoding="utf-8")
     return directory
 
@@ -80,23 +82,66 @@ def test_a_package_is_a_native_harbor_task(tmp_path):
     assert data["schema_version"] == "1.4"
     assert data["verifier"]["environment_mode"] == "separate"
     assert (task / "instruction.md").is_file() and (task / "tests/test.sh").is_file()
-    assert not (task / "solution").exists()  # nobody holds a correct kernel for a thousand operators
-    # Neither side builds an image: the provider starts them, on machines this cannot reach.
+    assert not (task / "solution").exists()
     assert data["environment"]["docker_image"] == "cann:8"
     assert data["verifier"]["environment"]["docker_image"] == "cann:8"
     assert not list(task.rglob("Dockerfile"))
 
 
-def test_the_agent_is_given_the_problem_and_the_verifier_its_own_copy(tmp_path):
-    """A reference the agent could edit would decide its own verdict."""
+def test_the_agent_receives_no_test_data_or_verifier_harness(tmp_path):
+    """Anti-hacking: the agent gets only the clean `Model` specification and AST fallback check,
+    while the verifier holds the full reference, prepared test suite, and CANN Bench scripts."""
     operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
     task = kernel.package(operator, tmp_path / "tasks", "cann:8", ASSETS, settings())
-    assert (task / "environment/model.py").read_text() == (task / "tests/task/model.py").read_text()
+
+    # Agent workspace must have zero `.json` test files and stripped `model.py`.
+    assert not list((task / "environment").rglob("*.json"))
+    agent_model = (task / "environment/model.py").read_text()
+    assert "class Model" in agent_model
+    assert "get_input_groups" not in agent_model
+    assert ".json" not in agent_model
+    assert (task / "environment" / kernel.EVAL_DIR / "validate_ascendc_impl.py").is_file()
+    assert not (task / "environment" / kernel.EVAL_DIR / "evaluate_ascendc.sh").exists()
+    assert not (task / "environment" / kernel.EVAL_DIR / "verification_ascendc.py").exists()
+
+    # Verifier workspace holds the full reference, prepared suite, and judging scripts.
+    verifier_model = (task / "tests/task/model.py").read_text()
+    assert "def get_input_groups" in verifier_model
+    assert (task / "tests/task/prepared_cases.json").is_file()
     assert (task / "tests/task/operator").read_text().strip() == "10_Relu"
-    assert (task / "tests/verify.py").is_file()
-    # Both sides hold the judging scripts: the agent checks its own work with the ones it is judged by.
-    for side in ("environment", "tests"):
-        assert (task / side / kernel.EVAL_DIR / "evaluate_ascendc.sh").is_file()
+    for script in ("verify.py", "measure.py", "cases.py", "compare.py"):
+        assert (task / "tests" / script).is_file()
+
+
+def test_prepared_cases_follow_cann_bench_and_bind_to_operator_for_reuse(tmp_path):
+    """Test cases are constructed once at task-preparation time (prime unaligned shapes + CANN
+    Bench value distributions) and bound to the operator in `.trajevo/kernel_cases/<op>/` so
+    subsequent imports reuse the exact same suite without regenerating."""
+    project = tmp_path / "project"
+    operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
+    first_task = kernel.package(operator, tmp_path / "tasks1", "cann:8", ASSETS, settings(), project_root=project)
+
+    bound_dir = project / ".trajevo/kernel_cases/10_Relu"
+    assert (bound_dir / "manifest.json").is_file()
+    manifest_before = json.loads((bound_dir / "manifest.json").read_text())
+    rows = [json.loads(line) for line in (bound_dir / "prepared_cases.json").read_text().splitlines() if line.strip()]
+
+    # Seed had 1 aligned [256] float16 case (512B). Preparation must add prime unaligned shapes
+    # (1009, 4097, ...) and all CANN Bench value ranges including the three mandatory ones.
+    ranges = {r["trajevo_range"] for r in rows}
+    assert {"default", "symmetric_small", "type_boundary", "special_values"} <= ranges
+    shapes = [tuple(r["inputs"][0]["shape"]) for r in rows]
+    assert any(dim in kernel_cases.PRIME_DIMS for sh in shapes for dim in sh)
+
+    # Sentinel edit on disk proves a second `package()` reuses the bound suite instead of rebuilding.
+    sentinel_marker = bound_dir / "prepared_cases.json"
+    mtime_before = sentinel_marker.stat().st_mtime_ns
+    second_task = kernel.package(operator, tmp_path / "tasks2", "cann:8", ASSETS, settings(), project_root=project)
+    assert sentinel_marker.stat().st_mtime_ns == mtime_before
+    assert (first_task / "tests/task/prepared_cases.json").read_text() == (
+        second_task / "tests/task/prepared_cases.json"
+    ).read_text()
+    assert json.loads((bound_dir / "manifest.json").read_text()) == manifest_before
 
 
 def test_only_sources_are_collected_never_the_agents_build(tmp_path):
@@ -108,28 +153,24 @@ def test_only_sources_are_collected_never_the_agents_build(tmp_path):
     assert "build" in kernel_artifact["exclude"] and "dist" in kernel_artifact["exclude"]
 
 
-def test_the_agent_works_where_the_device_is(tmp_path):
-    """Its own machine has the NPU, so what a trajectory records is what an operator developer
-    types. An agent that had to send its work elsewhere to build it would teach a tool that exists
-    nowhere but here."""
+def test_instruction_guides_self_verification_without_leaking_test_cases(tmp_path):
     operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
     task = kernel.package(operator, tmp_path / "tasks", "cann:8", ASSETS, settings())
     told = (task / "instruction.md").read_text()
-    assert "borrow" not in told and "gpuctl" not in told  # nothing of ours in the trajectory
-    assert "bash eval/evaluate_ascendc.sh ." in told
-    assert "This machine has the NPU" in told
+    assert "borrow" not in told and "gpuctl" not in told
+    assert "10_Relu.json" not in told and "evaluate_ascendc.sh" not in told
+    assert "No test dataset is provided" in told
+    assert "validate_ascendc_impl.py" in told
+    assert "Unaligned tail tiles" in told
 
 
 def test_the_case_data_says_how_its_output_is_compared(tmp_path):
-    """Never the operator's name: an `AddRmsNormCast` computes, and a `broadcast_tensors` holds
-    `cast` by accident. Judging a computing operator bit for bit rejects every correct kernel."""
     directory = benchmark(tmp_path, names=("7_Cast", "29_AddRmsNormCast", "10_Relu"))
     (directory / "7_Cast.json").write_text(
         '{"type": "non_compute", "inputs": [{"name": "x", "type": "tensor", "dtype": "float16", "shape": [3]}]}\n',
         encoding="utf-8")
     found = {o.name: o for o in kernel.operators(directory)}
     assert found["7_Cast"].type == "non_compute" and found["7_Cast"].non_compute
-    # Names that look like the other kind change nothing; saying nothing means tolerances.
     assert found["29_AddRmsNormCast"].type == "compute" and not found["29_AddRmsNormCast"].non_compute
     assert found["10_Relu"].type == "compute"
     packages = {name: kernel.package(o, tmp_path / "tasks", "b:1", ASSETS, settings("b:1"))
@@ -145,7 +186,6 @@ def test_case_data_that_cannot_be_acted_on_is_refused(tmp_path):
     (directory / "7_Cast.json").write_text(line % '"bitwise"', encoding="utf-8")
     with pytest.raises(ConfigError, match="declares type 'bitwise'; the comparisons the verifier has"):
         kernel.operators(directory)
-    # The comparison is chosen once for all of an operator's cases, so two answers have no meaning.
     (directory / "7_Cast.json").write_text(line % '"compute"' + line % '"non_compute"', encoding="utf-8")
     with pytest.raises(ConfigError, match="declares more than one type"):
         kernel.operators(directory)
@@ -157,16 +197,18 @@ def test_case_data_that_cannot_be_acted_on_is_refused(tmp_path):
 def test_a_package_says_where_it_came_from(tmp_path):
     operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
     task = kernel.package(operator, tmp_path / "tasks", "cann:8", ASSETS, settings())
-    assert kernel.imported(task) == {"source": "benchmark", "operator": "10_Relu",
-                                     "type": "compute", "image": "cann:8"}
-    assert kernel.imported(tmp_path) is None  # a task a producer wrote says nothing
+    meta = kernel.imported(task)
+    assert meta["source"] == "benchmark" and meta["operator"] == "10_Relu"
+    assert meta["type"] == "compute" and meta["image"] == "cann:8"
+    assert meta["prepared_cases"] > 1
+    assert kernel.imported(tmp_path) is None
 
 
 def test_an_imported_problem_is_not_asked_for_a_reference_solution(tmp_path):
     operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
     cfg = settings("b:1")
     task = kernel.package(operator, tmp_path / "tasks", "b:1", ASSETS, cfg)
-    validate_task(task, cfg, reference=False)  # it has none, and never claims to
+    validate_task(task, cfg, reference=False)
     with pytest.raises(ConfigError, match="missing solution/solve.sh"):
         validate_task(task, cfg)
 
@@ -190,9 +232,8 @@ def test_naming_an_operator_that_is_not_there_says_what_is(tmp_path):
 
 
 async def test_import_packages_every_problem_and_hands_each_in(tmp_path, monkeypatch):
-    """Each is evaluated on its own, so one the solver cannot do leaves the rest alone."""
-    settings = config(harbor={"approved_images": ["kernel-base:cann8"]})
-    store = run_at(tmp_path, settings, directions=[
+    settings_ = config(harbor={"approved_images": ["kernel-base:cann8"]})
+    store = run_at(tmp_path, settings_, directions=[
         {"id": "ops", "title": "ops", "brief": "operators", "count": 3, "source": "import"}], target=3)
     handed = []
 
@@ -203,7 +244,7 @@ async def test_import_packages_every_problem_and_hands_each_in(tmp_path, monkeyp
                 "attempts": [{"passed": task.name != "11_Sigmoid"}]}
 
     monkeypatch.setattr("trajevo.production.submit.Submission.submit", submit)
-    result = await kernel.import_tasks(store, settings, "ops", benchmark(tmp_path), "kernel-base:cann8")
+    result = await kernel.import_tasks(store, settings_, "ops", benchmark(tmp_path), "kernel-base:cann8")
     assert [name for _, name in handed] == ["10_Relu", "11_Sigmoid", "3_LogicalNot"]
     assert result["imported"] == 3
     statuses = {item["operator"]: item["status"] for item in result["tasks"]}
@@ -214,30 +255,29 @@ async def test_import_packages_every_problem_and_hands_each_in(tmp_path, monkeyp
 
 
 async def test_import_refuses_a_direction_that_writes_its_own_tasks(tmp_path):
-    settings = config(harbor={"approved_images": ["b:1"]})
-    store = run_at(tmp_path, settings, directions=[
+    settings_ = config(harbor={"approved_images": ["b:1"]})
+    store = run_at(tmp_path, settings_, directions=[
         {"id": "ops", "title": "ops", "brief": "operators", "count": 3}], target=3)
     with pytest.raises(ConfigError, match='give it `"source": "import"`'):
-        await kernel.import_tasks(store, settings, "ops", benchmark(tmp_path), "b:1")
+        await kernel.import_tasks(store, settings_, "ops", benchmark(tmp_path), "b:1")
 
 
 async def test_import_refuses_an_unapproved_base_before_writing_anything(tmp_path):
-    settings = config(harbor={"approved_images": ["b:1"]})
-    store = run_at(tmp_path, settings, directions=[
+    settings_ = config(harbor={"approved_images": ["b:1"]})
+    store = run_at(tmp_path, settings_, directions=[
         {"id": "ops", "title": "ops", "brief": "operators", "count": 3, "source": "import"}], target=3)
     with pytest.raises(ConfigError, match="is not approved"):
-        await kernel.import_tasks(store, settings, "ops", benchmark(tmp_path), "nope:1")
+        await kernel.import_tasks(store, settings_, "ops", benchmark(tmp_path), "nope:1")
     assert not (store.workspace("ops") / "tasks").exists()
 
 
 def test_an_imported_direction_gets_no_producer(tmp_path):
-    """Its tasks come from a benchmark; the next version gives it producers of its own."""
     from trajevo.production.assignments import plan_next
-    settings = config()
-    store = run_at(tmp_path, settings, directions=[
+    settings_ = config()
+    store = run_at(tmp_path, settings_, directions=[
         {"id": "ops", "title": "ops", "brief": "operators", "count": 3, "source": "import"},
         {"id": "other", "title": "other", "brief": "written here", "count": 3}], target=6)
-    planned = plan_next(store, settings, free=4)
+    planned = plan_next(store, settings_, free=4)
     assert {item["direction"] for item in planned} == {"other"}
 
 
@@ -275,33 +315,31 @@ FAILED = {"graded": True, "passed": False, "score": 0}
 
 async def imported_run(tmp_path, monkeypatch, outcomes, names=("10_Relu", "11_Sigmoid")):
     from trajevo.production.submit import Submission
-    settings = config(harbor={"approved_images": ["kernel-base:cann8"]})
-    store = run_at(tmp_path, settings, directions=[
+    settings_ = config(harbor={"approved_images": ["kernel-base:cann8"]})
+    store = run_at(tmp_path, settings_, directions=[
         {"id": "ops", "title": "ops", "brief": "operators", "count": 2, "source": "import"}], target=2)
-    sub = Submission(store, settings)
+    sub = Submission(store, settings_)
     jobs = Jobs(monkeypatch, sub, outcomes)
     reports = []
     for operator in kernel.operators(benchmark(tmp_path, names=names)):
-        task = kernel.package(operator, store.workspace("ops") / "tasks", "kernel-base:cann8", ASSETS, settings)
+        task = kernel.package(operator, store.workspace("ops") / "tasks", "kernel-base:cann8", ASSETS, settings_)
         reports.append(await sub.submit("ops", task))
     return store, jobs, reports
 
 
 async def test_an_imported_problem_is_judged_without_a_reference_run(tmp_path, monkeypatch):
-    """Nobody holds a correct kernel for a thousand operators; getting them is what the run is for."""
     _, jobs, reports = await imported_run(tmp_path, monkeypatch,
                                           {"nop": FAILED, "solver-001": PASSED}, names=("10_Relu",))
     assert reports[0]["status"] == "accepted"
-    assert jobs.bought == ["nop", "solver-001"]  # the reference is never run, because there is none
+    assert jobs.bought == ["nop", "solver-001"]
     assert reports[0]["oracle"]["skipped"] == "imported problem: no reference solution"
 
 
 async def test_doing_nothing_must_still_fail_an_imported_problem(tmp_path, monkeypatch):
-    """It is what proves the judging is not giving marks away, now that no reference is run."""
     _, jobs, reports = await imported_run(tmp_path, monkeypatch,
                                           {"nop": PASSED, "solver-001": PASSED}, names=("10_Relu",))
     assert reports[0]["status"] == "rejected"
-    assert "solver-001" not in jobs.bought  # nothing more is bought once the judging looks broken
+    assert "solver-001" not in jobs.bought
 
 
 async def test_an_imported_problem_still_needs_the_solver_to_deliver(tmp_path, monkeypatch):
@@ -311,25 +349,20 @@ async def test_an_imported_problem_still_needs_the_solver_to_deliver(tmp_path, m
 
 
 async def test_one_benchmarks_problems_do_not_refuse_each_other(tmp_path, monkeypatch):
-    """They resemble each other by construction, so the check for a repeated request would refuse
-    the benchmark after its first task."""
     _, _, reports = await imported_run(tmp_path, monkeypatch, {"nop": FAILED, "solver-001": PASSED})
     assert [report["status"] for report in reports] == ["accepted", "accepted"]
     assert all("siblings" not in report for report in reports)
 
 
 async def test_a_task_a_producer_wrote_is_still_checked_against_its_siblings(tmp_path, monkeypatch):
-    """Skipping that check is about imported problems, not about this run being lenient."""
     from trajevo.production.submit import Submission
-    settings = config(harbor={"approved_images": ["kernel-base:cann8"]})
-    store = run_at(tmp_path, settings, directions=[
+    settings_ = config(harbor={"approved_images": ["kernel-base:cann8"]})
+    store = run_at(tmp_path, settings_, directions=[
         {"id": "ops", "title": "ops", "brief": "operators", "count": 2, "source": "import"}], target=2)
-    sub = Submission(store, settings)
+    sub = Submission(store, settings_)
     Jobs(monkeypatch, sub, {"oracle": PASSED, "nop": FAILED, "solver-001": PASSED})
     operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
-    task = kernel.package(operator, store.workspace("ops") / "tasks", "kernel-base:cann8", ASSETS, settings)
-    # As a producer would have written it: no marker, a reference solution, and no copy of the
-    # problem under tests/ (which is what the marker justifies).
+    task = kernel.package(operator, store.workspace("ops") / "tasks", "kernel-base:cann8", ASSETS, settings_)
     (task / "trajevo.json").unlink()
     for copied in ("tests/task", f"tests/{kernel.EVAL_DIR}", f"environment/{kernel.EVAL_DIR}"):
         shutil.rmtree(task / copied)
@@ -339,19 +372,7 @@ async def test_a_task_a_producer_wrote_is_still_checked_against_its_siblings(tmp
     assert "siblings" in report and report["oracle"].get("skipped") is None
 
 
-def test_the_judging_scripts_travel_with_the_task(tmp_path):
-    """So the image needs nothing prepared in it: a requirement that can only be checked on the
-    machine with the accelerators fails late and reads as the agent's fault."""
-    operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
-    task = kernel.package(operator, tmp_path / "tasks", "whatever:1", ASSETS, settings("whatever:1"))
-    for side in ("environment", "tests"):
-        for name in ("evaluate_ascendc.sh", "verification_ascendc.py", "validate_ascendc_impl.py"):
-            assert (task / side / kernel.EVAL_DIR / name).is_file()
-
-
 def test_the_verifier_entry_point_runs_beside_its_own_files(tmp_path):
-    """Harbor uploads the directory wherever the environment's workspace is, so nothing may assume
-    an absolute path."""
     operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
     task = kernel.package(operator, tmp_path / "tasks", "cann:8", ASSETS, settings())
     entry = (task / "tests/test.sh").read_text()
@@ -359,8 +380,6 @@ def test_the_verifier_entry_point_runs_beside_its_own_files(tmp_path):
     assert "/tests" not in entry
 
 
-# A reference that derives its case file from its own filename, as 161 of the benchmark's do. The
-# verifier requires the reference to be called `model.py`, so the rename changes what it asks for.
 DERIVED = REFERENCE.replace(
     'json_path = os.path.join(os.path.dirname(__file__), "10_Relu.json")',
     "json_path = os.path.join(os.path.dirname(__file__),\n"
@@ -383,8 +402,6 @@ def opened_case_file(model: Path) -> Path | None:
             raise Opened()
         return real_open(file, *args, **kwargs)
 
-    # The benchmark's references import torch at the top; what is under test is only which path
-    # they open, so a stand-in that accepts anything gets them that far without it.
     stub = types.ModuleType("torch")
     stub.__getattr__ = lambda name: (lambda *a, **k: None)  # type: ignore[attr-defined]
     stub.nn = types.ModuleType("torch.nn")
@@ -408,9 +425,9 @@ def opened_case_file(model: Path) -> Path | None:
     return seen[0] if seen else None
 
 
-def test_a_reference_that_derives_its_case_file_still_finds_it(tmp_path):
-    """Renaming the reference to `model.py` changes what such a reference asks for, so the one case
-    file is written under both names."""
+def test_a_reference_that_derives_its_case_file_still_finds_it_in_verifier(tmp_path):
+    """The verifier renames the reference to `model.py` and places the prepared suite under both
+    `<op>.json` and `model.json` inside `tests/task/`."""
     directory = tmp_path / "level0"
     directory.mkdir()
     (directory / "10_Relu.py").write_text(DERIVED, encoding="utf-8")
@@ -418,31 +435,31 @@ def test_a_reference_that_derives_its_case_file_still_finds_it(tmp_path):
     operator = kernel.operators(directory)[0]
     assert opened_case_file(operator.reference).name == "10_Relu.json"
     task = kernel.package(operator, tmp_path / "tasks", "b:1", ASSETS, settings("b:1"))
-    wanted = opened_case_file(task / "environment" / kernel.REFERENCE)
-    assert wanted.name == "model.json" and wanted.is_file()  # the rename, served
-    assert (task / "environment/10_Relu.json").is_file()     # and the name most references use
+    wanted = opened_case_file(task / "tests/task" / kernel.REFERENCE)
+    assert wanted.name == "model.json" and wanted.is_file()
+    assert (task / "tests/task/10_Relu.json").is_file()
 
 
-def test_a_case_file_under_another_name_is_shipped_as_it_is(tmp_path):
-    """Some references read a differently named file holding a different set of cases. Writing our
-    own file under that name would judge the operator on cases it never asked for."""
+def test_a_case_file_under_another_name_is_expanded_for_the_verifier_only(tmp_path):
+    """References like `6_AngleV2.py` read `AngleV2.json` rather than `6_AngleV2.json`. The
+    prepared suite expands the file the reference actually reads and ships it only to `tests/task/`."""
     directory = tmp_path / "level1"
     directory.mkdir()
     (directory / "6_AngleV2.py").write_text(
         REFERENCE.replace('"10_Relu.json"', '"AngleV2.json"'), encoding="utf-8")
     (directory / "6_AngleV2.json").write_text(CASES * 27, encoding="utf-8")
-    (directory / "AngleV2.json").write_text(CASES * 10, encoding="utf-8")  # what it actually reads
+    (directory / "AngleV2.json").write_text(
+        '{"inputs": [{"name": "x", "type": "tensor", "required": true, "dtype": "int32", "shape": [4, 8]}]}\n' * 3,
+        encoding="utf-8")
     operator = kernel.operators(directory)[0]
     assert [p.name for p in operator.also] == ["AngleV2.json"] and not operator.absent
     task = kernel.package(operator, tmp_path / "tasks", "b:1", ASSETS, settings("b:1"))
-    for side in ("environment", "tests/task"):
-        shipped = (task / side / "AngleV2.json").read_text()
-        assert len(shipped.splitlines()) == 10, "its own cases, not ours under its name"
+    assert not (task / "environment/AngleV2.json").exists()
+    shipped = (task / "tests/task/AngleV2.json").read_text()
+    assert "int32" in shipped and "float16" not in shipped
 
 
 def test_a_problem_whose_cases_are_nowhere_is_refused_rather_than_judged(tmp_path):
-    """Judged as a task it would read as the solver being unable to write a kernel, which is not
-    what went wrong: the benchmark is missing the file its own reference reads."""
     directory = tmp_path / "level1"
     directory.mkdir()
     (directory / "11_CircularPad.py").write_text(
@@ -454,7 +471,6 @@ def test_a_problem_whose_cases_are_nowhere_is_refused_rather_than_judged(tmp_pat
     broken = [o for o in found if o.absent]
     assert [o.name for o in broken] == ["11_CircularPad"]
     assert broken[0].absent == ("CircularPad.json",)
-    # Taking the directory leaves it out; naming it says why.
     assert [o.name for o in kernel.chosen(found, None, None)] == ["10_Relu"]
     with pytest.raises(ConfigError, match="11_CircularPad cannot run: its reference reads CircularPad.json"):
         kernel.chosen(found, ["11_CircularPad"], None)

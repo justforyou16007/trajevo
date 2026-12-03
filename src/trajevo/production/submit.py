@@ -199,11 +199,10 @@ class Submission:
         if track == "harness":
             check = check_harness_task(task, prepared["environment_dir"], index, self.config.leakage)
         else:
-            # An imported problem shows the agent the reference it is judged against, and keeps an
-            # unalterable copy under `tests/`: that copy is the same public text, not a leaked secret.
-            # The problem it showed the agent, and the tooling both sides use: public by design,
-            # kept under `tests/` only so the agent cannot edit what judges it.
-            public = ("tests/task", "tests/eval") if (meta or {}).get("imported") else ()
+            # An imported problem shows the agent the reference `Model` it is judged against and
+            # the AST degradation check, and keeps unalterable copies under `tests/`: those two are
+            # public by design, while the prepared test suite (`tests/task/*.json`) stays private.
+            public = ("tests/task/model.py", "tests/eval/validate_ascendc_impl.py") if (meta or {}).get("imported") else ()
             check = check_task(task, index, self.config.leakage, public_paths=public)
             # The base images it builds on are what its agent sees too, whoever made them.
             from trajevo.production.library import run_bases

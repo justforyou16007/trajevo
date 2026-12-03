@@ -22,6 +22,10 @@ Changes gather under `[Unreleased]`; a release is one `Release X.Y.Z` commit, ta
 ## [Unreleased]
 
 ### Changed
+- **算子题的隐藏测试集在出题准备阶段一次构造并绑定算子复用，且按 CANN Bench 规则验证**：
+  - 准备任务（`trajevo import`）时，在 `production/kernel_cases.py` 中对已有算子按 CANN Bench（arXiv:2607.20518）构造隐藏测试集：保留算子原有前置约束的基础上，补充质数非对齐尾块尺寸与 7 种值域分布（含对称小值、类型最大有限边界、展平首尾 ±Inf/NaN 注入），去重后写入 `.trajevo/kernel_cases/<op>/` 与算子绑定，后续运行直接复用，不反馈给任何出题 agent。
+  - 彻底隔离 solver 输入：solver 工作区只拿到剥离了 `.json` 读取逻辑的纯净 PyTorch `Model` 定义和静态退化检测脚本，没有任何测试用例数据；`instruction.md` 仅告知算子支持的维度与类型范围，并指引 solver 自行设计多样化测试做可靠性自检。
+  - 验证器（`resources/kernel/measure.py`、`cases.py`、`compare.py`）先在 NPU 上用参考实现预跑剔除自身异常的坏用例，再逐个 case 独立 `try` 对比 NPU 同精度输出：浮点采用 `mean(e) < τ` 且 `max(e) < 10τ`，空张量与全非有限张量不计入有效通过证据，拒绝全空套件混过关。
 - **一条作业队列管住所有 Harbor 作业**，不管它起的是本机 docker 容器还是 provider 起的环境：两者
   抢的是同一批机器，分成两个上限的话各自都满足、加起来却是机器数的两倍。上限还是
   `trajevo load --harbor N`（初值 `harbor.concurrency`）。队列不是一条队伍而是一组位置——作业按
