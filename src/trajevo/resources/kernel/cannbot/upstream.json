@@ -1,0 +1,53 @@
+{
+  "cannbot_skills": {
+    "repository": "https://gitcode.com/cann/cannbot-skills",
+    "commit": "fd4c2b185bcadd8e576d0f1ec6d06c11cc9d91b6",
+    "ops_skills": [
+      "npu-arch",
+      "ascendc-env-check",
+      "ascendc-api-best-practices",
+      "ascendc-docs-search",
+      "ascendc-tiling-design",
+      "ascendc-crash-debug",
+      "ascendc-perf-optimize",
+      "ascendc-precision-debug",
+      "ops-profiling",
+      "tilelang-op-design",
+      "tilelang-op-develop",
+      "tilelang-op-test-design",
+      "tilelang-perf-optimization",
+      "tilelang-performance-best-practices",
+      "tilelang-api-best-practices",
+      "tilelang-programming-model-guide"
+    ],
+    "community_ops_skills": [
+      "tilelang2ascend-operator-project-init",
+      "tilelang2ascend-precision-tuning",
+      "tilelang2ascend-tilelang-designer",
+      "tilelang2ascend-trace-recorder",
+      "tilelang2ascend-translator"
+    ],
+    "excluded_skills": [
+      "tilelang2ascend-case-simplifier"
+    ]
+  },
+  "cannbot_plugin": {
+    "repository": "https://gitcode.com/cann/cannbot",
+    "commit": "db46a96bc2178757313497f124d9f99e81f44415",
+    "plugin": "plugins-community/tilelang2ascendc-ops-generator",
+    "local_skills": [
+      "tilelang2ascendc-knowledge",
+      "ascendc-testcase-design"
+    ]
+  },
+  "dataset_distillation": {
+    "repository": "https://github.com/lvyou19/AscendOpGenSFT",
+    "commit": "0901a56295e6eec8074838ba467968ccd7c2ffae",
+    "path": "dataset_distillation",
+    "omitted_phases": [
+      "Phase 2: 测试用例精简 (replaced by Phase 2: 自测用例设计 via ascendc-testcase-design)",
+      "Phase 6: 预置全量用例恢复验证 (replaced by Phase 6: 白盒分支补充与严格精度自测验收 via ascendc-testcase-design)"
+    ]
+  },
+  "license": "LICENSE.cannbot-skills"
+}

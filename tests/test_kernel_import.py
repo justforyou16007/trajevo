@@ -89,17 +89,26 @@ def test_a_package_is_a_native_harbor_task(tmp_path):
 
 
 def test_the_agent_receives_no_test_data_or_verifier_harness(tmp_path):
-    """Anti-hacking: the agent gets only the clean `Model` specification and AST fallback check,
-    while the verifier holds the full reference, prepared test suite, and CANN Bench scripts."""
+    """Anti-hacking: the agent gets the synchronized CANNBot workflow, stripped `Model`
+    specification, and AST fallback check, with zero benchmark `.json` test cases, while the
+    verifier holds the full reference, prepared test suite, and CANN Bench scripts."""
     operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
     task = kernel.package(operator, tmp_path / "tasks", "cann:8", ASSETS, settings())
 
-    # Agent workspace must have zero `.json` test files and stripped `model.py`.
-    assert not list((task / "environment").rglob("*.json"))
+    # Agent workspace may hold `.claude/settings.json` for CANNBot's PreToolUse hook, but zero
+    # `.json` test case files anywhere under `environment/`, and `model.py` has all loaders stripped.
+    json_files = [p.relative_to(task / "environment").as_posix()
+                  for p in (task / "environment").rglob("*.json")]
+    assert json_files == [".claude/settings.json"]
     agent_model = (task / "environment/model.py").read_text()
     assert "class Model" in agent_model
     assert "get_input_groups" not in agent_model
     assert ".json" not in agent_model
+    assert (task / "environment/CLAUDE.md").is_file()
+    assert (task / "environment/.claude/agents/tilelang2ascendc-kernel-generator.md").is_file()
+    assert (task / "environment/.claude/hooks/skill_script_hook.py").is_file()
+    assert (task / "environment/.claude/workflows/kernel-generalization.md").is_file()
+    assert (task / "environment/.claude/workflows/templates/design-template.md").is_file()
     assert (task / "environment" / kernel.EVAL_DIR / "validate_ascendc_impl.py").is_file()
     assert not (task / "environment" / kernel.EVAL_DIR / "evaluate_ascendc.sh").exists()
     assert not (task / "environment" / kernel.EVAL_DIR / "verification_ascendc.py").exists()
@@ -153,15 +162,182 @@ def test_only_sources_are_collected_never_the_agents_build(tmp_path):
     assert "build" in kernel_artifact["exclude"] and "dist" in kernel_artifact["exclude"]
 
 
-def test_instruction_guides_self_verification_without_leaking_test_cases(tmp_path):
+def test_instruction_and_cannbot_sync_dataset_distillation_with_self_test_phases_and_skill(tmp_path):
+    """Synchronize instruction and CANNBot workflow with `AscendOpGenSFT/dataset_distillation` and
+    `cannbot-skills`, omitting external case simplification/restoration while registering the unified
+    `ascendc-testcase-design` skill in both producer (`出题`) and solver (`生成`) environments and
+    documenting Phase 2 (blackbox self-test design) & Phase 6 (whitebox + strict precision gate)."""
+    import re
+    import subprocess
+    import tarfile
+
+    from trajevo.agents.deployment import ADOPT_SKILLS, BUILD_SKILLS, DERIVE_SKILLS
+
+    # 1) Registered in all producer (`出题`) sessions
+    for session_skills in (BUILD_SKILLS, DERIVE_SKILLS, ADOPT_SKILLS):
+        assert "ascendc-testcase-design" in session_skills
+    producer_skill = ASSETS / "skills/ascendc-testcase-design"
+    assert (producer_skill / "SKILL.md").is_file()
+    assert (producer_skill / "scripts/coverage_check.py").is_file()
+    assert (producer_skill / "scripts/expand_cannbench_cases.py").is_file()
+    assert (producer_skill / "scripts/verify_cannbench_precision.py").is_file()
+
     operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
     task = kernel.package(operator, tmp_path / "tasks", "cann:8", ASSETS, settings())
     told = (task / "instruction.md").read_text()
+    claude_md = (task / "environment/CLAUDE.md").read_text()
+    subagent_md = (task / "environment/.claude/agents/tilelang2ascendc-kernel-generator.md").read_text()
+    generalize_md = (task / "environment/.claude/workflows/kernel-generalization.md").read_text()
+
     assert "borrow" not in told and "gpuctl" not in told
-    assert "10_Relu.json" not in told and "evaluate_ascendc.sh" not in told
+    assert "10_Relu.json" not in told
+    assert "使用当前agent生成ascendC算子" in told
     assert "No test dataset is provided" in told
     assert "validate_ascendc_impl.py" in told
     assert "Unaligned tail tiles" in told
+
+    # Anti-hacking: external test-case simplification (`测试用例精简` / `case-simplifier`) and
+    # `.json.bak` full-case restoration (`全量用例验证` / `全量验证`) must never appear.
+    forbidden = re.compile(
+        r"测试用例精简|Case\s*精简|全量用例验证|全量验证|"
+        r"case-simplifier|\.json\.bak\.json|restore.*\.bak|ops-lab/"
+    )
+    for label, text in (
+        ("instruction.md", told),
+        ("CLAUDE.md", claude_md),
+        ("subagent.md", subagent_md),
+        ("kernel-generalization.md", generalize_md),
+    ):
+        match = forbidden.search(text)
+        assert match is None, f"{label} contains forbidden text: {match.group(0)!r}"
+
+    # Explicit operator testing rules + Phase 2 & Phase 6 self-test phases in CLAUDE.md and subagent.md
+    assert "## 算子测试与验收规范" in claude_md
+    assert "Phase 2: 黑盒自测用例设计" in claude_md
+    assert "Phase 6: 白盒分支补充与严格精度验收" in claude_md
+    assert "## Phase 2: 黑盒自测用例设计" in subagent_md
+    assert "## Phase 6: 白盒分支补充与严格精度终验" in subagent_md
+    assert "verify_cannbench_precision.py" in claude_md and "verify_cannbench_precision.py" in subagent_md
+
+    # Verify migrated `cannbot-skills` names and `.claude/skills/<skill-name>` paths are used.
+    for skill_name in (
+        "ascendc-testcase-design",
+        "tilelang-op-test-design",
+        "tilelang2ascend-operator-project-init",
+        "tilelang2ascend-tilelang-designer",
+        "tilelang2ascend-translator",
+        "tilelang2ascend-precision-tuning",
+        "tilelang2ascend-trace-recorder",
+        "ops-profiling",
+        "ascendc-precision-debug",
+        "npu-arch",
+        "tilelang-op-design",
+        "tilelang-op-develop",
+        "tilelang-perf-optimization",
+    ):
+        assert skill_name in subagent_md
+        assert f".claude/skills/{skill_name}" in claude_md or f".claude/skills/{skill_name}" in subagent_md
+
+    # Verify the bundled `skills.tar.gz` holds `tilelang-op-test-design` + `ascendc-testcase-design`
+    # and still excludes `case-simplifier`.
+    bundle = ASSETS / "kernel/cannbot/skills.tar.gz"
+    assert bundle.is_file()
+    with tarfile.open(bundle, "r:gz") as archive:
+        names = set(archive.getnames())
+    assert not any("case-simplifier" in n for n in names)
+    assert "ops/npu-arch/SKILL.md" in names
+    assert "ops/tilelang-op-test-design/SKILL.md" in names
+    assert "ops/tilelang-op-test-design/Ascend910/scripts/coverage_check.py" in names
+    assert "ops/ops-profiling/scripts/msprof_profile_run.sh" in names
+    assert "ops/tilelang-op-design/references/BlockLevelDesign.md" in names
+    assert "ops/tilelang-op-develop/references/coding-conventions.md" in names
+    assert "ops/tilelang-perf-optimization/references/performance-antipatterns.md" in names
+    assert "community/ops/tilelang2ascend-translator/scripts/evaluate_ascendc.sh" in names
+    assert "community/ops/tilelang2ascend-tilelang-designer/scripts/evaluate_tilelang.sh" in names
+    assert "local/tilelang2ascendc-knowledge/SKILL.md" in names
+    assert "local/ascendc-testcase-design/SKILL.md" in names
+    assert "local/ascendc-testcase-design/scripts/expand_cannbench_cases.py" in names
+    assert "local/ascendc-testcase-design/scripts/verify_cannbench_precision.py" in names
+
+    # Functional smoke check: `expand_cannbench_cases.py` produces synchronized 1D-5D prime
+    # unaligned shapes, medium-scale (>=1e7) stress case, 7 value distributions, and checks the
+    # >=50% 512B unaligned ratio (`--strict-ratio`).
+    base_jsonl = tmp_path / "base_cases.jsonl"
+    out_jsonl = tmp_path / "self_test_cases.jsonl"
+    base_jsonl.write_text(
+        '{"inputs": [{"name": "x", "type": "tensor", "dtype": "float16", "shape": [256]}]}\n'
+        '{"inputs": [{"name": "x", "type": "tensor", "dtype": "float16", "shape": [2, 2, 2, 2, 256]}]}\n',
+        encoding="utf-8",
+    )
+    done = subprocess.run(
+        [
+            sys.executable,
+            str(producer_skill / "scripts/expand_cannbench_cases.py"),
+            str(base_jsonl),
+            "-o",
+            str(out_jsonl),
+            "--strict-ratio",
+            "--print-loader",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    expanded_rows = [json.loads(line) for line in out_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert {"default", "symmetric_small", "type_boundary", "special_values"} <= {
+        r["trajevo_range"] for r in expanded_rows
+    }
+    shapes = [r["inputs"][0]["shape"] for r in expanded_rows]
+    assert [1009] in shapes
+    assert any(len(sh) == 5 and sh[-1] == 1009 for sh in shapes)
+    assert any(
+        (sh[0] if len(sh) == 1 else sh[0] * sh[-1]) >= 10_000_000
+        or (__import__("math").prod(sh) >= 10_000_000)
+        for sh in shapes
+    )
+    assert "512B unaligned ratio:" in done.stdout
+    assert "def get_input_groups():" in done.stdout
+
+    # Coupled multi-input all-aligned suite must trigger `--strict-ratio` failure warning.
+    coupled_jsonl = tmp_path / "coupled.jsonl"
+    coupled_out = tmp_path / "coupled_out.jsonl"
+    coupled_jsonl.write_text(
+        '{"inputs": [{"name": "a", "type": "tensor", "dtype": "float16", "shape": [64, 256]}, '
+        '{"name": "b", "type": "tensor", "dtype": "float16", "shape": [256, 256]}]}\n',
+        encoding="utf-8",
+    )
+    coupled_done = subprocess.run(
+        [
+            sys.executable,
+            str(producer_skill / "scripts/expand_cannbench_cases.py"),
+            str(coupled_jsonl),
+            "-o",
+            str(coupled_out),
+            "--strict-ratio",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert coupled_done.returncode == 1 and "WARNING: 512B unaligned ratio is below target" in coupled_done.stdout
+
+    annotated_model = tmp_path / "annotated_model.py"
+    annotated_model.write_text(
+        (task / "environment/model.py").read_text(encoding="utf-8")
+        + "\nCOVERAGE_CATEGORY = 'Activation'\n"
+        + "COVERAGE_MANIFEST = {\n"
+        + "    'D-DTYPE-fp16': 2, 'D-SHAPE-ALIGNED': 1, 'D-SHAPE-EDGE': 1,\n"
+        + "    'D-VALRANGE-S': 1, 'D-VALRANGE-M': 1, 'D-VALRANGE-L': 1, 'D-VALRANGE-ASYM': 1,\n"
+        + "    'D-SPECIAL-INF': 1, 'D-SPECIAL-NAN': 1, 'D-SPECIAL-ZERO': 1, 'D-SPECIAL-DBOUND': 1,\n"
+        + "    'D-EXC-DTYPE': 1, 'D-EXC-SHAPE': 1,\n"
+        + "}\n",
+        encoding="utf-8",
+    )
+    cov_res = subprocess.run(
+        [sys.executable, str(producer_skill / "scripts/coverage_check.py"), str(annotated_model)],
+        capture_output=True,
+        text=True,
+    )
+    assert cov_res.returncode == 0, cov_res.stdout + cov_res.stderr
 
 
 def test_the_case_data_says_how_its_output_is_compared(tmp_path):

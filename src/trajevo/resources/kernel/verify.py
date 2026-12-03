@@ -57,7 +57,27 @@ def run(argv: list[str], timeout: float) -> tuple[int, str]:
     return done.returncode, (done.stdout or "") + (done.stderr or "")
 
 
-def assemble(work: Path) -> str | None:
+def find_delivered_root(operator: str = "") -> Path | None:
+    """Locate the directory holding `model_new_ascendc.py` and `kernel/`.
+
+    Checks `TRAJEVO_ARTIFACTS` (`/logs/artifacts`) first, and when no explicit `TRAJEVO_ARTIFACTS`
+    override is set, also checks Harbor's separate-verifier workspace (`Path.cwd()`, where
+    relative task artifacts re-materialize)."""
+    candidates = [ARTIFACTS]
+    if operator:
+        candidates.append(ARTIFACTS / operator)
+    if "TRAJEVO_ARTIFACTS" not in os.environ:
+        cwd = Path.cwd()
+        if operator:
+            candidates.append(cwd / operator)
+        candidates.append(cwd)
+    for root in candidates:
+        if all((root / name).exists() for name in DELIVERED):
+            return root
+    return None
+
+
+def assemble(work: Path, operator: str = "") -> str | None:
     """The directory the upstream scripts expect: the reference model and its cases beside the
     implementation the agent wrote. Returns why it cannot be built, or None."""
     work.mkdir(parents=True, exist_ok=True)
@@ -67,12 +87,15 @@ def assemble(work: Path) -> str | None:
     shutil.copy2(TASK / "model.py", work / "model.py")
     for case in cases:
         shutil.copy2(case, work / case.name)
-    missing = [name for name in DELIVERED if not (ARTIFACTS / name).exists()]
-    if missing:
-        return f"the agent delivered no {', '.join(missing)}"
-    shutil.copy2(ARTIFACTS / "model_new_ascendc.py", work / "model_new_ascendc.py")
+    delivered = find_delivered_root(operator)
+    if delivered is None:
+        missing = [name for name in DELIVERED if not (ARTIFACTS / name).exists()]
+        return f"the agent delivered no {', '.join(missing or DELIVERED)}"
+    shutil.copy2(delivered / "model_new_ascendc.py", work / "model_new_ascendc.py")
     # Only sources: whatever the agent built is rebuilt here, so its own build output is not read.
-    shutil.copytree(ARTIFACTS / "kernel", work / "kernel",
+    if (work / "kernel").exists():
+        shutil.rmtree(work / "kernel")
+    shutil.copytree(delivered / "kernel", work / "kernel",
                     ignore=shutil.ignore_patterns("build", "dist", "*.so", "*.whl", "*.egg-info"))
     if not any(path.is_file() for path in (work / "kernel").rglob("*")):
         return "the agent delivered an empty kernel directory"
@@ -202,7 +225,7 @@ def main() -> int:
         return INFRASTRUCTURE
     work = Path(os.environ.get("TRAJEVO_WORK", "/tmp/judge")) / operator
     try:
-        if problem := assemble(work):
+        if problem := assemble(work, operator):
             write(False, problem)  # the agent delivered nothing to judge: a failed task, not a broken one
             print(problem)
             return 0

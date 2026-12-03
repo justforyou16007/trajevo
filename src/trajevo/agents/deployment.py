@@ -30,9 +30,9 @@ RUNTIME_IMAGE = "trajevo-runtime:24.04"
 LOG_GROUPS = {"producer": "sessions", "desk": "sessions"}
 MOUNTS = ("/config", "/records/sessions", "/records/trials")
 # Build assignments read the reference and collect material; derive assignments work offline.
-BUILD_SKILLS = ("produce", "harness-task", "harbor-task", "collect", "task-texts")
-DERIVE_SKILLS = ("derive", "harness-task", "harbor-task")
-ADOPT_SKILLS = ("adopt", "harness-task", "harbor-task")
+BUILD_SKILLS = ("produce", "harness-task", "harbor-task", "ascendc-testcase-design", "collect", "task-texts")
+DERIVE_SKILLS = ("derive", "harness-task", "harbor-task", "ascendc-testcase-design")
+ADOPT_SKILLS = ("adopt", "harness-task", "harbor-task", "ascendc-testcase-design")
 
 
 def free_port() -> int:

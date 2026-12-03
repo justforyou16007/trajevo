@@ -1,0 +1,27 @@
+{
+  "cannbot_skills": {
+    "repository": "https://gitcode.com/cann/cannbot-skills",
+    "commit": "fd4c2b185bcadd8e576d0f1ec6d06c11cc9d91b6",
+    "files": [
+      "ops/tilelang-op-test-design/Ascend910/references/coverage-matrix.md",
+      "ops/tilelang-op-test-design/Ascend910/references/operator-category.md",
+      "ops/tilelang-op-test-design/Ascend910/scripts/coverage_check.py",
+      "ops/ascendc-st-design/references/correlated-inputs.md",
+      "ops/ascendc-st-design/references/empty-tensor-guide.md"
+    ]
+  },
+  "cannbot": {
+    "repository": "https://gitcode.com/cann/cannbot",
+    "commit": "db46a96bc2178757313497f124d9f99e81f44415",
+    "files": [
+      "plugins-official/ops-direct-invoke/skills/custom-skills/repo-guide/cannbench/references/blackbox-design.md",
+      "plugins-official/ops-direct-invoke/skills/custom-skills/repo-guide/cannbench/references/whitebox-design.md",
+      "plugins-official/ops-direct-invoke/skills/custom-skills/repo-guide/cannbench/references/precision-and-perf.md"
+    ]
+  },
+  "trajevo_synchronized": [
+    "scripts/expand_cannbench_cases.py",
+    "scripts/verify_cannbench_precision.py"
+  ],
+  "license": "LICENSE.cannbot-skills"
+}

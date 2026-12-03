@@ -118,8 +118,10 @@ def leased_environment(config: Config) -> tuple[dict, dict[str, str]]:
     if not sandbox.url:
         return dict(config.harbor.environment), {}
     source = ASSETS / "harbor"
+    skills = config.kernel.skills_dir or str(ASSETS / "kernel/cannbot/skills.tar.gz")
     env = {"TRAJEVO_SANDBOX_URL": sandbox.url, "TRAJEVO_SANDBOX_IMAGE": sandbox.image,
            "TRAJEVO_SANDBOX_WORKDIR": sandbox.workdir,
+           "TRAJEVO_SANDBOX_SKILLS": str(Path(skills).expanduser()),
            "TRAJEVO_SANDBOX_SSH_OPTS": " ".join(sandbox.ssh_options),
            "TRAJEVO_SANDBOX_INSTALL": "\n".join(sandbox.install),
            "TRAJEVO_SANDBOX_CREATE": json.dumps(sandbox.create_fields),

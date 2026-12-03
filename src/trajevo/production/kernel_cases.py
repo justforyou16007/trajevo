@@ -51,6 +51,7 @@ PRIME_SHAPES_BY_RANK: dict[int, tuple[list[int], ...]] = {
     2: ([37, 1021], [67, 1537]),
     3: ([7, 19, 1009],),
     4: ([3, 5, 11, 1021],),
+    5: ([2, 3, 5, 7, 1009],),
 }
 
 ELEMENT_BYTES: dict[str, int] = {
@@ -219,8 +220,12 @@ def _synthesise_unaligned_prime_rows(rows: list[dict]) -> list[dict]:
     ranks = [rk for rk in observed_ranks if rk in PRIME_SHAPES_BY_RANK] or [1, 2]
 
     candidates: list[list[int]] = []
-    for rk in ranks:
-        candidates.extend(PRIME_SHAPES_BY_RANK[rk])
+    max_per_rank = max(len(PRIME_SHAPES_BY_RANK[rk]) for rk in ranks)
+    for slot in range(max_per_rank):
+        for rk in ranks:
+            if slot < len(PRIME_SHAPES_BY_RANK[rk]):
+                candidates.append(PRIME_SHAPES_BY_RANK[rk][slot])
+    needed = max(needed, len(ranks))
 
     added: list[dict] = []
     for idx in range(needed):
@@ -240,10 +245,12 @@ def _pick_float_representatives(rows: list[dict]) -> list[tuple[int, dict]]:
     CANN Bench's value-range table is applied without multiplying the whole file 8x."""
     chosen: list[tuple[int, dict]] = []
     seen_dtypes: set[str] = set()
-    # Prefer rows with >= 8 elements so head/tail ±Inf/NaN placement has room for interior elements.
+    # Prefer unaligned rows with >= 8 elements so value-range expansion exercises tail tiles
+    # (e.g. ±Inf/NaN at the flattened tail) and keeps the suite's >= 50% 512B unaligned ratio.
     ordered = sorted(
         enumerate(rows),
         key=lambda pair: (
+            0 if _is_unaligned_512b(pair[1]) else 1,
             0 if any(math.prod(s["shape"]) >= 8 for s in _tensor_specs(pair[1]) if s["shape"]) else 1,
             pair[0],
         ),

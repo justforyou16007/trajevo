@@ -94,3 +94,123 @@ def test_ssh_never_prompts_and_never_talks_over_the_command():
     assert '"-o", "BatchMode=yes"' in ssh
     assert ssh.index("BatchMode=yes") < ssh.index("SSH_OPTS")  # cannot be overridden
     assert ssh.index("SSH_OPTS") < ssh.index("LogLevel=ERROR")  # this one can
+
+
+async def test_leased_environment_uploads_environment_provisions_skills_and_resolves_paths(
+    tmp_path, monkeypatch
+):
+    """End-to-end runtime check of `LeasedEnvironment` with a fake `harbor.environments.base` and
+    local `sh -c` runner:
+    - `start()` expands `~/workspace` on the remote host, uploads `environment/`, and provisions
+      `cannbot-skills` into `.claude/skills/`, `ops/`, and `community/ops/` (with `case-simplifier`
+      excluded).
+    - Relative paths in `upload_file`, `download_file`, and `download_dir` resolve against `workdir`
+      rather than `/`.
+    """
+    import importlib.util
+    import types
+
+    fake_harbor = types.ModuleType("harbor")
+    fake_envs = types.ModuleType("harbor.environments")
+    fake_base = types.ModuleType("harbor.environments.base")
+
+    class ExecResult:
+        def __init__(self, stdout: str = "", stderr: str = "", return_code: int = 0):
+            self.stdout, self.stderr, self.return_code = stdout, stderr, return_code
+
+    class BaseEnvironment:
+        def __init__(self, environment_dir: Path, environment_name: str, docker_image: str):
+            self.environment_dir = environment_dir
+            self.environment_name = environment_name
+            self.task_env_config = types.SimpleNamespace(docker_image=docker_image, workdir=None)
+            self._enable_environment_dir_upload = True
+
+        async def _upload_environment_dir_after_start(self) -> None:
+            if self._enable_environment_dir_upload and self.environment_dir.is_dir():
+                res = await self.exec("pwd")
+                await self.upload_dir(self.environment_dir, res.stdout.strip())
+
+    fake_base.BaseEnvironment = BaseEnvironment
+    fake_base.ExecResult = ExecResult
+    monkeypatch.setitem(sys.modules, "harbor", fake_harbor)
+    monkeypatch.setitem(sys.modules, "harbor.environments", fake_envs)
+    monkeypatch.setitem(sys.modules, "harbor.environments.base", fake_base)
+
+    spec = importlib.util.spec_from_file_location("leased_env_under_test", LEASED)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    remote_home = tmp_path / "remote_home"
+    remote_home.mkdir()
+    task_env = tmp_path / "task_environment"
+    task_env.mkdir()
+    (task_env / "CLAUDE.md").write_text("# CANNBot\n", encoding="utf-8")
+    (task_env / "model.py").write_text("class Model: pass\n", encoding="utf-8")
+
+    # Also test directory-based skills source containing a forbidden `tilelang2ascend-case-simplifier`
+    skills_src = tmp_path / "cannbot-skills"
+    (skills_src / "ops/npu-arch").mkdir(parents=True)
+    (skills_src / "ops/npu-arch/SKILL.md").write_text("# npu-arch\n", encoding="utf-8")
+    (skills_src / "community/ops/tilelang2ascend-translator/scripts").mkdir(parents=True)
+    (skills_src / "community/ops/tilelang2ascend-translator/SKILL.md").write_text("# tr\n", encoding="utf-8")
+    (skills_src / "community/ops/tilelang2ascend-translator/scripts/evaluate_ascendc.sh").write_text(
+        "#!/bin/bash\necho ok\n", encoding="utf-8"
+    )
+    (skills_src / "community/ops/tilelang2ascend-case-simplifier").mkdir(parents=True)
+    (skills_src / "community/ops/tilelang2ascend-case-simplifier/SKILL.md").write_text("bad\n", encoding="utf-8")
+
+    monkeypatch.setenv("TRAJEVO_SANDBOX_URL", "https://sandbox.invalid/api")
+    monkeypatch.setenv("TRAJEVO_SANDBOX_WORKDIR", "~/workspace")
+    monkeypatch.setenv("TRAJEVO_SANDBOX_SKILLS", str(skills_src))
+
+    env_obj = mod.LeasedEnvironment(task_env, "trial-1", "cann:8")
+    monkeypatch.setattr(env_obj.provider, "create",
+                        lambda image, label: mod.Sandbox({"id": "sbx-1", "host": "10.0.0.2"}))
+    monkeypatch.setattr(env_obj.provider, "wait_ready", lambda sbx: None)
+    destroyed = []
+    monkeypatch.setattr(env_obj.provider, "destroy", lambda sbx: destroyed.append(sbx.id))
+
+    import asyncio
+
+    async def local_run(command: str, stdin: bytes | None = None, timeout: float | None = None):
+        proc = await asyncio.create_subprocess_exec(
+            "bash", "-c", command,
+            stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env={**os.environ, "HOME": str(remote_home)},
+        )
+        out, err = await proc.communicate(stdin)
+        return proc.returncode or 0, out, err
+
+    import os
+    monkeypatch.setattr(env_obj, "run", local_run)
+
+    await env_obj.start(force_build=False)
+    ws = remote_home / "workspace"
+    assert env_obj.workdir() == str(ws)
+    assert (ws / "CLAUDE.md").is_file() and (ws / "model.py").is_file()
+    assert (ws / ".claude/skills/npu-arch/SKILL.md").is_file()
+    assert (ws / ".claude/skills/tilelang2ascend-translator/SKILL.md").is_file()
+    assert (ws / ".claude/skills/ascendc-testcase-design/SKILL.md").is_file()
+    assert (ws / "ops/npu-arch/SKILL.md").is_file()
+    assert (remote_home / ".claude/skills/npu-arch/SKILL.md").is_file()
+    assert (remote_home / ".claude/skills/ascendc-testcase-design/SKILL.md").is_file()
+    assert not (ws / ".claude/skills/tilelang2ascend-case-simplifier").exists()
+    assert not (ws / "community/ops/tilelang2ascend-case-simplifier").exists()
+
+    # Relative artifact collection resolves against `workdir`, never `/`.
+    (ws / "model_new_ascendc.py").write_text("class ModelNew: pass\n", encoding="utf-8")
+    (ws / "kernel/op_host").mkdir(parents=True)
+    (ws / "kernel/op_host/op.cpp").write_text("// ok\n", encoding="utf-8")
+    collected_file = tmp_path / "collected/model_new_ascendc.py"
+    collected_dir = tmp_path / "collected/kernel"
+    await env_obj.download_file("model_new_ascendc.py", collected_file)
+    await env_obj.download_dir("kernel", collected_dir)
+    assert collected_file.read_text() == "class ModelNew: pass\n"
+    assert (collected_dir / "op_host/op.cpp").read_text() == "// ok\n"
+
+    await env_obj.stop(delete=True)
+    assert destroyed == ["sbx-1"]
+

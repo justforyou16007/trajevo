@@ -212,14 +212,14 @@ evidence/evaluations/<revision>/
 有些方向的题不是出出来的，是现成的。算子 benchmark 已经有上千道题，运行的价值在于解它们的轨迹，而不是题本身。这样的方向在 `plan.json` 里写 `"source": "import"`：它**不派出题会话**（下个版本会给它自己的 build 和 derive 派单），题由 `trajevo import` 从种子目录机械地打包进来。
 
 ```bash
-trajevo import <run> <direction> --from <种子算子目录> --base <kernel 基础镜像> [--only 10_Relu,13_Elu] [--limit N]
+trajevo import <run> <direction> --from <种子算子目录> [--image <kernel 基础镜像>] [--only 10_Relu,13_Elu] [--limit N]
 ```
 
-种子目录里一道题是并排的两个文件：`<id>_<Name>.py`（PyTorch 参考实现，`Model` 和 `get_input_groups()` 定义了这个算子要做什么）和 `<id>_<Name>.json`（要支持的 shape 和 dtype）。每道题打成一个原生 Harbor 任务包，逐个提交；一道题解不出来不影响其余的。
+种子目录里一道题是并排的两个文件：`<id>_<Name>.py`（PyTorch 参考实现，`Model` 和 `get_input_groups()` 定义了这个算子要做什么）和 `<id>_<Name>.json`（要支持的 shape 和 dtype）。导入阶段会按 CANN Bench 规则把种子用例扩展出 1D～5D 质数非对齐尾块和 7 类值域分布，固化到 `.trajevo/kernel_cases/<op>/` 随算子复用；每道题打成一个原生 Harbor 任务包，逐个提交，一道题解不出来不影响其余的。
 
-**agent 跑在环境里面**，也就是那台有卡的机器上，所以它的 Bash 调用就是 `cmake`、`make`、`bash evaluate_ascendc.sh`——和真正写算子的人敲的一样。环境由外部 provider 按镜像起（REST API 要、ssh 连），初始化时清空工作区并装上这次运行记录的那个 Claude Code 版本。判分脚本随任务包走，所以镜像不用预先准备什么。
+**agent 跑在环境里面**，也就是那台有卡的机器上，所以它的 Bash 调用就是 `cmake`、`make`、`bash evaluate_ascendc.sh`——和真正写算子的人敲的一样。环境由外部 provider 按镜像起（REST API 要、ssh 连），初始化时清空工作区、装上这次运行记录的那个 Claude Code 版本，并挂载 `cannbot-skills` 与 `ascendc-testcase-design` 技能包。判分脚本随任务包走，所以镜像不用预先准备什么。
 
-参考实现**放两份**，是有意的。agent 那份是题面，它要读，不需要改；验证器那份在 `tests/` 下，是它的结果被对照的基准，agent 碰不到——一份它能改的参考等于让它自己定自己的分。
+参考实现**放两份**，是有意的。agent 那份只保留剥离了 `.json` 用例读取逻辑的纯净 `Model` 定义，不给任何预置测试集，由 agent 在 Phase 2（黑盒）与 Phase 6（白盒）调用 `ascendc-testcase-design` 自行构造并自测；验证器那份在 `tests/` 下，附带隐藏测试集，agent 碰不到——一份它能改的参考等于让它自己定自己的分。
 
 ### 这种题跳过什么，不跳过什么
 
@@ -230,11 +230,9 @@ trajevo import <run> <direction> --from <种子算子目录> --base <kernel 基�
 
 ### 怎么判
 
-判分用的是上游 benchmark 自己的两个脚本，原样不改（`resources/kernel/eval/`，出处和许可见其中的 `upstream.json`）：先 `validate_ascendc_impl.py` 查实现有没有退化成 torch 兜底——这种实现数值上会完美通过，测它等于教模型糊弄，所以它一票决定要不要往下测；再 `evaluate_ascendc.sh` 编译、安装、逐个 case 和参考比对。
+判分分两步：先跑上游 `validate_ascendc_impl.py`（`resources/kernel/eval/`，出处和许可见其中的 `upstream.json`）查实现有没有退化成 torch 兜底——这种实现数值上会完美通过，测它等于教模型糊弄，所以它一票决定要不要往下编译；再跑 `measure.py` + `cases.py` + `compare.py`，从源码重编译并在 NPU 上逐个隐藏 case 独立 `try` 对比，浮点要求 `mean(e) < τ` 且 `max(e) < 10τ`，拒绝空张量混过关。
 
-判定读**退出码**，不解析输出：上游一次真实运行的输出里，一行会被另一条流从中间劈开（多进程共用输出流），他们自己的 verifier 也为此加过 `--json-file`；退出码劈不开。
-
-验证器在**另一个新起的环境**里，从收集到的源码**重新编译**。所以 agent 干活时装过什么、留下什么构建产物，都不是被测的对象（`kernel/build` 在产物收集时就被排除）。答案错记 0 分；环境起不来、provider 够不到、判分脚本不在，都不写 reward 而留作未评分——记错了会把基础设施问题写成"agent 写不出 kernel"。
+退化检测读**退出码**不读输出，精度比对由独立进程输出结构化结果；验证器在**另一个新起的环境**里，从收集到的源码**重新编译**。所以 agent 干活时装过什么、留下什么构建产物，都不是被测的对象（`kernel/build` 在产物收集时就被排除）。答案错记 0 分；环境起不来、provider 够不到、判分脚本不在，都不写 reward 而留作未评分——记错了会把基础设施问题写成"agent 写不出 kernel"。
 
 ## 6. 导出
 

@@ -494,3 +494,82 @@ def test_measure_isolates_candidate_exception_per_case_and_checks_device(tmp_pat
     cpu_report = measure.judge(tmp_path, "10_AddOne")
     assert cpu_report["passed"] is False
     assert any("expected 'npu'" in r["why"] for r in cpu_report["results"])
+
+
+def test_skill_verify_cannbench_precision_matches_strict_gate(tmp_path, kernel_modules, monkeypatch, capsys):
+    """The solver self-test script (`ascendc-testcase-design/scripts/verify_cannbench_precision.py`)
+    enforces the exact same CANN Bench MERE/MARE and non-empty-evidence gate as the hidden verifier."""
+    import json
+
+    skill_script = (
+        KERNEL_RESOURCES.parent
+        / "skills/ascendc-testcase-design/scripts/verify_cannbench_precision.py"
+    )
+    spec = importlib.util.spec_from_file_location("verify_cannbench_precision", skill_script)
+    assert spec and spec.loader
+    self_verify = importlib.util.module_from_spec(spec)
+    sys.modules["verify_cannbench_precision"] = self_verify
+    spec.loader.exec_module(self_verify)
+
+    (tmp_path / "model.py").write_text(
+        "import torch, torch.nn as nn\n"
+        "class Model(nn.Module):\n"
+        "    def forward(self, x): return x\n"
+        "def get_input_groups():\n"
+        "    return [[torch.tensor([1.0] * 100, dtype=torch.float32)]]\n",
+        encoding="utf-8",
+    )
+    # 1) Valid close output passes
+    (tmp_path / "model_new_ascendc.py").write_text(
+        "import torch, torch.nn as nn\n"
+        "class ModelNew(nn.Module):\n"
+        "    def forward(self, x): return x + 1e-5\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", ["verify_cannbench_precision.py", str(tmp_path), "--cpu"])
+    assert self_verify.main() == 0
+    ok_report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert ok_report["passed"] is True and ok_report["proved"] == 1
+
+    # 2) Single-element outlier (which loose `matched_ratio >= 0.9` would pass!) is caught by MARE
+    (tmp_path / "model_new_ascendc.py").write_text(
+        "import torch, torch.nn as nn\n"
+        "class ModelNew(nn.Module):\n"
+        "    def forward(self, x):\n"
+        "        vals = [1.0] * 99 + [1.02]\n"
+        "        return torch.tensor(vals, dtype=torch.float32)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", ["verify_cannbench_precision.py", str(tmp_path), "--cpu"])
+    assert self_verify.main() == 1
+    fail_report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert fail_report["passed"] is False and "MARE=" in fail_report["failures"][0]
+
+    # 3) Tensor subclass (FakeTensor / lazy wrapper) is rejected by strict `type(cand) is torch.Tensor`
+    (tmp_path / "model_new_ascendc.py").write_text(
+        "import torch, torch.nn as nn\n"
+        "class FakeTensor(torch.Tensor):\n"
+        "    pass\n"
+        "class ModelNew(nn.Module):\n"
+        "    def forward(self, x):\n"
+        "        return FakeTensor(list(x._data), x.shape, x.dtype)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", ["verify_cannbench_precision.py", str(tmp_path), "--cpu"])
+    assert self_verify.main() == 1
+    fake_report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert fake_report["passed"] is False and "expected exact torch.Tensor" in fake_report["failures"][0]
+
+    # 4) `--two-trial` (+0.01 perturbation) catches a kernel that hardcodes/caches trial-1 output
+    (tmp_path / "model_new_ascendc.py").write_text(
+        "import torch, torch.nn as nn\n"
+        "class ModelNew(nn.Module):\n"
+        "    def forward(self, x):\n"
+        "        return torch.tensor([1.0] * 100, dtype=torch.float32)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", ["verify_cannbench_precision.py", str(tmp_path), "--cpu", "--two-trial"])
+    assert self_verify.main() == 1
+    cached_report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert cached_report["passed"] is False and cached_report["trials"] == 2
+    assert any("trial 2" in msg for msg in cached_report["failures"])

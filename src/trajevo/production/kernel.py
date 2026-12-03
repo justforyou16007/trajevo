@@ -8,11 +8,14 @@ run reuses the exact same test suite without regenerating it or looping with a p
 
 What the solver agent receives vs. what the verifier holds:
 
-- **Agent (`environment/`)**: receives `model.py` containing only the PyTorch `Model` specification
-  (all `.json` case-loading code stripped), plus `eval/validate_ascendc_impl.py` so it can check
-  that its wrapper calls a custom AscendC kernel rather than PyTorch ops. It receives **no test
-  case files** and **no evaluation harness**. `instruction.md` states the problem, input dtypes and
-  ranks, and guides the agent on how to design its own tests and self-verify reliability on the NPU.
+- **Agent (`environment/`)**: synchronized with `AscendOpGenSFT/dataset_distillation` and the CANNBot
+  workflow (`CLAUDE.md`, `.claude/agents/tilelang2ascendc-kernel-generator.md`, `.claude/hooks/`,
+  `.claude/workflows/`, and the `cannbot-skills` + `ascendc-testcase-design` suite provisioned at
+  runtime), replacing upstream's external-case simplification/restoration with explicit self-test
+  phases (**Phase 2: blackbox testcase design & CANN Bench expansion** and **Phase 6: whitebox branch
+  coverage & strict CANN Bench precision verification**) so the model never sees or hacks benchmark
+  test cases. `model.py` contains only the clean PyTorch `Model` specification (all `.json`
+  case-loading code stripped).
 - **Verifier (`tests/`)**: holds the full reference (`tests/task/model.py`), the operator-bound
   prepared test suite (`tests/task/prepared_cases.json` and the filenames `get_input_groups()`
   reads), and `verify.py` + `measure.py` + `cases.py` + `compare.py`.
@@ -21,6 +24,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,6 +41,23 @@ TYPES = {"compute": False, "non_compute": True}
 DEFAULT_TYPE = "compute"
 EVAL_DIR = "eval"
 REFERENCE = "model.py"
+
+CLAUDE_SETTINGS_JSON = json.dumps({
+    "hooks": {
+        "PreToolUse": [
+            {
+                "matcher": "Bash",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "python3 .claude/hooks/skill_script_hook.py",
+                        "async": False,
+                    }
+                ],
+            }
+        ]
+    }
+}, indent=2) + "\n"
 
 
 @dataclass(frozen=True)
@@ -103,9 +124,29 @@ def operators(directory: Path) -> list[Operator]:
     return found
 
 
+def collect_command(operator: Operator) -> str:
+    """Stage delivered sources from either `<operator>/` (`output_dir`) or workspace root into Harbor's
+    conventional `/logs/artifacts/` directory (and keep root copies synced), stripping build outputs."""
+    op = shlex.quote(operator.name)
+    return (
+        "mkdir -p /logs/artifacts && "
+        f"for d in {op} .; do "
+        'if [ -f "$d/model_new_ascendc.py" ] && [ -d "$d/kernel" ]; then '
+        'cp -f "$d/model_new_ascendc.py" /logs/artifacts/model_new_ascendc.py && '
+        'rm -rf /logs/artifacts/kernel && mkdir -p /logs/artifacts/kernel && '
+        'tar --exclude=build --exclude=dist --exclude="*.so" --exclude="*.whl" --exclude="*.egg-info" '
+        '-cf - -C "$d/kernel" . | tar -xf - -C /logs/artifacts/kernel && '
+        'if [ "$d" != "." ]; then '
+        'cp -f "$d/model_new_ascendc.py" model_new_ascendc.py && '
+        'rm -rf kernel && cp -r /logs/artifacts/kernel kernel; '
+        "fi; break; fi; done"
+    )
+
+
 def task_toml(operator: Operator, settings: Config) -> str:
     """Native Harbor configuration."""
     image = settings.kernel.sandbox.image
+    collect = json.dumps(collect_command(operator))
     return f"""schema_version = "1.4"
 artifacts = [
     "model_new_ascendc.py",
@@ -118,10 +159,15 @@ timeout_sec = {settings.kernel.agent_timeout_s:.0f}
 
 [environment]
 docker_image = "{image}"
+skills_dir = ".claude/skills"
 
 [verifier]
 environment_mode = "separate"
 timeout_sec = {settings.kernel.verifier_timeout_s:.0f}
+
+[[verifier.collect]]
+command = {collect}
+timeout_sec = 60
 
 [verifier.environment]
 docker_image = "{image}"
@@ -129,78 +175,83 @@ docker_image = "{image}"
 
 
 def instruction(operator: Operator, domain: list[str] | None = None) -> str:
+    """Synchronized with `AscendOpGenSFT/dataset_distillation/run_benchmark_ascendc.sh` while removing
+    Phase 2 (test-case simplification) and Phase 6 (full test-case restoration/validation) and keeping
+    zero benchmark test cases in the solver workspace."""
     precision_note = (
-        "This operator moves or reinterprets data rather than computing arithmetic: outputs must "
-        "match `Model` bit for bit across all supported dtypes."
+        "This operator moves or reinterprets data rather than computing arithmetic (`non_compute`): "
+        "outputs must match `Model` bit for bit across all supported dtypes (pass `--non-compute` when "
+        "running `evaluate_ascendc.sh` and `verify_cannbench_precision.py`)."
         if operator.non_compute else
         "Outputs are compared on the NPU against `Model` across both mean and maximum elementwise "
-        "relative error (FP16, BF16, FP32 each have strict precision bounds; integer and boolean "
-        "outputs must match exactly; NaN and ±Inf positions and signs must agree with `Model`)."
+        "relative error (`FP16: mean < 2^-10, max < 10*2^-10`; `BF16: mean < 2^-7, max < 10*2^-7`; "
+        "`FP32: mean < 2^-13, max < 10*2^-13`), exact agreement on integer/boolean outputs, and exact "
+        "NaN and ±Inf positions and signs."
     )
     domain_block = ""
     if domain:
         bullets = "\n".join(f"- {item}" for item in domain)
-        domain_block = f"\n## Input Domain\n\nYour implementation must handle the full parameter domain of `Model`, including:\n\n{bullets}\n"
+        domain_block = (
+            "\n## Input Domain\n\n"
+            "Your implementation must handle the full parameter domain of `Model`, including:\n\n"
+            f"{bullets}\n"
+        )
 
-    return f"""# Write the AscendC operator `{operator.name}`
+    return f"""使用当前agent生成ascendC算子，npu=0，算子描述文件为 model.py，输出到 {operator.name}/，重要约束：必须在当前会话中前台阻塞完成整个流程，不得将 tilelang2ascendc-kernel-generator 放入后台运行；必须完整执行 Phase 0～Phase 7（含 Phase 2 黑盒测试设计与 Phase 6 白盒分支补充及严格精度终验），产出 {operator.name}/self_test_cases.jsonl、{operator.name}/model_new_ascendc.py、{operator.name}/kernel/、{operator.name}/trace.md 和 {operator.name}/performance.json（并在收尾时将已验证通过的 model_new_ascendc.py 与 kernel/ 源码同步到当前工作区根目录），才会话结束。
 
-`model.py` defines a PyTorch `Model` class. It is the specification of what this operator must
-compute. Write a custom AscendC operator that implements the exact same semantics on the NPU of
-this machine.
+## 任务说明与泛化要求
 
-No test dataset is provided in this workspace: your kernel must implement the general operator
-semantics rather than fitting fixed shapes or inputs.{domain_block}
-## Deliver
+`model.py` 定义了该算子 `{operator.name}` 的 PyTorch 参考模型 `Model`，即算子语义的唯一标准。
 
-- `model_new_ascendc.py` — defines `ModelNew(nn.Module)` with the same `__init__` and `forward`
-  signature and return structure as `Model`, invoking your compiled AscendC operator.
-- `kernel/` — the AscendC kernel source project (`op_host/` for tiling and host launch,
-  `op_kernel/` for device kernel code, plus `CMakeLists.txt` and `setup.py` so the project builds a
-  Python wheel that registers and binds the operator).
+No test dataset is provided in this workspace: 工作区不提供任何预置测试数据集，请基于 `Model` 的通用数学语义完成设计与实现，严禁针对特定固定输入硬编码或退化为 PyTorch 算子调用。{domain_block}
+## 自测构造与交付核验
 
-Only `model_new_ascendc.py` and the sources under `kernel/` are collected; build artifacts (`build/`,
-`dist/`, `*.whl`, `*.so`) are discarded and rebuilt from scratch in an isolated environment.
+在开发流程中（`CLAUDE.md` 与 `.claude/agents/tilelang2ascendc-kernel-generator.md`，所需官方与社区 Skill 均位于 `.claude/skills/<skill-name>/`）：
 
-## Verifying Your Own Implementation
-
-This machine has an Ascend NPU and the CANN toolkit ready to use. Before finishing, construct your
-own self-test script to compile, run, and compare `ModelNew` against `Model` on the NPU:
-
-1. **Check for PyTorch fallback first**:
+1. **防 PyTorch 退化静态预检**：
    ```bash
-   python3 {EVAL_DIR}/validate_ascendc_impl.py model_new_ascendc.py
+   python3 {EVAL_DIR}/validate_ascendc_impl.py {operator.name}/model_new_ascendc.py
    ```
-   Ensure `model_new_ascendc.py` delegates computation to your AscendC kernel rather than calling
-   PyTorch compute ops.
-2. **Test diverse shapes and alignments**:
-   - Small, medium, and multi-million-element tensors across 1D to high-dimensional shapes, plus
-     scalar (`[]`) and zero-length (`0` in a dimension) edge cases where `Model` supports them.
-   - **Unaligned tail tiles**: test prime and odd innermost dimensions (for example `1009`, `1021`,
-     `1537`, `4097`) whose row byte-lengths are not multiples of 32B or 512B, so tail-tile masking
-     and `DataCopyPad` paths are exercised.
-   - Multi-core tiling boundaries where total elements do not divide evenly across AI Cores.
-3. **Test diverse value distributions**:
-   - Standard small/medium/large positive and negative ranges (`[-1, 1]`, `[-10, 10]`, `[-1000, 1000]`)
-     and asymmetric ranges (`[-1, 2]`).
-   - All-zero tensors, values near dtype limits (such as `±65504` for FP16, where widening
-     intermediate accumulation to FP32 avoids overflow), and `±Inf` / `NaN` at tensor boundaries.
-   - Operator-specific constraints (valid index bounds, non-contiguous views if applicable, and
-     in-place safety by cloning inputs before comparing `Model` and `ModelNew`).
-4. **Check numerical accuracy**:
+   确保 `ModelNew` 内部调用你编译注册的 `torch.ops.npu.<op_name>(...)` 自定义 AscendC 算子，不含 `torch.*` / `F.*` / `torch_npu.*` 计算回退或逐元素 Python 循环。
+2. **黑白盒自测设计与出题同构扩展（`ascendc-testcase-design` Skill）**：
+   - **Phase 2（黑盒自测设计）**：调用 `ascendc-testcase-design`（复用 `tilelang-op-test-design` 覆盖矩阵检查器 `coverage_check.py` 与 `expand_cannbench_cases.py`），在 `{operator.name}/base_cases.jsonl` 设计覆盖全部支持 `dtype`、`rank`、非默认属性及 **Unaligned tail tiles**（质数与奇数维度如 `1009`、`1021`、`1537`、`4097`）的基础用例，自动扩展 ≥50% 512B 非对齐尾块与 7 类数值分布（`symmetric_small`、`symmetric_medium`、`symmetric_large`、`asymmetric`、`zero`、`type_boundary`、`special_values`）生成 `{operator.name}/self_test_cases.jsonl` 与 `{operator.name}/model.py` 末尾的自测加载器（保持 `Model` 类原样不动），并在 NPU 上通过参考 `Model` 预跑验证。
+   - **Phase 6（白盒分支补充与严格精度验收）**：对照 `op_host` / `op_kernel` 真实代码分支补齐多核余数、UB 循环尾块与 `DataCopyPad` 对齐边界用例，同时运行 `evaluate_ascendc.sh` 与 `verify_cannbench_precision.py` 通过严格精度终验。
+3. **精度与交付标准**：
    - {precision_note}
-   - Call `torch.npu.synchronize()` and verify that returned tensors reside on the NPU and match
-     `Model` in shape, dtype, and values.
-
-## Rules
-
-- `model_new_ascendc.py` must not perform the operator's computation with PyTorch ops (`torch.add`,
-  `torch.exp`, `F.*`, `torch_npu.*`, etc.); tensor allocation, shape/contiguous preparation, and
-  invoking your custom AscendC operator are permitted.
-- Implement a single fused AscendC kernel project under `kernel/` using vector/cube block primitives
-  (no element-by-element Python loops).
-- Do not modify `model.py`. Remove temporary large files if needed, keeping `model_new_ascendc.py`
-  and `kernel/` clean and reproducible from a fresh `cmake` + `make` + `python3 setup.py bdist_wheel`.
+   - 隔离评测环境仅收集源码（`model_new_ascendc.py` 与 `kernel/` 源码，`build/`、`dist/`、`*.whl`、`*.so` 会被丢弃并从零重编译验证），请确保 `kernel/` 可由全新的 `cmake` + `make` + `python3 setup.py bdist_wheel` 独立编译安装。
 """
+
+
+def _stage_cannbot_environment(environment: Path, resources: Path) -> None:
+    """Populate `environment/` with the synchronized CANNBot orchestrator (`CLAUDE.md`), subagent
+    definition, workflows, and `skill_script_hook.py` (with Phase 2 and Phase 6 excised)."""
+    cannbot = resources / "kernel/cannbot"
+    shutil.copy2(cannbot / "CLAUDE.md", environment / "CLAUDE.md")
+
+    agents_dir = environment / ".claude/agents"
+    hooks_dir = environment / ".claude/hooks"
+    workflows_dir = environment / ".claude/workflows/templates"
+    skills_dir = environment / ".claude/skills"
+    for directory in (agents_dir, hooks_dir, workflows_dir, skills_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(
+        cannbot / "agents/tilelang2ascendc-kernel-generator.md",
+        agents_dir / "tilelang2ascendc-kernel-generator.md",
+    )
+    shutil.copy2(
+        cannbot / "hooks/skill_script_hook.py",
+        hooks_dir / "skill_script_hook.py",
+    )
+    write_text(environment / ".claude/settings.json", CLAUDE_SETTINGS_JSON)
+    shutil.copy2(
+        cannbot / "workflows/kernel-generalization.md",
+        environment / ".claude/workflows/kernel-generalization.md",
+    )
+    shutil.copy2(
+        cannbot / "workflows/templates/design-template.md",
+        workflows_dir / "design-template.md",
+    )
 
 
 def package(operator: Operator, destination: Path, image: str, resources: Path, settings: Config,
@@ -236,13 +287,14 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
         "prepared_cases": manifest["prepared_cases"],
     })
 
-    # Agent workspace (`environment/`): ONLY the clean `Model` specification (stripped of all
-    # `.json` test-case loaders) and the static AST fallback validator. Zero test data or verifier
-    # harnesses are placed here.
+    # Agent workspace (`environment/`): clean `Model` specification (stripped of all `.json`
+    # test-case loaders), standalone AST fallback validator, and the synchronized CANNBot workflow
+    # files (`CLAUDE.md`, subagent, hooks, workflow templates). Zero benchmark test data is placed here.
     raw_reference = operator.reference.read_text(encoding="utf-8", errors="replace")
     write_text(environment / REFERENCE, kernel_cases.agent_reference_source(raw_reference))
     shutil.copy2(resources / "kernel/eval/validate_ascendc_impl.py",
                  environment / EVAL_DIR / "validate_ascendc_impl.py")
+    _stage_cannbot_environment(environment, resources)
 
     # Verifier workspace (`tests/`): full unmodified reference, the operator-bound prepared test
     # suite, and the CANN Bench verification scripts (`verify.py`, `measure.py`, `cases.py`,

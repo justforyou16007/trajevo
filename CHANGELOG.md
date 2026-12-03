@@ -22,6 +22,10 @@ Changes gather under `[Unreleased]`; a release is one `Release X.Y.Z` commit, ta
 ## [Unreleased]
 
 ### Changed
+- **同步 `AscendOpGenSFT/dataset_distillation` 的算子生成指令与 `cannbot-skills` 环境，并将出题同构的用例生成与严格精度验收整理为双环境共用技能**：
+  - 任务包 `instruction.md` 与 `environment/` 同步了上游双层编排流程（`CLAUDE.md` 主控编排、`.claude/agents/tilelang2ascendc-kernel-generator.md` 子代理、`.claude/hooks/skill_script_hook.py` 与设计/泛化模板），彻底移除预置用例精简（`tilelang2ascend-case-simplifier`）与 `.json.bak` 恢复逻辑；同时在 `CLAUDE.md` 与子代理中明确算子四重测试门禁，并增设独立的 **Phase 2（黑盒自测用例设计与 CANN Bench 自动扩展）** 与 **Phase 6（白盒源码分支补盲与 CANN Bench 严格精度终验）**。
+  - 复用 `cannbot-skills/ops/tilelang-op-test-design`（覆盖矩阵与 `coverage_check.py`）、`cannbot` 的 CANN Bench 黑白盒与精度规范、以及 `ascendc-st-design` 的关联输入/空张量指南，结合与 `production/kernel_cases.py`、`resources/kernel/compare.py` 同构的 `expand_cannbench_cases.py`（支持 1D～5D 轮询质数尾块、小/中/大规模分档、512B 非对齐占比 ≥ 50% 严格校核、优先选非对齐行做 7 类值域扩展）和 `verify_cannbench_precision.py`（严格 `torch.Tensor` 身份检查与 `--two-trial` `+0.01` 扰动防缓存复验），整理为 `ascendc-testcase-design` 技能，同时注册在**出题环境**（`BUILD_SKILLS` / `DERIVE_SKILLS` / `ADOPT_SKILLS`）与**算子生成环境**（内置 23 项 `cannbot-skills` + `ascendc-testcase-design` 技能包，支持 `kernel.skills_dir` 覆盖并自动叠加该技能）。
+  - 修复 `LeasedEnvironment` 在预置镜像任务下启动后未触发 `environment/` 上传、`~/workspace` 波浪号在远端被单引号字面化、以及相对路径产物收集未相对工作区解析的问题。
 - **算子题的隐藏测试集在出题准备阶段一次构造并绑定算子复用，且按 CANN Bench 规则验证**：
   - 准备任务（`trajevo import`）时，在 `production/kernel_cases.py` 中对已有算子按 CANN Bench（arXiv:2607.20518）构造隐藏测试集：保留算子原有前置约束的基础上，补充质数非对齐尾块尺寸与 7 种值域分布（含对称小值、类型最大有限边界、展平首尾 ±Inf/NaN 注入），去重后写入 `.trajevo/kernel_cases/<op>/` 与算子绑定，后续运行直接复用，不反馈给任何出题 agent。
   - 彻底隔离 solver 输入：solver 工作区只拿到剥离了 `.json` 读取逻辑的纯净 PyTorch `Model` 定义和静态退化检测脚本，没有任何测试用例数据；`instruction.md` 仅告知算子支持的维度与类型范围，并指引 solver 自行设计多样化测试做可靠性自检。

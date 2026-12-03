@@ -215,6 +215,7 @@ class KernelSettings(Settings):
     so what its trajectory records is the build commands an operator developer actually types."""
     agent_timeout_s: float = Field(default=7200, gt=0)  # one solving attempt, builds and runs included
     verifier_timeout_s: float = Field(default=7200, gt=0)  # building the delivered kernel again and measuring it
+    skills_dir: str | None = None  # optional host checkout of `cannbot-skills` to provision instead of the bundled archive
     sandbox: SandboxProviderSettings = Field(default_factory=SandboxProviderSettings)
 
 

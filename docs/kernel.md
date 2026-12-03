@@ -30,6 +30,7 @@
 kernel:
   agent_timeout_s: 7200         # solver 一次尝试
   verifier_timeout_s: 7200      # 重新编译交付的 kernel 并测量
+  skills_dir: null              # 可选：指向本机 cannbot-skills 仓以覆盖内置技能包
   sandbox:
     url: https://your-provider/api   # 起停环境的 REST API
     token: <令牌>
@@ -47,7 +48,7 @@ kernel:
 - ssh 不会向人要任何输入（`BatchMode` 固定开着，口令提示会把作业挂到超时）；ssh 自己的提示默认静音（`LogLevel=ERROR`），因为它和被执行命令共用错误流，而读那条流的人正在判断构建成没成。第一次连某台机器要么主机密钥已在 `known_hosts`，要么加上面那个 `ssh_options`。
 - 没配 `url` 时这条路整个不启用，Harbor 照旧用它自己的 Docker。
 
-### 其余### 其余
+### 其余
 
 ```yaml
 harbor:
@@ -131,17 +132,19 @@ benchmark 自带的 1009 个算子都没有声明 `type`，所以全部按容差
 ```
 出题准备阶段（trajevo import）
   读种子算子 <op>.py + <op>.json
-  ──▶ 按 CANN Bench 规则扩展质数非对齐尾块 shape + 7 类极端值域
+  ──▶ 按 CANN Bench 规则扩展 1D～5D 质数非对齐尾块 shape（占比 ≥ 50%）+ 7 类极端值域
   ──▶ 固化到 .trajevo/kernel_cases/<op>/（绑定算子，后续运行直接复用，不反馈给任何出题 agent）
   ──▶ 剥离 .json 读取函数得到纯净 Model 定义，写入 environment/model.py（零测试数据下发给 solver）
 
 环境 A（provider 起的，有卡）              环境 B（另起的，有卡）
-  初始化：清空 ~/workspace、装 Claude Code
+  初始化：清空 ~/workspace、装 Claude Code、挂载 cannbot-skills + ascendc-testcase-design
   Harbor 上传 environment/：
-    纯 Model 定义 + validate_ascendc_impl.py（无任何 .json 用例）
+    纯 Model 定义 + CANNBot 编排与子代理指令（无任何外部测试集，剔除预置用例精简与 .json.bak 恢复）
   agent 在这里从头干到尾：
-    写 model_new_ascendc.py 和 kernel/
-    自己构造多样 shape / 非对齐尾块 / 边界值自测
+    Phase 0/1 识别硬件并初始化 <op>/ 工程骨架
+    Phase 2   调用 ascendc-testcase-design 设计黑盒自测集（1D～5D 质数尾块、非对齐占比 ≥ 50%、小/中/大规模、7 类值域）
+    Phase 3/4/5 双路径设计、转译/实现与性能分析
+    Phase 6/7 对照源码做白盒分支补测 + verify_cannbench_precision.py（--two-trial 防缓存与严格精度终验）+ trace.md 记录
   交付 ──▶ artifacts: model_new_ascendc.py + kernel/（build/ 排除）
   销毁
                                           初始化：清空、装
