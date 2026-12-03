@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable
+import hashlib
 from pathlib import Path
 import re
 import time
@@ -366,7 +367,6 @@ def original_text_guard(project: Path, config: Config | LeakageConfig) -> Callab
     read by later analyses and the desk without carrying source questions further. Runs share their
     texts (a fork, the library's copy), so each text is indexed once; the index is kept on disk until
     a corpus changes, and each verdict once per process."""
-    import hashlib
     from trajevo.evaluation.leakage import LeakageIndex
     from trajevo.production.references import _cached, _publish
     cfg = config.leakage if isinstance(config, Config) else config

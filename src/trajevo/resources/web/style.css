@@ -1023,6 +1023,21 @@ main {
   min-height: 0;
   overflow: auto;
   padding-right: 4px;
+  scrollbar-width: thin;
+  scrollbar-color: #cfd7c6 transparent;
+}
+
+.tree::-webkit-scrollbar {
+  width: 6px;
+}
+
+.tree::-webkit-scrollbar-thumb {
+  background: #cfd7c6;
+  border-radius: 3px;
+}
+
+.tree::-webkit-scrollbar-track {
+  background: transparent;
 }
 
 .filters {
@@ -1135,6 +1150,16 @@ main {
   color: #64772f;
 }
 
+.kind.salvage {
+  background: #f5e6d8;
+  color: #9e5a2b;
+}
+
+.kind.reuse {
+  background: #e1eef0;
+  color: #3a6b73;
+}
+
 .kind.adopt {
   background: #e8e5f1;
   color: #6b5f8f;
@@ -1214,6 +1239,8 @@ main {
   }
   .tree-panel {
     position: static;
+    height: auto;
+    min-height: 260px;
     max-height: 460px;
   }
 }

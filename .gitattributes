@@ -17,5 +17,3 @@ src/trajevo/resources/skills/LICENSE.harbor text eol=lf
 *.py text eol=lf
 *.mjs text eol=lf
 *Dockerfile* text eol=lf
-src/trajevo/resources/skills/create-task/SKILL.md whitespace=-blank-at-eol
-src/trajevo/resources/skills/rewardkit/SKILL.md whitespace=-blank-at-eol

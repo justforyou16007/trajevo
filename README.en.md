@@ -18,9 +18,14 @@ There are two tracks, chosen by what the data should teach:
   configured harness (Claude Code, Codex, ...); Harbor runs each task's containers, reference, nop
   and verifier.
 
-The whole flow, how each track works and what every step leaves behind are in
-[docs/workflow.md](docs/workflow.md) (Chinese); the architecture in [docs/architecture.md](docs/architecture.md); processes,
-storage formats and algorithms in [docs/internals.md](docs/internals.md).
+| Document | Scope |
+| --- | --- |
+| [docs/workflow.md](docs/workflow.md) | End-to-end flow, harness & Harbor tracks, exports, and scheduling rules (Chinese) |
+| [docs/architecture.md](docs/architecture.md) | Module boundaries, supervisor scheduling, and file ownership (Chinese) |
+| [docs/environments.md](docs/environments.md) | Container isolation, harness environments, and Harbor base images (Chinese) |
+| [docs/internals.md](docs/internals.md) | Processes, locks/slots, gateway delta storage, ledger, leakage checks, trajectory rebuilding, and formats (Chinese) |
+| [docs/repository-layout.md](docs/repository-layout.md) | Source tree layout, resume/fork/archive, and session threads (Chinese) |
+| [configs/README.md](configs/README.md) | Configuration fields and live-adjustable settings (Chinese) |
 
 ## Install and configure
 

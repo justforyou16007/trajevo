@@ -4,6 +4,7 @@ Runs are started and steered through the desk (`trajevo`); this page only shows 
 from __future__ import annotations
 
 import asyncio
+import math
 from pathlib import Path
 import secrets
 import time
@@ -99,7 +100,6 @@ def production(store: Store, tree: bool = True) -> dict:
     assignments as a tree, a derived task under the assignment whose task it derives from, each
     with its revisions and the model's tries. The overview, polled every few seconds, asks for the
     progress only."""
-    import math
     from trajevo.production import assignments as planner
     submissions, work = store.submissions(), store.assignments()
     members = planner.pool(store)

@@ -5,6 +5,7 @@ the load, the plan, which direction to guide or drop."""
 from __future__ import annotations
 
 from collections import Counter
+import statistics
 import time
 
 from trajevo.core.config import Config
@@ -65,7 +66,6 @@ def reuse_line(store: Store, direction: str) -> str:
 def efficiency_line(store: Store, now: float | None = None) -> str:
     """Pure new-task throughput (excluding library reuse), producer slot-hour efficiency,
     median time to first submit, and unfinished slot-hour share."""
-    import statistics
     now = time.time() if now is None else now
     subs = store.submissions()
     work = store.assignments()

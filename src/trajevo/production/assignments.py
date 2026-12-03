@@ -40,7 +40,7 @@ import time
 
 from trajevo.core.config import Config, ConfigError
 from trajevo.core.fsutil import copy_tree, read_json, write_text
-from trajevo.core.state import ASSIGNMENT_ENDED as ENDED, ASSIGNMENT_LIVE as LIVE, Store
+from trajevo.core.state import ASSIGNMENT_ENDED as ENDED, ASSIGNMENT_LIVE as LIVE, Store  # noqa: F401 (re-exported)
 from trajevo.production import ledger
 
 SUFFIX = re.compile(r"(-a\d{3,})+$")

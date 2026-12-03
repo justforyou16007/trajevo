@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import json
+from pathlib import Path
 import sys
 import time
 
@@ -374,7 +375,6 @@ class Supervisor:
         """Hand in the directions' library tasks still to be tried again (`reuse` in the plan) and
         evaluate again those whose evaluation ended without a verdict, each in an evaluator of its
         own, as many at once as there are trial places. Returns how many it started."""
-        from pathlib import Path
         from trajevo.production import reuse
         from trajevo.production.submit import spawn
         for line in reuse.merge(self.store):
