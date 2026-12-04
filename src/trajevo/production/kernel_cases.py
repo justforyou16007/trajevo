@@ -39,8 +39,9 @@ from pathlib import Path
 
 from trajevo.core.fsutil import read_json, write_json, write_text
 
-SUITE_FORMAT = 1
+SUITE_FORMAT = 2
 KERNEL_CASES_DIR = Path(".trajevo/kernel_cases")
+PUBLIC_CASE_LIMIT = 5
 
 # CANN Bench §2: 512-byte innermost alignment boundary and prime dimensions preferred for unaligned
 # tail-tile stress testing.
@@ -199,7 +200,104 @@ def _has_movable_float(row: dict) -> bool:
     return dtype in FLOAT_DTYPES
 
 
-def _synthesise_unaligned_prime_rows(rows: list[dict]) -> list[dict]:
+def _chunk_divisor_from_source(reference_source: str) -> int:
+    """Detect fixed `chunk(k, ...)` divisors in `Model.forward` (e.g. SwiGLU's `chunk(2, dim=dim)`).
+    When present, synthesised unaligned shapes keep the sliced axis divisible by `k` (e.g. `1022`
+    for `k=2`, still non-512B-aligned) instead of injecting odd primes that break equal-chunk ops
+    or pass accidentally via `3 -> (2, 1)` broadcasting."""
+    if not reference_source:
+        return 1
+    try:
+        tree = ast.parse(reference_source)
+    except SyntaxError:
+        return 1
+    divisors: list[int] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else (func.id if isinstance(func, ast.Name) else "")
+            if name == "chunk":
+                # torch.chunk(x, chunks, ...) -> arg 1; x.chunk(chunks, ...) -> arg 0
+                arg = None
+                if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "torch":
+                    if len(node.args) >= 2:
+                        arg = node.args[1]
+                elif node.args:
+                    arg = node.args[0]
+                for kw in node.keywords:
+                    if kw.arg == "chunks":
+                        arg = kw.value
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, int) and arg.value > 1:
+                    divisors.append(arg.value)
+    return math.lcm(*divisors) if divisors else 1
+
+
+def _row_dim_attr(row: dict) -> int | None:
+    """Extract an integer `dim`/`axis` attribute value from a row if present."""
+    for inp in row.get("inputs") or ():
+        if isinstance(inp, dict) and inp.get("type") != "tensor":
+            if str(inp.get("name", "")).lower() in ("dim", "axis"):
+                val = inp.get("value")
+                if isinstance(val, int) and not isinstance(val, bool):
+                    return val
+    return None
+
+
+def _even_axes_from_seeds(rows: list[dict]) -> tuple[bool, bool]:
+    """Check whether all non-empty seed shapes have even size on their target `dim` (or last dim)
+    and/or on all axes, so synthesised shapes preserve parity constraints."""
+    dim_sizes: list[int] = []
+    all_sizes: list[int] = []
+    for row in rows:
+        dim = _row_dim_attr(row)
+        for spec in _tensor_specs(row):
+            sh = spec["shape"]
+            if not sh or any(d <= 0 for d in sh):
+                continue
+            all_sizes.extend(sh)
+            if dim is not None and -len(sh) <= dim < len(sh):
+                dim_sizes.append(sh[dim])
+            else:
+                dim_sizes.append(sh[-1])
+    even_dim = bool(dim_sizes) and all(d % 2 == 0 for d in dim_sizes)
+    even_all = bool(all_sizes) and all(d % 2 == 0 for d in all_sizes)
+    return even_dim, even_all
+
+
+def _make_divisible_unaligned(dim_val: int, divisor: int, elem_bytes: int) -> int:
+    """Round `dim_val` up to the nearest multiple of `divisor` whose row byte length is NOT a
+    multiple of 512 bytes (so tail-tile coverage is preserved without violating divisibility)."""
+    if divisor <= 1:
+        return dim_val
+    rem = dim_val % divisor
+    candidate = dim_val if rem == 0 else dim_val + (divisor - rem)
+    while (candidate * elem_bytes) % ALIGNMENT_BYTES == 0:
+        candidate += divisor
+    return candidate
+
+
+def _adjust_shape_for_constraints(
+    shape: list[int], row: dict, *, chunk_divisor: int, even_dim: bool
+) -> list[int]:
+    """Adjust a synthesised prime shape to honour `chunk(k)` / even-axis constraints while staying
+    non-512B-aligned."""
+    divisor = math.lcm(chunk_divisor, 2 if even_dim else 1)
+    if divisor <= 1 or not shape:
+        return list(shape)
+    specs = _tensor_specs(row)
+    eb = ELEMENT_BYTES.get(str(specs[0].get("dtype", "float32")), 4) if specs else 4
+    out = list(shape)
+    dim = _row_dim_attr(row)
+    if dim is not None and -len(out) <= dim < len(out):
+        axis = dim if dim >= 0 else len(out) + dim
+        out[axis] = _make_divisible_unaligned(out[axis], divisor, eb)
+    elif chunk_divisor > 1:
+        # Without an explicit dim attribute, `chunk` commonly slices the last axis.
+        out[-1] = _make_divisible_unaligned(out[-1], divisor, eb)
+    return out
+
+
+def _synthesise_unaligned_prime_rows(rows: list[dict], reference_source: str = "") -> list[dict]:
     """Add prime-dimensioned unaligned cases until >= 50% of non-empty non-scalar cases are
     unaligned to 512 bytes, when the operator's shape contract allows free resizing."""
     if not _has_free_single_shape(rows):
@@ -216,6 +314,13 @@ def _synthesise_unaligned_prime_rows(rows: list[dict]) -> list[dict]:
     if not templates:
         return []
 
+    chunk_divisor = _chunk_divisor_from_source(reference_source)
+    even_dim, _ = _even_axes_from_seeds(rows)
+    # Only enforce even_dim when `chunk` is detected OR when every seed has an explicit `dim`/`axis`
+    # attribute whose size is even across multiple seeds (avoid restricting plain ReLU on [256]).
+    has_dim_attr = any(_row_dim_attr(r) is not None for r in rows)
+    enforce_even_dim = (chunk_divisor > 1) or (has_dim_attr and even_dim and len(rows) >= 2)
+
     observed_ranks = sorted({len(s["shape"]) for r in rows for s in _tensor_specs(r) if len(s["shape"]) >= 1})
     ranks = [rk for rk in observed_ranks if rk in PRIME_SHAPES_BY_RANK] or [1, 2]
 
@@ -229,8 +334,14 @@ def _synthesise_unaligned_prime_rows(rows: list[dict]) -> list[dict]:
 
     added: list[dict] = []
     for idx in range(needed):
-        shape = list(candidates[idx % len(candidates)])
         template = copy.deepcopy(templates[idx % len(templates)])
+        # Pick a candidate rank compatible with the template's `dim` attribute (if any).
+        dim = _row_dim_attr(template)
+        pool = [c for c in candidates if dim is None or -len(c) <= dim < len(c)] or candidates
+        raw_shape = list(pool[idx % len(pool)])
+        shape = _adjust_shape_for_constraints(
+            raw_shape, template, chunk_divisor=chunk_divisor, even_dim=enforce_even_dim
+        )
         for inp in template["inputs"]:
             if isinstance(inp, dict) and inp.get("type") == "tensor" and isinstance(inp.get("shape"), list):
                 inp["shape"] = list(shape)
@@ -266,8 +377,62 @@ def _pick_float_representatives(rows: list[dict]) -> list[tuple[int, dict]]:
     return chosen
 
 
-def construct_suite_rows(seed_rows: list[dict]) -> list[dict]:
-    """Construct the operator's full verification case list following CANN Bench §2."""
+def select_public_rows(seed_rows: list[dict], limit: int = PUBLIC_CASE_LIMIT) -> list[dict]:
+    """Select a small, clean representative subset (3–5 cases by default) from `seed_rows` for
+    the solver workspace (`public_cases.json`).
+
+    Priority:
+    1. Prefer non-empty cases covering distinct `(dtype, rank)` pairs so the solver immediately
+       sees the operator's real input contract, dtypes, and attribute layout without guessing.
+    2. Fill up to `limit` with additional distinct seed rows (e.g. distinct attributes/shapes).
+    Never includes synthesised prime/unaligned or extreme value-range private cases.
+    """
+    if not seed_rows:
+        return []
+    cap = max(1, min(limit, len(seed_rows)))
+    selected: list[dict] = []
+    chosen_indices: set[int] = set()
+    seen_pairs: set[tuple[str, int]] = set()
+
+    def _pair(row: dict) -> tuple[str, int]:
+        specs = _tensor_specs(row)
+        if specs:
+            return str(specs[0].get("dtype", "any")), len(specs[0]["shape"])
+        return str(row.get("dtype", "any")), -1
+
+    def _is_non_empty(row: dict) -> bool:
+        specs = _tensor_specs(row)
+        return not specs or all(all(d > 0 for d in s["shape"]) for s in specs)
+
+    # Pass 1: one clean non-empty representative per distinct (dtype, rank)
+    for idx, row in enumerate(seed_rows):
+        if len(selected) >= cap:
+            break
+        if not _is_non_empty(row):
+            continue
+        pair = _pair(row)
+        if pair not in seen_pairs:
+            seen_pairs.add(pair)
+            chosen_indices.add(idx)
+            selected.append(copy.deepcopy(row))
+
+    # Pass 2: fill remaining slots with other distinct non-empty rows (then any remaining rows)
+    for prefer_non_empty in (True, False):
+        for idx, row in enumerate(seed_rows):
+            if len(selected) >= cap:
+                break
+            if idx in chosen_indices:
+                continue
+            if prefer_non_empty and not _is_non_empty(row):
+                continue
+            chosen_indices.add(idx)
+            selected.append(copy.deepcopy(row))
+
+    return selected
+
+
+def construct_suite_rows(seed_rows: list[dict], reference_source: str = "") -> list[dict]:
+    """Construct the operator's full verification case list (public + private) following CANN Bench §2."""
     prepared: list[dict] = []
     seen: set[tuple[int, str, str, str]] = set()
 
@@ -286,26 +451,32 @@ def construct_suite_rows(seed_rows: list[dict]) -> list[dict]:
     for idx, row in enumerate(seed_rows):
         add(row, "default", f"seed case {idx}")
 
-    # 2. Prime-sized unaligned shape cases (CANN Bench §2 >= 50% unaligned rule).
-    for extra in _synthesise_unaligned_prime_rows(seed_rows):
+    # 2. Prime-sized unaligned shape cases (CANN Bench §2 >= 50% unaligned rule), honouring
+    #    `chunk(k)` / even-axis parity constraints detected from the reference model and seeds.
+    for extra in _synthesise_unaligned_prime_rows(seed_rows, reference_source=reference_source):
         add(extra, extra["trajevo_range"], extra["trajevo_note"])
 
     # 3. Value-range expansion across CANN Bench Table 3 (guaranteed symmetric_small,
     #    type_boundary, special_values + symmetric_medium/large, asymmetric, zero).
-    for base_idx, rep in _pick_float_representatives(seed_rows):
+    #    Pick representatives from `prepared` (after prime expansion) so unaligned rows are chosen
+    #    first and the suite maintains >= 50% 512B unaligned coverage.
+    for base_idx, rep in _pick_float_representatives(prepared):
         for value_range in VALUE_RANGES:
-            add(rep, value_range, f"seed case {base_idx} in {value_range}")
+            add(rep, value_range, f"case {base_idx} in {value_range}")
 
     return prepared
 
 
 def prepare_operator_cases(project_root: Path, operator_name: str, reference: Path,
                            primary_cases: Path, extra_cases: tuple[Path, ...] = ()) -> tuple[Path, dict]:
-    """Ensure the prepared test suite for `operator_name` exists in `<project>/.trajevo/kernel_cases/`
-    and return `(suite_dir, manifest)`.
+    """Ensure the prepared public + private test suite for `operator_name` exists in
+    `<project>/.trajevo/kernel_cases/` and return `(suite_dir, manifest)`.
 
-    If an up-to-date suite matching the operator's seed files already exists on disk, it is reused
-    directly without regenerating.
+    - `public_cases.json`: 3–5 clean representative seed cases exposed in `environment/` so the
+      solver sees the exact input contract without guessing.
+    - `prepared_cases.json` (plus `<op>.json` / `model.json`): full public + private suite
+      (all seeds + prime/unaligned tail-tile cases + 7 CANN Bench value distributions) kept
+      strictly inside `tests/task/` for independent verification.
     """
     store_dir = project_root.resolve() / KERNEL_CASES_DIR / operator_name
     manifest_path = store_dir / "manifest.json"
@@ -319,7 +490,8 @@ def prepare_operator_cases(project_root: Path, operator_name: str, reference: Pa
             existing = {}
         if (existing.get("format") == SUITE_FORMAT
                 and existing.get("seed_digest") == digest
-                and (store_dir / "prepared_cases.json").is_file()):
+                and (store_dir / "prepared_cases.json").is_file()
+                and (store_dir / "public_cases.json").is_file()):
             return store_dir, existing
 
     store_dir.mkdir(parents=True, exist_ok=True)
@@ -327,7 +499,12 @@ def prepare_operator_cases(project_root: Path, operator_name: str, reference: Pa
     # single differently-named file (like `AngleV2.json` for `6_AngleV2.py`), expand that file too.
     target_source = extra_cases[0] if len(extra_cases) == 1 else primary_cases
     seed_rows = read_seed_rows([target_source])
-    suite_rows = construct_suite_rows(seed_rows)
+    reference_source = reference.read_text(encoding="utf-8", errors="replace")
+    public_rows = select_public_rows(seed_rows)
+    suite_rows = construct_suite_rows(seed_rows, reference_source=reference_source)
+
+    public_text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in public_rows)
+    write_text(store_dir / "public_cases.json", public_text)
 
     jsonl_text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in suite_rows)
     write_text(store_dir / "prepared_cases.json", jsonl_text)
@@ -347,7 +524,9 @@ def prepare_operator_cases(project_root: Path, operator_name: str, reference: Pa
         "operator": operator_name,
         "seed_digest": digest,
         "seed_cases": len(seed_rows),
+        "public_cases": len(public_rows),
         "prepared_cases": len(suite_rows),
+        "private_cases": max(0, len(suite_rows) - len(public_rows)),
         "ranges": sorted({r.get("trajevo_range", "default") for r in suite_rows}),
         "domain": summary,
     }

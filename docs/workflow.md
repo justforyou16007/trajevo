@@ -221,11 +221,11 @@ evidence/evaluations/<revision>/
 trajevo import <run> <direction> --from <种子算子目录> [--image <kernel 基础镜像>] [--only 10_Relu,13_Elu] [--limit N]
 ```
 
-种子目录里一道题是并排的两个文件：`<id>_<Name>.py`（PyTorch 参考实现，`Model` 和 `get_input_groups()` 定义了这个算子要做什么）和 `<id>_<Name>.json`（要支持的 shape 和 dtype）。导入阶段会按 CANN Bench 规则把种子用例扩展出 1D～5D 质数非对齐尾块和 7 类值域分布，固化到 `.trajevo/kernel_cases/<op>/` 随算子复用；每道题打成一个原生 Harbor 任务包，逐个提交，一道题解不出来不影响其余的。
+种子目录里一道题是并排的两个文件：`<id>_<Name>.py`（PyTorch 参考实现，`Model` 和 `get_input_groups()` 定义了这个算子要做什么）和 `<id>_<Name>.json`（要支持的 shape 和 dtype）。导入阶段会拆出 3～5 条干净的代表种子作为公开集，同时按 CANN Bench 规则扩展出 1D～5D 非对齐尾块（自动保留 `chunk(k)` 等整除轴约束）和 7 类值域分布作为完整公开+私有评测集，固化到 `.trajevo/kernel_cases/<op>/` 随算子复用；每道题打成一个原生 Harbor 任务包，逐个提交，一道题解不出来不影响其余的。
 
 **agent 跑在环境里面**，也就是那台有卡的机器上，所以它的 Bash 调用就是 `cmake`、`make`、`bash evaluate_ascendc.sh`——和真正写算子的人敲的一样。环境由外部 provider 按镜像起（REST API 要、ssh 连），初始化时清空工作区、装上这次运行记录的那个 Claude Code 版本，并挂载 `cannbot-skills` 与 `ascendc-testcase-design` 技能包。判分脚本随任务包走，所以镜像不用预先准备什么。
 
-参考实现**放两份**，是有意的。agent 那份只保留剥离了 `.json` 用例读取逻辑的纯净 `Model` 定义，不给任何预置测试集，由 agent 在 Phase 2（黑盒）与 Phase 6（白盒）调用 `ascendc-testcase-design` 自行构造并自测；验证器那份在 `tests/` 下，附带隐藏测试集，agent 碰不到——一份它能改的参考等于让它自己定自己的分。
+参考实现与用例**分公开/私有两份**，是有意的。agent 拿到 `model.py` 和少量公开代表用例（3～5 条），一眼看懂接口契约即可直接进入设计与实现（不再设 Phase 2/Phase 6 自构测试集或精简阶段，提升蒸馏效率）；验证器那份在 `tests/` 下，附带完整的公开+隐藏私有测试集，agent 碰不到——一份它能改的参考等于让它自己定自己的分。
 
 ### 这种题跳过什么，不跳过什么
 

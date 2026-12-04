@@ -88,22 +88,33 @@ def test_a_package_is_a_native_harbor_task(tmp_path):
     assert not list(task.rglob("Dockerfile"))
 
 
-def test_the_agent_receives_no_test_data_or_verifier_harness(tmp_path):
-    """Anti-hacking: the agent gets the synchronized CANNBot workflow, stripped `Model`
-    specification, and AST fallback check, with zero benchmark `.json` test cases, while the
-    verifier holds the full reference, prepared test suite, and CANN Bench scripts."""
-    operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
+def test_the_agent_receives_public_subset_only_while_verifier_holds_private_suite(tmp_path):
+    """Public/private split: the agent gets `model.py` plus a small public subset (<=5 clean seed
+    rows) so it sees the exact input contract without guessing, while the verifier holds the full
+    public + hidden private CANN Bench suite (`prepared_cases.json`)."""
+    directory = tmp_path / "level0"
+    directory.mkdir()
+    (directory / "10_Relu.py").write_text(REFERENCE, encoding="utf-8")
+    seed_lines = [
+        json.dumps({"inputs": [{"name": "x", "type": "tensor", "dtype": dt, "shape": [4 * (i + 1), 256]}]})
+        for i, dt in enumerate(["float16", "bfloat16", "float32", "float16", "bfloat16", "float32", "float16", "float32"])
+    ]
+    (directory / "10_Relu.json").write_text("\n".join(seed_lines) + "\n", encoding="utf-8")
+    operator = kernel.operators(directory)[0]
     task = kernel.package(operator, tmp_path / "tasks", "cann:8", ASSETS, settings())
 
-    # Agent workspace may hold `.claude/settings.json` for CANNBot's PreToolUse hook, but zero
-    # `.json` test case files anywhere under `environment/`, and `model.py` has all loaders stripped.
-    json_files = [p.relative_to(task / "environment").as_posix()
-                  for p in (task / "environment").rglob("*.json")]
-    assert json_files == [".claude/settings.json"]
+    # Agent workspace gets only the small public subset (<= 5 seed rows, zero private prime/range rows)
+    public_rows = [
+        json.loads(line)
+        for line in (task / "environment/10_Relu.json").read_text().splitlines()
+        if line.strip()
+    ]
+    assert 1 <= len(public_rows) <= kernel_cases.PUBLIC_CASE_LIMIT
+    assert all("trajevo_range" not in r for r in public_rows)
+    assert not (task / "environment/prepared_cases.json").exists()
+    assert (task / "environment/model.json").is_file()
     agent_model = (task / "environment/model.py").read_text()
-    assert "class Model" in agent_model
-    assert "get_input_groups" not in agent_model
-    assert ".json" not in agent_model
+    assert "class Model" in agent_model and "def get_input_groups" in agent_model
     assert (task / "environment/CLAUDE.md").is_file()
     assert (task / "environment/.claude/agents/tilelang2ascendc-kernel-generator.md").is_file()
     assert (task / "environment/.claude/hooks/skill_script_hook.py").is_file()
@@ -113,13 +124,52 @@ def test_the_agent_receives_no_test_data_or_verifier_harness(tmp_path):
     assert not (task / "environment" / kernel.EVAL_DIR / "evaluate_ascendc.sh").exists()
     assert not (task / "environment" / kernel.EVAL_DIR / "verification_ascendc.py").exists()
 
-    # Verifier workspace holds the full reference, prepared suite, and judging scripts.
+    # Verifier workspace holds the full public + hidden private prepared suite and judging scripts.
     verifier_model = (task / "tests/task/model.py").read_text()
     assert "def get_input_groups" in verifier_model
-    assert (task / "tests/task/prepared_cases.json").is_file()
+    prepared_rows = [
+        json.loads(line)
+        for line in (task / "tests/task/prepared_cases.json").read_text().splitlines()
+        if line.strip()
+    ]
+    assert len(prepared_rows) > len(public_rows)
+    assert {"default", "symmetric_small", "type_boundary", "special_values"} <= {
+        r["trajevo_range"] for r in prepared_rows
+    }
     assert (task / "tests/task/operator").read_text().strip() == "10_Relu"
     for script in ("verify.py", "measure.py", "cases.py", "compare.py"):
         assert (task / "tests" / script).is_file()
+
+
+def test_chunk_operator_prime_expansion_preserves_even_chunk_axis(tmp_path):
+    """Regression: for `chunk(2, dim=dim)` operators like SwiGLU, synthesised unaligned shapes must
+    keep the chunked axis even (e.g. 1022, 4, 38) while remaining non-512B-aligned, rather than
+    producing odd sizes like `3` (which accidentally broadcasts `2` vs `1`) or `1009` (which crashes
+    reference `chunk(2)`)."""
+    swiglu_ref = (
+        "import torch\n"
+        "import torch.nn as nn\n"
+        "import torch.nn.functional as F\n"
+        "class Model(nn.Module):\n"
+        "    def forward(self, x, dim=-1):\n"
+        "        x1, x2 = torch.chunk(x, 2, dim=dim)\n"
+        "        return F.silu(x1) * x2\n"
+    )
+    seed_rows = [
+        {"inputs": [{"name": "x", "type": "tensor", "dtype": "float16", "shape": [4, 256]},
+                    {"name": "dim", "type": "int", "value": 0}]},
+        {"inputs": [{"name": "x", "type": "tensor", "dtype": "float16", "shape": [4, 8, 16, 256]},
+                    {"name": "dim", "type": "int", "value": 0}]},
+        {"inputs": [{"name": "x", "type": "tensor", "dtype": "float16", "shape": [16, 512]},
+                    {"name": "dim", "type": "int", "value": -1}]},
+    ]
+    rows = kernel_cases.construct_suite_rows(seed_rows, reference_source=swiglu_ref)
+    for row in rows:
+        shape = row["inputs"][0]["shape"]
+        dim = row["inputs"][1]["value"]
+        assert shape[dim] % 2 == 0, f"chunk axis dim={dim} must be even in {shape}"
+    # Still contains non-512B-aligned rows (e.g. innermost 1021/1022/1537)
+    assert any(kernel_cases._is_unaligned_512b(r) for r in rows)
 
 
 def test_prepared_cases_follow_cann_bench_and_bind_to_operator_for_reuse(tmp_path):
@@ -162,19 +212,19 @@ def test_only_sources_are_collected_never_the_agents_build(tmp_path):
     assert "build" in kernel_artifact["exclude"] and "dist" in kernel_artifact["exclude"]
 
 
-def test_instruction_and_cannbot_sync_dataset_distillation_with_self_test_phases_and_skill(tmp_path):
+def test_instruction_and_cannbot_sync_dataset_distillation_with_public_private_split(tmp_path):
     """Synchronize instruction and CANNBot workflow with `AscendOpGenSFT/dataset_distillation` and
-    `cannbot-skills`, omitting external case simplification/restoration while registering the unified
-    `ascendc-testcase-design` skill in both producer (`出题`) and solver (`生成`) environments and
-    documenting Phase 2 (blackbox self-test design) & Phase 6 (whitebox + strict precision gate)."""
+    `cannbot-skills`, using a public/private test split (no Phase 2/Phase 6 test-construction or
+    case-simplification phases in the solver workflow) while keeping `ascendc-testcase-design`
+    registered in both producer (`出题`) and solver (`生成`) environments."""
     import re
     import subprocess
     import tarfile
 
-    from trajevo.agents.deployment import ADOPT_SKILLS, BUILD_SKILLS, DERIVE_SKILLS
+    from trajevo.agents.deployment import ADOPT_SKILLS, BUILD_SKILLS, DERIVE_SKILLS, SALVAGE_SKILLS
 
     # 1) Registered in all producer (`出题`) sessions
-    for session_skills in (BUILD_SKILLS, DERIVE_SKILLS, ADOPT_SKILLS):
+    for session_skills in (BUILD_SKILLS, DERIVE_SKILLS, ADOPT_SKILLS, SALVAGE_SKILLS):
         assert "ascendc-testcase-design" in session_skills
     producer_skill = ASSETS / "skills/ascendc-testcase-design"
     assert (producer_skill / "SKILL.md").is_file()
@@ -190,16 +240,14 @@ def test_instruction_and_cannbot_sync_dataset_distillation_with_self_test_phases
     generalize_md = (task / "environment/.claude/workflows/kernel-generalization.md").read_text()
 
     assert "borrow" not in told and "gpuctl" not in told
-    assert "10_Relu.json" not in told
     assert "使用当前agent生成ascendC算子" in told
-    assert "No test dataset is provided" in told
+    assert "公开代表用例" in told and "隐藏私有集" in told
     assert "validate_ascendc_impl.py" in told
-    assert "Unaligned tail tiles" in told
 
-    # Anti-hacking: external test-case simplification (`测试用例精简` / `case-simplifier`) and
-    # `.json.bak` full-case restoration (`全量用例验证` / `全量验证`) must never appear.
+    # Anti-hacking & streamlined sampling: no Phase 2 / Phase 6 (neither external case simplification
+    # nor self-test construction phases), no `.json.bak` restoration, no `case-simplifier`, no `ops-lab/`.
     forbidden = re.compile(
-        r"测试用例精简|Case\s*精简|全量用例验证|全量验证|"
+        r"Phase\s*2\s*[:：]|Phase\s*6\s*[:：(（]|测试用例精简|Case\s*精简|全量用例验证|全量验证|"
         r"case-simplifier|\.json\.bak\.json|restore.*\.bak|ops-lab/"
     )
     for label, text in (
@@ -211,12 +259,8 @@ def test_instruction_and_cannbot_sync_dataset_distillation_with_self_test_phases
         match = forbidden.search(text)
         assert match is None, f"{label} contains forbidden text: {match.group(0)!r}"
 
-    # Explicit operator testing rules + Phase 2 & Phase 6 self-test phases in CLAUDE.md and subagent.md
+    # Explicit operator testing rules + strict CANN Bench verification in CLAUDE.md and subagent.md
     assert "## 算子测试与验收规范" in claude_md
-    assert "Phase 2: 黑盒自测用例设计" in claude_md
-    assert "Phase 6: 白盒分支补充与严格精度验收" in claude_md
-    assert "## Phase 2: 黑盒自测用例设计" in subagent_md
-    assert "## Phase 6: 白盒分支补充与严格精度终验" in subagent_md
     assert "verify_cannbench_precision.py" in claude_md and "verify_cannbench_precision.py" in subagent_md
 
     # Verify migrated `cannbot-skills` names and `.claude/skills/<skill-name>` paths are used.
@@ -616,9 +660,10 @@ def test_a_reference_that_derives_its_case_file_still_finds_it_in_verifier(tmp_p
     assert (task / "tests/task/10_Relu.json").is_file()
 
 
-def test_a_case_file_under_another_name_is_expanded_for_the_verifier_only(tmp_path):
+def test_a_case_file_under_another_name_ships_public_subset_and_full_verifier_suite(tmp_path):
     """References like `6_AngleV2.py` read `AngleV2.json` rather than `6_AngleV2.json`. The
-    prepared suite expands the file the reference actually reads and ships it only to `tests/task/`."""
+    prepared suite expands the file the reference actually reads, exposes only the small public
+    subset under `environment/AngleV2.json`, and keeps the full expanded suite in `tests/task/`."""
     directory = tmp_path / "level1"
     directory.mkdir()
     (directory / "6_AngleV2.py").write_text(
@@ -630,7 +675,9 @@ def test_a_case_file_under_another_name_is_expanded_for_the_verifier_only(tmp_pa
     operator = kernel.operators(directory)[0]
     assert [p.name for p in operator.also] == ["AngleV2.json"] and not operator.absent
     task = kernel.package(operator, tmp_path / "tasks", "b:1", ASSETS, settings("b:1"))
-    assert not (task / "environment/AngleV2.json").exists()
+    public_shipped = (task / "environment/AngleV2.json").read_text()
+    assert "int32" in public_shipped and "float16" not in public_shipped
+    assert len([line for line in public_shipped.splitlines() if line.strip()]) <= kernel_cases.PUBLIC_CASE_LIMIT
     shipped = (task / "tests/task/AngleV2.json").read_text()
     assert "int32" in shipped and "float16" not in shipped
 

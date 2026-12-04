@@ -2,7 +2,7 @@
 
 这条分支让 solver 写昇腾 AscendC 算子，产出的是解题轨迹。和别的方向有三处不同，其余完全一样（同一个运行、同一套测评、同一份导出）：
 
-- **题不是新编算子，但隐藏测试集在出题准备阶段一次构造并绑定算子复用**。算子本身来自 benchmark，准备任务（`trajevo import`）时按 CANN Bench（arXiv:2607.20518）的方法扩展质数非对齐 shape 与多种极端值域，结果固化到 `.trajevo/kernel_cases/<op>/` 随算子复用；solver 环境里**不给任何测试数据**，只给纯 PyTorch `Model` 定义与自测方法指引。
+- **题不是新编算子，测试集在出题准备阶段拆为「少量公开集 + 隐藏私有集」并绑定算子复用**。算子本身来自 benchmark，准备任务（`trajevo import`）时挑选 3～5 条干净的代表种子用例作为公开集放进 solver 环境（明确接口与契约、提速蒸馏采样），同时按 CANN Bench（arXiv:2607.20518）的方法扩展 1D～5D 非对齐尾块 shape（自动保留 `chunk(k)` 等整除轴约束）与 7 类极端值域作为完整评测集，固化到 `.trajevo/kernel_cases/<op>/` 随算子复用；独立判分器在 **公开集 + 私有集** 上全量验收。
 - **环境由外部 provider 起**，起在有加速器的机器上，用 REST API 要、用 ssh 连。agent 就在里面干活，所以轨迹里记的是真实的编译与自测命令。
 - **判分结合上游退化检测与 CANN Bench 精度闸**：退化检测沿用上游 `validate_ascendc_impl.py`；数值比对在 NPU 上跑参考实现与候选 kernel，按每个 case 独立隔离执行，用 `mean(e) < τ` 且 `max(e) < 10τ` 判定，并拒绝空张量白送分。
 
@@ -132,19 +132,19 @@ benchmark 自带的 1009 个算子都没有声明 `type`，所以全部按容差
 ```
 出题准备阶段（trajevo import）
   读种子算子 <op>.py + <op>.json
-  ──▶ 按 CANN Bench 规则扩展 1D～5D 质数非对齐尾块 shape（占比 ≥ 50%）+ 7 类极端值域
+  ──▶ 挑 3～5 条干净代表种子生成 public_cases.json（给 solver 明确契约与快速验证）
+  ──▶ 按 CANN Bench 规则扩展 1D～5D 非对齐尾块 shape（占比 ≥ 50%，保留 chunk(k) 整除轴）+ 7 类极端值域
   ──▶ 固化到 .trajevo/kernel_cases/<op>/（绑定算子，后续运行直接复用，不反馈给任何出题 agent）
-  ──▶ 剥离 .json 读取函数得到纯净 Model 定义，写入 environment/model.py（零测试数据下发给 solver）
+  ──▶ 将 model.py + 公开子集写入 environment/，完整公开+私有评测集只写入 tests/task/
 
 环境 A（provider 起的，有卡）              环境 B（另起的，有卡）
   初始化：清空 ~/workspace、装 Claude Code、挂载 cannbot-skills + ascendc-testcase-design
   Harbor 上传 environment/：
-    纯 Model 定义 + CANNBot 编排与子代理指令（无任何外部测试集，剔除预置用例精简与 .json.bak 恢复）
+    model.py + 少量公开代表用例 + CANNBot 编排与子代理指令（不设 Phase 2 精简/自构测试集与 Phase 6 恢复阶段）
   agent 在这里从头干到尾：
-    Phase 0/1 识别硬件并初始化 <op>/ 工程骨架
-    Phase 2   调用 ascendc-testcase-design 设计黑盒自测集（1D～5D 质数尾块、非对齐占比 ≥ 50%、小/中/大规模、7 类值域）
-    Phase 3/4/5 双路径设计、转译/实现与性能分析
-    Phase 6/7 对照源码做白盒分支补测 + verify_cannbench_precision.py（--two-trial 防缓存与严格精度终验）+ trace.md 记录
+    Phase 0/1 识别硬件，复制 model.py 与公开用例到 <op>/ 并初始化工程骨架
+    Phase 3/4 双路径设计、转译/实现，直接用公开用例通过 evaluate_ascendc.sh + verify_cannbench_precision.py 严格精度门禁
+    Phase 5/7 性能分析 + trace.md 记录与交付件同步
   交付 ──▶ artifacts: model_new_ascendc.py + kernel/（build/ 排除）
   销毁
                                           初始化：清空、装

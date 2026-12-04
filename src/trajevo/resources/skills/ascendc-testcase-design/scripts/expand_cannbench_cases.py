@@ -185,11 +185,67 @@ def suite_stats(rows: list[dict]) -> dict:
     }
 
 
+def _row_dim_attr(row: dict) -> int | None:
+    for inp in row.get("inputs") or ():
+        if isinstance(inp, dict) and inp.get("type") != "tensor":
+            if str(inp.get("name", "")).lower() in ("dim", "axis"):
+                val = inp.get("value")
+                if isinstance(val, int) and not isinstance(val, bool):
+                    return val
+    return None
+
+
+def _chunk_divisor_from_model(model_path: Path | None) -> int:
+    if model_path is None or not model_path.is_file():
+        return 1
+    import ast
+    try:
+        tree = ast.parse(model_path.read_text(encoding="utf-8", errors="replace"))
+    except SyntaxError:
+        return 1
+    divisors: list[int] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else (func.id if isinstance(func, ast.Name) else "")
+            if name == "chunk":
+                arg = None
+                if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "torch":
+                    if len(node.args) >= 2:
+                        arg = node.args[1]
+                elif node.args:
+                    arg = node.args[0]
+                for kw in node.keywords:
+                    if kw.arg == "chunks":
+                        arg = kw.value
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, int) and arg.value > 1:
+                    divisors.append(arg.value)
+    return math.lcm(*divisors) if divisors else 1
+
+
+def _adjust_shape(shape: list[int], row: dict, divisor: int) -> list[int]:
+    if divisor <= 1 or not shape:
+        return list(shape)
+    specs = _tensor_specs(row)
+    eb = ELEMENT_BYTES.get(str(specs[0].get("dtype", "float32")), 4) if specs else 4
+    out = list(shape)
+    dim = _row_dim_attr(row)
+    axis = (dim if dim >= 0 else len(out) + dim) if (dim is not None and -len(out) <= dim < len(out)) else len(out) - 1
+    val = out[axis]
+    rem = val % divisor
+    cand = val if rem == 0 else val + (divisor - rem)
+    while (cand * eb) % ALIGNMENT_BYTES == 0:
+        cand += divisor
+    out[axis] = cand
+    return out
+
+
 def expand_rows(
     base_rows: list[dict],
     *,
     include_special_values: bool = True,
     include_medium_scale: bool = True,
+    chunk_divisor: int = 1,
 ) -> list[dict]:
     rows = [copy.deepcopy(r) for r in base_rows]
     for r in rows:
@@ -204,6 +260,16 @@ def expand_rows(
             r for r in rows
             if _tensor_specs(r) and all(all(d > 0 for d in s["shape"]) for s in _tensor_specs(r))
         ] or rows[:1]
+        dim_sizes = []
+        for r in rows:
+            d_attr = _row_dim_attr(r)
+            for s in _tensor_specs(r):
+                sh = s["shape"]
+                if sh and all(x > 0 for x in sh) and d_attr is not None and -len(sh) <= d_attr < len(sh):
+                    dim_sizes.append(sh[d_attr])
+        even_dim = bool(dim_sizes) and len(rows) >= 2 and all(x % 2 == 0 for x in dim_sizes)
+        eff_divisor = math.lcm(chunk_divisor, 2 if even_dim else 1)
+
         observed_ranks = sorted({len(s["shape"]) for r in rows for s in _tensor_specs(r) if len(s["shape"]) >= 1})
         ranks = [rk for rk in observed_ranks if rk in PRIME_SHAPES_BY_RANK] or [1, 2]
         # Round-robin across observed ranks so every observed rank (e.g. 1D and 5D) gets at least one
@@ -216,8 +282,10 @@ def expand_rows(
                     candidates.append(PRIME_SHAPES_BY_RANK[rk][slot])
         needed = max(needed, len(ranks))
         for idx in range(needed):
-            shape = list(candidates[idx % len(candidates)])
             tpl = copy.deepcopy(templates[idx % len(templates)])
+            d_attr = _row_dim_attr(tpl)
+            pool = [c for c in candidates if d_attr is None or -len(c) <= d_attr < len(c)] or candidates
+            shape = _adjust_shape(list(pool[idx % len(pool)]), tpl, eff_divisor)
             for inp in tpl["inputs"]:
                 if isinstance(inp, dict) and inp.get("type") == "tensor" and isinstance(inp.get("shape"), list):
                     inp["shape"] = list(shape)
@@ -227,9 +295,11 @@ def expand_rows(
 
         # Ensure at least one medium-scale (>= 10^7 elements) unaligned case when none exists yet
         if include_medium_scale and templates and not any(_total_elements(r) >= SCALE_MEDIUM_MIN for r in rows):
-            med_rank = ranks[0] if ranks[0] in MEDIUM_PRIME_SHAPES_BY_RANK else 1
-            med_shape = list(MEDIUM_PRIME_SHAPES_BY_RANK[med_rank])
             med_tpl = copy.deepcopy(templates[0])
+            d_attr = _row_dim_attr(med_tpl)
+            valid_ranks = [rk for rk in ranks if rk in MEDIUM_PRIME_SHAPES_BY_RANK and (d_attr is None or -rk <= d_attr < rk)]
+            med_rank = valid_ranks[0] if valid_ranks else 1
+            med_shape = _adjust_shape(list(MEDIUM_PRIME_SHAPES_BY_RANK[med_rank]), med_tpl, eff_divisor)
             for inp in med_tpl["inputs"]:
                 if isinstance(inp, dict) and inp.get("type") == "tensor" and isinstance(inp.get("shape"), list):
                     inp["shape"] = list(med_shape)
@@ -367,6 +437,8 @@ def main() -> int:
                         help="Skip ±Inf/NaN special_values expansion when the operator forbids non-finite inputs")
     parser.add_argument("--no-medium-scale", action="store_true",
                         help="Skip auto-synthesising a >=10^7-element medium-scale unaligned case")
+    parser.add_argument("--model", type=Path, default=None,
+                        help="Optional reference model.py used to detect chunk(k) divisibility constraints")
     parser.add_argument("--require-unaligned-ratio", type=float, default=0.5,
                         help="Minimum 512B unaligned ratio across non-empty non-scalar cases (default: 0.5)")
     parser.add_argument("--strict-ratio", action="store_true",
@@ -384,6 +456,7 @@ def main() -> int:
         base_rows,
         include_special_values=not args.no_special_values,
         include_medium_scale=not args.no_medium_scale,
+        chunk_divisor=_chunk_divisor_from_model(args.model),
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(

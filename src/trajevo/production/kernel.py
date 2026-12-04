@@ -174,10 +174,14 @@ docker_image = "{image}"
 """
 
 
-def instruction(operator: Operator, domain: list[str] | None = None) -> str:
-    """Synchronized with `AscendOpGenSFT/dataset_distillation/run_benchmark_ascendc.sh` while removing
-    Phase 2 (test-case simplification) and Phase 6 (full test-case restoration/validation) and keeping
-    zero benchmark test cases in the solver workspace."""
+def instruction(operator: Operator, domain: list[str] | None = None,
+                public_count: int = 0) -> str:
+    """Synchronized with `AscendOpGenSFT/dataset_distillation/run_benchmark_ascendc.sh` under a
+    public/private split: `environment/` holds `model.py` plus a small public subset of clean
+    representative cases (3–5 cases) so the solver immediately knows the exact input contract and
+    can run `evaluate_tilelang.sh` / `evaluate_ascendc.sh` without spending turns constructing
+    synthetic test loaders, while the verifier judges on the full public + hidden private CANN
+    Bench suite."""
     precision_note = (
         "This operator moves or reinterprets data rather than computing arithmetic (`non_compute`): "
         "outputs must match `Model` bit for bit across all supported dtypes (pass `--non-compute` when "
@@ -196,15 +200,20 @@ def instruction(operator: Operator, domain: list[str] | None = None) -> str:
             "Your implementation must handle the full parameter domain of `Model`, including:\n\n"
             f"{bullets}\n"
         )
+    public_note = (
+        f"工作区随 `model.py` 提供了 {public_count} 条公开代表用例（用于明确输入接口、参数契约与快速自测验证）。"
+        if public_count else
+        "工作区随 `model.py` 提供了少量公开代表用例（用于明确输入接口、参数契约与快速自测验证）。"
+    )
 
-    return f"""使用当前agent生成ascendC算子，npu=0，算子描述文件为 model.py，输出到 {operator.name}/，重要约束：必须在当前会话中前台阻塞完成整个流程，不得将 tilelang2ascendc-kernel-generator 放入后台运行；必须完整执行 Phase 0～Phase 7（含 Phase 2 黑盒测试设计与 Phase 6 白盒分支补充及严格精度终验），产出 {operator.name}/self_test_cases.jsonl、{operator.name}/model_new_ascendc.py、{operator.name}/kernel/、{operator.name}/trace.md 和 {operator.name}/performance.json（并在收尾时将已验证通过的 model_new_ascendc.py 与 kernel/ 源码同步到当前工作区根目录），才会话结束。
+    return f"""使用当前agent生成ascendC算子，npu=0，算子描述文件为 model.py，输出到 {operator.name}/，重要约束：必须在当前会话中前台阻塞完成整个流程，不得将 tilelang2ascendc-kernel-generator 放入后台运行；必须完整执行工作流各阶段，产出 {operator.name}/model_new_ascendc.py、{operator.name}/kernel/、{operator.name}/trace.md 和 {operator.name}/performance.json（并在收尾时将已验证通过的 model_new_ascendc.py 与 kernel/ 源码同步到当前工作区根目录），才会话结束。
 
 ## 任务说明与泛化要求
 
 `model.py` 定义了该算子 `{operator.name}` 的 PyTorch 参考模型 `Model`，即算子语义的唯一标准。
 
-No test dataset is provided in this workspace: 工作区不提供任何预置测试数据集，请基于 `Model` 的通用数学语义完成设计与实现，严禁针对特定固定输入硬编码或退化为 PyTorch 算子调用。{domain_block}
-## 自测构造与交付核验
+{public_note}最终独立评测会在 **公开集 + 大量隐藏私有集**（包含非 512B 对齐尾块、质数/奇数边界形状、多核余数切分以及多种极端数值分布与特殊值）上全量验收。严禁针对公开用例中的固定形状或输入硬编码，严禁退化为 PyTorch 算子调用，也严禁修改 `Model` 定义或删改公开用例。{domain_block}
+## 验证与交付核验
 
 在开发流程中（`CLAUDE.md` 与 `.claude/agents/tilelang2ascendc-kernel-generator.md`，所需官方与社区 Skill 均位于 `.claude/skills/<skill-name>/`）：
 
@@ -213,9 +222,9 @@ No test dataset is provided in this workspace: 工作区不提供任何预置测
    python3 {EVAL_DIR}/validate_ascendc_impl.py {operator.name}/model_new_ascendc.py
    ```
    确保 `ModelNew` 内部调用你编译注册的 `torch.ops.npu.<op_name>(...)` 自定义 AscendC 算子，不含 `torch.*` / `F.*` / `torch_npu.*` 计算回退或逐元素 Python 循环。
-2. **黑白盒自测设计与出题同构扩展（`ascendc-testcase-design` Skill）**：
-   - **Phase 2（黑盒自测设计）**：调用 `ascendc-testcase-design`（复用 `tilelang-op-test-design` 覆盖矩阵检查器 `coverage_check.py` 与 `expand_cannbench_cases.py`），在 `{operator.name}/base_cases.jsonl` 设计覆盖全部支持 `dtype`、`rank`、非默认属性及 **Unaligned tail tiles**（质数与奇数维度如 `1009`、`1021`、`1537`、`4097`）的基础用例，自动扩展 ≥50% 512B 非对齐尾块与 7 类数值分布（`symmetric_small`、`symmetric_medium`、`symmetric_large`、`asymmetric`、`zero`、`type_boundary`、`special_values`）生成 `{operator.name}/self_test_cases.jsonl` 与 `{operator.name}/model.py` 末尾的自测加载器（保持 `Model` 类原样不动），并在 NPU 上通过参考 `Model` 预跑验证。
-   - **Phase 6（白盒分支补充与严格精度验收）**：对照 `op_host` / `op_kernel` 真实代码分支补齐多核余数、UB 循环尾块与 `DataCopyPad` 对齐边界用例，同时运行 `evaluate_ascendc.sh` 与 `verify_cannbench_precision.py` 通过严格精度终验。
+2. **直接使用公开用例验证 + 严格精度自检**：
+   - Phase 1 将 `model.py` 及同目录下的公开用例 JSON 复制到 `{operator.name}/` 后即可直接运行 `evaluate_tilelang.sh`、`evaluate_ascendc.sh` 与 `verify_cannbench_precision.py`，**无需额外花费轮次从零构造自测用例集**。
+   - **泛化设计要求**：虽然本地只需用公开用例快速验证，你的 Tiling 与 Kernel 实现必须原生支持任意合法 shape（含非 32B/512B 对齐尾块与多核余数）、全部支持 dtype 与极端数值防溢出（如 FP16/BF16 升 FP32 累加）。
 3. **精度与交付标准**：
    - {precision_note}
    - 隔离评测环境仅收集源码（`model_new_ascendc.py` 与 `kernel/` 源码，`build/`、`dist/`、`*.whl`、`*.so` 会被丢弃并从零重编译验证），请确保 `kernel/` 可由全新的 `cmake` + `make` + `python3 setup.py bdist_wheel` 独立编译安装。
@@ -277,21 +286,29 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
     (tests / EVAL_DIR).mkdir(parents=True)
 
     write_text(task / "task.toml", task_toml(operator, settings))
-    write_text(task / "instruction.md", instruction(operator, manifest.get("domain")))
+    write_text(
+        task / "instruction.md",
+        instruction(operator, manifest.get("domain"), public_count=int(manifest.get("public_cases", 0))),
+    )
     write_json(task / "trajevo.json", {
         "source": "benchmark",
         "operator": operator.name,
         "type": operator.type,
         "image": image,
         "cases_digest": manifest["seed_digest"],
+        "public_cases": manifest.get("public_cases", 0),
         "prepared_cases": manifest["prepared_cases"],
     })
 
-    # Agent workspace (`environment/`): clean `Model` specification (stripped of all `.json`
-    # test-case loaders), standalone AST fallback validator, and the synchronized CANNBot workflow
-    # files (`CLAUDE.md`, subagent, hooks, workflow templates). Zero benchmark test data is placed here.
-    raw_reference = operator.reference.read_text(encoding="utf-8", errors="replace")
-    write_text(environment / REFERENCE, kernel_cases.agent_reference_source(raw_reference))
+    # Agent workspace (`environment/`): reference `model.py` paired with the small public subset
+    # (3–5 clean representative cases under the exact filename(s) `get_input_groups()` opens),
+    # standalone AST fallback validator, and the synchronized CANNBot workflow files. The full
+    # public + hidden private suite stays strictly inside `tests/task/`.
+    shutil.copy2(operator.reference, environment / REFERENCE)
+    for name in operator.case_names():
+        shutil.copy2(suite_dir / "public_cases.json", environment / name)
+    for other in operator.also:
+        shutil.copy2(suite_dir / "public_cases.json", environment / other.name)
     shutil.copy2(resources / "kernel/eval/validate_ascendc_impl.py",
                  environment / EVAL_DIR / "validate_ascendc_impl.py")
     _stage_cannbot_environment(environment, resources)

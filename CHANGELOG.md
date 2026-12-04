@@ -28,6 +28,10 @@ Changes gather under `[Unreleased]`; a release is one `Release X.Y.Z` commit, ta
 ## [Unreleased]
 
 ### Changed
+- **算子用例改为「少量公开集 + 隐藏私有集」拆分，精简采样阶段并修复 `chunk(k)` 奇数轴扩展缺陷**：
+  - 出题准备阶段（`production/kernel_cases.py`，`SUITE_FORMAT = 2`）从种子中挑选 3～5 条覆盖不同 `(dtype, rank)` 的干净代表用例作为 `public_cases.json` 下发给 solver（与 `model.py` 配套），而包含全部种子 + 1D～5D 非对齐尾块 + 7 类 CANN Bench 极端值域的完整评测集（`prepared_cases.json`）仅保留在 `tests/task/` 供独立验证器全量判分。
+  - 修复 `chunk(k, dim=...)` 等按整除切分算子（如 SwiGLU）在质数非对齐扩展时的奇数维度问题：自动识别 `Model.forward` 中的 `chunk(k)` 与种子偶数轴约束，将切分轴调整为非 512B 对齐的 `k` 的倍数（如 `1022` / `4` / `38`），避免生成奇数导致参考模型报错或借 `3 -> (2, 1)` 广播碰巧通过。
+  - 精简算子生成工作流（`CLAUDE.md`、`tilelang2ascendc-kernel-generator.md`、`instruction.md`）：取消采样时的自构测试集阶段（Phase 2 / Phase 6），solver 在 Phase 1 复制 `model.py` 与公开用例后直接进入 Phase 3/4/5/7 设计实现与 `evaluate_ascendc.sh` + `verify_cannbench_precision.py` 严格精度验证，大幅提升蒸馏采样速度与轨迹信噪比。
 - **同步 `AscendOpGenSFT/dataset_distillation` 的算子生成指令与 `cannbot-skills` 环境，并将出题同构的用例生成与严格精度验收整理为双环境共用技能**：
   - 任务包 `instruction.md` 与 `environment/` 同步了上游双层编排流程（`CLAUDE.md` 主控编排、`.claude/agents/tilelang2ascendc-kernel-generator.md` 子代理、`.claude/hooks/skill_script_hook.py` 与设计/泛化模板），彻底移除预置用例精简（`tilelang2ascend-case-simplifier`）与 `.json.bak` 恢复逻辑；同时在 `CLAUDE.md` 与子代理中明确算子四重测试门禁，并增设独立的 **Phase 2（黑盒自测用例设计与 CANN Bench 自动扩展）** 与 **Phase 6（白盒源码分支补盲与 CANN Bench 严格精度终验）**。
   - 复用 `cannbot-skills/ops/tilelang-op-test-design`（覆盖矩阵与 `coverage_check.py`）、`cannbot` 的 CANN Bench 黑白盒与精度规范、以及 `ascendc-st-design` 的关联输入/空张量指南，结合与 `production/kernel_cases.py`、`resources/kernel/compare.py` 同构的 `expand_cannbench_cases.py`（支持 1D～5D 轮询质数尾块、小/中/大规模分档、512B 非对齐占比 ≥ 50% 严格校核、优先选非对齐行做 7 类值域扩展）和 `verify_cannbench_precision.py`（严格 `torch.Tensor` 身份检查与 `--two-trial` `+0.01` 扰动防缓存复验），整理为 `ascendc-testcase-design` 技能，同时注册在**出题环境**（`BUILD_SKILLS` / `DERIVE_SKILLS` / `ADOPT_SKILLS`）与**算子生成环境**（内置 23 项 `cannbot-skills` + `ascendc-testcase-design` 技能包，支持 `kernel.skills_dir` 覆盖并自动叠加该技能）。
