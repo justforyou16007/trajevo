@@ -127,52 +127,76 @@ benchmark 自带的 1009 个算子都没有声明 `type`，所以全部按容差
 
 通过的题照常导出（`export/sft.jsonl` 等），`trajevo web` 上照常可见。
 
-## 4. 判分与防过拟合怎么工作
+## 4. 完整数据生成流程图（端到端复现参考）
 
+下面这张流程图按真实执行顺序标出了**每个节点做了什么、节点之间传了什么文件/参数、以及每个阶段的准入/退出门禁**，按图即可完整复现整套昇腾算子数据生成框架：
+
+```mermaid
+flowchart TD
+    %% ======================== 阶段一：宿主机出题准备 ========================
+    subgraph S1["阶段一：宿主机任务准备（trajevo import，无 NPU 依赖）"]
+        A1["1. 读取种子目录<br/>输入：&lt;id&gt;_&lt;Name&gt;.py + &lt;id&gt;_&lt;Name&gt;.json<br/>动作：kernel.operators() 校验成对文件、静态检查引用的 .json 是否存在、读取顶层 type（compute/non_compute）"]
+        A2["2. 构造并绑定公开/私有测试集（kernel_cases.py）<br/>动作：<br/>• 从种子挑 3~5 条覆盖不同 (dtype, rank) 的干净用例 → public_cases.json<br/>• 检测 Model.forward 中的 chunk(k) 与种子偶数轴约束<br/>• 扩展 1D~5D 非 512B 对齐尾块（占比 ≥ 50%，保留 chunk 整除轴）+ 7 类数值分布并去重 → prepared_cases.json<br/>落盘：&lt;project&gt;/.trajevo/kernel_cases/&lt;op&gt;/（按 seed_digest 缓存复用）"]
+        A3["3. 打包原生 Harbor 任务包（kernel.package()）<br/>产出目录：tasks/&lt;op&gt;/<br/>• task.toml：docker_image、skills_dir=.claude/skills、artifacts=[model_new_ascendc.py, kernel(排除build/dist/*.so/*.whl)]、[[verifier.collect]]<br/>• instruction.md：算子目标、输入域摘要、公开集与隐藏私有集说明、前台阻塞调用 tilelang2ascendc-kernel-generator 约束<br/>• environment/：model.py + public_cases.json（按参考读取的文件名放置）+ eval/validate_ascendc_impl.py + CLAUDE.md + .claude/agents/tilelang2ascendc-kernel-generator.md + .claude/hooks/skill_script_hook.py + .claude/settings.json + .claude/workflows/<br/>• tests/：task/model.py + task/prepared_cases.json（公开+私有全量）+ task/operator + task/type + verify.py + measure.py + cases.py + compare.py + eval/validate_ascendc_impl.py + test.sh"]
+        A1 -->|"传输：Operator 元信息 + 种子路径"| A2
+        A2 -->|"传输：suite_dir（public_cases.json + prepared_cases.json）+ manifest"| A3
+    end
+
+    %% ======================== 阶段二：提交与调度 ========================
+    subgraph S2["阶段二：TrajEvo 宿主机调度与前置检查（production/submit.py）"]
+        B1["4. 任务快照与防泄漏检查<br/>动作：将 tasks/&lt;op&gt;/ 快照进 evidence/tasks/&lt;key&gt;/；<br/>执行 check_task() 校验无凭据/无原题抄袭（imported 题放行 public_paths=[tests/task, tests/eval/validate_ascendc_impl.py]，跳过同运行查重与 oracle 参考解）"]
+        B2["5. 统一 Harbor 并发队列（slots/harbor）<br/>动作：按 harbor.concurrency 抢占槽位；通过环境变量把 provider 地址/密钥/镜像/skills.tar.gz 路径传给 Harbor 进程（LeasedEnvironment）"]
+        B3["6. 空操作防放水门禁（nop 试次）<br/>动作：不跑 solver 直接进独立验证器；必须 scored=0（证明判分器不会白送分），否则直接 reject"]
+        A3 -->|"传输：任务包路径 tasks/&lt;op&gt;/"| B1
+        B1 -->|"通过 check_task()"| B2
+        B2 -->|"启动 nop 作业"| B3
+    end
+
+    %% ======================== 阶段三：远端 NPU 环境 A（Agent 采样） ========================
+    subgraph S3["阶段三：远端有卡沙箱 A — 双层编排 Agent 算子生成（LeasedEnvironment）"]
+        C1["7. 沙箱初始化（SSH + REST API）<br/>动作：<br/>• Provider.create(image) 申请独占 NPU 容器并 wait_ready()<br/>• 清空 ~/workspace，执行 kernel.sandbox.install 安装指定版本 Claude Code<br/>• 上传 environment/ 到 ~/workspace<br/>• 解压上传 skills.tar.gz（23 项 cannbot-skills + ascendc-testcase-design，排除 case-simplifier）到 .claude/skills/、ops/、community/ops/ 与 ~/.claude/skills/"]
+        C2["8. 主控编排 + 子代理执行（与 AscendOpGenSFT 对齐）<br/>模型流量：主 Agent 与子 Agent 全部经 TrajEvo 宿主机 Model Gateway 转发并落盘至 evidence/model-calls/<br/>执行流程（CLAUDE.md 调度 .claude/agents/tilelang2ascendc-kernel-generator.md，前台阻塞）：<br/>• Phase 0：探测真实 SOC_VERSION、按算子类型分流（简单 ops-direct-invoke / 复杂 TileLang→AscendC）<br/>• Phase 1：复制 model.py 与公开用例 .json 到 &lt;op&gt;/，初始化 kernel/ 骨架与 torch_kernel_helper.h<br/>• Phase 3：设计表达（简单算子写 DESIGN/PLAN/WALKTHROUGH；复杂算子写 block_level/tile_level/PERF_DESIGN 并可选跑 TileLang 验证）<br/>• Phase 4：生成 AscendC（op_host/op_kernel/register.cpp/setup.py/model_new_ascendc.py），依次跑通：<br/>  ① validate_ascendc_impl.py（AST 防退化）<br/>  ② evaluate_ascendc.sh（编译安装 + 公开集初验，Hook 拦截打标 A/D 类）<br/>  ③ verify_cannbench_precision.py（公开集严格 MERE/MARE 精度门禁）<br/>  失败按 A 类（≤5 轮）/ D 类（D1≤7 + D2≤5）由主控重入子代理迭代修复<br/>• Phase 5：ops-profiling --quick 产出 performance.json<br/>• Phase 7：记录 trace.md，同步纯净源码至工作区根目录"]
+        C3["9. 产物收集与销毁沙箱 A<br/>动作：执行 [[verifier.collect]] 将 model_new_ascendc.py 与 kernel/（剔除 build/dist/*.so/*.whl）打包下载到 Harbor artifacts，随后 Provider.destroy(沙箱 A)"]
+        B3 -->|"nop=0 通过，启动 solver-001 作业"| C1
+        C1 -->|"工作区就绪，启动 Claude Code 会话"| C2
+        C2 -->|"传输：~/workspace/ 下的源码产物"| C3
+    end
+
+    %% ======================== 阶段四：远端 NPU 环境 B（独立验证器判分） ========================
+    subgraph S4["阶段四：远端有卡沙箱 B — 独立重编译与公开+私有全量判分"]
+        D1["10. 启动全新干净沙箱 B<br/>动作：Provider.create(image) 另起一台独占 NPU 环境，清空工作区；Harbor 上传 tests/（含隐藏 prepared_cases.json）与沙箱 A 收集的纯源码 artifacts"]
+        D2["11. 第一闸：AST 防退化检测（verify.py → validate_ascendc_impl.py）<br/>动作：静态扫描 model_new_ascendc.py，禁止 torch/F/torch_npu 计算兜底；按退出码一票否决（非 0 直接判 0 分，不编译）"]
+        D3["12. 第二闸：从零重编译 + 参考预筛 + 逐 case 严格比对（measure.py）<br/>动作：<br/>• cmake + make + setup.py bdist_wheel + pip install 重新编译安装候选 kernel<br/>• 按算子名确定性种子实例化全部 prepared_cases.json（公开 + 私有质数/偶数尾块 + 7 类值域）<br/>• 参考 Model 在 NPU 预跑剔除自身异常的坏 case<br/>• 逐 case 独立 try 运行 Model 与 ModelNew（同精度 NPU）：<br/>  - 校验输出真实落在 NPU 且非 meta 张量<br/>  - 浮点：mean(e) &lt; τ 且 max(e) &lt; 10τ，NaN/±Inf 位置与符号 100% 一致<br/>  - 整型/non_compute：精确/逐位一致<br/>  - 空张量/全非有限不计入有效证据，必须 proved ≥ 1"]
+        D4["13. 输出判定并销毁沙箱 B<br/>产出：/logs/verifier/reward.json（1=全过，0=失败）与 reward-details.json；基础设施故障则 exit 2 不写 reward（记 unscored）<br/>随后 Provider.destroy(沙箱 B)"]
+        C3 -->|"传输：纯源码 artifacts（model_new_ascendc.py + kernel/）"| D1
+        D1 -->|"执行 tests/test.sh → python3 verify.py"| D2
+        D2 -->|"exit 0 通过"| D3
+        D3 -->|"最后一行 JSON 报告"| D4
+    end
+
+    %% ======================== 阶段五：账本入库与蒸馏数据导出 ========================
+    subgraph S5["阶段五：宿主机账本记录与训练数据导出（data/trajectory.py + data/export.py）"]
+        E1["14. 主+子 Agent 轨迹重建与质检<br/>动作：build_segments() 从网关增量日志还原并自动切分：<br/>• kind=main（主控编排会话）<br/>• kind=subagent（子代理 tilelang2ascendc-kernel-generator 等独立会话）<br/>• kind=continuation / compaction（压缩续段）<br/>校验所有段无截断、无未闭合工具调用、无凭据/来源标签泄漏后写入 submissions/ 与哈希链账本 ledger.jsonl"]
+        E2["15. 同步导出主与子 Agent SFT 数据<br/>产出：<br/>• export/trajectories.jsonl：每道题一条，segments[] 同时包含 main 与 subagent 段<br/>• export/sft.jsonl：每条可训练段一行（meta.kind 区分 main / subagent / continuation / compaction）<br/>• export/rollouts.jsonl + export/manifest.json"]
+        D4 -->|"传输：reward.json + reward-details.json + 网关调用日志"| E1
+        E1 -->|"status == accepted"| E2
+    end
 ```
-出题准备阶段（trajevo import）
-  读种子算子 <op>.py + <op>.json
-  ──▶ 挑 3～5 条干净代表种子生成 public_cases.json（给 solver 明确契约与快速验证）
-  ──▶ 按 CANN Bench 规则扩展 1D～5D 非对齐尾块 shape（占比 ≥ 50%，保留 chunk(k) 整除轴）+ 7 类极端值域
-  ──▶ 固化到 .trajevo/kernel_cases/<op>/（绑定算子，后续运行直接复用，不反馈给任何出题 agent）
-  ──▶ 将 model.py + 公开子集写入 environment/，完整公开+私有评测集只写入 tests/task/
 
-环境 A（provider 起的，有卡）              环境 B（另起的，有卡）
-  初始化：清空 ~/workspace、装 Claude Code、挂载 cannbot-skills + ascendc-testcase-design
-  Harbor 上传 environment/：
-    model.py + 少量公开代表用例 + CANNBot 编排与子代理指令（不设 Phase 2 精简/自构测试集与 Phase 6 恢复阶段）
-  agent 在这里从头干到尾：
-    Phase 0/1 识别硬件，复制 model.py 与公开用例到 <op>/ 并初始化工程骨架
-    Phase 3/4 双路径设计、转译/实现，直接用公开用例通过 evaluate_ascendc.sh + verify_cannbench_precision.py 严格精度门禁
-    Phase 5/7 性能分析 + trace.md 记录与交付件同步
-  交付 ──▶ artifacts: model_new_ascendc.py + kernel/（build/ 排除）
-  销毁
-                                          初始化：清空、装
-                                          Harbor 上传 tests/（含隐藏 prepared_cases.json）和 artifacts
-                                          1. 退化检测（validate_ascendc_impl.py）：读文件，不编译
-                                          2. 重新编译安装 + 加载隐藏测试集（参考实现先自检剔除坏 case）
-                                          3. 每个 case 独立 try，NPU 同精度对比（compare.py）
-                                          ──▶ reward.json
-                                          销毁
-```
+### 关键设计说明（复现时不可省略的约束）
 
-两个环境都是 provider 现起的，各自独占一台有卡的机器。**验证器从 agent 交付的源码从头编译**，所以 agent 在自己环境里装过什么、留下什么构建产物，都不是被测的对象（`kernel/build` 在产物收集时就排除了）。
-
-判分分两步：
-
-1. `validate_ascendc_impl.py`（`resources/kernel/eval/`，出处见 `upstream.json`）——实现有没有退化成 torch 兜底。这种实现数值上会**完美通过**精度，测它等于教模型糊弄，所以它一票决定要不要往下编译。
-2. `measure.py` + `cases.py` + `compare.py`——从源码重编译 wheel，按算子名确定性种子实例化隐藏测试集（含质数非对齐尾块和 `symmetric_small`/`type_boundary`/`special_values` 等分布），先用参考实现在 NPU 上跑通筛掉自身异常的坏用例，再逐个 case 独立 `try` 对比：
-   - 浮点按 CANN Bench 公式 `e_i = |ŷ_i - y_i| / (|y_i| + 1e-7)`，要求 `mean(e) < τ` 且 `max(e) < 10τ`；NaN 和 ±Inf 位置与符号必须一致。
-   - 空张量（`numel == 0`）和全非有限张量只校验形状与类型，**不计入有效通过证据**；如果所有用例都是空输出，不能通过。
-   - 输出张量必须真实落在 NPU 上（拒绝 meta 张量或挪回 CPU 的输出）。
+1. **两个隔离环境，源码从零重编译**：沙箱 A（Agent 采样）和沙箱 B（独立验证）均由 provider 现起且各自独占 NPU。验证器只收纯源码（排除 `kernel/build/`、`dist/`、`*.so`、`*.whl`）并从头编译，确保 Agent 在自己环境里装过什么、留过什么产物都不会影响判分。
+2. **公开/私有集分离**：`environment/` 里只放 3～5 条代表公开用例用于快速验证和明确契约；`tests/task/prepared_cases.json` 里放完整的公开 + 私有扩展集（非对齐尾块、7 类值域、去重、自动保留 `chunk(k)` 整除轴）。
+3. **对齐 `AscendOpGenSFT` 的主/子双层采样与同步导出**：采样端保留 `CLAUDE.md` 主控编排 + `.claude/agents/tilelang2ascendc-kernel-generator.md` 子代理的前台阻塞模式；主、子 Agent 的全部请求均经 TrajEvo Model Gateway 落盘，导出端（`data/trajectory.py` + `data/export.py`）原生把 `main` 和 `subagent` 均列入 `TRAINABLE_KINDS`，在 `export/trajectories.jsonl`（同一条轨迹的 `segments` 数组）与 `export/sft.jsonl`（每段一行，通过 `meta.kind` 标明 `main` / `subagent`）中一并导出。
+4. **判分与基础设施故障严格分界**：
 
 | 情况 | 结果 |
 | --- | --- |
-| 退化检测通过，且全部有效隐藏用例通过（且至少 1 个非空有效证据） | `task_completed_correctly: 1` |
+| 退化检测通过，且全部有效公开+私有隐藏用例通过（且至少 1 个非空有效证据） | `task_completed_correctly: 1` |
 | 退化检测不过 / 编译挂 / 任一 case 精度或运行挂 / 全是空张量 / 没交付产物 | `0` |
-| 判分脚本不在、所有隐藏用例连参考实现都跑不通、环境起不来 | **不写 reward，exit 2**——记为未评分 |
+| 判分脚本不在、所有用例连参考实现都跑不通、环境起不来 | **不写 reward，exit 2**——记为未评分 |
 
-最后一行是分界：记错了会把基础设施问题写成"solver 写不出 kernel"，污染整个数据集的质量信号。判分脚本缺失会让 `bash` 返回它自己的错误码，所以它在任何判定之前就被单独检出。
+判分脚本缺失会让 `bash` 返回它自己的错误码，所以它在任何判定之前就被单独检出，避免把基础设施问题误记成"solver 写不出 kernel"。
 
 ### 这种题跳过什么
 
