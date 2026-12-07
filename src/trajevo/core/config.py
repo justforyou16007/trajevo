@@ -265,6 +265,16 @@ class KernelSettings(Settings):
     agent_timeout_s: float = Field(default=7200, gt=0)  # one solving attempt, builds and runs included
     verifier_timeout_s: float = Field(default=7200, gt=0)  # building the delivered kernel again and measuring it
     skills_dir: str | None = None  # optional host checkout of `cannbot-skills` to provision instead of the bundled archive
+    # Target NPU product architecture for pre-sampling task screening and task instructions
+    # (e.g. "A2", "A3", "A5", or a specific chip name like "Ascend910B3").
+    target_arch: str = "A2"
+    screen_enabled: bool = True  # screen operator tasks against `target_arch` with the judge model before sampling
+    screen_max_tokens: int = Field(default=2048, ge=256)
+    # Performance gate inside the verifier: delivered kernel must beat `torch.compile` by more than
+    # this factor (geomean across all normal cases) to score 1. Set to 0 to disable the speedup gate.
+    min_speedup: float = Field(default=1.2, ge=0)
+    bench_warmup: int = Field(default=5, ge=1)
+    bench_iters: int = Field(default=20, ge=1)
     sandbox: SandboxProviderSettings = Field(default_factory=SandboxProviderSettings)
 
 

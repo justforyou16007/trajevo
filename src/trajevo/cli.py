@@ -104,6 +104,15 @@ def parser() -> argparse.ArgumentParser:
                                       "defaults to kernel.sandbox.image")
     bring.add_argument("--only", help="comma-separated operator names, instead of the whole directory")
     bring.add_argument("--limit", type=int, help="take only the first N problems")
+    bring.add_argument("--arch", help="target Ascend NPU architecture for pre-screening and instructions "
+                                     "(e.g. A2, A3, A5, Ascend910B3); defaults to kernel.target_arch (A2)")
+    bring.add_argument("--min-speedup", dest="min_speedup", type=float,
+                       help="minimum geomean speedup over torch.compile required in the verifier "
+                            "(default: kernel.min_speedup = 1.2; set 0 to disable)")
+    bring.add_argument("--screen-only", dest="screen_only", action="store_true",
+                       help="only run hardware-architecture screening and print kept/filtered operators without sampling")
+    bring.add_argument("--skip-screen", dest="skip_screen", action="store_true",
+                       help="skip pre-sampling hardware-architecture screening for this import")
     base = commands.add_parser("base", help="a build assignment's Harbor base image")
     base.add_argument("action", choices=["build"])
     run_command("stop", "stop a run")
@@ -612,7 +621,9 @@ async def dispatch(args: argparse.Namespace) -> dict | int:
         claim(store, args.take_over)
         only = [name.strip() for name in args.only.split(",") if name.strip()] if args.only else None
         return await import_tasks(store, config, args.direction, args.source.expanduser().resolve(),
-                                  args.image, only, args.limit)
+                                  args.image, only, args.limit,
+                                  target_arch=args.arch, min_speedup=args.min_speedup,
+                                  screen_only=args.screen_only, skip_screen=args.skip_screen)
     if args.command == "wiki":
         return wiki_command(args, config, project)
     if args.command == "library":

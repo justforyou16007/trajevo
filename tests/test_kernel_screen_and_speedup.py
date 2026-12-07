@@ -1,0 +1,378 @@
+"""Tests for hardware-architecture pre-screening (`kernel_screen.py`) and the verifier's
+`torch.compile` speedup gate (`measure.py` + `verify.py`)."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from aiohttp import web
+
+from trajevo.agents.deployment import ASSETS
+from trajevo.core.config import ConfigError
+from trajevo.production import kernel, kernel_screen
+from conftest import config, run_at
+
+
+def _make_benchmark(root: Path) -> Path:
+    seed = root / "bench"
+    seed.mkdir(parents=True, exist_ok=True)
+    for name, body, dtype in (
+        ("10_Relu", "def forward(self, x): return torch.relu(x)\n", "float16"),
+        ("11_Fp8Matmul", "def forward(self, x, y): return torch._scaled_mm(x, y)\n", "float8_e4m3fn"),
+        ("12_ViewOnly", "def forward(self, x): return x.reshape(-1)\n", "float16"),
+    ):
+        (seed / f"{name}.py").write_text(
+            "import torch, torch.nn as nn\n"
+            "class Model(nn.Module):\n"
+            f"    {body}"
+            "def get_input_groups(): return [[torch.ones(16, 16)]]\n"
+            "def get_init_inputs(): return []\n",
+            encoding="utf-8",
+        )
+        (seed / f"{name}.json").write_text(
+            json.dumps({"inputs": [{"name": "x", "type": "tensor", "dtype": dtype, "shape": [16, 16]}]}) + "\n",
+            encoding="utf-8",
+        )
+    return seed
+
+
+def test_normalize_arch_and_load_spec_from_bundled_skills():
+    assert kernel_screen.normalize_arch(None) == "A2"
+    assert kernel_screen.normalize_arch("") == "A2"
+    assert kernel_screen.normalize_arch("Ascend910B3") == "A2"
+    assert kernel_screen.normalize_arch("ascend910_9372") == "A3"
+    assert kernel_screen.normalize_arch("Ascend950DT") == "A5"
+
+    spec = kernel_screen.load_arch_spec("A2", ASSETS)
+    assert "Atlas A2" in spec
+    assert "ops/npu-arch/SKILL.md" in spec
+    assert "npu-hardware-params.md" in spec
+    assert "DAV_2201" in spec
+
+
+def test_package_writes_speedup_config_and_instruction(tmp_path):
+    settings_ = config(harbor={"approved_images": ["cann:8"]}, kernel={"target_arch": "A3", "min_speedup": 1.2})
+    ops = kernel.operators(_make_benchmark(tmp_path))
+    task = kernel.package(ops[0], tmp_path / "tasks", "cann:8", ASSETS, settings_, project_root=tmp_path)
+
+    speedup_cfg = json.loads((task / "tests/task/speedup.json").read_text(encoding="utf-8"))
+    assert speedup_cfg["min_speedup"] == 1.2
+    assert speedup_cfg["baseline"] == "torch.compile"
+    assert speedup_cfg["warmup"] == 5
+    assert speedup_cfg["iters"] == 20
+
+    meta = json.loads((task / "trajevo.json").read_text(encoding="utf-8"))
+    assert meta["target_arch"] == "A3"
+    assert meta["min_speedup"] == 1.2
+
+    instr = (task / "instruction.md").read_text(encoding="utf-8")
+    assert "Atlas A3" in instr
+    assert "1.20x" in instr
+    assert "torch.compile" in instr
+
+
+async def _start_mock_judge(handler):
+    app = web.Application()
+    app.router.add_post("/v1/messages", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    return runner, f"http://127.0.0.1:{port}"
+
+
+async def test_import_screens_with_agent_caches_and_filters(tmp_path, monkeypatch):
+    calls: list[str] = []
+
+    async def judge_handler(request: web.Request):
+        body = await request.json()
+        user_text = body["messages"][-1]["content"]
+        calls.append(user_text)
+        if "Name: 11_Fp8Matmul" in user_text:
+            reply = {"keep": False, "category": "arch_unsupported", "reason": "Atlas A2 (DAV_2201) does not support FP8."}
+        elif "Name: 12_ViewOnly" in user_text:
+            reply = {"keep": False, "category": "no_kernel_value", "reason": "Pure reshape has no device compute."}
+        else:
+            reply = {"keep": True, "category": "ok", "reason": "Standard FP16 ReLU supported on A2."}
+        return web.json_response({"content": [{"type": "text", "text": json.dumps(reply)}], "stop_reason": "end_turn"})
+
+    runner, url = await _start_mock_judge(judge_handler)
+    try:
+        settings_ = config(
+            endpoints={"main": {"upstream": url, "api_key": "k"}},
+            harbor={"approved_images": ["cann:8"]},
+            kernel={"target_arch": "A2", "min_speedup": 1.2},
+        )
+        store = run_at(tmp_path, settings_, directions=[
+            {"id": "ops", "title": "ops", "brief": "ops", "count": 3, "source": "import"}], target=3)
+        handed = []
+
+        async def submit(self, direction, task, environment=None, assignment=None):
+            handed.append(task.name)
+            return {"status": "accepted", "key": f"rev-{task.name}", "direction": direction,
+                    "attempts": [{"passed": True}]}
+
+        monkeypatch.setattr("trajevo.production.submit.Submission.submit", submit)
+        bench = _make_benchmark(tmp_path)
+
+        # First call: screen-only does not submit anything and populates cache.
+        dry = await kernel.import_tasks(store, settings_, "ops", bench, screen_only=True)
+        assert dry["screen_only"] is True
+        assert dry["target_arch"] == "A2"
+        assert [item["operator"] for item in dry["kept"]] == ["10_Relu"]
+        assert {item["operator"]: item["category"] for item in dry["filtered"]} == {
+            "11_Fp8Matmul": "arch_unsupported",
+            "12_ViewOnly": "no_kernel_value",
+        }
+        assert handed == []
+        assert len(calls) == 3
+
+        # Second call: full import reuses the cache (0 new judge calls) and only submits 10_Relu.
+        res = await kernel.import_tasks(store, settings_, "ops", bench, "cann:8")
+        assert len(calls) == 3
+        assert handed == ["10_Relu"]
+        assert res["imported"] == 1
+        assert len(res["filtered"]) == 2
+        assert all(item["cached"] for item in res["filtered"])
+    finally:
+        await runner.cleanup()
+
+
+async def test_screen_failure_raises_config_error(tmp_path):
+    async def broken_handler(request: web.Request):
+        return web.json_response({"content": [{"type": "text", "text": "not valid json"}]}, status=200)
+
+    runner, url = await _start_mock_judge(broken_handler)
+    try:
+        settings_ = config(
+            endpoints={"main": {"upstream": url, "api_key": "k"}},
+            harbor={"approved_images": ["cann:8"]},
+        )
+        store = run_at(tmp_path, settings_, directions=[
+            {"id": "ops", "title": "ops", "brief": "ops", "count": 1, "source": "import"}], target=1)
+        with pytest.raises(ConfigError, match="hardware architecture screening failed"):
+            await kernel.import_tasks(store, settings_, "ops", _make_benchmark(tmp_path), "cann:8",
+                                      only=["10_Relu"], screen_only=True)
+    finally:
+        await runner.cleanup()
+
+
+def _make_fake_measure_env(tmp_path: Path, speedup_cfg: dict | None, fake_measure_body: str):
+    """Assemble a minimal verifier workspace that invokes real `verify.py` with a stubbed
+    `measure.py` and passing `validate_ascendc_impl.py`."""
+    eval_dir = tmp_path / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "validate_ascendc_impl.py").write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+
+    task_dir = tmp_path / "task"
+    task_dir.mkdir()
+    (task_dir / "model.py").write_text("class Model: pass\n", encoding="utf-8")
+    (task_dir / "10_Relu.json").write_text("{}\n", encoding="utf-8")
+    (task_dir / "operator").write_text("10_Relu\n", encoding="utf-8")
+    (task_dir / "type").write_text("compute\n", encoding="utf-8")
+    if speedup_cfg is not None:
+        (task_dir / "speedup.json").write_text(json.dumps(speedup_cfg), encoding="utf-8")
+
+    artifacts = tmp_path / "artifacts"
+    (artifacts / "kernel").mkdir(parents=True)
+    (artifacts / "model_new_ascendc.py").write_text("class ModelNew: pass\n", encoding="utf-8")
+    (artifacts / "kernel/op.cpp").write_text("// stub\n", encoding="utf-8")
+
+    measure_script = tmp_path / "measure_stub.py"
+    measure_script.write_text(fake_measure_body, encoding="utf-8")
+
+    reward = tmp_path / "logs/reward.json"
+    env = {
+        **os.environ,
+        "TRAJEVO_REWARD": str(reward),
+        "TRAJEVO_ARTIFACTS": str(artifacts),
+        "TRAJEVO_TASK": str(task_dir),
+        "TRAJEVO_EVAL": str(eval_dir),
+        "TRAJEVO_MEASURE": str(measure_script),
+        "TRAJEVO_WORK": str(tmp_path / "work"),
+    }
+    return env, reward
+
+
+def test_verify_passes_and_fails_on_speedup_gate(tmp_path):
+    # Case 1: speedup 1.5x > 1.2x -> reward 1
+    stub_pass = """\
+import json, os
+assert os.environ.get("TRAJEVO_MIN_SPEEDUP") == "1.2"
+print(json.dumps({
+    "compiled": True, "passed": True, "correctness_passed": True,
+    "cases": 4, "proved": 4, "failed": 0, "results": [],
+    "performance": {
+        "enabled": True, "baseline": "torch.compile", "threshold": 1.2,
+        "passed": True, "geomean_speedup": 1.5, "cases_timed": 4, "cases_total": 4, "why": ""
+    }
+}))
+"""
+    env, reward = _make_fake_measure_env(tmp_path / "pass", {"min_speedup": 1.2, "warmup": 3, "iters": 10}, stub_pass)
+    done = subprocess.run([sys.executable, str(ASSETS / "kernel/verify.py")], env=env, capture_output=True, text=True)
+    assert done.returncode == 0
+    assert json.loads(reward.read_text())["task_completed_correctly"] == 1
+    details = json.loads(reward.with_name("reward-details.json").read_text())
+    assert details["performance"]["geomean_speedup"] == 1.5
+
+    # Case 2: correctness ok, speedup 1.05x <= 1.2x -> reward 0
+    stub_slow = """\
+import json
+print(json.dumps({
+    "compiled": True, "passed": False, "correctness_passed": True,
+    "cases": 4, "proved": 4, "failed": 0, "results": [],
+    "why": "geomean speedup over torch.compile is 1.050x across 4 normal cases (required > 1.200x)",
+    "performance": {
+        "enabled": True, "baseline": "torch.compile", "threshold": 1.2,
+        "passed": False, "geomean_speedup": 1.05, "cases_timed": 4, "cases_total": 4,
+        "why": "geomean speedup over torch.compile is 1.050x across 4 normal cases (required > 1.200x)"
+    }
+}))
+"""
+    env2, reward2 = _make_fake_measure_env(tmp_path / "slow", {"min_speedup": 1.2}, stub_slow)
+    done2 = subprocess.run([sys.executable, str(ASSETS / "kernel/verify.py")], env=env2, capture_output=True, text=True)
+    assert done2.returncode == 0
+    assert json.loads(reward2.read_text())["task_completed_correctly"] == 0
+    details2 = json.loads(reward2.with_name("reward-details.json").read_text())
+    assert "1.050x" in details2["reason"]
+
+    # Case 3: torch.compile baseline unavailable -> measure exits 2 -> verify exits 2 without writing reward
+    stub_infra = """\
+import json, sys
+print(json.dumps({"compiled": True, "usable": False, "why": "torch.compile baseline unavailable on all 4 normal cases"}))
+sys.exit(2)
+"""
+    env3, reward3 = _make_fake_measure_env(tmp_path / "infra", {"min_speedup": 1.2}, stub_infra)
+    done3 = subprocess.run([sys.executable, str(ASSETS / "kernel/verify.py")], env=env3, capture_output=True, text=True)
+    assert done3.returncode == 2
+    assert not reward3.exists()
+    assert "torch.compile baseline unavailable" in done3.stderr
+
+
+def test_measure_benchmark_speedup_logic_unit():
+    """Directly exercise `measure.benchmark_speedup` (normal-case filtering, geomean math,
+    pass/fail threshold, and exit-2 `Unusable` when `torch.compile` fails on every case)."""
+    import importlib.util
+    import types
+    from dataclasses import dataclass
+
+    fake_torch = types.ModuleType("torch")
+
+    class FakeTensor:
+        def __init__(self, values, floating=True):
+            self._values = list(values)
+            self._floating = floating
+
+        def is_floating_point(self):
+            return self._floating
+
+        def numel(self):
+            return len(self._values)
+
+        def clone(self):
+            return FakeTensor(self._values, self._floating)
+
+        def to(self, dev):
+            return self
+
+    class _AllBox:
+        def __init__(self, ok):
+            self._ok = ok
+
+        def all(self):
+            return self._ok
+
+    import math as _math
+    fake_torch.Tensor = FakeTensor
+    fake_torch.isfinite = lambda t: _AllBox(all(_math.isfinite(v) for v in t._values))
+    fake_torch.float16 = "fp16"
+    fake_torch.bfloat16 = "bf16"
+    fake_torch.float32 = "fp32"
+    fake_torch.float64 = "fp64"
+    fake_torch.device = lambda name: types.SimpleNamespace(type=name)
+
+    @dataclass
+    class FakeCase:
+        index: int
+        inputs: list
+        init_inputs: list
+        origin: str
+
+    class FakeModel:
+        def to(self, dev):
+            return self
+
+        def eval(self):
+            return self
+
+        def __call__(self, x):
+            return x
+
+    saved_torch = sys.modules.get("torch")
+    saved_cases = sys.modules.get("cases")
+    saved_compare = sys.modules.get("compare")
+    sys.modules["torch"] = fake_torch
+    try:
+        sys.path.insert(0, str(ASSETS / "kernel"))
+        spec = importlib.util.spec_from_file_location("kernel_measure_unit", ASSETS / "kernel/measure.py")
+        assert spec is not None and spec.loader is not None
+        kernel_measure = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(kernel_measure)
+
+        normal1 = FakeCase(index=0, inputs=[FakeTensor([1.0, 2.0])], init_inputs=[], origin="default")
+        normal2 = FakeCase(index=1, inputs=[FakeTensor([3.0, 4.0])], init_inputs=[], origin="symmetric_medium")
+        special = FakeCase(index=2, inputs=[FakeTensor([float("nan"), 1.0])], init_inputs=[], origin="special_values")
+        boundary = FakeCase(index=3, inputs=[FakeTensor([65504.0])], init_inputs=[], origin="type_boundary")
+
+        kernel_measure._compile_reference = lambda m, d: m
+        # 2x faster on normal1 (2.0ms vs 1.0ms) and 1.5x faster on normal2 (3.0ms vs 2.0ms) -> geomean sqrt(3) ≈ 1.732x
+        timings = iter([2.0, 1.0, 3.0, 2.0])
+        kernel_measure._time_callable_ms = lambda fn, mk, dev, w, it: next(timings)
+
+        perf = kernel_measure.benchmark_speedup(
+            FakeModel, FakeModel, [normal1, normal2, special, boundary],
+            fake_torch.device("cpu"), min_speedup=1.2, warmup=1, iters=2,
+        )
+        assert perf["passed"] is True
+        assert perf["cases_total"] == 2  # special_values and type_boundary excluded
+        assert perf["cases_timed"] == 2
+        assert abs(perf["geomean_speedup"] - (3.0 ** 0.5)) < 1e-3
+
+        # 1.1x speedup -> fails > 1.2x gate
+        timings_slow = iter([1.1, 1.0, 1.1, 1.0])
+        kernel_measure._time_callable_ms = lambda fn, mk, dev, w, it: next(timings_slow)
+        perf_slow = kernel_measure.benchmark_speedup(
+            FakeModel, FakeModel, [normal1, normal2],
+            fake_torch.device("cpu"), min_speedup=1.2, warmup=1, iters=2,
+        )
+        assert perf_slow["passed"] is False
+        assert "1.100x" in perf_slow["why"]
+
+        # torch.compile fails on every case -> raises Unusable (verifier exits 2)
+        def broken_compile(m, d):
+            raise RuntimeError("backend unsupported")
+
+        kernel_measure._compile_reference = broken_compile
+        with pytest.raises(kernel_measure.Unusable, match="torch.compile baseline unavailable"):
+            kernel_measure.benchmark_speedup(
+                FakeModel, FakeModel, [normal1, normal2],
+                fake_torch.device("cpu"), min_speedup=1.2, warmup=1, iters=2,
+            )
+    finally:
+        if saved_torch is None:
+            sys.modules.pop("torch", None)
+        else:
+            sys.modules["torch"] = saved_torch
+        if saved_cases is None:
+            sys.modules.pop("cases", None)
+        else:
+            sys.modules["cases"] = saved_cases
+        if saved_compare is None:
+            sys.modules.pop("compare", None)
+        else:
+            sys.modules["compare"] = saved_compare

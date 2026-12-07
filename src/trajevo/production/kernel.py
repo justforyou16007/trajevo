@@ -31,7 +31,7 @@ from pathlib import Path
 
 from trajevo.core.config import Config, ConfigError
 from trajevo.core.fsutil import write_json, write_text
-from trajevo.production import kernel_cases
+from trajevo.production import kernel_cases, kernel_screen
 
 # `<id>_<Name>.py` beside `<id>_<Name>.json`; `<id>_<Name>_all_case.json` is the unreduced case list
 # the benchmark keeps next to the one its reference actually reads.
@@ -175,7 +175,8 @@ docker_image = "{image}"
 
 
 def instruction(operator: Operator, domain: list[str] | None = None,
-                public_count: int = 0) -> str:
+                public_count: int = 0, target_arch: str = "A2",
+                min_speedup: float = 1.2) -> str:
     """Synchronized with `AscendOpGenSFT/dataset_distillation/run_benchmark_ascendc.sh` under a
     public/private split: `environment/` holds `model.py` plus a small public subset of clean
     representative cases (3–5 cases) so the solver immediately knows the exact input contract and
@@ -192,6 +193,14 @@ def instruction(operator: Operator, domain: list[str] | None = None,
         "`FP32: mean < 2^-13, max < 10*2^-13`), exact agreement on integer/boolean outputs, and exact "
         "NaN and ±Inf positions and signs."
     )
+    arch_family = kernel_screen.normalize_arch(target_arch)
+    arch_display = kernel_screen.ARCH_DISPLAY.get(arch_family, arch_family)
+    speedup_note = (
+        f"性能验收门禁（必过）：在全部正常有限值用例上，交付的 AscendC kernel 相对 `torch.compile(Model)` "
+        f"的几何平均加速比必须 **> {min_speedup:.2f}x**，否则最终判分为 0；请在 Phase 3 / Phase 5 重点完成并行切分、UB 复用与访存性能优化。"
+        if min_speedup > 0 else
+        "性能分析：请在 Phase 5 产出 `performance.json` 记录算子性能数据。"
+    )
     domain_block = ""
     if domain:
         bullets = "\n".join(f"- {item}" for item in domain)
@@ -206,11 +215,11 @@ def instruction(operator: Operator, domain: list[str] | None = None,
         "工作区随 `model.py` 提供了少量公开代表用例（用于明确输入接口、参数契约与快速自测验证）。"
     )
 
-    return f"""使用当前agent生成ascendC算子，npu=0，算子描述文件为 model.py，输出到 {operator.name}/，重要约束：必须在当前会话中前台阻塞完成整个流程，不得将 tilelang2ascendc-kernel-generator 放入后台运行；必须完整执行工作流各阶段，产出 {operator.name}/model_new_ascendc.py、{operator.name}/kernel/、{operator.name}/trace.md 和 {operator.name}/performance.json（并在收尾时将已验证通过的 model_new_ascendc.py 与 kernel/ 源码同步到当前工作区根目录），才会话结束。
+    return f"""使用当前agent生成ascendC算子，npu=0，目标硬件架构为 {arch_display}，算子描述文件为 model.py，输出到 {operator.name}/，重要约束：必须在当前会话中前台阻塞完成整个流程，不得将 tilelang2ascendc-kernel-generator 放入后台运行；必须完整执行工作流各阶段，产出 {operator.name}/model_new_ascendc.py、{operator.name}/kernel/、{operator.name}/trace.md 和 {operator.name}/performance.json（并在收尾时将已验证通过的 model_new_ascendc.py 与 kernel/ 源码同步到当前工作区根目录），才会话结束。
 
 ## 任务说明与泛化要求
 
-`model.py` 定义了该算子 `{operator.name}` 的 PyTorch 参考模型 `Model`，即算子语义的唯一标准。
+`model.py` 定义了该算子 `{operator.name}` 的 PyTorch 参考模型 `Model`，即算子语义的唯一标准。目标硬件架构：**{arch_display}**。
 
 {public_note}最终独立评测会在 **公开集 + 大量隐藏私有集**（包含非 512B 对齐尾块、质数/奇数边界形状、多核余数切分以及多种极端数值分布与特殊值）上全量验收。严禁针对公开用例中的固定形状或输入硬编码，严禁退化为 PyTorch 算子调用，也严禁修改 `Model` 定义或删改公开用例。{domain_block}
 ## 验证与交付核验
@@ -225,8 +234,9 @@ def instruction(operator: Operator, domain: list[str] | None = None,
 2. **直接使用公开用例验证 + 严格精度自检**：
    - Phase 1 将 `model.py` 及同目录下的公开用例 JSON 复制到 `{operator.name}/` 后即可直接运行 `evaluate_tilelang.sh`、`evaluate_ascendc.sh` 与 `verify_cannbench_precision.py`，**无需额外花费轮次从零构造自测用例集**。
    - **泛化设计要求**：虽然本地只需用公开用例快速验证，你的 Tiling 与 Kernel 实现必须原生支持任意合法 shape（含非 32B/512B 对齐尾块与多核余数）、全部支持 dtype 与极端数值防溢出（如 FP16/BF16 升 FP32 累加）。
-3. **精度与交付标准**：
+3. **精度、性能与交付标准**：
    - {precision_note}
+   - {speedup_note}
    - 隔离评测环境仅收集源码（`model_new_ascendc.py` 与 `kernel/` 源码，`build/`、`dist/`、`*.whl`、`*.so` 会被丢弃并从零重编译验证），请确保 `kernel/` 可由全新的 `cmake` + `make` + `python3 setup.py bdist_wheel` 独立编译安装。
 """
 
@@ -264,7 +274,8 @@ def _stage_cannbot_environment(environment: Path, resources: Path) -> None:
 
 
 def package(operator: Operator, destination: Path, image: str, resources: Path, settings: Config,
-            project_root: Path | None = None) -> Path:
+            project_root: Path | None = None, target_arch: str | None = None,
+            min_speedup: float | None = None) -> Path:
     """Construct (or reuse) the operator's bound test suite and write one native Harbor task package.
 
     The prepared test suite lives in `<project_root>/.trajevo/kernel_cases/<operator>/` so once an
@@ -272,6 +283,8 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
     exact same suite. When `project_root` is omitted (e.g. standalone unit tests), the suite cache
     is placed beside `destination`.
     """
+    arch = kernel_screen.normalize_arch(target_arch if target_arch is not None else settings.kernel.target_arch)
+    speedup_gate = settings.kernel.min_speedup if min_speedup is None else float(min_speedup)
     cache_base = project_root if project_root is not None else destination.parent
     suite_dir, manifest = kernel_cases.prepare_operator_cases(
         cache_base, operator.name, operator.reference, operator.cases, operator.also
@@ -288,12 +301,15 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
     write_text(task / "task.toml", task_toml(operator, settings))
     write_text(
         task / "instruction.md",
-        instruction(operator, manifest.get("domain"), public_count=int(manifest.get("public_cases", 0))),
+        instruction(operator, manifest.get("domain"), public_count=int(manifest.get("public_cases", 0)),
+                    target_arch=arch, min_speedup=speedup_gate),
     )
     write_json(task / "trajevo.json", {
         "source": "benchmark",
         "operator": operator.name,
         "type": operator.type,
+        "target_arch": arch,
+        "min_speedup": speedup_gate,
         "image": image,
         "cases_digest": manifest["seed_digest"],
         "public_cases": manifest.get("public_cases", 0),
@@ -324,6 +340,12 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
         shutil.copy2(suite_dir / other.name, tests / "task" / other.name)
     write_text(tests / "task/operator", operator.name + "\n")
     write_text(tests / "task/type", operator.type + "\n")
+    write_json(tests / "task/speedup.json", {
+        "min_speedup": speedup_gate,
+        "warmup": settings.kernel.bench_warmup,
+        "iters": settings.kernel.bench_iters,
+        "baseline": "torch.compile",
+    })
 
     for script in ("verify.py", "measure.py", "cases.py", "compare.py"):
         shutil.copy2(resources / "kernel" / script, tests / script)
@@ -382,9 +404,12 @@ def trouble(report: dict) -> str:
 
 
 async def import_tasks(store, config: Config, direction: str, source: Path, image: str | None = None,
-                       only: list[str] | None = None, limit: int | None = None) -> dict:
-    """Prepare each operator's bound test suite, write its task package, and submit it."""
-    from trajevo.agents.deployment import ASSETS
+                       only: list[str] | None = None, limit: int | None = None,
+                       target_arch: str | None = None, min_speedup: float | None = None,
+                       screen_only: bool = False, skip_screen: bool = False) -> dict:
+    """Screen operators against the target NPU architecture, prepare each kept operator's bound
+    test suite, write its task package, and submit it."""
+    from trajevo.agents.deployment import ASSETS, Deployment
     from trajevo.production.library import project_of
     from trajevo.production.submit import Submission
 
@@ -392,29 +417,61 @@ async def import_tasks(store, config: Config, direction: str, source: Path, imag
     if item.get("source") != "import":
         raise ConfigError(f"direction {direction} does not take imported tasks: give it "
                           '`"source": "import"` in the plan')
+    arch = kernel_screen.normalize_arch(target_arch if target_arch is not None else config.kernel.target_arch)
+    speedup_gate = config.kernel.min_speedup if min_speedup is None else float(min_speedup)
+    if speedup_gate < 0:
+        raise ConfigError(f"min_speedup must be >= 0 (got {speedup_gate})")
+
     image = image or config.kernel.sandbox.image
-    if not image:
-        raise ConfigError("name the image these environments are started from (--image, or "
-                          "kernel.sandbox.image)")
-    approved = set(config.harbor.approved_images)
-    if image not in approved:
-        raise ConfigError(f"the image {image} is not approved; add it to harbor.approved_images "
-                          f"(now: {', '.join(sorted(approved))})")
+    if not screen_only:
+        if not image:
+            raise ConfigError("name the image these environments are started from (--image, or "
+                              "kernel.sandbox.image)")
+        approved = set(config.harbor.approved_images)
+        if image not in approved:
+            raise ConfigError(f"the image {image} is not approved; add it to harbor.approved_images "
+                              f"(now: {', '.join(sorted(approved))})")
     every = operators(source)
     picked = chosen(every, only, limit)
     unusable = [op.name for op in every if op.absent and op not in picked]
+    project = project_of(store)
+
+    should_screen = (config.kernel.screen_enabled and not skip_screen) or screen_only
+    kept_reports: list[dict] = []
+    filtered_reports: list[dict] = []
+    if should_screen and picked:
+        deployment = Deployment(store, config)
+        picked, kept_reports, filtered_reports = await kernel_screen.screen_operators(
+            picked, arch, ASSETS, config, deployment, project, speedup_gate
+        )
+
+    if screen_only:
+        return {
+            "direction": direction,
+            "from": str(source),
+            "target_arch": arch,
+            "min_speedup": speedup_gate,
+            "screen_only": True,
+            "kept": kept_reports,
+            "filtered": filtered_reports,
+            **({"skipped": {"reason": "their reference reads a case file the benchmark does not hold",
+                            "operators": unusable}} if unusable else {}),
+        }
+
     workspace = store.workspace(direction) / "tasks"
     workspace.mkdir(parents=True, exist_ok=True)
-    project = project_of(store)
     submission = Submission(store, config)
     results = []
     for operator in picked:
-        task = package(operator, workspace, image, ASSETS, config, project_root=project)
+        task = package(operator, workspace, image, ASSETS, config, project_root=project,
+                       target_arch=arch, min_speedup=speedup_gate)
         report = await submission.submit(direction, task)
         results.append({"operator": operator.name, "type": operator.type,
                         "status": report.get("status"), "revision": report.get("key"),
                         "why": trouble(report)})
     return {"direction": direction, "from": str(source), "image": image,
+            "target_arch": arch, "min_speedup": speedup_gate,
             "imported": len(results), "tasks": results,
+            **({"filtered": filtered_reports} if filtered_reports else {}),
             **({"skipped": {"reason": "their reference reads a case file the benchmark does not hold",
                             "operators": unusable}} if unusable else {})}

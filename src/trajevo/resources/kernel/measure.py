@@ -20,10 +20,13 @@ Printed as JSON on the last line, for `verify.py` to read.
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
+import statistics
 import subprocess
 import sys
+import time
 import traceback
 
 HERE = Path(__file__).resolve().parent
@@ -36,6 +39,9 @@ REFERENCE = "model.py"
 CANDIDATE = "model_new_ascendc.py"
 PREPARED = "prepared_cases.json"
 BUILD_TIMEOUT_S = float(os.environ.get("TRAJEVO_BUILD_TIMEOUT", "3600"))
+# Origins that inject ±Inf/NaN or extreme dtype-boundary values; excluded from performance
+# benchmarking so only normal finite cases are timed.
+NON_NORMAL_ORIGINS = frozenset({"special_values", "type_boundary"})
 
 
 class Unusable(Exception):
@@ -131,7 +137,208 @@ def unmaterialised_reason(output, expected_device_type: str) -> str | None:
     return None
 
 
-def judge(work: Path, operator: str, non_compute: bool = False) -> dict:
+def _sync(device) -> None:
+    import torch
+
+    if getattr(device, "type", "") == "npu" and hasattr(torch, "npu"):
+        torch.npu.synchronize()
+    elif getattr(device, "type", "") == "cuda" and torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+
+def _has_non_finite_tensor(value) -> bool:
+    import torch
+
+    if isinstance(value, torch.Tensor):
+        return bool(value.is_floating_point() and value.numel() > 0 and not torch.isfinite(value).all())
+    if isinstance(value, (list, tuple)):
+        return any(_has_non_finite_tensor(item) for item in value)
+    if isinstance(value, dict):
+        return any(_has_non_finite_tensor(item) for item in value.values())
+    return False
+
+
+def _has_non_empty_tensor(value) -> bool:
+    import torch
+
+    if isinstance(value, torch.Tensor):
+        return value.numel() > 0
+    if isinstance(value, (list, tuple)):
+        return any(_has_non_empty_tensor(item) for item in value)
+    if isinstance(value, dict):
+        return any(_has_non_empty_tensor(item) for item in value.values())
+    return False
+
+
+def _is_normal_bench_case(case) -> bool:
+    if case.origin in NON_NORMAL_ORIGINS:
+        return False
+    if not _has_non_empty_tensor(case.inputs):
+        return False
+    return not _has_non_finite_tensor(case.inputs)
+
+
+def _time_callable_ms(fn, make_inputs, device, warmup: int, iters: int) -> float:
+    """Measure median execution time in milliseconds. Uses NPU/CUDA device events when available,
+    falling back to perf_counter on CPU (for unit tests)."""
+    import torch
+
+    dev_type = getattr(device, "type", "")
+    use_npu_events = dev_type == "npu" and hasattr(torch, "npu") and hasattr(torch.npu, "Event")
+    use_cuda_events = dev_type == "cuda" and torch.cuda.is_available()
+
+    with torch.no_grad():
+        for _ in range(warmup):
+            inp = make_inputs()
+            fn(*inp)
+        _sync(device)
+
+        samples_ms: list[float] = []
+        for _ in range(iters):
+            inp = make_inputs()
+            if use_npu_events:
+                start = torch.npu.Event(enable_timing=True)
+                end = torch.npu.Event(enable_timing=True)
+                start.record()
+                fn(*inp)
+                end.record()
+                torch.npu.synchronize()
+                samples_ms.append(float(start.elapsed_time(end)))
+            elif use_cuda_events:
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                start.record()
+                fn(*inp)
+                end.record()
+                torch.cuda.synchronize()
+                samples_ms.append(float(start.elapsed_time(end)))
+            else:
+                t0 = time.perf_counter()
+                fn(*inp)
+                _sync(device)
+                samples_ms.append((time.perf_counter() - t0) * 1000.0)
+    return max(float(statistics.median(samples_ms)), 1e-9)
+
+
+def _compile_reference(ref_model, device):
+    """Compile the reference model with `torch.compile`. Uses the NPU backend when running on NPU."""
+    import torch
+
+    if not hasattr(torch, "compile"):
+        raise Unusable("torch.compile is unavailable in this PyTorch environment")
+    if getattr(device, "type", "") == "npu":
+        try:
+            import torchair  # noqa: F401
+            return torch.compile(ref_model, backend="npu")
+        except Exception:
+            return torch.compile(ref_model)
+    return torch.compile(ref_model)
+
+
+def benchmark_speedup(
+    reference_class,
+    candidate_class,
+    cases: list,
+    device,
+    min_speedup: float,
+    warmup: int,
+    iters: int,
+) -> dict:
+    """Measure delivered AscendC kernel speedup over `torch.compile(Model)` across all normal
+    cases. If `torch.compile` cannot produce a baseline on any normal case, raise `Unusable` so
+    the verifier exits 2 (infrastructure / baseline unavailable) instead of blaming the solver."""
+    normal_cases = [case for case in cases if _is_normal_bench_case(case)]
+    if not normal_cases:
+        raise Unusable("no normal finite cases available for torch.compile speedup benchmarking")
+
+    shared_ref_compiled = None
+    shared_cand = None
+    case_timings: list[dict] = []
+    ratios: list[float] = []
+    baseline_errors: list[str] = []
+
+    for case in normal_cases:
+        base_inputs = case_builder.on(case_builder.clone(case.inputs), device)
+        make_inputs = lambda src=base_inputs: case_builder.clone(src)  # noqa: E731
+
+        try:
+            if case.init_inputs:
+                ref_model = reference_class(*case_builder.on(case_builder.clone(case.init_inputs), device)).to(device).eval()
+                compiled_ref = _compile_reference(ref_model, device)
+            else:
+                if shared_ref_compiled is None:
+                    shared_ref_compiled = _compile_reference(reference_class().to(device).eval(), device)
+                compiled_ref = shared_ref_compiled
+            compile_ms = _time_callable_ms(compiled_ref, make_inputs, device, warmup, iters)
+        except Exception as exc:
+            baseline_errors.append(f"case {case.index}: {type(exc).__name__}: {exc}")
+            case_timings.append({
+                "case": case.index, "origin": case.origin, "status": "baseline_failed",
+                "why": f"torch.compile baseline failed ({type(exc).__name__}: {exc})",
+            })
+            continue
+
+        try:
+            if case.init_inputs:
+                cand_model = candidate_class(*case_builder.on(case_builder.clone(case.init_inputs), device)).to(device).eval()
+            else:
+                if shared_cand is None:
+                    shared_cand = candidate_class().to(device).eval()
+                cand_model = shared_cand
+            candidate_ms = _time_callable_ms(cand_model, make_inputs, device, warmup, iters)
+        except Exception as exc:
+            return {
+                "enabled": True,
+                "baseline": "torch.compile",
+                "threshold": min_speedup,
+                "passed": False,
+                "geomean_speedup": 0.0,
+                "cases_timed": len(ratios),
+                "cases_total": len(normal_cases),
+                "cases": case_timings + [{
+                    "case": case.index, "origin": case.origin, "status": "candidate_failed",
+                    "why": f"candidate raised during timing ({type(exc).__name__}: {exc})",
+                }],
+                "why": f"candidate raised during benchmarking on case {case.index}: {type(exc).__name__}: {exc}",
+            }
+
+        speedup = compile_ms / candidate_ms
+        ratios.append(speedup)
+        case_timings.append({
+            "case": case.index,
+            "origin": case.origin,
+            "status": "timed",
+            "torch_compile_ms": round(compile_ms, 4),
+            "candidate_ms": round(candidate_ms, 4),
+            "speedup": round(speedup, 4),
+        })
+
+    if not ratios:
+        detail = "; ".join(baseline_errors[:3]) or "unknown error"
+        raise Unusable(f"torch.compile baseline unavailable on all {len(normal_cases)} normal cases: {detail}")
+
+    geomean = math.exp(sum(math.log(max(r, 1e-9)) for r in ratios) / len(ratios))
+    passed = geomean > min_speedup
+    why = "" if passed else (
+        f"geomean speedup over torch.compile is {geomean:.3f}x across {len(ratios)} normal cases "
+        f"(required > {min_speedup:.3f}x)"
+    )
+    return {
+        "enabled": True,
+        "baseline": "torch.compile",
+        "threshold": min_speedup,
+        "passed": passed,
+        "geomean_speedup": round(geomean, 4),
+        "cases_timed": len(ratios),
+        "cases_total": len(normal_cases),
+        "baseline_skipped": len(baseline_errors),
+        "cases": case_timings,
+        "why": why,
+    }
+
+
+def judge(work: Path, operator: str, non_compute: bool = False,
+          min_speedup: float = 0.0, bench_warmup: int = 5, bench_iters: int = 20) -> dict:
     """Load both models, materialise the prepared cases, and judge each one in its own `try`."""
     import torch
 
@@ -172,6 +379,7 @@ def judge(work: Path, operator: str, non_compute: bool = False) -> dict:
     shared_ref = None
     shared_cand = None
     results, failed, proved = [], 0, 0
+    passed_cases = []
 
     for case in usable.cases:
         # Step 1: run reference in its own try — a reference failure on this case means the case
@@ -224,7 +432,9 @@ def judge(work: Path, operator: str, non_compute: bool = False) -> dict:
         outcome = gate.compare(expected, got, non_compute=non_compute)
         if outcome.passed and outcome.evidence:
             proved += 1
-        if not outcome.passed:
+        if outcome.passed:
+            passed_cases.append(case)
+        else:
             failed += 1
         results.append({"case": case.index, "origin": case.origin,
                         "status": "passed" if outcome.passed else "failed",
@@ -235,8 +445,27 @@ def judge(work: Path, operator: str, non_compute: bool = False) -> dict:
         return {"passed": False, "cases": len(usable.cases), "proved": 0, "failed": 0,
                 "dropped": usable.dropped, "results": results,
                 "why": f"0 of {len(usable.cases)} cases compared finite elements (empty or non-finite outputs only)"}
-    return {"passed": failed == 0 and proved > 0, "cases": len(usable.cases),
-            "proved": proved, "failed": failed, "dropped": usable.dropped, "results": results}
+
+    correctness_passed = failed == 0 and proved > 0
+    out: dict = {
+        "passed": correctness_passed,
+        "correctness_passed": correctness_passed,
+        "cases": len(usable.cases),
+        "proved": proved,
+        "failed": failed,
+        "dropped": usable.dropped,
+        "results": results,
+    }
+    if correctness_passed and min_speedup > 0:
+        perf = benchmark_speedup(
+            reference_class, candidate_class, passed_cases, device,
+            min_speedup=min_speedup, warmup=bench_warmup, iters=bench_iters,
+        )
+        out["performance"] = perf
+        out["passed"] = bool(perf.get("passed"))
+        if not out["passed"] and perf.get("why"):
+            out["why"] = perf["why"]
+    return out
 
 
 def main() -> int:
@@ -244,6 +473,9 @@ def main() -> int:
     operator = os.environ.get("TRAJEVO_OP", "operator")
     soc = os.environ.get("ASCENDC_SOC_VERSION", "Ascend910B3")
     non_compute = os.environ.get("TRAJEVO_NON_COMPUTE", "") == "1"
+    min_speedup = float(os.environ.get("TRAJEVO_MIN_SPEEDUP", "0") or 0)
+    bench_warmup = max(int(os.environ.get("TRAJEVO_BENCH_WARMUP", "5") or 5), 1)
+    bench_iters = max(int(os.environ.get("TRAJEVO_BENCH_ITERS", "20") or 20), 1)
     report: dict = {"work": str(work), "operator": operator}
     if os.environ.get("TRAJEVO_SKIP_BUILD", "") == "1":
         built, log = True, "skipped build"
@@ -256,7 +488,10 @@ def main() -> int:
         print(json.dumps(report))
         return 0
     try:
-        report.update(judge(work, operator, non_compute=non_compute))
+        report.update(judge(
+            work, operator, non_compute=non_compute,
+            min_speedup=min_speedup, bench_warmup=bench_warmup, bench_iters=bench_iters,
+        ))
     except Unusable as exc:
         report.update(usable=False, why=str(exc))
         print(json.dumps(report))

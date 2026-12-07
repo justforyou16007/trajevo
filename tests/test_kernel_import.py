@@ -464,7 +464,9 @@ async def test_import_packages_every_problem_and_hands_each_in(tmp_path, monkeyp
                 "attempts": [{"passed": task.name != "11_Sigmoid"}]}
 
     monkeypatch.setattr("trajevo.production.submit.Submission.submit", submit)
-    result = await kernel.import_tasks(store, settings_, "ops", benchmark(tmp_path), "kernel-base:cann8")
+    result = await kernel.import_tasks(
+        store, settings_, "ops", benchmark(tmp_path), "kernel-base:cann8", skip_screen=True
+    )
     assert [name for _, name in handed] == ["10_Relu", "11_Sigmoid", "3_LogicalNot"]
     assert result["imported"] == 3
     statuses = {item["operator"]: item["status"] for item in result["tasks"]}

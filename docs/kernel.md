@@ -2,9 +2,10 @@
 
 这条分支让 solver 写昇腾 AscendC 算子，产出的是解题轨迹。和别的方向有三处不同，其余完全一样（同一个运行、同一套测评、同一份导出）：
 
+- **采样前先做硬件架构筛选**。在给算子列表生成测试集和申请 NPU 沙箱之前，宿主机先从 `cannbot-skills/ops/npu-arch` 读取目标芯片（默认 `A2`，支持 `A2` / `A3` / `A5` 等）的硬件能力，调用 `judge` 模型逐题审查是否适配当前硬件架构、是否具备自定义 kernel 的加速价值，把不合适的题直接过滤掉并缓存到 `.trajevo/kernel_screen/<arch>/`。
 - **题不是新编算子，测试集在出题准备阶段拆为「少量公开集 + 隐藏私有集」并绑定算子复用**。算子本身来自 benchmark，准备任务（`trajevo import`）时挑选 3～5 条干净的代表种子用例作为公开集放进 solver 环境（明确接口与契约、提速蒸馏采样），同时按 CANN Bench（arXiv:2607.20518）的方法扩展 1D～5D 非对齐尾块 shape（自动保留 `chunk(k)` 等整除轴约束）与 7 类极端值域作为完整评测集，固化到 `.trajevo/kernel_cases/<op>/` 随算子复用；独立判分器在 **公开集 + 私有集** 上全量验收。
 - **环境由外部 provider 起**，起在有加速器的机器上，用 REST API 要、用 ssh 连。agent 就在里面干活，所以轨迹里记的是真实的编译与自测命令。
-- **判分结合上游退化检测与 CANN Bench 精度闸**：退化检测沿用上游 `validate_ascendc_impl.py`；数值比对在 NPU 上跑参考实现与候选 kernel，按每个 case 独立隔离执行，用 `mean(e) < τ` 且 `max(e) < 10τ` 判定，并拒绝空张量白送分。
+- **判分结合退化检测、CANN Bench 精度闸与 `torch.compile` 加速比闸**：退化检测沿用上游 `validate_ascendc_impl.py`；数值比对在 NPU 上跑参考实现与候选 kernel，按每个 case 独立隔离执行，用 `mean(e) < τ` 且 `max(e) < 10τ` 判定并拒绝空张量白送分；全部用例算对后，在所有正常有限值用例上对比 `torch.compile(Model)` 测速，**几何平均加速比 > 1.2x** 才判通过（若 `torch.compile` 自身在全部正常用例上都不可用，则按基础设施故障 `exit 2` 处理，不冤枉 solver）。
 
 流程中的位置见 [workflow.md](workflow.md) 第 5b 节。
 
@@ -31,6 +32,11 @@ kernel:
   agent_timeout_s: 7200         # solver 一次尝试
   verifier_timeout_s: 7200      # 重新编译交付的 kernel 并测量
   skills_dir: null              # 可选：指向本机 cannbot-skills 仓以覆盖内置技能包
+  target_arch: A2               # 目标 NPU 架构（默认 A2，支持 A2/A3/A5 或具体芯片名如 Ascend910B3）
+  screen_enabled: true          # 采样前用 judge 模型结合 ops/npu-arch 筛选算子
+  min_speedup: 1.2              # 判分器加速比门禁（相对 torch.compile 的几何平均加速比，0 表示关闭）
+  bench_warmup: 5               # 测速预热轮数
+  bench_iters: 20               # 测速正式采样轮数（取中位数）
   sandbox:
     url: https://your-provider/api   # 起停环境的 REST API
     token: <令牌>
@@ -81,14 +87,17 @@ cat > plan.json <<'JSON'
 JSON
 trajevo plan ops-1 plan.json
 
-# 3. 取题并测评
+# 3. 架构筛选 + 取题并测评
 trajevo import ops-1 ops \
   --from /path/to/benchmark/NPUKernelBench/level0 \
-  --only 10_Relu,13_Elu,3_LogicalNot
+  --only 10_Relu,13_Elu,3_LogicalNot \
+  --arch A2 \
+  --min-speedup 1.2
 # 环境镜像默认取 kernel.sandbox.image，也可以 --image 覆盖
+# 先只看筛选清单不采样：加 --screen-only；临时跳过筛选：加 --skip-screen
 ```
 
-`import` 逐道题打包、提交、等判分，返回每道题的结论和不通过的原因。不给 `--only` 就取整个目录，`--limit N` 取前 N 道。
+`import` 先按目标架构（默认 `A2`）用筛选 Agent 过滤掉架构不支持或无加速价值的算子（结论缓存在 `.trajevo/kernel_screen/<arch>/`，被过滤项会在返回的 `filtered` 字段中列出），再对保留的算子逐道打包、提交、等判分，返回每道题的结论和不通过的原因。不给 `--only` 就取整个目录，`--limit N` 取前 N 道。
 
 ### 怎么比对，由用例数据说了算
 
@@ -135,12 +144,14 @@ benchmark 自带的 1009 个算子都没有声明 `type`，所以全部按容差
 
 ```mermaid
 flowchart LR
-    subgraph S1["阶段一：宿主机出题准备 (trajevo import)"]
+    subgraph S1["阶段一：宿主机架构筛选与出题准备 (trajevo import)"]
         direction LR
         A1["1. 校验种子算子<br/>&lt;id&gt;_&lt;Op&gt;.py + .json"]
+        A1S["1.5 架构筛选 Agent<br/>ops/npu-arch (默认 A2)"]
         A2["2. 拆分公开/私有集<br/>public(3~5) + prepared(全量)"]
-        A3["3. 打包 Harbor 任务<br/>tasks/&lt;op&gt;/"]
-        A1 -->|"Operator元信息"| A2 -->|"suite_dir + manifest"| A3
+        A3["3. 打包 Harbor 任务<br/>tasks/&lt;op&gt;/ (+ speedup.json)"]
+        A1 -->|"Operator元信息"| A1S -->|"keep=true"| A2 -->|"suite_dir + manifest"| A3
+        A1S -.->|"keep=false：记 filtered"| R_FLT["跳过采样"]
     end
 
     subgraph S2["阶段二：宿主机调度与防放水 (submit.py)"]
@@ -163,7 +174,7 @@ flowchart LR
         direction LR
         D1["10. 启动干净沙箱 B<br/>传 tests/ + 纯源码"]
         D2["11. 第一闸：AST 退化检测<br/>validate_ascendc_impl.py"]
-        D3["12. 第二闸：重编译 &amp; 判分<br/>measure.py (公开+私有全量)"]
+        D3["12. 第二/三闸：重编译 + 精度 + 加速比<br/>measure.py (全量精度 + &gt;1.2x torch.compile)"]
         D4["13. 写 reward &amp; 销毁 B<br/>reward.json / exit 2"]
         D1 --> D2
         D2 -->|"exit 0"| D3 -->|"JSON 报告"| D4
@@ -227,11 +238,12 @@ flowchart LR
 | 阶段 / 节点 | 做了什么（核心模块 / 脚本） | 传给下一步什么 |
 | --- | --- | --- |
 | **1. 校验种子** | `kernel.operators()` 检查 `<id>_<Op>.py` 与 `.json` 成对存在、校验引用文件名不缺失、读取顶层 `type`（`compute` / `non_compute`） | `Operator` 元信息与种子文件路径 |
+| **1.5 架构筛选** | `kernel_screen.screen_operators()` 从 `cannbot-skills/ops/npu-arch` 读取目标芯片（默认 `A2`）规格，结合 `model.py` 与用例摘要调用 `judge` 模型筛除不支持或无加速价值的算子，结果缓存至 `.trajevo/kernel_screen/<arch>/` | 保留算子列表 + `filtered` 过滤清单 |
 | **2. 构造测试集** | `kernel_cases.py` 挑 3～5 条覆盖 `(dtype, rank)` 的干净种子为 `public_cases.json`；识别 `chunk(k)` 与偶数轴约束，扩展 1D～5D 非 512B 对齐尾块（≥50%）与 7 类值域并去重为 `prepared_cases.json`，按 `seed_digest` 缓存至 `.trajevo/kernel_cases/<op>/` | `suite_dir`（含公开集与全量集）+ `manifest` |
-| **3. 打包任务** | `kernel.package()` 生成 `task.toml`、`instruction.md`、`environment/`（`model.py` + 公开集 + `validate_ascendc_impl.py` + `CLAUDE.md` + 子代理 + Hook）与 `tests/`（完整参考 + `prepared_cases.json` + 仓库内置 5 个判分脚本） | 原生 Harbor 任务目录 `tasks/<op>/` |
+| **3. 打包任务** | `kernel.package()` 生成 `task.toml`、`instruction.md`（写明目标架构与 `>1.2x` 加速比要求）、`environment/`（`model.py` + 公开集 + `validate_ascendc_impl.py` + `CLAUDE.md` + 子代理 + Hook）与 `tests/`（完整参考 + `prepared_cases.json` + `speedup.json` + 仓库内置 5 个判分脚本） | 原生 Harbor 任务目录 `tasks/<op>/` |
 | **4～6. 调度与门禁** | `submit.py` 快照任务并跑 `check_task()`（跳过参考解与同运行查重），经 `slots/harbor` 排队；先跑 `nop` 空操作验证必须得 0 分，再启动 `solver-001`；基础设施报错触发 `retrying()` 重试 | 环境变量（provider 地址/密钥/镜像/`skills.tar.gz`）+ 任务包 |
 | **7～9. 沙箱 A 采样** | `LeasedEnvironment` 调 REST API 申请独占 NPU 容器，SSH 清空 `~/workspace`、装指定版 Claude Code、上传 `environment/` 并解压挂载 23 项技能；主控编排前台调度子代理完成 Phase 0/1/3/4/5/7（A/D 类失败自动回环修复），全部模型流量经宿主机 Model Gateway 落盘；结束前收集纯源码（排除 `build/dist/*.so/*.whl`）并销毁沙箱 A | 纯源码 `artifacts`（`model_new_ascendc.py` + `kernel/`）+ 网关模型调用日志 |
-| **10～13. 沙箱 B 判分** | 另起独占 NPU 容器，上传 `tests/` 与纯源码；`verify.py` 先跑 `validate_ascendc_impl.py`（退出码一票否决），再由 `measure.py` 从零 `cmake`/`make`/`bdist_wheel`/`pip install` 编译，按确定性种子实例化公开+私有全量集，参考模型预筛坏 case 后逐 case 独立 `try` 按 CANN Bench 误差门限比对；销毁沙箱 B | `/logs/verifier/reward.json`（`1`/`0`）+ `reward-details.json`；基础设施故障则 `exit 2` 不写 reward |
+| **10～13. 沙箱 B 判分** | 另起独占 NPU 容器，上传 `tests/` 与纯源码；`verify.py` 先跑 `validate_ascendc_impl.py`（退出码一票否决），再由 `measure.py` 从零 `cmake`/`make`/`bdist_wheel`/`pip install` 编译，按确定性种子实例化公开+私有全量集，逐 case 按 CANN Bench 误差门限比对；全部正确后在所有正常有限值用例上对比 `torch.compile(Model)` 做设备端事件测速，要求几何平均加速比 `> 1.2x`；销毁沙箱 B | `/logs/verifier/reward.json`（`1`/`0`）+ `reward-details.json`（含加速比明细）；基础设施或 `torch.compile` 基线不可用则 `exit 2` 不写 reward |
 | **14～15. 导出数据** | `trajectory.py` 从网关日志重建并拆分 `main`、`subagent`、`continuation`、`compaction` 段，做截断/未闭合工具调用/脱敏质检后写入哈希链账本 `ledger.jsonl`；`export.py` 导出 `trajectories.jsonl`（含主/子全部 `segments`）与 `sft.jsonl`（每段一行，通过 `meta.kind` 区分 `main` / `subagent`） | `export/{sft,trajectories,rollouts}.jsonl` + `manifest.json` |
 
 ### 关键设计约束
@@ -243,9 +255,9 @@ flowchart LR
 
 | 情况 | 结果 |
 | --- | --- |
-| 退化检测通过，且全部有效公开+私有隐藏用例通过（且至少 1 个非空有效证据） | `task_completed_correctly: 1` |
-| 退化检测不过 / 编译挂 / 任一 case 精度或运行挂 / 全是空张量 / 没交付产物 | `0` |
-| 判分脚本不在、所有用例连参考实现都跑不通、环境起不来 | **不写 reward，exit 2**——记为未评分（宿主机 `retrying()` 自动重试） |
+| 退化检测通过，全部有效公开+私有隐藏用例精度通过（≥1 个非空证据），且全部正常用例相对 `torch.compile` 几何平均加速比 `> 1.2x` | `task_completed_correctly: 1` |
+| 退化检测不过 / 编译挂 / 任一 case 精度或运行挂 / 全是空张量 / 没交付产物 / 加速比 `≤ 1.2x` | `0` |
+| 判分脚本不在、所有用例连参考实现都跑不通、`torch.compile` 基线在全部正常用例上不可用、环境起不来 | **不写 reward，exit 2**——记为未评分（宿主机 `retrying()` 自动重试） |
 
 判分脚本缺失会让 `bash` 返回它自己的错误码，所以它在任何判定之前就被单独检出，避免把基础设施问题误记成"solver 写不出 kernel"。
 
@@ -281,6 +293,5 @@ flowchart LR
 ## 6. 现在还没有的
 
 - **出题**。这个版本只直采原题。下个版本给这种方向自己的 build 和 derive 派单：出新算子题、在通过的题上派生变体。
-- **性能不计分**。上游也不把它当闸，只记录。
 - **provider 的 REST API 是 placeholder**。`resources/harbor/leased_env.py` 里的 `Provider` 类是唯一要替换的地方：三个调用，加一个通用的 `call`。
 - **环境的回收靠 Harbor 的生命周期**。Harbor 跑完一个作业会 `stop(delete=True)`，于是环境被销毁。Harbor 进程被强杀时，环境会留在 provider 那边，要靠 provider 自己的超时回收。

@@ -136,10 +136,33 @@ def degraded(work: Path) -> str | None:
     return output.strip()[-2000:] or f"the check refused it without saying why (exit {code})"
 
 
-def measure(work: Path, operator: str, kind: str) -> tuple[bool, str]:
+def bench_settings() -> dict[str, str]:
+    """Read speedup gate settings from `tests/task/speedup.json` if present (env overrides take
+    precedence). Absent means no speedup gate for backwards compatibility with older task packs."""
+    env: dict[str, str] = {}
+    marker = TASK / "speedup.json"
+    if marker.is_file():
+        try:
+            data = json.loads(marker.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise Infrastructure(f"{marker} is not readable JSON: {exc}") from exc
+        if isinstance(data, dict):
+            if "min_speedup" in data and data["min_speedup"] is not None:
+                env["TRAJEVO_MIN_SPEEDUP"] = str(data["min_speedup"])
+            if "warmup" in data and data["warmup"] is not None:
+                env["TRAJEVO_BENCH_WARMUP"] = str(data["warmup"])
+            if "iters" in data and data["iters"] is not None:
+                env["TRAJEVO_BENCH_ITERS"] = str(data["iters"])
+    for key in ("TRAJEVO_MIN_SPEEDUP", "TRAJEVO_BENCH_WARMUP", "TRAJEVO_BENCH_ITERS"):
+        if key in os.environ and os.environ[key].strip():
+            env[key] = os.environ[key].strip()
+    return env
+
+
+def measure(work: Path, operator: str, kind: str) -> tuple[bool, str, dict | None]:
     """Build the delivered kernel on this machine's device and compare it against the reference,
     case by case. Exit 2 means judging could not happen, which is ours and not the kernel's."""
-    environment = {**os.environ, "TRAJEVO_WORK_DIR": str(work),
+    environment = {**os.environ, **bench_settings(), "TRAJEVO_WORK_DIR": str(work),
                    "TRAJEVO_OP": operator,
                    "TRAJEVO_NON_COMPUTE": "1" if kind == "non_compute" else ""}
     done = subprocess.run([sys.executable, str(MEASURE)], capture_output=True, text=True,
@@ -149,7 +172,7 @@ def measure(work: Path, operator: str, kind: str) -> tuple[bool, str]:
     report = report_of(done.stdout)
     if report is None:
         raise Infrastructure(f"the comparison said nothing readable: {(done.stdout + done.stderr)[-800:]}")
-    return bool(report.get("passed")), explain(report)
+    return bool(report.get("passed")), explain(report), report.get("performance")
 
 
 def report_of(output: str) -> dict | None:
@@ -175,27 +198,39 @@ def explain(report: dict) -> str:
     for item in report.get("results", []):
         if item.get("status") != "passed" and item.get("why"):
             lines.append(f"  case {item['case']} ({item['origin']}): {item['why']}")
+    if perf := report.get("performance"):
+        lines.append(
+            f"speedup vs {perf.get('baseline', 'torch.compile')}: "
+            f"{perf.get('geomean_speedup', 0):.3f}x geomean across "
+            f"{perf.get('cases_timed', 0)}/{perf.get('cases_total', 0)} normal cases "
+            f"(required > {perf.get('threshold', 0):.3f}x) -> "
+            f"{'PASS' if perf.get('passed') else 'FAIL'}"
+        )
+        if perf.get("why"):
+            lines.append("  " + str(perf["why"]))
     return "\n".join(lines)[-6000:]
 
 
-def judge(work: Path, operator: str, kind: str) -> tuple[bool, str]:
+def judge(work: Path, operator: str, kind: str) -> tuple[bool, str, dict | None]:
     """What the upstream scripts say about this implementation. The order is the point: an
     implementation that computes with torch matches the reference perfectly, so measuring it would
     score one and teach a model to cheat."""
     must_exist()
     if why := degraded(work):
-        return False, f"the implementation does not use an AscendC kernel:\n{why}"
+        return False, f"the implementation does not use an AscendC kernel:\n{why}", None
     return measure(work, operator, kind)
 
 
-def write(passed: bool, reason: str) -> None:
+def write(passed: bool, reason: str, performance: dict | None = None) -> None:
     """Harbor reads the reward; the details are for whoever asks why. `error`/`errors` keys would
     mean the grader itself failed, so a wrong answer says `reason` instead."""
     REWARD.parent.mkdir(parents=True, exist_ok=True)
     REWARD.write_text(json.dumps({"task_completed_correctly": int(passed),
                                   "partial_credit": float(passed)}) + "\n", encoding="utf-8")
-    DETAILS.write_text(json.dumps({"passed": passed, "reason": reason}, ensure_ascii=False) + "\n",
-                       encoding="utf-8")
+    details: dict = {"passed": passed, "reason": reason}
+    if performance is not None:
+        details["performance"] = performance
+    DETAILS.write_text(json.dumps(details, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 def operator_type() -> str:
@@ -229,14 +264,14 @@ def main() -> int:
             write(False, problem)  # the agent delivered nothing to judge: a failed task, not a broken one
             print(problem)
             return 0
-        passed, reason = judge(work, operator, operator_type())
+        passed, reason, performance = judge(work, operator, operator_type())
     except Infrastructure as exc:
         print(f"INFRASTRUCTURE ERROR: {exc}", file=sys.stderr)
         return INFRASTRUCTURE
     except subprocess.TimeoutExpired as exc:
         print(f"INFRASTRUCTURE ERROR: judging did not finish: {exc}", file=sys.stderr)
         return INFRASTRUCTURE
-    write(passed, reason)
+    write(passed, reason, performance=performance)
     print(f"{operator}: {'passed' if passed else 'failed'}\n{reason}")
     return 0
 
