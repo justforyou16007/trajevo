@@ -287,7 +287,8 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
     speedup_gate = settings.kernel.min_speedup if min_speedup is None else float(min_speedup)
     cache_base = project_root if project_root is not None else destination.parent
     suite_dir, manifest = kernel_cases.prepare_operator_cases(
-        cache_base, operator.name, operator.reference, operator.cases, operator.also
+        cache_base, operator.name, operator.reference, operator.cases, operator.also,
+        max_cases=settings.kernel.max_cases,
     )
 
     task = destination / operator.name

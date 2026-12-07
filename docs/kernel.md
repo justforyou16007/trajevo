@@ -34,6 +34,7 @@ kernel:
   skills_dir: null              # 可选：指向本机 cannbot-skills 仓以覆盖内置技能包
   target_arch: A2               # 目标 NPU 架构（默认 A2，支持 A2/A3/A5 或具体芯片名如 Ascend910B3）
   screen_enabled: true          # 采样前用 judge 模型结合 ops/npu-arch 筛选算子
+  max_cases: 30                 # 每个算子的总测试用例上限（公开集 + 私有集合计）
   min_speedup: 1.2              # 判分器加速比门禁（相对 torch.compile 的几何平均加速比，0 表示关闭）
   bench_warmup: 5               # 测速预热轮数
   bench_iters: 20               # 测速正式采样轮数（取中位数）

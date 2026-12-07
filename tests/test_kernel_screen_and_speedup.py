@@ -376,3 +376,46 @@ def test_measure_benchmark_speedup_logic_unit():
             sys.modules.pop("compare", None)
         else:
             sys.modules["compare"] = saved_compare
+
+
+def test_prepared_suite_capped_at_30_preserving_public_ranges_and_primes(tmp_path):
+    """Combined public + private suite must not exceed `kernel.max_cases` (default 30), while
+    keeping every public case, the 7 CANN Bench value ranges, and prime unaligned cases."""
+    from trajevo.production import kernel_cases
+
+    # Build 40 distinct seed rows across float16 and float32, multiple ranks.
+    seed_rows = []
+    for i in range(40):
+        dtype = "float16" if i % 2 == 0 else "float32"
+        rank = (i % 3) + 1
+        shape = [64 + i * 2] if rank == 1 else ([4, 32 + i * 2] if rank == 2 else [2, 4, 16 + i * 2])
+        seed_rows.append({"inputs": [{"name": "x", "type": "tensor", "dtype": dtype, "shape": shape}]})
+
+    public_rows = kernel_cases.select_public_rows(seed_rows)
+    suite = kernel_cases.construct_suite_rows(seed_rows, public_rows=public_rows)
+    assert len(public_rows) == 5
+    assert len(suite) == 30
+
+    # Every public case is contained in the capped suite.
+    suite_keys = {kernel_cases._dedup_key(r, r["trajevo_range"]) for r in suite}
+    for pub in public_rows:
+        assert kernel_cases._dedup_key(pub, "default") in suite_keys
+
+    # All 7 CANN Bench value ranges are preserved.
+    ranges = {r["trajevo_range"] for r in suite}
+    assert set(kernel_cases.VALUE_RANGES).issubset(ranges)
+
+    # Prime unaligned cases are present.
+    assert any(str(r.get("trajevo_note", "")).startswith("prime unaligned") for r in suite)
+
+    # Also verify end-to-end through `prepare_operator_cases` with a custom cap.
+    ref = tmp_path / "10_BigOp.py"
+    cases_file = tmp_path / "10_BigOp.json"
+    ref.write_text("import torch, torch.nn as nn\nclass Model(nn.Module):\n    def forward(self, x): return x\n", encoding="utf-8")
+    cases_file.write_text("".join(json.dumps(r) + "\n" for r in seed_rows), encoding="utf-8")
+    suite_dir, manifest = kernel_cases.prepare_operator_cases(tmp_path, "10_BigOp", ref, cases_file)
+    assert manifest["prepared_cases"] == 30
+    assert manifest["public_cases"] == 5
+    assert manifest["private_cases"] == 25
+    assert len((suite_dir / "prepared_cases.json").read_text(encoding="utf-8").splitlines()) == 30
+

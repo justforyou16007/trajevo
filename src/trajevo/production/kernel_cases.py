@@ -39,9 +39,10 @@ from pathlib import Path
 
 from trajevo.core.fsutil import read_json, write_json, write_text
 
-SUITE_FORMAT = 2
+SUITE_FORMAT = 3
 KERNEL_CASES_DIR = Path(".trajevo/kernel_cases")
 PUBLIC_CASE_LIMIT = 5
+MAX_TOTAL_CASES = 30
 
 # CANN Bench §2: 512-byte innermost alignment boundary and prime dimensions preferred for unaligned
 # tail-tile stress testing.
@@ -96,10 +97,10 @@ def read_seed_rows(paths: list[Path]) -> list[dict]:
     return rows
 
 
-def seed_digest(reference: Path, case_files: list[Path]) -> str:
-    """Content digest of the operator's reference and seed case files."""
+def seed_digest(reference: Path, case_files: list[Path], max_cases: int = MAX_TOTAL_CASES) -> str:
+    """Content digest of the operator's reference, seed case files, and total case budget."""
     hasher = hashlib.sha256()
-    hasher.update(f"format:{SUITE_FORMAT}\n".encode())
+    hasher.update(f"format:{SUITE_FORMAT}\nmax_cases:{max_cases}\n".encode())
     for item in [reference, *case_files]:
         hasher.update(item.name.encode("utf-8"))
         hasher.update(b"\0")
@@ -431,8 +432,96 @@ def select_public_rows(seed_rows: list[dict], limit: int = PUBLIC_CASE_LIMIT) ->
     return selected
 
 
-def construct_suite_rows(seed_rows: list[dict], reference_source: str = "") -> list[dict]:
-    """Construct the operator's full verification case list (public + private) following CANN Bench §2."""
+def _dedup_key(row: dict, value_range: str) -> tuple[int, str, str, str]:
+    total_elems, shapes_sig = _shapes_signature(row)
+    return (total_elems, _attr_signature(row), value_range, shapes_sig)
+
+
+def _cap_suite_rows(
+    prepared: list[dict],
+    public_rows: list[dict],
+    max_cases: int,
+) -> list[dict]:
+    """Bound the combined public + private suite to at most `max_cases` entries while preserving:
+    1. Every selected public case (so the verifier always checks everything the solver saw);
+    2. Mandatory CANN Bench value-range coverage (`symmetric_small`, `type_boundary`,
+       `special_values`, plus the remaining 4 value ranges when budget permits);
+    3. Synthesised 512B-unaligned prime-shape cases across ranks;
+    4. Remaining seed cases (evenly distributed) up to `max_cases`."""
+    if max_cases <= 0 or len(prepared) <= max_cases:
+        return prepared
+
+    public_keys = {_dedup_key(r, "default") for r in public_rows}
+    chosen_indices: list[int] = []
+    chosen_set: set[int] = set()
+
+    def take(idx: int) -> bool:
+        if idx in chosen_set or len(chosen_indices) >= max_cases:
+            return False
+        chosen_set.add(idx)
+        chosen_indices.append(idx)
+        return True
+
+    # Priority 1: all public cases (kept first so public subset is always contained in prepared).
+    for idx, row in enumerate(prepared):
+        if row.get("trajevo_range") == "default" and _dedup_key(row, "default") in public_keys:
+            take(idx)
+
+    # Priority 2: value-range cases — first guarantee mandatory CANN Bench ranges
+    # (`symmetric_small`, `type_boundary`, `special_values`) for at least one representative,
+    # then cover the remaining 4 ranges (`symmetric_medium`, `symmetric_large`, `asymmetric`, `zero`),
+    # then any extra per-dtype value-range rows.
+    mandatory_ranges = ("symmetric_small", "type_boundary", "special_values")
+    secondary_ranges = ("symmetric_medium", "symmetric_large", "asymmetric", "zero")
+    for bucket in (mandatory_ranges, secondary_ranges):
+        for vr in bucket:
+            for idx, row in enumerate(prepared):
+                if row.get("trajevo_range") == vr:
+                    if take(idx):
+                        break
+
+    # Priority 3: prime unaligned shape cases (exercises non-512B tail tiles across ranks).
+    prime_indices = [
+        idx for idx, row in enumerate(prepared)
+        if str(row.get("trajevo_note", "")).startswith("prime unaligned")
+    ]
+    for idx in prime_indices:
+        take(idx)
+
+    # Priority 4: additional per-dtype value-range rows (e.g. second dtype's mandatory ranges).
+    for vr in (*mandatory_ranges, *secondary_ranges):
+        for idx, row in enumerate(prepared):
+            if row.get("trajevo_range") == vr:
+                take(idx)
+
+    # Priority 5: remaining seed cases, preferring 512B-unaligned rows first, then evenly spaced.
+    remaining = [idx for idx in range(len(prepared)) if idx not in chosen_set]
+    unaligned_rem = [idx for idx in remaining if _is_unaligned_512b(prepared[idx])]
+    aligned_rem = [idx for idx in remaining if idx not in set(unaligned_rem)]
+    for pool in (unaligned_rem, aligned_rem):
+        slots = max_cases - len(chosen_indices)
+        if slots <= 0:
+            break
+        if len(pool) <= slots:
+            for idx in pool:
+                take(idx)
+        else:
+            step = len(pool) / slots
+            for k in range(slots):
+                take(pool[int(k * step)])
+
+    chosen_indices.sort()
+    return [prepared[idx] for idx in chosen_indices]
+
+
+def construct_suite_rows(
+    seed_rows: list[dict],
+    reference_source: str = "",
+    public_rows: list[dict] | None = None,
+    max_cases: int = MAX_TOTAL_CASES,
+) -> list[dict]:
+    """Construct the operator's full verification case list (public + private) following CANN Bench §2,
+    capped to at most `max_cases` total entries."""
     prepared: list[dict] = []
     seen: set[tuple[int, str, str, str]] = set()
 
@@ -440,8 +529,7 @@ def construct_suite_rows(seed_rows: list[dict], reference_source: str = "") -> l
         entry = copy.deepcopy(row)
         entry["trajevo_range"] = value_range
         entry["trajevo_note"] = note
-        total_elems, shapes_sig = _shapes_signature(entry)
-        key = (total_elems, _attr_signature(entry), value_range, shapes_sig)
+        key = _dedup_key(entry, value_range)
         if key in seen:
             return
         seen.add(key)
@@ -464,24 +552,26 @@ def construct_suite_rows(seed_rows: list[dict], reference_source: str = "") -> l
         for value_range in VALUE_RANGES:
             add(rep, value_range, f"case {base_idx} in {value_range}")
 
-    return prepared
+    effective_public = select_public_rows(seed_rows) if public_rows is None else public_rows
+    return _cap_suite_rows(prepared, effective_public, max_cases)
 
 
 def prepare_operator_cases(project_root: Path, operator_name: str, reference: Path,
-                           primary_cases: Path, extra_cases: tuple[Path, ...] = ()) -> tuple[Path, dict]:
+                           primary_cases: Path, extra_cases: tuple[Path, ...] = (),
+                           max_cases: int = MAX_TOTAL_CASES) -> tuple[Path, dict]:
     """Ensure the prepared public + private test suite for `operator_name` exists in
     `<project>/.trajevo/kernel_cases/` and return `(suite_dir, manifest)`.
 
     - `public_cases.json`: 3–5 clean representative seed cases exposed in `environment/` so the
       solver sees the exact input contract without guessing.
     - `prepared_cases.json` (plus `<op>.json` / `model.json`): full public + private suite
-      (all seeds + prime/unaligned tail-tile cases + 7 CANN Bench value distributions) kept
-      strictly inside `tests/task/` for independent verification.
+      (capped to at most `max_cases`, default 30: public seeds + prime/unaligned tail-tile cases +
+      CANN Bench value distributions) kept strictly inside `tests/task/` for independent verification.
     """
     store_dir = project_root.resolve() / KERNEL_CASES_DIR / operator_name
     manifest_path = store_dir / "manifest.json"
     all_case_files = [primary_cases, *extra_cases]
-    digest = seed_digest(reference, all_case_files)
+    digest = seed_digest(reference, all_case_files, max_cases=max_cases)
 
     if manifest_path.is_file():
         try:
@@ -500,8 +590,10 @@ def prepare_operator_cases(project_root: Path, operator_name: str, reference: Pa
     target_source = extra_cases[0] if len(extra_cases) == 1 else primary_cases
     seed_rows = read_seed_rows([target_source])
     reference_source = reference.read_text(encoding="utf-8", errors="replace")
-    public_rows = select_public_rows(seed_rows)
-    suite_rows = construct_suite_rows(seed_rows, reference_source=reference_source)
+    public_rows = select_public_rows(seed_rows, limit=min(PUBLIC_CASE_LIMIT, max_cases))
+    suite_rows = construct_suite_rows(
+        seed_rows, reference_source=reference_source, public_rows=public_rows, max_cases=max_cases
+    )
 
     public_text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in public_rows)
     write_text(store_dir / "public_cases.json", public_text)
