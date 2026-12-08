@@ -62,6 +62,25 @@ def test_non_stream_records() -> None:
     assert anthropic_response_record(False, "not json")["message"] is None
 
 
+def test_normalize_request_orders_tools_before_trailing_text() -> None:
+    # Text before a tool_result still lands after the tool, per OpenAI's chat schema
+    # (tool messages immediately follow the assistant's tool_calls).
+    request = {
+        "system": "top",
+        "tools": [{"name": "Bash", "description": "run", "input_schema": {"type": "object"}}],
+        "messages": [
+            {"role": "user", "content": "fix it"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"cmd": "ls"}}]},
+            {"role": "user", "content": [{"type": "text", "text": "note"},
+                                         {"type": "tool_result", "tool_use_id": "t1", "content": "a.py"}]},
+        ],
+    }
+    messages, _ = normalize_request(request)
+    assert [m["role"] for m in messages] == ["system", "user", "assistant", "tool", "user"]
+    assert messages[3] == {"role": "tool", "tool_call_id": "t1", "content": "a.py"}
+    assert messages[4]["content"] == "note"
+
+
 def test_normalize_request_splits_tool_results_and_maps_tools() -> None:
     request = {
         "system": [{"type": "text", "text": "You are claude-code."}],

@@ -225,30 +225,29 @@ def normalize_assistant(content: Any) -> dict[str, Any]:
 
 
 def _normalize_user(content: Any) -> list[dict[str, Any]]:
-    """A user turn may carry tool results and text; tool results become ``tool`` messages."""
+    """A user turn may carry tool results and text; tool results become ``tool`` messages.
+
+    Tool messages are emitted before any text so they stay immediately after the assistant's
+    ``tool_calls`` (the OpenAI chat schema order the claude-code-proxy's Anthropic→OpenAI
+    conversion enforces), rather than preserving the request's block order.
+    """
     if isinstance(content, str) or content is None:
         return [{"role": "user", "content": content or ""}]
-    out: list[dict[str, Any]] = []
-    pending: list[str] = []
-
-    def flush() -> None:
-        if pending:
-            out.append({"role": "user", "content": "\n".join(pending)})
-            pending.clear()
-
+    tools: list[dict[str, Any]] = []
+    parts: list[str] = []
     for block in content:
         if not isinstance(block, dict):
-            pending.append(str(block))
+            parts.append(str(block))
         elif block.get("type") == "tool_result":
-            flush()
-            out.append({"role": "tool", "tool_call_id": block.get("tool_use_id"),
-                        "content": _block_text(block.get("content"))})
+            tools.append({"role": "tool", "tool_call_id": block.get("tool_use_id"),
+                          "content": _block_text(block.get("content"))})
         elif block.get("type") == "text":
-            pending.append(str(block.get("text", "")))
+            parts.append(str(block.get("text", "")))
         elif block.get("type") == "image":
-            pending.append("[image]")
-    flush()
-    return out or [{"role": "user", "content": ""}]
+            parts.append("[image]")
+    if parts:
+        tools.append({"role": "user", "content": "\n".join(parts)})
+    return tools or [{"role": "user", "content": ""}]
 
 
 def normalize_request(request: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
