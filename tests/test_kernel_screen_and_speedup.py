@@ -62,8 +62,8 @@ def test_package_writes_speedup_config_and_instruction(tmp_path):
     speedup_cfg = json.loads((task / "tests/task/speedup.json").read_text(encoding="utf-8"))
     assert speedup_cfg["min_speedup"] == 1.2
     assert speedup_cfg["baseline"] == "torch.compile"
-    assert speedup_cfg["warmup"] == 5
-    assert speedup_cfg["iters"] == 20
+    assert speedup_cfg["warmup"] == 30
+    assert speedup_cfg["iters"] == 1
 
     meta = json.loads((task / "trajevo.json").read_text(encoding="utf-8"))
     assert meta["target_arch"] == "A3"
@@ -418,4 +418,83 @@ def test_prepared_suite_capped_at_30_preserving_public_ranges_and_primes(tmp_pat
     assert manifest["public_cases"] == 5
     assert manifest["private_cases"] == 25
     assert len((suite_dir / "prepared_cases.json").read_text(encoding="utf-8").splitlines()) == 30
+
+
+def test_grouped_msprof_csv_parser_and_skills_sync(tmp_path):
+    """Verify bundled `skills.tar.gz` carries vime-ascendc's grouped msprof scripts and
+    `measure._parse_grouped_msprof_csv` accurately splits one task_time CSV by EVENT_RECORD pairs."""
+    import importlib.util
+    import tarfile
+    import types
+
+    # 1. Bundled skills.tar.gz has grouped msprof engine + warmup=30
+    with tarfile.open(ASSETS / "kernel/cannbot/skills.tar.gz", "r:gz") as tf:
+        msprof_py = tf.extractfile("ops/ops-profiling/scripts/msprof_perf_summary.py").read().decode("utf-8")
+        msprof_sh = tf.extractfile("ops/ops-profiling/scripts/msprof_profile_run.sh").read().decode("utf-8")
+    assert "--quick-engine" in msprof_py
+    assert "EVENT_RECORD" in msprof_py
+    assert "default=30" in msprof_py
+    assert "--quick-engine" in msprof_sh
+
+    # 2. Grouped CSV parser splits two cases x two impls (4 blocks = 8 EVENT_RECORD markers)
+    fake_torch = types.ModuleType("torch")
+    fake_torch.Tensor = type("FakeTensor", (), {})
+    fake_torch.float16 = "fp16"
+    fake_torch.bfloat16 = "bf16"
+    fake_torch.float32 = "fp32"
+    fake_torch.float64 = "fp64"
+    saved_torch = sys.modules.get("torch")
+    saved_cases = sys.modules.get("cases")
+    saved_compare = sys.modules.get("compare")
+    sys.modules["torch"] = fake_torch
+    try:
+        sys.path.insert(0, str(ASSETS / "kernel"))
+        spec = importlib.util.spec_from_file_location("kernel_measure_msprof", ASSETS / "kernel/measure.py")
+        assert spec is not None and spec.loader is not None
+        kernel_measure = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(kernel_measure)
+
+        prof_dir = tmp_path / "PROF_0001"
+        out_dir = prof_dir / "mindstudio_profiler_output"
+        out_dir.mkdir(parents=True)
+        (out_dir / "task_time_0.csv").write_text(
+            "kernel_type,kernel_name,task_start(us),task_time(us)\n"
+            # warmup kernels before first marker should be ignored
+            "AI_VECTOR_CORE,warmup_op,10,99.0\n"
+            "EVENT_RECORD,ev0,20,0\n"
+            "AI_VECTOR_CORE,ref_op,30,40.0\n"
+            "EVENT_RECORD,ev1,80,0\n"
+            "AI_VECTOR_CORE,warmup_cand,90,88.0\n"
+            "EVENT_RECORD,ev2,100,0\n"
+            "AI_VECTOR_CORE,cand_op,110,20.0\n"
+            "EVENT_RECORD,ev3,140,0\n",
+            encoding="utf-8",
+        )
+        manifest = tmp_path / "grouped_manifest.json"
+        manifest.write_text(json.dumps({
+            "blocks": [
+                {"case": 0, "impl": "reference", "ok": True, "has_markers": True, "error": None},
+                {"case": 0, "impl": "candidate", "ok": True, "has_markers": True, "error": None},
+            ]
+        }), encoding="utf-8")
+
+        parsed, err = kernel_measure._parse_grouped_msprof_csv(prof_dir, manifest, repeats=1)
+        assert err is None
+        assert parsed is not None
+        assert parsed[(0, "reference")]["duration_us"] == 40.0
+        assert parsed[(0, "candidate")]["duration_us"] == 20.0
+    finally:
+        if saved_torch is None:
+            sys.modules.pop("torch", None)
+        else:
+            sys.modules["torch"] = saved_torch
+        if saved_cases is None:
+            sys.modules.pop("cases", None)
+        else:
+            sys.modules["cases"] = saved_cases
+        if saved_compare is None:
+            sys.modules.pop("compare", None)
+        else:
+            sys.modules["compare"] = saved_compare
+
 

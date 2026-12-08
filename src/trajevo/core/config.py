@@ -275,8 +275,8 @@ class KernelSettings(Settings):
     # Performance gate inside the verifier: delivered kernel must beat `torch.compile` by more than
     # this factor (geomean across all normal cases) to score 1. Set to 0 to disable the speedup gate.
     min_speedup: float = Field(default=1.2, ge=0)
-    bench_warmup: int = Field(default=5, ge=1)
-    bench_iters: int = Field(default=20, ge=1)
+    bench_warmup: int = Field(default=30, ge=1)
+    bench_iters: int = Field(default=1, ge=1)
     sandbox: SandboxProviderSettings = Field(default_factory=SandboxProviderSettings)
 
 

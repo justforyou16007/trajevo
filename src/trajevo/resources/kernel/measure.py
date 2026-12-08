@@ -19,13 +19,17 @@ Printed as JSON on the last line, for `verify.py` to read.
 """
 from __future__ import annotations
 
+import csv
+import glob
 import json
 import math
 import os
 from pathlib import Path
+import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 
@@ -42,6 +46,11 @@ BUILD_TIMEOUT_S = float(os.environ.get("TRAJEVO_BUILD_TIMEOUT", "3600"))
 # Origins that inject ±Inf/NaN or extreme dtype-boundary values; excluded from performance
 # benchmarking so only normal finite cases are timed.
 NON_NORMAL_ORIGINS = frozenset({"special_values", "type_boundary"})
+# Non-compute task types emitted in msprof `task_time_*.csv` (aligned with vime-ascendc
+# `msprof_perf_summary.py`).
+_MSPROF_META_KERNEL_TYPES = frozenset({
+    "PROFILING_ENABLE", "PROFILING_DISABLE", "TASK_TIMEOUT_SET", "EVENT_RECORD", "",
+})
 
 
 class Unusable(Exception):
@@ -235,6 +244,367 @@ def _compile_reference(ref_model, device):
     return torch.compile(ref_model)
 
 
+def _collect_task_time_kernels(rows: list[dict]) -> list[tuple[float, str, float]]:
+    """Collect positive non-metadata device tasks ordered by `task_start(us)`, aligned with
+    vime-ascendc's `msprof_perf_summary.py`."""
+    kernels: list[tuple[float, str, float]] = []
+    for row in rows:
+        if row.get("kernel_type", "") in _MSPROF_META_KERNEL_TYPES:
+            continue
+        try:
+            duration = float(row.get("task_time(us)", "") or 0)
+            start = float((row.get("task_start(us)", "") or "0").strip())
+        except ValueError:
+            continue
+        if duration > 0:
+            kernels.append((start, row.get("kernel_name", "unknown"), duration))
+    kernels.sort(key=lambda item: item[0])
+    return kernels
+
+
+def _parse_grouped_msprof_csv(
+    prof_dir: str | Path,
+    manifest_path: Path,
+    repeats: int,
+) -> tuple[dict[tuple[int, str], dict] | None, str | None]:
+    """Split a single grouped `msprof --task-time=on --ascendcl=on` `task_time_*.csv` back into
+    per-(case, impl) durations using the paired `EVENT_RECORD` markers (vime-ascendc grouped
+    engine)."""
+    try:
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+        blocks = payload.get("blocks")
+        if not isinstance(blocks, list):
+            return None, "invalid grouped manifest: missing blocks list"
+    except Exception as exc:
+        return None, f"invalid grouped manifest: {exc}"
+
+    csv_files = sorted(glob.glob(os.path.join(str(prof_dir), "mindstudio_profiler_output", "task_time_*.csv")))
+    if not csv_files:
+        return None, "no task_time csv found"
+    try:
+        with open(csv_files[0], "r", encoding="utf-8", errors="replace") as stream:
+            rows = list(csv.DictReader(stream))
+        rows.sort(key=lambda row: float((row.get("task_start(us)", "") or "0").strip() or 0.0))
+    except Exception as exc:
+        return None, f"read task_time csv error: {exc}"
+
+    marked_blocks = [block for block in blocks if block.get("has_markers")]
+    marker_positions = [idx for idx, row in enumerate(rows) if row.get("kernel_type") == "EVENT_RECORD"]
+    expected = 2 * len(marked_blocks)
+    if len(marker_positions) != expected:
+        return None, f"grouped marker mismatch: expected {expected}, found {len(marker_positions)}"
+
+    measurements: dict[tuple[int, str], dict] = {}
+    marker_idx = 0
+    for block in blocks:
+        key = (int(block["case"]), str(block["impl"]))
+        if not block.get("has_markers"):
+            measurements[key] = {"duration_us": None, "error": block.get("error")}
+            continue
+        start_pos = marker_positions[marker_idx]
+        end_pos = marker_positions[marker_idx + 1]
+        marker_idx += 2
+        if end_pos <= start_pos:
+            return None, f"invalid grouped marker order for case {key[0]} {key[1]}"
+        kernels = _collect_task_time_kernels(rows[start_pos + 1:end_pos])
+        if block.get("ok") and kernels:
+            measurements[key] = {
+                "duration_us": sum(item[2] for item in kernels) / max(1, repeats),
+                "error": None,
+            }
+        else:
+            measurements[key] = {
+                "duration_us": None,
+                "error": block.get("error") or "no timed device task found",
+            }
+    return measurements, None
+
+
+def _build_grouped_msprof_wrapper(
+    work: Path,
+    block_specs: list[dict],
+    manifest_path: Path,
+    warmup: int,
+    repeats: int,
+    seed: int,
+) -> str:
+    """Generate a single Python/NPU script that runs every `(case, impl)` block serially inside
+    one `msprof` invocation, bracketing each timed `repeats` region with `torch.npu.Event()`
+    markers while running `warmup` in the same process beforehand."""
+    return f"""\
+#!/usr/bin/env python3
+import importlib.util
+import json
+import sys
+import torch
+from pathlib import Path
+
+work = Path({str(work)!r})
+manifest_path = Path({str(manifest_path)!r})
+blocks = {block_specs!r}
+warmup = {max(0, int(warmup))}
+repeats = {max(1, int(repeats))}
+seed = {int(seed)}
+
+sys.path.insert(0, str(work / "kernel" / "build"))
+sys.path.insert(0, str(work))
+
+def _load(path, name):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+def _clone(value):
+    if isinstance(value, torch.Tensor):
+        return value.clone()
+    if isinstance(value, list):
+        return [_clone(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_clone(v) for v in value)
+    if isinstance(value, dict):
+        return {{k: _clone(v) for k, v in value.items()}}
+    return value
+
+def _move(value, device):
+    if isinstance(value, torch.Tensor):
+        return value.to(device)
+    if isinstance(value, list):
+        return [_move(v, device) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_move(v, device) for v in value)
+    if isinstance(value, dict):
+        return {{k: _move(v, device) for k, v in value.items()}}
+    return value
+
+def _compile_ref(model):
+    if not hasattr(torch, "compile"):
+        raise RuntimeError("torch.compile is unavailable")
+    try:
+        import torchair  # noqa: F401
+        return torch.compile(model, backend="npu")
+    except Exception:
+        return torch.compile(model)
+
+device = torch.device("npu")
+ref_mod = _load(work / {REFERENCE!r}, "grouped_ref_mod")
+cand_mod = _load(work / {CANDIDATE!r}, "grouped_cand_mod")
+ref_cls = getattr(ref_mod, "Model")
+cand_cls = getattr(cand_mod, "ModelNew")
+
+shared_ref = None
+shared_cand = None
+results = []
+
+def _save():
+    tmp = manifest_path.with_suffix(manifest_path.suffix + ".tmp")
+    tmp.write_text(json.dumps({{"blocks": results}}, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(manifest_path)
+
+for block in blocks:
+    entry = {{
+        "case": block["case"], "impl": block["impl"],
+        "ok": False, "has_markers": False, "error": None,
+    }}
+    try:
+        torch.manual_seed(seed)
+        try:
+            torch.npu.manual_seed_all(seed)
+        except Exception:
+            pass
+        payload = torch.load(block["case_path"], map_location="cpu")
+        inputs_dev = _move(payload["inputs"], device)
+        init_inputs = payload.get("init_inputs") or []
+        if block["impl"] == "reference":
+            if init_inputs:
+                model = _compile_ref(ref_cls(*_move(_clone(init_inputs), device)).to(device).eval())
+            else:
+                if shared_ref is None:
+                    shared_ref = _compile_ref(ref_cls().to(device).eval())
+                model = shared_ref
+        else:
+            if init_inputs:
+                model = cand_cls(*_move(_clone(init_inputs), device)).to(device).eval()
+            else:
+                if shared_cand is None:
+                    shared_cand = cand_cls().to(device).eval()
+                model = shared_cand
+
+        def _one_iter():
+            args = _clone(inputs_dev)
+            with torch.no_grad():
+                model(*args)
+            torch.npu.synchronize()
+
+        for _ in range(warmup):
+            _one_iter()
+
+        start_ev = torch.npu.Event()
+        end_ev = torch.npu.Event()
+        start_ev.record()
+        timed_err = None
+        try:
+            for _ in range(repeats):
+                _one_iter()
+        except Exception as exc:
+            timed_err = exc
+        finally:
+            end_ev.record()
+            end_ev.synchronize()
+            entry["has_markers"] = True
+
+        if timed_err is not None:
+            raise timed_err
+        entry["ok"] = True
+    except Exception as exc:
+        entry["error"] = f"{{type(exc).__name__}}: {{exc}}"[:300]
+    results.append(entry)
+    _save()
+"""
+
+
+def _benchmark_speedup_grouped_msprof(
+    work: Path,
+    normal_cases: list,
+    operator: str,
+    min_speedup: float,
+    warmup: int,
+    repeats: int,
+) -> tuple[dict | None, str | None]:
+    """Run all normal reference (`torch.compile`) and candidate blocks inside ONE `msprof`
+    collection (aligned with vime-ascendc `msprof_perf_summary.py --quick-engine grouped`).
+
+    Returns `(perf_report, None)` on success, or `(None, fallback_reason)` when msprof is not
+    installed or grouped parsing fails so the caller can fall back cleanly.
+    """
+    import torch
+
+    msprof_bin = shutil.which("msprof")
+    if not msprof_bin:
+        home = os.environ.get("ASCEND_HOME_PATH", "")
+        candidate_bin = Path(home) / "bin" / "msprof" if home else None
+        if candidate_bin and candidate_bin.is_file():
+            msprof_bin = str(candidate_bin)
+        else:
+            return None, "msprof binary not found"
+
+    tmpdir = Path(tempfile.mkdtemp(prefix=f"trajevo_msprof_grouped_{operator}_"))
+    try:
+        block_specs: list[dict] = []
+        for case in normal_cases:
+            case_path = tmpdir / f"case_{case.index}.pt"
+            torch.save({"inputs": case.inputs, "init_inputs": case.init_inputs}, case_path)
+            block_specs.append({"case": case.index, "impl": "reference", "case_path": str(case_path)})
+            block_specs.append({"case": case.index, "impl": "candidate", "case_path": str(case_path)})
+
+        manifest_path = tmpdir / "grouped_manifest.json"
+        wrapper_path = tmpdir / "_grouped_wrapper.py"
+        wrapper_path.write_text(
+            _build_grouped_msprof_wrapper(
+                work, block_specs, manifest_path,
+                warmup=warmup, repeats=repeats, seed=case_builder.seed_of(operator, -1),
+            ),
+            encoding="utf-8",
+        )
+        prof_root = tmpdir / "prof"
+        prof_root.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            msprof_bin,
+            f"--output={prof_root}",
+            "--task-time=on",
+            "--ascendcl=on",
+            sys.executable,
+            str(wrapper_path),
+        ]
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        if done.returncode != 0:
+            return None, f"msprof exited {done.returncode}: {(done.stderr or done.stdout)[-400:]}"
+
+        prof_dirs = sorted(prof_root.glob("PROF_*"))
+        if not prof_dirs:
+            return None, "msprof produced no PROF_* directory"
+
+        measurements, parse_err = _parse_grouped_msprof_csv(prof_dirs[-1], manifest_path, max(1, repeats))
+        if measurements is None:
+            return None, parse_err or "grouped msprof parse failed"
+
+        case_timings: list[dict] = []
+        ratios: list[float] = []
+        baseline_errors: list[str] = []
+
+        for case in normal_cases:
+            ref_m = measurements.get((case.index, "reference")) or {}
+            cand_m = measurements.get((case.index, "candidate")) or {}
+            ref_us = ref_m.get("duration_us")
+            cand_us = cand_m.get("duration_us")
+            if ref_us is None or ref_us <= 0:
+                err = ref_m.get("error") or "torch.compile baseline failed"
+                baseline_errors.append(f"case {case.index}: {err}")
+                case_timings.append({
+                    "case": case.index, "origin": case.origin, "status": "baseline_failed",
+                    "why": f"torch.compile baseline failed ({err})",
+                })
+                continue
+            if cand_us is None or cand_us <= 0:
+                err = cand_m.get("error") or "no timed device task found"
+                return {
+                    "enabled": True,
+                    "engine": "msprof_grouped",
+                    "msprof_invocations": 1,
+                    "baseline": "torch.compile",
+                    "threshold": min_speedup,
+                    "passed": False,
+                    "geomean_speedup": 0.0,
+                    "cases_timed": len(ratios),
+                    "cases_total": len(normal_cases),
+                    "cases": case_timings + [{
+                        "case": case.index, "origin": case.origin, "status": "candidate_failed",
+                        "why": f"candidate failed during grouped msprof ({err})",
+                    }],
+                    "why": f"candidate failed during benchmarking on case {case.index}: {err}",
+                }, None
+            speedup = float(ref_us) / max(float(cand_us), 1e-9)
+            ratios.append(speedup)
+            case_timings.append({
+                "case": case.index,
+                "origin": case.origin,
+                "status": "timed",
+                "torch_compile_us": round(float(ref_us), 4),
+                "candidate_us": round(float(cand_us), 4),
+                "torch_compile_ms": round(float(ref_us) / 1000.0, 6),
+                "candidate_ms": round(float(cand_us) / 1000.0, 6),
+                "speedup": round(speedup, 4),
+            })
+
+        if not ratios:
+            detail = "; ".join(baseline_errors[:3]) or "unknown error"
+            raise Unusable(f"torch.compile baseline unavailable on all {len(normal_cases)} normal cases: {detail}")
+
+        geomean = math.exp(sum(math.log(max(r, 1e-9)) for r in ratios) / len(ratios))
+        passed = geomean > min_speedup
+        why = "" if passed else (
+            f"geomean speedup over torch.compile is {geomean:.3f}x across {len(ratios)} normal cases "
+            f"(required > {min_speedup:.3f}x)"
+        )
+        return {
+            "enabled": True,
+            "engine": "msprof_grouped",
+            "msprof_invocations": 1,
+            "baseline": "torch.compile",
+            "threshold": min_speedup,
+            "passed": passed,
+            "geomean_speedup": round(geomean, 4),
+            "cases_timed": len(ratios),
+            "cases_total": len(normal_cases),
+            "baseline_skipped": len(baseline_errors),
+            "cases": case_timings,
+            "why": why,
+        }, None
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 def benchmark_speedup(
     reference_class,
     candidate_class,
@@ -243,13 +613,27 @@ def benchmark_speedup(
     min_speedup: float,
     warmup: int,
     iters: int,
+    work: Path | None = None,
+    operator: str = "operator",
 ) -> dict:
     """Measure delivered AscendC kernel speedup over `torch.compile(Model)` across all normal
-    cases. If `torch.compile` cannot produce a baseline on any normal case, raise `Unusable` so
-    the verifier exits 2 (infrastructure / baseline unavailable) instead of blaming the solver."""
+    cases. On NPU, prefers the single-process grouped `msprof` engine (synchronized with
+    vime-ascendc's `msprof_perf_summary.py --quick-engine grouped`) for fast hardware Task Duration
+    measurement, falling back to per-case NPU/CPU event timing only when `msprof` is unavailable or
+    grouped parsing fails. If `torch.compile` cannot produce a baseline on any normal case, raises
+    `Unusable` so the verifier exits 2 (infrastructure / baseline unavailable)."""
     normal_cases = [case for case in cases if _is_normal_bench_case(case)]
     if not normal_cases:
         raise Unusable("no normal finite cases available for torch.compile speedup benchmarking")
+
+    fallback_reason: str | None = None
+    if getattr(device, "type", "") == "npu" and work is not None:
+        grouped_report, fallback_reason = _benchmark_speedup_grouped_msprof(
+            work, normal_cases, operator=operator,
+            min_speedup=min_speedup, warmup=warmup, repeats=iters,
+        )
+        if grouped_report is not None:
+            return grouped_report
 
     shared_ref_compiled = None
     shared_cand = None
@@ -289,6 +673,7 @@ def benchmark_speedup(
         except Exception as exc:
             return {
                 "enabled": True,
+                "engine": "event_fallback",
                 "baseline": "torch.compile",
                 "threshold": min_speedup,
                 "passed": False,
@@ -323,8 +708,9 @@ def benchmark_speedup(
         f"geomean speedup over torch.compile is {geomean:.3f}x across {len(ratios)} normal cases "
         f"(required > {min_speedup:.3f}x)"
     )
-    return {
+    result = {
         "enabled": True,
+        "engine": "event_fallback",
         "baseline": "torch.compile",
         "threshold": min_speedup,
         "passed": passed,
@@ -335,10 +721,13 @@ def benchmark_speedup(
         "cases": case_timings,
         "why": why,
     }
+    if fallback_reason:
+        result["msprof_fallback_reason"] = fallback_reason
+    return result
 
 
 def judge(work: Path, operator: str, non_compute: bool = False,
-          min_speedup: float = 0.0, bench_warmup: int = 5, bench_iters: int = 20) -> dict:
+          min_speedup: float = 0.0, bench_warmup: int = 30, bench_iters: int = 1) -> dict:
     """Load both models, materialise the prepared cases, and judge each one in its own `try`."""
     import torch
 
@@ -460,6 +849,7 @@ def judge(work: Path, operator: str, non_compute: bool = False,
         perf = benchmark_speedup(
             reference_class, candidate_class, passed_cases, device,
             min_speedup=min_speedup, warmup=bench_warmup, iters=bench_iters,
+            work=work, operator=operator,
         )
         out["performance"] = perf
         out["passed"] = bool(perf.get("passed"))
@@ -474,8 +864,8 @@ def main() -> int:
     soc = os.environ.get("ASCENDC_SOC_VERSION", "Ascend910B3")
     non_compute = os.environ.get("TRAJEVO_NON_COMPUTE", "") == "1"
     min_speedup = float(os.environ.get("TRAJEVO_MIN_SPEEDUP", "0") or 0)
-    bench_warmup = max(int(os.environ.get("TRAJEVO_BENCH_WARMUP", "5") or 5), 1)
-    bench_iters = max(int(os.environ.get("TRAJEVO_BENCH_ITERS", "20") or 20), 1)
+    bench_warmup = max(int(os.environ.get("TRAJEVO_BENCH_WARMUP", "30") or 30), 1)
+    bench_iters = max(int(os.environ.get("TRAJEVO_BENCH_ITERS", "1") or 1), 1)
     report: dict = {"work": str(work), "operator": operator}
     if os.environ.get("TRAJEVO_SKIP_BUILD", "") == "1":
         built, log = True, "skipped build"

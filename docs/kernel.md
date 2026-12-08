@@ -36,8 +36,8 @@ kernel:
   screen_enabled: true          # 采样前用 judge 模型结合 ops/npu-arch 筛选算子
   max_cases: 30                 # 每个算子的总测试用例上限（公开集 + 私有集合计）
   min_speedup: 1.2              # 判分器加速比门禁（相对 torch.compile 的几何平均加速比，0 表示关闭）
-  bench_warmup: 5               # 测速预热轮数
-  bench_iters: 20               # 测速正式采样轮数（取中位数）
+  bench_warmup: 30              # 测速预热轮数（与 vime-ascendc 单次 grouped msprof 保持一致）
+  bench_iters: 1                # 每次 EVENT_RECORD 区间内的正式采集轮数
   sandbox:
     url: https://your-provider/api   # 起停环境的 REST API
     token: <令牌>
@@ -244,7 +244,7 @@ flowchart LR
 | **3. 打包任务** | `kernel.package()` 生成 `task.toml`、`instruction.md`（写明目标架构与 `>1.2x` 加速比要求）、`environment/`（`model.py` + 公开集 + `validate_ascendc_impl.py` + `CLAUDE.md` + 子代理 + Hook）与 `tests/`（完整参考 + `prepared_cases.json` + `speedup.json` + 仓库内置 5 个判分脚本） | 原生 Harbor 任务目录 `tasks/<op>/` |
 | **4～6. 调度与门禁** | `submit.py` 快照任务并跑 `check_task()`（跳过参考解与同运行查重），经 `slots/harbor` 排队；先跑 `nop` 空操作验证必须得 0 分，再启动 `solver-001`；基础设施报错触发 `retrying()` 重试 | 环境变量（provider 地址/密钥/镜像/`skills.tar.gz`）+ 任务包 |
 | **7～9. 沙箱 A 采样** | `LeasedEnvironment` 调 REST API 申请独占 NPU 容器，SSH 清空 `~/workspace`、装指定版 Claude Code、上传 `environment/` 并解压挂载 23 项技能；主控编排前台调度子代理完成 Phase 0/1/3/4/5/7（A/D 类失败自动回环修复），全部模型流量经宿主机 Model Gateway 落盘；结束前收集纯源码（排除 `build/dist/*.so/*.whl`）并销毁沙箱 A | 纯源码 `artifacts`（`model_new_ascendc.py` + `kernel/`）+ 网关模型调用日志 |
-| **10～13. 沙箱 B 判分** | 另起独占 NPU 容器，上传 `tests/` 与纯源码；`verify.py` 先跑 `validate_ascendc_impl.py`（退出码一票否决），再由 `measure.py` 从零 `cmake`/`make`/`bdist_wheel`/`pip install` 编译，按确定性种子实例化公开+私有全量集，逐 case 按 CANN Bench 误差门限比对；全部正确后在所有正常有限值用例上对比 `torch.compile(Model)` 做设备端事件测速，要求几何平均加速比 `> 1.2x`；销毁沙箱 B | `/logs/verifier/reward.json`（`1`/`0`）+ `reward-details.json`（含加速比明细）；基础设施或 `torch.compile` 基线不可用则 `exit 2` 不写 reward |
+| **10～13. 沙箱 B 判分** | 另起独占 NPU 容器，上传 `tests/` 与纯源码；`verify.py` 先跑 `validate_ascendc_impl.py`（退出码一票否决），再由 `measure.py` 从零 `cmake`/`make`/`bdist_wheel`/`pip install` 编译，按确定性种子实例化公开+私有全量集（上限 30 条），逐 case 按 CANN Bench 误差门限比对；全部正确后采用与 `vime-ascendc` 对齐的单次分组 `msprof --task-time=on`（同一进程预热 30 轮 + 成对 `EVENT_RECORD` 切分全部正常用例）对比 `torch.compile(Model)` 测速，要求几何平均加速比 `> 1.2x`；销毁沙箱 B | `/logs/verifier/reward.json`（`1`/`0`）+ `reward-details.json`（含加速比明细）；基础设施或 `torch.compile` 基线不可用则 `exit 2` 不写 reward |
 | **14～15. 导出数据** | `trajectory.py` 从网关日志重建并拆分 `main`、`subagent`、`continuation`、`compaction` 段，做截断/未闭合工具调用/脱敏质检后写入哈希链账本 `ledger.jsonl`；`export.py` 导出 `trajectories.jsonl`（含主/子全部 `segments`）与 `sft.jsonl`（每段一行，通过 `meta.kind` 区分 `main` / `subagent`） | `export/{sft,trajectories,rollouts}.jsonl` + `manifest.json` |
 
 ### 关键设计约束
