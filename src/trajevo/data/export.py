@@ -207,6 +207,12 @@ def export_run(store: Store, config: Config, final: bool = False) -> dict:
 def _export_run(store: Store, config: Config, final: bool) -> dict:
     usage_report(store)
     records, rollouts, rejected, problems, good = collect(store, config, final)
+    if config.export.quality_gate:
+        from trajevo.data import quality
+        import_directions = {d["id"] for d in store.directions() if d.get("source") == "import"}
+        records, quality_report = quality.gate(records, import_directions, config)
+    else:
+        quality_report = None
     out = store.layout.export
     out.mkdir(exist_ok=True)
     try:  # the hashes of files copied by earlier exports: a copied task or environment never changes
@@ -274,9 +280,14 @@ def _export_run(store: Store, config: Config, final: bool) -> dict:
                "profile": profile(store, config, records),
                "target_reached": bool(target) and sum(tasks.values()) >= target,
                "directions": directions, "filtered": dict(rejected), "ledger_problems": problems,
+               "quality": quality_report,
                **rl, "elapsed_s": store.data.get("elapsed_s", 0), "cost_usd": None,
                "cost_note": "Endpoint prices are unknown; raw usage is recorded separately, never treated as free."}
     write_json(out / "summary.json", summary)
+    if quality_report is None:
+        (out / "quality.json").unlink(missing_ok=True)
+    else:
+        write_json(out / "quality.json", quality_report)
     write_manifest(store, out, {name: entry for name, entry in known.items() if entry})
     return summary
 

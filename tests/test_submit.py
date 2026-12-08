@@ -603,6 +603,7 @@ def test_an_sft_export_holds_every_passing_try_labelled(tmp_path, monkeypatch):
     hard = accepted_with_tries(store, tmp_path, "hard", 1, [PASS, FAIL, FAIL])
     easy = accepted_with_tries(store, tmp_path, "easy", 2, [PASS, PASS, PASS], uncounted="the model passed 3 of 3 tries")
     messages = lambda attempt, reasoning="": [
+        {"role": "system", "content": "s"},
         {"role": "user", "content": attempt.get("trial")},
         {"role": "assistant", "content": None, "reasoning_content": reasoning,
          "tool_calls": [{"id": "c1", "function": {"name": "x", "arguments": "{}"}}]},
@@ -614,7 +615,7 @@ def test_an_sft_export_holds_every_passing_try_labelled(tmp_path, monkeypatch):
     assert sorted((r["meta"]["task"], r["meta"]["attempt"], r["meta"]["counted"]) for r in sft) == [
         (easy, 0, False), (easy, 1, False), (easy, 2, False), (hard, 0, True)]
     assert {r["meta"]["pass_rate"] for r in sft if r["meta"]["task"] == hard} == {1 / 3}
-    assert all(r["meta"]["failed_call_turns"] == [1] and r["meta"]["sizes"]["tool_calls"] == 1 for r in sft)
+    assert all(r["meta"]["failed_call_turns"] == [2] and r["meta"]["sizes"]["tool_calls"] == 1 for r in sft)
     assert summary["accepted_tasks"] == 1 and summary["uncounted_trajectories"] == 3 and summary["n_trajectories"] == 4
     assert summary["sizes"]["tool_calls"] == 1 and not (out / "student_sft.jsonl").exists()
     profile = summary["profile"]
@@ -637,7 +638,8 @@ def test_the_manifest_holds_the_hashes_of_what_was_written(tmp_path, monkeypatch
     store = run_at(tmp_path, THREE)
     accepted_with_tries(store, tmp_path, "hard", 1, [PASS, FAIL, FAIL])
     monkeypatch.setattr(export, "trajectory", lambda attempt, *a, **k: (
-        [{"messages": [{"role": "user", "content": "x"}, {"role": "assistant", "content": "done"}], "tools": [], "kind": "main"}], []))
+        [{"messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "x"},
+                       {"role": "assistant", "content": "done"}], "tools": [], "kind": "main"}], []))
     out = store.layout.export
     for _ in range(2):  # the second export takes the copied files' hashes from the first
         export.export_run(store, THREE)
@@ -684,7 +686,10 @@ def test_the_export_trusts_the_record_made_when_the_try_was_judged(tmp_path, mon
     store = run_at(tmp_path, THREE)
     key = accepted_with_tries(store, tmp_path, "kept", 1, [PASS, FAIL, FAIL])
     made = {"fingerprint": "abc", "tokens": {"context": 900, "output": 40, "reasoning": 20},
-            "segments": [{"kind": "main", "tools": [], "messages": [{"role": "user", "content": "hi"}], "sizes": {"tool_calls": 0}}]}
+            "segments": [{"kind": "main", "tools": [], "sizes": {"tool_calls": 0},
+                          "messages": [{"role": "system", "content": "s"},
+                                       {"role": "user", "content": "hi"},
+                                       {"role": "assistant", "content": "done"}]}]}
     write_json(export.record_path(store, key, 0), made)
     def checked(*a, **k):
         raise AssertionError("a judged try is not checked again")
@@ -702,7 +707,7 @@ def test_a_training_record_edited_after_its_verdict_is_not_exported(tmp_path):
     store = run_at(tmp_path, THREE)
     key = accepted_with_tries(store, tmp_path, "kept", 1, [PASS, FAIL, FAIL])
     path = export.record_path(store, key, 0)
-    write_json(path, {"fingerprint": "abc", "tokens": None, "segments": [{"kind": "main", "tools": [], "messages": []}]})
+    write_json(path, {"fingerprint": "abc", "tokens": None, "segments": [{"kind": "main", "tools": [], "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}, {"role": "assistant", "content": "done"}]}]})
     item = store.submission(key)
     item["attempts"][0]["training_record_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     store.save_submission(key, item)
