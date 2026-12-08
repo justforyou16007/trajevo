@@ -319,4 +319,4 @@ def test_check_export_command_reports_broken_records(tmp_path, monkeypatch):
                 "segments": [{"kind": "main", "tools": [], "messages": [{"role": "user", "content": "hi"}]}]})
     args = cli.parser().parse_args(["--project", str(tmp_path), "check-export", "run"])
     report = asyncio.run(cli.dispatch(args))
-    assert report["dropped"] == 1 and report["failed"][0]["errors"]
+    assert report["quality"]["dropped"] == 1 and report["quality"]["failed"][0]["errors"]

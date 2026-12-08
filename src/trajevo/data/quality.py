@@ -226,11 +226,19 @@ def gate(records: list[dict], import_directions: set[str], config: Any) -> tuple
 
 
 def check_export(store: Any, config: Any) -> dict:
-    """Re-run the gate over a run's current records without rewriting its export (for `trajevo
-    check-export`)."""
+    """Run the gates over a run's current records without rewriting its export (for `trajevo
+    check-export`): the structural gate, then the field-format gate when enabled, in the order the
+    export applies them, honouring the same switches."""
     from trajevo.data.export import collect
     records, _rollouts, rejected, _problems, _good = collect(store, config, final=True)
     import_directions = {d["id"] for d in store.directions() if d.get("source") == "import"}
-    _kept, report = gate(records, import_directions, config)
-    report["filtered_at_collect"] = dict(rejected)
-    return report
+    if config.export.quality_gate:
+        records, quality_report = gate(records, import_directions, config)
+    else:
+        quality_report = None
+    if config.export.template_gate:
+        from trajevo.data import template
+        _kept, template_report = template.gate(records)
+    else:
+        template_report = None
+    return {"quality": quality_report, "template": template_report, "filtered_at_collect": dict(rejected)}

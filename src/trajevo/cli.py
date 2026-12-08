@@ -117,7 +117,7 @@ def parser() -> argparse.ArgumentParser:
     base.add_argument("action", choices=["build"])
     run_command("stop", "stop a run")
     run_command("archive", "shrink an ended run to what is worth keeping (see production/archive.py)")
-    run_command("check-export", "verify the structural quality of a run's export")
+    run_command("check-export", "verify the structural and field-format quality of a run's export")
     merge = commands.add_parser("merge", help="the exports of several runs as one dataset, in exports/<name>/")
     merge.add_argument("name")
     merge.add_argument("runs", nargs="+")
