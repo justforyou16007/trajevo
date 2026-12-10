@@ -45,6 +45,8 @@ kernel:
     workdir: ~/workspace             # 每次初始化都清空
     key: ~/.ssh/env.pem              # 连环境用的私钥（PEM）
     ssh_options: ["-o", "StrictHostKeyChecking=accept-new"]
+    ssh_keepalive_interval_s: 30     # SSH 保活心跳间隔（秒），同时驱动后台常驻保活连接
+    ssh_keepalive_count_max: 10      # 连续无响应容忍次数（默认 10 次 = 5 分钟）
     install:                         # 每个新环境都跑一遍
       - npm install -g @anthropic-ai/claude-code@2.1.153
     ready_timeout_s: 900             # 异步创建轮询超时（默认 900s，适配 5-10 分钟拉起）

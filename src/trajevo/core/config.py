@@ -250,6 +250,8 @@ class SandboxProviderSettings(Settings):
     workdir: str = "~/workspace"  # emptied and filled again for every environment
     key: str | None = None  # private key (PEM) for reaching them over ssh
     ssh_options: list[str] = Field(default_factory=list)
+    ssh_keepalive_interval_s: int = Field(default=30, ge=5)  # ServerAliveInterval + background heartbeat cadence
+    ssh_keepalive_count_max: int = Field(default=10, ge=1)  # ServerAliveCountMax before declaring dead
     timeout_s: float = Field(default=120, gt=0)  # one API call
     ready_timeout_s: float = Field(default=900, gt=0)  # waiting for an async create (5-10 min) to become ready + SSH reachable
     destroy_timeout_s: float = Field(default=600, gt=0)  # waiting for an async stop/destroy to finish

@@ -86,14 +86,18 @@ def test_every_environment_is_emptied_and_the_agent_installed():
     assert 'setting("INSTALL")' in prepared
 
 
-def test_ssh_never_prompts_and_never_talks_over_the_command():
-    """A password prompt would hang a job until its deadline, and ssh's own notices share the
-    stream that tells a failed build from a good one."""
+def test_ssh_never_prompts_keeps_alive_and_never_talks_over_the_command():
+    """A password prompt would hang a job until its deadline, silent runs must stay alive via SSH
+    keepalive, and ssh's own notices share the stream that tells a failed build from a good one."""
     source = LEASED.read_text(encoding="utf-8")
     ssh = source[source.index("def ssh(self"):source.index("async def run(")]
     assert '"-o", "BatchMode=yes"' in ssh
     assert ssh.index("BatchMode=yes") < ssh.index("SSH_OPTS")  # cannot be overridden
     assert ssh.index("SSH_OPTS") < ssh.index("LogLevel=ERROR")  # this one can
+    assert "ServerAliveInterval=" in ssh
+    assert "ServerAliveCountMax=" in ssh
+    assert "TCPKeepAlive=yes" in ssh
+    assert "ConnectTimeout=30" in ssh
 
 
 async def test_leased_environment_uploads_environment_provisions_skills_and_resolves_paths(
@@ -186,6 +190,8 @@ async def test_leased_environment_uploads_environment_provisions_skills_and_reso
 
     import os
     monkeypatch.setattr(env_obj, "run", local_run)
+    # Keepalive uses `ssh` directly; stub it out in this local-bash test so it never dials 10.0.0.2.
+    monkeypatch.setattr(env_obj, "_start_keepalive", lambda: asyncio.sleep(0))
 
     await env_obj.start(force_build=False)
     ws = remote_home / "workspace"
@@ -319,14 +325,32 @@ async def test_async_rest_create_poll_recreate_on_failure_and_async_destroy(tmp_
 
     monkeypatch.setattr(env_obj, "run", fake_run)
 
+    keepalive_cmds: list[list[str]] = []
+
+    def fake_ssh(command: str) -> list[str]:
+        cmd = mod.LeasedEnvironment.ssh(env_obj, command)
+        keepalive_cmds.append(cmd)
+        return ["bash", "-c", "sleep 60"]
+
+    monkeypatch.setattr(env_obj, "ssh", fake_ssh)
+
     await env_obj.start(force_build=False)
     assert create_count == 2
     assert env_obj.sandbox is not None and env_obj.sandbox.id == "sbx-2"
     assert env_obj.sandbox.host == "10.0.0.9" and env_obj.sandbox.port == 2222
     assert deleted_ids == ["sbx-1"] and destroy_polls["sbx-1"] == 2
     assert ssh_probes == 2
+    # Background keepalive task is running and uses ServerAliveInterval + TCPKeepAlive
+    import asyncio
+    await asyncio.sleep(0.05)
+    assert env_obj._keepalive_task is not None and not env_obj._keepalive_task.done()
+    assert keepalive_cmds and "ServerAliveInterval=30" in keepalive_cmds[0]
+    assert "ServerAliveCountMax=10" in keepalive_cmds[0]
+    assert "TCPKeepAlive=yes" in keepalive_cmds[0]
 
     await env_obj.stop(delete=True)
+    assert env_obj._keepalive_task is None
+    assert env_obj._keepalive_proc is None
     assert deleted_ids == ["sbx-1", "sbx-2"]
     assert destroy_polls["sbx-2"] == 2
     assert env_obj.sandbox is None

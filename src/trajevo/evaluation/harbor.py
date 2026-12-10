@@ -123,6 +123,8 @@ def leased_environment(config: Config) -> tuple[dict, dict[str, str]]:
            "TRAJEVO_SANDBOX_WORKDIR": sandbox.workdir,
            "TRAJEVO_SANDBOX_SKILLS": str(Path(skills).expanduser()),
            "TRAJEVO_SANDBOX_SSH_OPTS": " ".join(sandbox.ssh_options),
+           "TRAJEVO_SANDBOX_SSH_ALIVE_INTERVAL": str(sandbox.ssh_keepalive_interval_s),
+           "TRAJEVO_SANDBOX_SSH_ALIVE_COUNT": str(sandbox.ssh_keepalive_count_max),
            "TRAJEVO_SANDBOX_INSTALL": "\n".join(sandbox.install),
            "TRAJEVO_SANDBOX_CREATE": json.dumps(sandbox.create_fields),
            "TRAJEVO_SANDBOX_TIMEOUT": str(sandbox.timeout_s),

@@ -20,9 +20,11 @@ into that process.
     TRAJEVO_SANDBOX_IMAGE      image to start, when the task names none
     TRAJEVO_SANDBOX_WORKDIR    emptied and filled again for every environment (default ~/workspace)
     TRAJEVO_SANDBOX_SKILLS     optional skills archive (.tar.gz) or directory provisioned into workdir
-    TRAJEVO_SANDBOX_KEY        private key (PEM) for reaching environments over ssh
-    TRAJEVO_SANDBOX_SSH_OPTS   extra ssh arguments, space separated
-    TRAJEVO_SANDBOX_INSTALL    commands run in every new environment, one per line
+    TRAJEVO_SANDBOX_KEY              private key (PEM) for reaching environments over ssh
+    TRAJEVO_SANDBOX_SSH_OPTS         extra ssh arguments, space separated
+    TRAJEVO_SANDBOX_SSH_ALIVE_INTERVAL  ServerAliveInterval / heartbeat seconds (default 30)
+    TRAJEVO_SANDBOX_SSH_ALIVE_COUNT     ServerAliveCountMax probes before drop (default 10)
+    TRAJEVO_SANDBOX_INSTALL          commands run in every new environment, one per line
     TRAJEVO_SANDBOX_CREATE     JSON object merged into the create call
     TRAJEVO_SANDBOX_TIMEOUT         seconds for one API call (default 120)
     TRAJEVO_SANDBOX_READY           seconds to wait for an async create to become ready (default 900)
@@ -252,6 +254,8 @@ class LeasedEnvironment(BaseEnvironment):
         self.sandbox: Sandbox | None = None
         self.provider = Provider()
         self._resolved_workdir: str | None = None
+        self._keepalive_task: asyncio.Task | None = None
+        self._keepalive_proc: asyncio.subprocess.Process | None = None
 
     @staticmethod
     def type() -> str:
@@ -285,6 +289,63 @@ class LeasedEnvironment(BaseEnvironment):
                 )
             await asyncio.sleep(poll_s)
 
+    async def _start_keepalive(self) -> None:
+        """Maintain a dedicated background SSH keepalive channel for this sandbox so idle NAT /
+        firewall / bastion sessions stay warm throughout multi-hour sampling runs, and automatically
+        reconnect if the tunnel drops."""
+        await self._stop_keepalive()
+        interval = max(int(setting("SSH_ALIVE_INTERVAL", "30") or 30), 5)
+
+        async def _loop() -> None:
+            while self.sandbox is not None:
+                try:
+                    # Keep a lightweight remote sleep loop alive; SSH ServerAliveInterval +
+                    # TCPKeepAlive traffic flows continuously on this channel, and if the link
+                    # ever drops we immediately reconnect.
+                    cmd = self.ssh(f"while true; do sleep {interval}; done")
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    self._keepalive_proc = proc
+                    await proc.wait()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+                finally:
+                    self._keepalive_proc = None
+                if self.sandbox is None:
+                    break
+                await asyncio.sleep(min(interval, 5))
+
+        self._keepalive_task = asyncio.create_task(_loop())
+
+    async def _stop_keepalive(self) -> None:
+        task = self._keepalive_task
+        self._keepalive_task = None
+        proc = self._keepalive_proc
+        self._keepalive_proc = None
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+
     async def start(self, force_build: bool) -> None:
         image = getattr(self.task_env_config, "docker_image", None) or setting("IMAGE")
         if not image:
@@ -303,6 +364,7 @@ class LeasedEnvironment(BaseEnvironment):
                 await self._upload_environment_dir_after_start()
                 if getattr(self, "_enable_environment_dir_upload", True):
                     await self.install_skills()
+                await self._start_keepalive()
                 return
             except ProviderError as exc:
                 last_error = exc
@@ -310,6 +372,7 @@ class LeasedEnvironment(BaseEnvironment):
                 try:
                     await self.stop(delete=True)
                 except Exception:
+                    await self._stop_keepalive()
                     self.sandbox = None
                     self._resolved_workdir = None
                 if attempt < max_attempts:
@@ -323,6 +386,7 @@ class LeasedEnvironment(BaseEnvironment):
                 try:
                     await self.stop(delete=True)
                 except Exception:
+                    await self._stop_keepalive()
                     self.sandbox = None
                     self._resolved_workdir = None
                 raise
@@ -389,6 +453,7 @@ class LeasedEnvironment(BaseEnvironment):
             raise ProviderError(f"cannot install skills in the environment: {err.decode('utf-8', 'replace')[-500:]}")
 
     async def stop(self, delete: bool):
+        await self._stop_keepalive()
         if self.sandbox is not None and delete:
             try:
                 await asyncio.to_thread(self.provider.destroy, self.sandbox)
@@ -415,14 +480,23 @@ class LeasedEnvironment(BaseEnvironment):
         return f"{self.workdir().rstrip('/')}/{path}"
 
     def ssh(self, command: str) -> list[str]:
-        """Never prompts, and never talks over the command it carries: ssh's own notices share the
-        command's error stream, and what reads that stream is telling a failed build from a good one."""
+        """Never prompts, stays alive across long silent periods (compiling / model thinking), and
+        never talks over the command it carries: ssh's own notices share the command's error stream,
+        and what reads that stream is telling a failed build from a good one."""
         if self.sandbox is None:
             raise ProviderError("this environment has not been started")
         key = ["-i", str(Path(setting("KEY")).expanduser())] if setting("KEY") else []
         port = ["-p", str(self.sandbox.port)] if self.sandbox.port != 22 else []
+        alive_interval = max(int(setting("SSH_ALIVE_INTERVAL", "30") or 30), 5)
+        alive_count = max(int(setting("SSH_ALIVE_COUNT", "10") or 10), 1)
+        keepalive = [
+            "-o", f"ServerAliveInterval={alive_interval}",
+            "-o", f"ServerAliveCountMax={alive_count}",
+            "-o", "TCPKeepAlive=yes",
+            "-o", "ConnectTimeout=30",
+        ]
         return ["ssh", "-o", "BatchMode=yes", *key, *port, *shlex.split(setting("SSH_OPTS")),
-                "-o", "LogLevel=ERROR", self.sandbox.host, command]
+                *keepalive, "-o", "LogLevel=ERROR", self.sandbox.host, command]
 
     async def run(self, command: str, stdin: bytes | None = None,
                   timeout: float | None = None) -> tuple[int, bytes, bytes]:
