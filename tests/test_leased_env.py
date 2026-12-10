@@ -356,3 +356,215 @@ async def test_async_rest_create_poll_recreate_on_failure_and_async_destroy(tmp_
     assert env_obj.sandbox is None
 
 
+def _load_leased_module(monkeypatch, name: str):
+    import importlib.util
+    import types
+
+    fake_harbor = types.ModuleType("harbor")
+    fake_envs = types.ModuleType("harbor.environments")
+    fake_base = types.ModuleType("harbor.environments.base")
+
+    class ExecResult:
+        def __init__(self, stdout: str = "", stderr: str = "", return_code: int = 0):
+            self.stdout, self.stderr, self.return_code = stdout, stderr, return_code
+
+    class BaseEnvironment:
+        def __init__(self, environment_dir: Path, environment_name: str, docker_image: str):
+            self.environment_dir = environment_dir
+            self.environment_name = environment_name
+            self.task_env_config = types.SimpleNamespace(docker_image=docker_image, workdir=None)
+            self._enable_environment_dir_upload = False
+
+        async def _upload_environment_dir_after_start(self) -> None:
+            return None
+
+    fake_base.BaseEnvironment = BaseEnvironment
+    fake_base.ExecResult = ExecResult
+    monkeypatch.setitem(sys.modules, "harbor", fake_harbor)
+    monkeypatch.setitem(sys.modules, "harbor.environments", fake_envs)
+    monkeypatch.setitem(sys.modules, "harbor.environments.base", fake_base)
+
+    spec = importlib.util.spec_from_file_location(name, LEASED)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+async def test_scenario_a_reverse_tunnel_watchdog_reconnects_and_refreshes_endpoint(tmp_path, monkeypatch):
+    """Scenario A: when `ssh -N -R` exits unexpectedly, `_tunnel_watchdog` automatically restarts
+    it and refreshes the sandbox's SSH host/port from REST after consecutive failures."""
+    import asyncio
+
+    mod = _load_leased_module(monkeypatch, "leased_env_scenario_a")
+    monkeypatch.setenv("TRAJEVO_SANDBOX_URL", "https://sandbox.invalid/api")
+    monkeypatch.setenv("TRAJEVO_SANDBOX_SSH_RETRY_DELAY", "0.05")
+    monkeypatch.setenv("TRAJEVO_SANDBOX_REVERSE_TUNNELS", json.dumps(["127.0.0.1:18100:127.0.0.1:8100"]))
+
+    env_obj = mod.LeasedEnvironment(tmp_path, "trial-tunnel", "cann:8")
+    env_obj.sandbox = mod.Sandbox({"id": "sbx-t1", "host": "10.0.0.1", "port": 2201, "state": "running"})
+
+    refreshed = 0
+
+    def fake_call(method: str, path: str, body=None):
+        nonlocal refreshed
+        if method == "GET" and path == "/sandboxes/sbx-t1":
+            refreshed += 1
+            return {"id": "sbx-t1", "host": "10.0.0.2", "port": 2202, "state": "running"}
+        return {}
+
+    monkeypatch.setattr(env_obj.provider, "call", fake_call)
+
+    launches: list[list[str]] = []
+
+    def fake_ssh_tunnel(tunnels: list[str]) -> list[str]:
+        real_cmd = mod.LeasedEnvironment.ssh_tunnel(env_obj, tunnels)
+        launches.append(real_cmd)
+        # First 2 tunnel processes die immediately (simulating transient drops); 3rd stays alive.
+        if len(launches) < 3:
+            return ["bash", "-c", "exit 255"]
+        return ["bash", "-c", "sleep 60"]
+
+    monkeypatch.setattr(env_obj, "ssh_tunnel", fake_ssh_tunnel)
+
+    await env_obj._start_tunnel_watchdog()
+    for _ in range(40):
+        if len(launches) >= 3:
+            break
+        await asyncio.sleep(0.05)
+
+    assert len(launches) >= 3
+    assert "-R" in launches[0] and "127.0.0.1:18100:127.0.0.1:8100" in launches[0]
+    assert "ExitOnForwardFailure=yes" in launches[0]
+    assert refreshed >= 1
+    # 3rd launch picked up the refreshed endpoint from REST (`10.0.0.2:2202`).
+    assert "10.0.0.2" in launches[2] and "2202" in launches[2]
+
+    await env_obj.stop(delete=False)
+    assert env_obj._tunnel_task is None and env_obj._tunnel_proc is None
+
+
+async def test_scenario_b_transfer_retries_on_rc_255_and_refreshes_endpoint(tmp_path, monkeypatch):
+    """Scenario B: idempotent file upload/download retries automatically when `ssh` exits 255
+    (transport drop), refreshing the endpoint via REST and succeeding once SSH returns."""
+    import asyncio
+    import os
+
+    mod = _load_leased_module(monkeypatch, "leased_env_scenario_b")
+    monkeypatch.setenv("TRAJEVO_SANDBOX_URL", "https://sandbox.invalid/api")
+    monkeypatch.setenv("TRAJEVO_SANDBOX_SSH_RETRIES", "4")
+    monkeypatch.setenv("TRAJEVO_SANDBOX_SSH_RETRY_DELAY", "0.05")
+
+    remote_ws = tmp_path / "remote_ws"
+    remote_ws.mkdir()
+    env_obj = mod.LeasedEnvironment(tmp_path, "trial-b", "cann:8")
+    env_obj.sandbox = mod.Sandbox({"id": "sbx-b1", "host": "10.0.0.1", "port": 2201, "state": "running"})
+    env_obj._resolved_workdir = str(remote_ws)
+
+    refreshes = 0
+
+    def fake_call(method: str, path: str, body=None):
+        nonlocal refreshes
+        if method == "GET" and path == "/sandboxes/sbx-b1":
+            refreshes += 1
+            return {"id": "sbx-b1", "host": "10.0.0.5", "port": 2205, "state": "running"}
+        return {}
+
+    monkeypatch.setattr(env_obj.provider, "call", fake_call)
+
+    attempts = 0
+
+    async def flaky_run(command: str, stdin: bytes | None = None, timeout: float | None = None):
+        nonlocal attempts
+        attempts += 1
+        # Simulate two transient SSH drops (rc=255) before succeeding.
+        if attempts <= 2:
+            return 255, b"", b"ssh_exchange_identification: Connection reset by peer"
+        proc = await asyncio.create_subprocess_exec(
+            "bash", "-c", command,
+            stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            env=os.environ.copy(),
+        )
+        out, err = await proc.communicate(stdin)
+        return proc.returncode or 0, out, err
+
+    monkeypatch.setattr(env_obj, "run", flaky_run)
+
+    src = tmp_path / "hello.txt"
+    src.write_text("survives ssh drop\n", encoding="utf-8")
+    await env_obj.upload_file(src, "hello.txt")
+
+    assert attempts == 3
+    assert refreshes == 2
+    assert env_obj.sandbox.host == "10.0.0.5" and env_obj.sandbox.port == 2205
+    assert (remote_ws / "hello.txt").read_text(encoding="utf-8") == "survives ssh drop\n"
+
+
+async def test_scenario_c_detached_exec_survives_ssh_drop_and_aborts_if_container_dies(tmp_path, monkeypatch):
+    """Scenario C:
+    1. Long-running `exec()` launches detached inside the container; mid-run SSH transport drops
+       (`rc == 255`) during polling do NOT kill the remote process — once SSH recovers, `exec()`
+       collects the real stdout/stderr and exit code.
+    2. If REST reports the container itself entered `failed`/`terminated` while reconnecting,
+       `exec()` aborts immediately with `ProviderError` instead of burning `timeout_sec`.
+    """
+    import asyncio
+    import os
+    import pytest
+
+    mod = _load_leased_module(monkeypatch, "leased_env_scenario_c")
+    monkeypatch.setenv("TRAJEVO_SANDBOX_URL", "https://sandbox.invalid/api")
+    monkeypatch.setenv("TRAJEVO_SANDBOX_SSH_RETRY_DELAY", "0.05")
+    monkeypatch.setenv("TRAJEVO_SANDBOX_EXEC_POLL", "0.05")
+
+    remote_ws = tmp_path / "ws_c"
+    remote_ws.mkdir()
+    env_obj = mod.LeasedEnvironment(tmp_path, "trial-c", "cann:8")
+    env_obj.sandbox = mod.Sandbox({"id": "sbx-c1", "host": "10.0.0.1", "port": 22, "state": "running"})
+    env_obj._resolved_workdir = str(remote_ws)
+
+    container_state = {"state": "running"}
+
+    def fake_call(method: str, path: str, body=None):
+        if method == "GET" and path == "/sandboxes/sbx-c1":
+            return {"id": "sbx-c1", "host": "10.0.0.1", "port": 22, **container_state}
+        return {}
+
+    monkeypatch.setattr(env_obj.provider, "call", fake_call)
+
+    poll_calls = 0
+
+    async def flaky_bash_run(command: str, stdin: bytes | None = None, timeout: float | None = None):
+        nonlocal poll_calls
+        # Inject two SSH rc=255 drops specifically on the poll calls while the detached job runs.
+        if "printf 'DONE:'" in command:
+            poll_calls += 1
+            if poll_calls in (1, 2):
+                return 255, b"", b"client_loop: send disconnect: Broken pipe"
+        proc = await asyncio.create_subprocess_exec(
+            "bash", "-c", command,
+            stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            env=os.environ.copy(),
+        )
+        out, err = await proc.communicate(stdin)
+        return proc.returncode or 0, out, err
+
+    monkeypatch.setattr(env_obj, "run", flaky_bash_run)
+
+    # 1. Remote job sleeps 0.3s, prints to stdout/stderr, and exits 7 — survives the two SSH drops.
+    result = await env_obj.exec("sleep 0.3 && echo ok-after-drop && echo err-line >&2 && exit 7", timeout_sec=30)
+    assert poll_calls >= 3
+    assert result.return_code == 7
+    assert "ok-after-drop" in result.stdout
+    assert "err-line" in result.stderr
+
+    # 2. Container dies mid-poll -> REST reports `terminated` -> exec aborts immediately (no 600s wait).
+    poll_calls = 0
+    container_state["state"] = "terminated"
+    with pytest.raises(mod.ProviderError, match="no longer running"):
+        await env_obj.exec("sleep 30", timeout_sec=600)
+
+
+

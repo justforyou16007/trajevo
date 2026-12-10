@@ -47,6 +47,10 @@ kernel:
     ssh_options: ["-o", "StrictHostKeyChecking=accept-new"]
     ssh_keepalive_interval_s: 30     # SSH 保活心跳间隔（秒），同时驱动后台常驻保活连接
     ssh_keepalive_count_max: 10      # 连续无响应容忍次数（默认 10 次 = 5 分钟）
+    ssh_retries: 5                   # 短命令与文件传输遇到 SSH 瞬断 (rc=255) 时的自动重试次数
+    ssh_retry_delay_s: 3             # 重试与隧道重连的基础退避间隔（秒）
+    exec_poll_interval_s: 2          # 脱离终端的长命令状态轮询上限间隔（秒）
+    reverse_tunnels: []              # 可选：需看门狗守护的反向隧道列表，如 ["127.0.0.1:18100:127.0.0.1:8100"]
     install:                         # 每个新环境都跑一遍
       - npm install -g @anthropic-ai/claude-code@2.1.153
     ready_timeout_s: 900             # 异步创建轮询超时（默认 900s，适配 5-10 分钟拉起）

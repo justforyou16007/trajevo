@@ -24,6 +24,10 @@ into that process.
     TRAJEVO_SANDBOX_SSH_OPTS         extra ssh arguments, space separated
     TRAJEVO_SANDBOX_SSH_ALIVE_INTERVAL  ServerAliveInterval / heartbeat seconds (default 30)
     TRAJEVO_SANDBOX_SSH_ALIVE_COUNT     ServerAliveCountMax probes before drop (default 10)
+    TRAJEVO_SANDBOX_SSH_RETRIES         retries on SSH transport drop rc=255 (default 5)
+    TRAJEVO_SANDBOX_SSH_RETRY_DELAY     base backoff delay in seconds for SSH retries (default 3)
+    TRAJEVO_SANDBOX_EXEC_POLL           poll interval in seconds for detached exec jobs (default 2)
+    TRAJEVO_SANDBOX_REVERSE_TUNNELS     JSON list of `-R` tunnel specs watched by a watchdog
     TRAJEVO_SANDBOX_INSTALL          commands run in every new environment, one per line
     TRAJEVO_SANDBOX_CREATE     JSON object merged into the create call
     TRAJEVO_SANDBOX_TIMEOUT         seconds for one API call (default 120)
@@ -48,11 +52,14 @@ import tarfile
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 from harbor.environments.base import BaseEnvironment, ExecResult
 
 DEFAULT_WORKDIR = "~/workspace"
 EXCLUDED_SKILLS = frozenset({"tilelang2ascend-case-simplifier", "ascendc-case-simplifier"})
+REMOTE_JOBS_DIR = "/tmp/trajevo_exec_jobs"
+SSH_TRANSPORT_ERROR = 255  # OpenSSH convention: 255 means transport/handshake failure, not remote rc
 
 
 class ProviderError(RuntimeError):
@@ -254,8 +261,11 @@ class LeasedEnvironment(BaseEnvironment):
         self.sandbox: Sandbox | None = None
         self.provider = Provider()
         self._resolved_workdir: str | None = None
+        self._stopping: bool = False
         self._keepalive_task: asyncio.Task | None = None
         self._keepalive_proc: asyncio.subprocess.Process | None = None
+        self._tunnel_task: asyncio.Task | None = None
+        self._tunnel_proc: asyncio.subprocess.Process | None = None
 
     @staticmethod
     def type() -> str:
@@ -268,7 +278,41 @@ class LeasedEnvironment(BaseEnvironment):
             raise ValueError("TRAJEVO_SANDBOX_URL is not set: there is no provider to start an "
                              "environment from")
 
-    # --- lifecycle ---------------------------------------------------------------------------
+    # --- lifecycle & resilience --------------------------------------------------------------
+
+    async def _refresh_sandbox(self) -> None:
+        """Query the provider REST API for the sandbox's latest state and SSH host/port.
+
+        - Updates `sandbox.host` / `sandbox.port` in place if a proxy/NAT endpoint drifted.
+        - Raises `ProviderError` immediately when the container died, was evicted, or vanished
+          (404), so callers abort cleanly instead of burning timeout waiting on a dead sandbox.
+        """
+        if self.sandbox is None:
+            raise ProviderError("this environment has not been started")
+        try:
+            reply = await asyncio.to_thread(self.provider.call, "GET", f"/sandboxes/{self.sandbox.id}")
+        except ProviderError as exc:
+            if "(404)" in str(exc):
+                raise ProviderError(
+                    f"sandbox {self.sandbox.label} vanished (404); container is gone"
+                ) from exc
+            raise
+        self.sandbox.update(reply)
+        if self.sandbox.state in FAILED_STATES or self.sandbox.state in DELETED_STATES:
+            reason = reply.get("error") or reply.get("message") or self.sandbox.state
+            raise ProviderError(
+                f"sandbox {self.sandbox.label} is no longer running (state={self.sandbox.state!r}): {reason}"
+            )
+
+    def _reverse_tunnels(self) -> list[str]:
+        raw = setting("REVERSE_TUNNELS")
+        if not raw:
+            return []
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return [item.strip() for item in raw.split(",") if item.strip()]
+        return [str(item).strip() for item in parsed if str(item).strip()] if isinstance(parsed, list) else []
 
     async def _wait_ssh_reachable(self) -> None:
         """Even after the REST status says `running`, sshd inside the newly created container may
@@ -289,45 +333,15 @@ class LeasedEnvironment(BaseEnvironment):
                 )
             await asyncio.sleep(poll_s)
 
-    async def _start_keepalive(self) -> None:
-        """Maintain a dedicated background SSH keepalive channel for this sandbox so idle NAT /
-        firewall / bastion sessions stay warm throughout multi-hour sampling runs, and automatically
-        reconnect if the tunnel drops."""
-        await self._stop_keepalive()
-        interval = max(int(setting("SSH_ALIVE_INTERVAL", "30") or 30), 5)
-
-        async def _loop() -> None:
-            while self.sandbox is not None:
-                try:
-                    # Keep a lightweight remote sleep loop alive; SSH ServerAliveInterval +
-                    # TCPKeepAlive traffic flows continuously on this channel, and if the link
-                    # ever drops we immediately reconnect.
-                    cmd = self.ssh(f"while true; do sleep {interval}; done")
-                    proc = await asyncio.create_subprocess_exec(
-                        *cmd,
-                        stdin=asyncio.subprocess.DEVNULL,
-                        stdout=asyncio.subprocess.DEVNULL,
-                        stderr=asyncio.subprocess.DEVNULL,
-                    )
-                    self._keepalive_proc = proc
-                    await proc.wait()
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    pass
-                finally:
-                    self._keepalive_proc = None
-                if self.sandbox is None:
-                    break
-                await asyncio.sleep(min(interval, 5))
-
-        self._keepalive_task = asyncio.create_task(_loop())
-
-    async def _stop_keepalive(self) -> None:
-        task = self._keepalive_task
-        self._keepalive_task = None
-        proc = self._keepalive_proc
-        self._keepalive_proc = None
+    async def _stop_bg_process(
+        self,
+        task_attr: str,
+        proc_attr: str,
+    ) -> None:
+        task: asyncio.Task | None = getattr(self, task_attr, None)
+        setattr(self, task_attr, None)
+        proc: asyncio.subprocess.Process | None = getattr(self, proc_attr, None)
+        setattr(self, proc_attr, None)
         if proc is not None and proc.returncode is None:
             try:
                 proc.terminate()
@@ -346,11 +360,110 @@ class LeasedEnvironment(BaseEnvironment):
             except Exception:
                 pass
 
+    async def _start_tunnel_watchdog(self) -> None:
+        """Scenario A: supervise `ssh -N -T -R ...` reverse tunnel(s) and automatically reconnect
+        with backoff whenever the tunnel exits unexpectedly. After consecutive failures, refreshes
+        the sandbox's SSH host/port from REST (and stops retrying if the container died)."""
+        await self._stop_bg_process("_tunnel_task", "_tunnel_proc")
+        tunnels = self._reverse_tunnels()
+        if not tunnels:
+            return
+        base_delay = max(float(setting("SSH_RETRY_DELAY", "3")), 0.05)
+
+        async def _watchdog() -> None:
+            consecutive_failures = 0
+            while not self._stopping and self.sandbox is not None:
+                started = time.monotonic()
+                try:
+                    cmd = self.ssh_tunnel(tunnels)
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    self._tunnel_proc = proc
+                    await proc.wait()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+                finally:
+                    self._tunnel_proc = None
+                if self._stopping or self.sandbox is None:
+                    break
+                # Reset failure streak if the tunnel stayed healthy for a while before dropping.
+                if time.monotonic() - started >= 30.0:
+                    consecutive_failures = 1
+                else:
+                    consecutive_failures += 1
+                if consecutive_failures >= 2:
+                    try:
+                        await self._refresh_sandbox()
+                    except ProviderError as exc:
+                        # Container itself died or vanished: stop reconnecting.
+                        if "no longer running" in str(exc) or "vanished" in str(exc):
+                            break
+                    except Exception:
+                        pass
+                backoff = min(base_delay * (2 ** min(consecutive_failures - 1, 4)), 30.0)
+                await asyncio.sleep(backoff)
+
+        self._tunnel_task = asyncio.create_task(_watchdog())
+
+    async def _start_keepalive(self) -> None:
+        """Maintain a dedicated background SSH keepalive channel for this sandbox so idle NAT /
+        firewall / bastion sessions stay warm throughout multi-hour sampling runs, and automatically
+        reconnect if the tunnel drops."""
+        await self._stop_bg_process("_keepalive_task", "_keepalive_proc")
+        interval = max(int(setting("SSH_ALIVE_INTERVAL", "30") or 30), 5)
+        base_delay = max(float(setting("SSH_RETRY_DELAY", "3")), 0.05)
+
+        async def _loop() -> None:
+            consecutive_failures = 0
+            while not self._stopping and self.sandbox is not None:
+                started = time.monotonic()
+                try:
+                    cmd = self.ssh(f"while true; do sleep {interval}; done")
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    self._keepalive_proc = proc
+                    await proc.wait()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+                finally:
+                    self._keepalive_proc = None
+                if self._stopping or self.sandbox is None:
+                    break
+                consecutive_failures = 1 if (time.monotonic() - started >= 30.0) else (consecutive_failures + 1)
+                if consecutive_failures >= 2:
+                    try:
+                        await self._refresh_sandbox()
+                    except ProviderError as exc:
+                        if "no longer running" in str(exc) or "vanished" in str(exc):
+                            break
+                    except Exception:
+                        pass
+                await asyncio.sleep(min(base_delay * (2 ** min(consecutive_failures - 1, 3)), 15.0))
+
+        self._keepalive_task = asyncio.create_task(_loop())
+
+    async def _stop_keepalive(self) -> None:
+        await self._stop_bg_process("_tunnel_task", "_tunnel_proc")
+        await self._stop_bg_process("_keepalive_task", "_keepalive_proc")
+
     async def start(self, force_build: bool) -> None:
         image = getattr(self.task_env_config, "docker_image", None) or setting("IMAGE")
         if not image:
             raise ValueError("this environment is started from an image: give the task an "
                              "`[environment].docker_image` or set kernel.sandbox.image")
+        self._stopping = False
         max_attempts = max(int(setting("CREATE_RETRIES", "3") or 3), 1)
         poll_s = max(float(setting("POLL", "5")), 0.1)
         last_error: ProviderError | None = None
@@ -365,6 +478,7 @@ class LeasedEnvironment(BaseEnvironment):
                 if getattr(self, "_enable_environment_dir_upload", True):
                     await self.install_skills()
                 await self._start_keepalive()
+                await self._start_tunnel_watchdog()
                 return
             except ProviderError as exc:
                 last_error = exc
@@ -375,6 +489,7 @@ class LeasedEnvironment(BaseEnvironment):
                     await self._stop_keepalive()
                     self.sandbox = None
                     self._resolved_workdir = None
+                self._stopping = False
                 if attempt < max_attempts:
                     await asyncio.sleep(min(poll_s, 10.0))
                     continue
@@ -398,7 +513,7 @@ class LeasedEnvironment(BaseEnvironment):
         the same run twice."""
         raw = self.workdir()
         where = shell_path(raw)
-        code, out, err = await self.run(
+        code, out, err = await self._run_resilient(
             f"rm -rf {where} && mkdir -p {where} && cd {where} && pwd",
             timeout=float(setting("TIMEOUT", "120")),
         )
@@ -448,11 +563,12 @@ class LeasedEnvironment(BaseEnvironment):
             "done; "
             "rm -rf .cannbot-bundle"
         )
-        code, _, err = await self.run(script, stdin=payload, timeout=float(setting("TIMEOUT", "120")))
+        code, _, err = await self._run_resilient(script, stdin=payload, timeout=float(setting("TIMEOUT", "120")))
         if code != 0:
             raise ProviderError(f"cannot install skills in the environment: {err.decode('utf-8', 'replace')[-500:]}")
 
     async def stop(self, delete: bool):
+        self._stopping = True
         await self._stop_keepalive()
         if self.sandbox is not None and delete:
             try:
@@ -478,6 +594,31 @@ class LeasedEnvironment(BaseEnvironment):
         if path.startswith(("/", "~")):
             return path
         return f"{self.workdir().rstrip('/')}/{path}"
+
+    def _ssh_base_args(self) -> list[str]:
+        if self.sandbox is None:
+            raise ProviderError("this environment has not been started")
+        key = ["-i", str(Path(setting("KEY")).expanduser())] if setting("KEY") else []
+        port = ["-p", str(self.sandbox.port)] if self.sandbox.port != 22 else []
+        alive_interval = max(int(setting("SSH_ALIVE_INTERVAL", "30") or 30), 5)
+        alive_count = max(int(setting("SSH_ALIVE_COUNT", "10") or 10), 1)
+        keepalive = [
+            "-o", f"ServerAliveInterval={alive_interval}",
+            "-o", f"ServerAliveCountMax={alive_count}",
+            "-o", "TCPKeepAlive=yes",
+            "-o", "ConnectTimeout=30",
+        ]
+        return ["ssh", "-o", "BatchMode=yes", *key, *port, *shlex.split(setting("SSH_OPTS")),
+                *keepalive, "-o", "LogLevel=ERROR"]
+
+    def ssh_tunnel(self, tunnels: list[str]) -> list[str]:
+        """Build an `ssh -N -T -R ...` command for Scenario A reverse port forwarding."""
+        base = self._ssh_base_args()
+        forward_args: list[str] = ["-N", "-T", "-o", "ExitOnForwardFailure=yes"]
+        for spec in tunnels:
+            forward_args.extend(["-R", spec])
+        assert self.sandbox is not None
+        return [*base, *forward_args, self.sandbox.host]
 
     def ssh(self, command: str) -> list[str]:
         """Never prompts, stays alive across long silent periods (compiling / model thinking), and
@@ -513,15 +654,74 @@ class LeasedEnvironment(BaseEnvironment):
             raise
         return process.returncode or 0, out, err
 
+    async def _run_resilient(
+        self,
+        command: str,
+        stdin: bytes | None = None,
+        timeout: float | None = None,
+        retries: int | None = None,
+    ) -> tuple[int, bytes, bytes]:
+        """Scenario B: retry idempotent short commands / transfers on SSH transport drops
+        (`rc == 255`), refreshing the sandbox's SSH endpoint via REST and aborting immediately if
+        the container itself has died or been evicted."""
+        max_attempts = max(int(setting("SSH_RETRIES", "5") or 5) if retries is None else retries, 1)
+        base_delay = max(float(setting("SSH_RETRY_DELAY", "3")), 0.05)
+        last_result: tuple[int, bytes, bytes] = (SSH_TRANSPORT_ERROR, b"", b"")
+        for attempt in range(1, max_attempts + 1):
+            code, out, err = await self.run(command, stdin=stdin, timeout=timeout)
+            last_result = (code, out, err)
+            if code != SSH_TRANSPORT_ERROR:
+                return last_result
+            if attempt >= max_attempts:
+                break
+            # After an SSH transport drop, check REST so we learn immediately if the container died
+            # or if its SSH host/port drifted.
+            try:
+                await self._refresh_sandbox()
+            except ProviderError as exc:
+                if "no longer running" in str(exc) or "vanished" in str(exc):
+                    raise
+            except Exception:
+                pass
+            await asyncio.sleep(min(base_delay * attempt, 15.0))
+        return last_result
+
     async def must(self, command: str, problem: str) -> None:
-        code, _, err = await self.run(command, timeout=float(setting("TIMEOUT", "120")))
+        code, _, err = await self._run_resilient(command, timeout=float(setting("TIMEOUT", "120")))
         if code != 0:
             raise ProviderError(f"{problem}: {err.decode('utf-8', 'replace')[-500:]}")
 
+    async def _kill_remote_job(self, job_dir: str) -> None:
+        """Best-effort kill of a detached remote job's process group on timeout or cancellation."""
+        qdir = shlex.quote(job_dir)
+        kill_cmd = (
+            f"if [ -f {qdir}/pid ]; then "
+            f"  p=$(cat {qdir}/pid 2>/dev/null || true); "
+            f"  if [ -n \"$p\" ]; then "
+            f"    kill -TERM -\"$p\" 2>/dev/null || kill -TERM \"$p\" 2>/dev/null || true; "
+            f"    sleep 1; "
+            f"    kill -KILL -\"$p\" 2>/dev/null || kill -KILL \"$p\" 2>/dev/null || true; "
+            f"  fi; "
+            f"fi; rm -rf {qdir}"
+        )
+        try:
+            await self._run_resilient(kill_cmd, timeout=30.0, retries=2)
+        except Exception:
+            pass
+
     async def exec(self, command: str, cwd: str | None = None, env: dict | None = None,
                    timeout_sec: int | None = None, user: str | int | None = None) -> ExecResult:
-        """One command in the environment. The remote side holds the time limit, because a dropped
-        connection does not end what it started."""
+        """Scenario C: decouple remote command execution from the SSH transport connection.
+
+        1. Launch the command inside the container as a session-detached background job
+           (`nohup setsid ...`), recording its process-group PID in `pid`, redirecting output to
+           `out`/`err`, and atomically writing its real exit code to `rc` on completion.
+        2. Poll for `rc` using resilient SSH calls. If the SSH connection drops (`rc == 255`), the
+           remote agent/command keeps running uninterrupted; we reconnect (and refresh SSH host/port
+           via REST) and resume waiting. If REST reports the container itself died/evicted, abort
+           immediately instead of burning `timeout_sec`.
+        3. On host-side timeout or cancellation, kill the remote process group via its saved PID.
+        """
         assignments = " ".join(f"{name}={shlex.quote(str(value))}" for name, value in (env or {}).items())
         where = shell_path(self.resolve_remote(cwd) if cwd else self.workdir())
         inner = f"cd {where} && " + (f"env {assignments} " if assignments else "") + command
@@ -529,9 +729,109 @@ class LeasedEnvironment(BaseEnvironment):
             inner = f"timeout {int(timeout_sec)} sh -c {shlex.quote(inner)}"
         if user is not None:
             inner = f"su - {shlex.quote(str(user))} -c {shlex.quote(inner)}"
-        code, out, err = await self.run(inner, timeout=(timeout_sec + 60) if timeout_sec else None)
-        return ExecResult(stdout=out.decode("utf-8", "replace"),
-                          stderr=err.decode("utf-8", "replace"), return_code=code)
+
+        job_id = f"{int(time.time())}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        job_dir = f"{REMOTE_JOBS_DIR}/{job_id}"
+        qdir = shlex.quote(job_dir)
+        # Runner script writes its own PID (which is also PGID under setsid) before executing the
+        # payload, and writes the real exit code atomically via `rc.tmp -> rc`.
+        runner_script = (
+            "#!/bin/sh\n"
+            f"echo $$ > {qdir}/pid\n"
+            f"{inner}\n"
+            "code=$?\n"
+            f"printf '%s\\n' \"$code\" > {qdir}/rc.tmp && mv -f {qdir}/rc.tmp {qdir}/rc\n"
+            "exit 0\n"
+        )
+        launch_cmd = (
+            f"mkdir -p {qdir} && cat > {qdir}/run.sh && chmod +x {qdir}/run.sh && "
+            f"(if command -v setsid >/dev/null 2>&1; then "
+            f"   nohup setsid {qdir}/run.sh </dev/null >{qdir}/out 2>{qdir}/err & "
+            f" else "
+            f"   nohup {qdir}/run.sh </dev/null >{qdir}/out 2>{qdir}/err & "
+            f" fi; echo $! > {qdir}/launcher_pid)"
+        )
+        short_timeout = float(setting("TIMEOUT", "120"))
+        code, _, err = await self._run_resilient(
+            launch_cmd, stdin=runner_script.encode("utf-8"), timeout=short_timeout
+        )
+        if code != 0:
+            raise ProviderError(
+                f"failed to launch detached command in sandbox: {err.decode('utf-8', 'replace')[-500:]}"
+            )
+
+        deadline = (time.monotonic() + float(timeout_sec) + 60.0) if timeout_sec else None
+        max_poll = max(float(setting("EXEC_POLL", "2")), 0.05)
+        poll_delay = min(0.1, max_poll)
+        poll_cmd = (
+            f"if [ -f {qdir}/rc ]; then printf 'DONE:'; cat {qdir}/rc; "
+            f"elif [ -f {qdir}/pid ] && kill -0 \"$(cat {qdir}/pid 2>/dev/null)\" 2>/dev/null; then printf 'RUNNING'; "
+            f"elif [ -f {qdir}/launcher_pid ] && kill -0 \"$(cat {qdir}/launcher_pid 2>/dev/null)\" 2>/dev/null; then printf 'RUNNING'; "
+            f"elif [ -f {qdir}/rc ]; then printf 'DONE:'; cat {qdir}/rc; "
+            f"else printf 'LOST'; fi"
+        )
+        remote_code: int | None = None
+        consecutive_ssh_drops = 0
+
+        try:
+            while True:
+                if deadline is not None and time.monotonic() > deadline:
+                    await self._kill_remote_job(job_dir)
+                    return ExecResult(stdout="", stderr=f"detached remote command timed out after {timeout_sec}s", return_code=124)
+
+                p_code, p_out, p_err = await self.run(poll_cmd, timeout=min(short_timeout, 60.0))
+                if p_code == SSH_TRANSPORT_ERROR:
+                    consecutive_ssh_drops += 1
+                    # Remote job keeps running; verify container liveness & refresh SSH host/port.
+                    try:
+                        await self._refresh_sandbox()
+                    except ProviderError as exc:
+                        if "no longer running" in str(exc) or "vanished" in str(exc):
+                            raise
+                    except Exception:
+                        pass
+                    await asyncio.sleep(min(float(setting("SSH_RETRY_DELAY", "3")), 10.0))
+                    continue
+
+                consecutive_ssh_drops = 0
+                status_text = p_out.decode("utf-8", "replace").strip()
+                if status_text.startswith("DONE:"):
+                    raw_rc = status_text.split(":", 1)[1].strip().splitlines()[0] if status_text.split(":", 1)[1].strip() else "1"
+                    try:
+                        remote_code = int(raw_rc)
+                    except ValueError:
+                        remote_code = 1
+                    break
+                if status_text == "LOST":
+                    # Process exited without writing rc (e.g. OOM-killed / SIGKILL).
+                    remote_code = 137
+                    break
+                if p_code != 0 and not status_text:
+                    raise ProviderError(
+                        f"failed to poll detached job {job_id}: {p_err.decode('utf-8', 'replace')[-300:]}"
+                    )
+                await asyncio.sleep(poll_delay)
+                poll_delay = min(poll_delay * 1.5, max_poll)
+        except BaseException:
+            await self._kill_remote_job(job_dir)
+            raise
+
+        # Collect stdout and stderr via resilient SSH calls and clean up the remote job directory.
+        _, out_bytes, _ = await self._run_resilient(
+            f"cat {qdir}/out 2>/dev/null || true", timeout=short_timeout
+        )
+        _, err_bytes, _ = await self._run_resilient(
+            f"cat {qdir}/err 2>/dev/null || true", timeout=short_timeout
+        )
+        try:
+            await self._run_resilient(f"rm -rf {qdir}", timeout=30.0, retries=2)
+        except Exception:
+            pass
+        return ExecResult(
+            stdout=out_bytes.decode("utf-8", "replace"),
+            stderr=err_bytes.decode("utf-8", "replace"),
+            return_code=remote_code if remote_code is not None else 1,
+        )
 
     # --- files -------------------------------------------------------------------------------
 
@@ -572,7 +872,9 @@ class LeasedEnvironment(BaseEnvironment):
                     info.mode = 0o755
                 archive.addfile(info, io.BytesIO(data))
         where = shell_path(self.resolve_remote(target_dir))
-        code, _, err = await self.run(f"mkdir -p {where} && tar -xzf - -C {where}", buffer.getvalue())
+        code, _, err = await self._run_resilient(
+            f"mkdir -p {where} && tar -xzf - -C {where}", buffer.getvalue()
+        )
         if code != 0:
             raise ProviderError(f"cannot write {target_dir} in the environment: "
                                 f"{err.decode('utf-8', 'replace')[-500:]}")
@@ -584,7 +886,7 @@ class LeasedEnvironment(BaseEnvironment):
         whole = shell_path(resolved)
         parent, _, name = resolved.rstrip("/").rpartition("/")
         parent_expr = shell_path(parent or "/")
-        code, out, err = await self.run(
+        code, out, err = await self._run_resilient(
             f"if [ -d {whole} ]; then tar -czf - -C {whole} .; "
             f"else tar -czf - -C {parent_expr} {shlex.quote(name or '.')}; fi")
         if code != 0:

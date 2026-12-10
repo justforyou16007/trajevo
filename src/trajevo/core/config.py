@@ -252,6 +252,11 @@ class SandboxProviderSettings(Settings):
     ssh_options: list[str] = Field(default_factory=list)
     ssh_keepalive_interval_s: int = Field(default=30, ge=5)  # ServerAliveInterval + background heartbeat cadence
     ssh_keepalive_count_max: int = Field(default=10, ge=1)  # ServerAliveCountMax before declaring dead
+    ssh_retries: int = Field(default=5, ge=1)  # retries on SSH transport drop (rc=255) for short commands & transfers
+    ssh_retry_delay_s: float = Field(default=3.0, gt=0)  # base backoff delay between SSH retries / tunnel reconnects
+    exec_poll_interval_s: float = Field(default=2.0, gt=0)  # max polling interval for detached remote exec jobs
+    # Optional SSH reverse tunnels (`-R <spec>`) kept alive by a watchdog, e.g. ["127.0.0.1:18100:127.0.0.1:8100"].
+    reverse_tunnels: list[str] = Field(default_factory=list)
     timeout_s: float = Field(default=120, gt=0)  # one API call
     ready_timeout_s: float = Field(default=900, gt=0)  # waiting for an async create (5-10 min) to become ready + SSH reachable
     destroy_timeout_s: float = Field(default=600, gt=0)  # waiting for an async stop/destroy to finish
