@@ -207,17 +207,6 @@ def export_run(store: Store, config: Config, final: bool = False) -> dict:
 def _export_run(store: Store, config: Config, final: bool) -> dict:
     usage_report(store)
     records, rollouts, rejected, problems, good = collect(store, config, final)
-    if config.export.quality_gate:
-        from trajevo.data import quality
-        import_directions = {d["id"] for d in store.directions() if d.get("source") == "import"}
-        records, quality_report = quality.gate(records, import_directions, config)
-    else:
-        quality_report = None
-    if config.export.template_gate:
-        from trajevo.data import template
-        records, template_report = template.gate(records)
-    else:
-        template_report = None
     out = store.layout.export
     out.mkdir(exist_ok=True)
     try:  # the hashes of files copied by earlier exports: a copied task or environment never changes
@@ -285,18 +274,9 @@ def _export_run(store: Store, config: Config, final: bool) -> dict:
                "profile": profile(store, config, records),
                "target_reached": bool(target) and sum(tasks.values()) >= target,
                "directions": directions, "filtered": dict(rejected), "ledger_problems": problems,
-               "quality": quality_report, "template": template_report,
                **rl, "elapsed_s": store.data.get("elapsed_s", 0), "cost_usd": None,
                "cost_note": "Endpoint prices are unknown; raw usage is recorded separately, never treated as free."}
     write_json(out / "summary.json", summary)
-    if quality_report is None:
-        (out / "quality.json").unlink(missing_ok=True)
-    else:
-        write_json(out / "quality.json", quality_report)
-    if template_report is None:
-        (out / "template.json").unlink(missing_ok=True)
-    else:
-        write_json(out / "template.json", template_report)
     write_manifest(store, out, {name: entry for name, entry in known.items() if entry})
     return summary
 
@@ -335,27 +315,6 @@ def counted_tasks(store: Store) -> list[str]:
     return sorted(key for items in assignments.pool(store).values() for key, _ in assignments.made(store, items))
 
 
-def _gate_rollout_segments(segments: list[dict]) -> tuple[list[dict], list[str]]:
-    """Drop a rollout's segments whose fields are not the OpenAI-chat shape, returning why each went.
-
-    RL rollouts keep every try and its reward; a segment a trainer cannot consume is left out of the
-    rollout's context and reported as a problem, never the reward.
-    """
-    from trajevo.data import template
-    kept: list[dict] = []
-    problems: list[str] = []
-    for index, segment in enumerate(segments):
-        if not isinstance(segment, dict):
-            problems.append(f"segment {index}: 不是 dict")
-            continue
-        errors, _warnings = template.check_segment(segment.get("messages"), segment.get("tools"))
-        if errors:
-            problems.extend(f"segment {index}: {e}" for e in errors)
-            continue
-        kept.append(segment)
-    return kept, problems
-
-
 def rl_data(store: Store, config: Config, keys: list[str], good: set[str] | None = None) -> tuple[list[dict], list[dict], Counter]:
     """RL mode: an index of the exported Harbor tasks with the model's pass rate on each, and every
     one of its tries as a rollout (its whole model context where the recording allows, its reward,
@@ -375,9 +334,6 @@ def rl_data(store: Store, config: Config, keys: list[str], good: set[str] | None
                 issues["trial verdict not in the ledger"] += 1
                 continue
             segments, problems = trajectory(attempt, config, secrets, track=item.get("track", "harbor"))
-            if config.export.template_gate:
-                segments, format_problems = _gate_rollout_segments(segments)
-                problems = [*problems, *format_problems]
             issues.update(problems)
             if any(problem in WITHHELD for problem in problems):
                 segments = []  # its reward and why stay; a credential or a source label never leaves the run

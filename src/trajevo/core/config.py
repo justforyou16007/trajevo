@@ -288,13 +288,6 @@ class ExportSettings(Settings):
     # A try with an assistant message reasoning longer than this many characters is not exported as
     # training data (sft.jsonl, trajectories.jsonl); RL rollouts keep every try, with its reward.
     max_reasoning_chars: int | None = Field(default=None, ge=1)
-    # Structural quality gate over exported records (`data/quality.py`): drops messages that no
-    # trainer could consume and requires import-direction trajectories to hold a subagent segment.
-    quality_gate: bool = True
-    # Field-format gate over exported samples (`data/template.py`): drops segments whose fields are
-    # not the OpenAI-chat shape the serving endpoint receives, so training and inference feed the
-    # same chat template. Independent of `quality_gate` (role sequence vs. field shape).
-    template_gate: bool = True
 
 
 class Config(Settings):
