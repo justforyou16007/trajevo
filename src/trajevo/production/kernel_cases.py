@@ -39,10 +39,21 @@ from pathlib import Path
 
 from trajevo.core.fsutil import read_json, write_json, write_text
 
-SUITE_FORMAT = 3
+SUITE_FORMAT = 4
 KERNEL_CASES_DIR = Path(".trajevo/kernel_cases")
-PUBLIC_CASE_LIMIT = 5
+PUBLIC_CASE_LIMIT = 7
 MAX_TOTAL_CASES = 30
+
+# CANN Bench 2 (§2.3) seven purpose categories for case classification and balanced selection.
+PURPOSE_CATEGORIES = (
+    "hotspot",
+    "shape",
+    "tail",
+    "dtype",
+    "attribute",
+    "boundary",
+    "throughput",
+)
 
 # CANN Bench §2: 512-byte innermost alignment boundary and prime dimensions preferred for unaligned
 # tail-tile stress testing.
@@ -378,22 +389,108 @@ def _pick_float_representatives(rows: list[dict]) -> list[tuple[int, dict]]:
     return chosen
 
 
-def select_public_rows(seed_rows: list[dict], limit: int = PUBLIC_CASE_LIMIT) -> list[dict]:
-    """Select a small, clean representative subset (3–5 cases by default) from `seed_rows` for
-    the solver workspace (`public_cases.json`).
+def _primary_numel(row: dict) -> int:
+    specs = _tensor_specs(row)
+    if not specs:
+        return 0
+    return max((math.prod(s["shape"]) if s["shape"] else 1) for s in specs)
 
-    Priority:
-    1. Prefer non-empty cases covering distinct `(dtype, rank)` pairs so the solver immediately
-       sees the operator's real input contract, dtypes, and attribute layout without guessing.
-    2. Fill up to `limit` with additional distinct seed rows (e.g. distinct attributes/shapes).
-    Never includes synthesised prime/unaligned or extreme value-range private cases.
+
+def _is_non_empty_row(row: dict) -> bool:
+    specs = _tensor_specs(row)
+    return not specs or all(all(d > 0 for d in s["shape"]) for s in specs)
+
+
+def _classify_row_purposes(
+    rows: list[dict],
+    median_numel: float,
+    max_numel: int,
+) -> list[str]:
+    """Assign each row a primary CANN Bench 2 (§2.3) purpose tag:
+    `hotspot`, `shape`, `tail`, `dtype`, `attribute`, `boundary`, `throughput`.
+    """
+    seen_dtypes: set[str] = set()
+    seen_attrs: set[str] = set()
+    seen_ranks: set[int] = set()
+    purposes: list[str] = []
+
+    throughput_cutoff = max(int(max_numel * 0.5), 65_536) if max_numel > 0 else 65_536
+
+    for row in rows:
+        vr = row.get("trajevo_range", "default")
+        note = str(row.get("trajevo_note", ""))
+        specs = _tensor_specs(row)
+        numel = _primary_numel(row)
+        dtype = str(specs[0].get("dtype", "any")) if specs else "any"
+        rank = len(specs[0]["shape"]) if specs else -1
+        attr = _attr_signature(row)
+
+        if vr in ("type_boundary", "special_values", "zero") or not _is_non_empty_row(row) or (0 < numel <= 16):
+            tag = "boundary"
+        elif note.startswith("prime unaligned") or _is_unaligned_512b(row):
+            tag = "tail"
+        elif numel >= throughput_cutoff and max_numel >= 4096:
+            tag = "throughput"
+        elif dtype not in seen_dtypes and len(seen_dtypes) >= 1:
+            tag = "dtype"
+        elif attr not in seen_attrs and len(seen_attrs) >= 1:
+            tag = "attribute"
+        elif rank not in seen_ranks and len(seen_ranks) >= 1:
+            tag = "shape"
+        else:
+            tag = "hotspot"
+
+        seen_dtypes.add(dtype)
+        seen_attrs.add(attr)
+        seen_ranks.add(rank)
+        purposes.append(tag)
+    return purposes
+
+
+def _row_purpose_tags(row: dict, all_rows: list[dict]) -> set[str]:
+    """All CANN Bench 2 purpose categories that `row` can legitimately satisfy."""
+    tags: set[str] = set()
+    vr = row.get("trajevo_range", "default")
+    note = str(row.get("trajevo_note", ""))
+    numel = _primary_numel(row)
+    non_empty = _is_non_empty_row(row)
+
+    all_numels = sorted(_primary_numel(r) for r in all_rows if _is_non_empty_row(r) and _primary_numel(r) > 0)
+    max_numel = all_numels[-1] if all_numels else 0
+    min_numel = all_numels[0] if all_numels else 0
+
+    if vr in ("type_boundary", "special_values", "zero") or not non_empty or (0 < numel <= max(min_numel, 16)):
+        tags.add("boundary")
+    if note.startswith("prime unaligned") or _is_unaligned_512b(row):
+        tags.add("tail")
+    if non_empty and max_numel > 0 and numel >= max(int(max_numel * 0.5), min(max_numel, 1)):
+        tags.add("throughput")
+    if non_empty:
+        tags.add("hotspot")
+        tags.add("shape")
+        tags.add("dtype")
+        tags.add("attribute")
+    return tags
+
+
+def select_public_rows(seed_rows: list[dict], limit: int = PUBLIC_CASE_LIMIT) -> list[dict]:
+    """Select a lightweight, purpose-balanced representative public subset from `seed_rows` for
+    the solver workspace (`public_cases.json`), following CANN Bench 2 §2.3 (C1 + C2):
+
+    - Ensures every applicable CANN Bench 2 purpose category (`hotspot`, `shape`, `tail`, `dtype`,
+      `attribute`, `boundary`, `throughput`) gets at least one representative whenever the seed
+      set contains a candidate for it (up to `limit`, default 7).
+    - Keeps public cases lightweight for fast local solver iteration: within each category or
+      `(dtype, rank)` bucket, prefers smaller/medium non-empty shapes (except for `throughput`,
+      which picks a moderately large representative rather than the absolute heaviest stress case
+      when multiple large options exist).
+    Never mutates seed schemas or adds `trajevo_range` fields.
     """
     if not seed_rows:
         return []
     cap = max(1, min(limit, len(seed_rows)))
     selected: list[dict] = []
     chosen_indices: set[int] = set()
-    seen_pairs: set[tuple[str, int]] = set()
 
     def _pair(row: dict) -> tuple[str, int]:
         specs = _tensor_specs(row)
@@ -401,33 +498,83 @@ def select_public_rows(seed_rows: list[dict], limit: int = PUBLIC_CASE_LIMIT) ->
             return str(specs[0].get("dtype", "any")), len(specs[0]["shape"])
         return str(row.get("dtype", "any")), -1
 
-    def _is_non_empty(row: dict) -> bool:
-        specs = _tensor_specs(row)
-        return not specs or all(all(d > 0 for d in s["shape"]) for s in specs)
+    def _numel(idx: int) -> int:
+        return _primary_numel(seed_rows[idx])
 
-    # Pass 1: one clean non-empty representative per distinct (dtype, rank)
-    for idx, row in enumerate(seed_rows):
+    def _take(idx: int) -> bool:
+        if idx in chosen_indices or len(selected) >= cap:
+            return False
+        chosen_indices.add(idx)
+        selected.append(copy.deepcopy(seed_rows[idx]))
+        return True
+
+    # Sort non-empty indices by ascending element count so lightweight cases are preferred first (C2).
+    non_empty_indices = sorted(
+        (i for i, r in enumerate(seed_rows) if _is_non_empty_row(r)),
+        key=lambda i: (_numel(i), i),
+    )
+    all_indices = list(range(len(seed_rows)))
+
+    # 1. `hotspot`: clean, typical small-to-medium non-empty seed (median-ish or smallest >= 64 elems).
+    hotspot_pool = [i for i in non_empty_indices if _numel(i) >= 64] or non_empty_indices
+    if hotspot_pool:
+        _take(hotspot_pool[0])
+
+    # 2. `tail`: lightest non-512B-aligned seed row (if any exists in seeds).
+    tail_pool = [i for i in non_empty_indices if i not in chosen_indices and _is_unaligned_512b(seed_rows[i])]
+    if tail_pool:
+        _take(tail_pool[0])
+
+    # 3. `dtype`: lightest seed introducing a dtype not yet covered.
+    covered_dtypes = {_pair(seed_rows[i])[0] for i in chosen_indices}
+    dtype_pool = [i for i in non_empty_indices if i not in chosen_indices and _pair(seed_rows[i])[0] not in covered_dtypes]
+    if dtype_pool:
+        _take(dtype_pool[0])
+
+    # 4. `shape`: lightest seed introducing a rank not yet covered (or distinct shape).
+    covered_ranks = {_pair(seed_rows[i])[1] for i in chosen_indices}
+    shape_pool = [i for i in non_empty_indices if i not in chosen_indices and _pair(seed_rows[i])[1] not in covered_ranks]
+    if not shape_pool:
+        covered_shapes = {_shapes_signature(seed_rows[i]) for i in chosen_indices}
+        shape_pool = [i for i in non_empty_indices if i not in chosen_indices and _shapes_signature(seed_rows[i]) not in covered_shapes]
+    if shape_pool:
+        _take(shape_pool[0])
+
+    # 5. `attribute`: lightest seed introducing an attribute signature not yet covered.
+    covered_attrs = {_attr_signature(seed_rows[i]) for i in chosen_indices}
+    attr_pool = [i for i in non_empty_indices if i not in chosen_indices and _attr_signature(seed_rows[i]) not in covered_attrs]
+    if attr_pool:
+        _take(attr_pool[0])
+
+    # 6. `boundary`: smallest/edge seed (empty or smallest numel).
+    boundary_pool = [i for i in all_indices if i not in chosen_indices and not _is_non_empty_row(seed_rows[i])]
+    if not boundary_pool:
+        boundary_pool = [i for i in non_empty_indices if i not in chosen_indices]
+    if boundary_pool:
+        _take(boundary_pool[0])
+
+    # 7. `throughput`: a larger representative (75th-percentile when multiple remain so local iteration
+    #    stays fast while still exercising multi-core throughput, reserving the heaviest stress shapes
+    #    for the hidden private split).
+    rem_non_empty = [i for i in non_empty_indices if i not in chosen_indices]
+    if rem_non_empty:
+        pick_pos = min(len(rem_non_empty) - 1, max(0, int(len(rem_non_empty) * 0.75)))
+        _take(rem_non_empty[pick_pos])
+
+    # Fill any remaining slots up to `cap`: prefer distinct (dtype, rank) pairs (lightest first),
+    # then remaining lightweight non-empty seeds, then any remaining seeds.
+    seen_pairs = {_pair(seed_rows[i]) for i in chosen_indices}
+    for idx in non_empty_indices:
         if len(selected) >= cap:
             break
-        if not _is_non_empty(row):
-            continue
-        pair = _pair(row)
-        if pair not in seen_pairs:
+        pair = _pair(seed_rows[idx])
+        if idx not in chosen_indices and pair not in seen_pairs:
             seen_pairs.add(pair)
-            chosen_indices.add(idx)
-            selected.append(copy.deepcopy(row))
-
-    # Pass 2: fill remaining slots with other distinct non-empty rows (then any remaining rows)
-    for prefer_non_empty in (True, False):
-        for idx, row in enumerate(seed_rows):
-            if len(selected) >= cap:
-                break
-            if idx in chosen_indices:
-                continue
-            if prefer_non_empty and not _is_non_empty(row):
-                continue
-            chosen_indices.add(idx)
-            selected.append(copy.deepcopy(row))
+            _take(idx)
+    for idx in (*non_empty_indices, *all_indices):
+        if len(selected) >= cap:
+            break
+        _take(idx)
 
     return selected
 
@@ -446,8 +593,11 @@ def _cap_suite_rows(
     1. Every selected public case (so the verifier always checks everything the solver saw);
     2. Mandatory CANN Bench value-range coverage (`symmetric_small`, `type_boundary`,
        `special_values`, plus the remaining 4 value ranges when budget permits);
-    3. Synthesised 512B-unaligned prime-shape cases across ranks;
-    4. Remaining seed cases (evenly distributed) up to `max_cases`."""
+    3. Throughput stress guarantee: at least the largest non-empty `default` cases (CANN Bench 2 C1)
+       so performance benchmarking always includes large-shape throughput cases;
+    4. Synthesised 512B-unaligned prime-shape cases across ranks (`tail`);
+    5. Distinct `dtype`, `shape` (rank), and `attribute` coverage;
+    6. Remaining seed cases (512B-unaligned first, then evenly spaced) up to `max_cases`."""
     if max_cases <= 0 or len(prepared) <= max_cases:
         return prepared
 
@@ -467,10 +617,22 @@ def _cap_suite_rows(
         if row.get("trajevo_range") == "default" and _dedup_key(row, "default") in public_keys:
             take(idx)
 
-    # Priority 2: value-range cases — first guarantee mandatory CANN Bench ranges
+    # Priority 2: throughput stress guarantee (top 2 largest normal default cases so speedup
+    # benchmarking always tests real high-throughput shapes, not just small seeds).
+    normal_default_by_size = sorted(
+        (
+            idx for idx, row in enumerate(prepared)
+            if row.get("trajevo_range") == "default" and _is_non_empty_row(row) and _primary_numel(row) > 0
+        ),
+        key=lambda idx: (_primary_numel(prepared[idx]), idx),
+        reverse=True,
+    )
+    for idx in normal_default_by_size[:2]:
+        take(idx)
+
+    # Priority 3: value-range cases — first guarantee mandatory CANN Bench ranges
     # (`symmetric_small`, `type_boundary`, `special_values`) for at least one representative,
-    # then cover the remaining 4 ranges (`symmetric_medium`, `symmetric_large`, `asymmetric`, `zero`),
-    # then any extra per-dtype value-range rows.
+    # then cover the remaining 4 ranges (`symmetric_medium`, `symmetric_large`, `asymmetric`, `zero`).
     mandatory_ranges = ("symmetric_small", "type_boundary", "special_values")
     secondary_ranges = ("symmetric_medium", "symmetric_large", "asymmetric", "zero")
     for bucket in (mandatory_ranges, secondary_ranges):
@@ -480,7 +642,7 @@ def _cap_suite_rows(
                     if take(idx):
                         break
 
-    # Priority 3: prime unaligned shape cases (exercises non-512B tail tiles across ranks).
+    # Priority 4: prime unaligned shape cases (exercises non-512B tail tiles across ranks).
     prime_indices = [
         idx for idx, row in enumerate(prepared)
         if str(row.get("trajevo_note", "")).startswith("prime unaligned")
@@ -488,13 +650,36 @@ def _cap_suite_rows(
     for idx in prime_indices:
         take(idx)
 
-    # Priority 4: additional per-dtype value-range rows (e.g. second dtype's mandatory ranges).
+    # Priority 5: guarantee every distinct dtype, rank, and attribute signature is represented.
+    covered_dtypes = {
+        str(_tensor_specs(prepared[i])[0].get("dtype", "any"))
+        for i in chosen_indices if _tensor_specs(prepared[i])
+    }
+    covered_ranks = {
+        len(_tensor_specs(prepared[i])[0]["shape"])
+        for i in chosen_indices if _tensor_specs(prepared[i])
+    }
+    covered_attrs = {_attr_signature(prepared[i]) for i in chosen_indices}
+    for idx, row in enumerate(prepared):
+        if idx in chosen_set:
+            continue
+        specs = _tensor_specs(row)
+        dt = str(specs[0].get("dtype", "any")) if specs else "any"
+        rk = len(specs[0]["shape"]) if specs else -1
+        attr = _attr_signature(row)
+        if dt not in covered_dtypes or rk not in covered_ranks or attr not in covered_attrs:
+            if take(idx):
+                covered_dtypes.add(dt)
+                covered_ranks.add(rk)
+                covered_attrs.add(attr)
+
+    # Priority 6: additional per-dtype value-range rows (e.g. second dtype's mandatory ranges).
     for vr in (*mandatory_ranges, *secondary_ranges):
         for idx, row in enumerate(prepared):
             if row.get("trajevo_range") == vr:
                 take(idx)
 
-    # Priority 5: remaining seed cases, preferring 512B-unaligned rows first, then evenly spaced.
+    # Priority 7: remaining seed cases, preferring 512B-unaligned rows first, then evenly spaced.
     remaining = [idx for idx in range(len(prepared)) if idx not in chosen_set]
     unaligned_rem = [idx for idx in remaining if _is_unaligned_512b(prepared[idx])]
     aligned_rem = [idx for idx in remaining if idx not in set(unaligned_rem)]
@@ -514,14 +699,25 @@ def _cap_suite_rows(
     return [prepared[idx] for idx in chosen_indices]
 
 
+def _annotate_purposes(rows: list[dict]) -> list[dict]:
+    """Attach a `trajevo_purpose` tag (one of CANN Bench 2's 7 purpose categories) to each row."""
+    non_empty_numels = sorted(_primary_numel(r) for r in rows if _is_non_empty_row(r) and _primary_numel(r) > 0)
+    median_numel = float(non_empty_numels[len(non_empty_numels) // 2]) if non_empty_numels else 0.0
+    max_numel = non_empty_numels[-1] if non_empty_numels else 0
+    purposes = _classify_row_purposes(rows, median_numel=median_numel, max_numel=max_numel)
+    for row, tag in zip(rows, purposes):
+        row["trajevo_purpose"] = tag
+    return rows
+
+
 def construct_suite_rows(
     seed_rows: list[dict],
     reference_source: str = "",
     public_rows: list[dict] | None = None,
     max_cases: int = MAX_TOTAL_CASES,
 ) -> list[dict]:
-    """Construct the operator's full verification case list (public + private) following CANN Bench §2,
-    capped to at most `max_cases` total entries."""
+    """Construct the operator's full verification case list (public + private) following CANN Bench
+    v2 §2.3, capped to at most `max_cases` total entries and tagged with `trajevo_purpose`."""
     prepared: list[dict] = []
     seen: set[tuple[int, str, str, str]] = set()
 
@@ -553,7 +749,8 @@ def construct_suite_rows(
             add(rep, value_range, f"case {base_idx} in {value_range}")
 
     effective_public = select_public_rows(seed_rows) if public_rows is None else public_rows
-    return _cap_suite_rows(prepared, effective_public, max_cases)
+    capped = _cap_suite_rows(prepared, effective_public, max_cases)
+    return _annotate_purposes(capped)
 
 
 def prepare_operator_cases(project_root: Path, operator_name: str, reference: Path,
@@ -610,6 +807,15 @@ def prepare_operator_cases(project_root: Path, operator_name: str, reference: Pa
         else:
             write_text(store_dir / extra.name, extra.read_text(encoding="utf-8", errors="replace"))
 
+    purpose_counts: dict[str, int] = {}
+    for r in suite_rows:
+        tag = str(r.get("trajevo_purpose", "hotspot"))
+        purpose_counts[tag] = purpose_counts.get(tag, 0) + 1
+    public_purposes = _classify_row_purposes(
+        public_rows,
+        median_numel=0.0,
+        max_numel=max((_primary_numel(r) for r in public_rows if _is_non_empty_row(r)), default=0),
+    )
     summary = input_domain_summary(seed_rows)
     manifest = {
         "format": SUITE_FORMAT,
@@ -620,6 +826,8 @@ def prepare_operator_cases(project_root: Path, operator_name: str, reference: Pa
         "prepared_cases": len(suite_rows),
         "private_cases": max(0, len(suite_rows) - len(public_rows)),
         "ranges": sorted({r.get("trajevo_range", "default") for r in suite_rows}),
+        "purposes": purpose_counts,
+        "public_purposes": sorted(set(public_purposes)),
         "domain": summary,
     }
     write_json(manifest_path, manifest)

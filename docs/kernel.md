@@ -36,8 +36,8 @@ kernel:
   screen_enabled: true          # 采样前用 judge 模型结合 ops/npu-arch 筛选算子
   max_cases: 30                 # 每个算子的总测试用例上限（公开集 + 私有集合计）
   min_speedup: 1.2              # 判分器加速比门禁（相对 torch.compile 的几何平均加速比，0 表示关闭）
-  bench_warmup: 30              # 测速预热轮数（与 vime-ascendc 单次 grouped msprof 保持一致）
-  bench_iters: 1                # 每次 EVENT_RECORD 区间内的正式采集轮数
+  bench_warmup: 30              # 测速预热轮数（与 vime-ascendc 单次分组 msprof 保持一致）
+  bench_iters: 5                # 正式采集迭代轮数（每轮成对 EVENT_RECORD 取中位数，输入轮换池放在计时外）
   sandbox:
     url: https://your-provider/api   # 起停环境的 REST API
     token: <令牌>

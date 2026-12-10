@@ -187,24 +187,25 @@ def _is_normal_bench_case(case) -> bool:
     return not _has_non_finite_tensor(case.inputs)
 
 
-def _time_callable_ms(fn, make_inputs, device, warmup: int, iters: int) -> float:
-    """Measure median execution time in milliseconds. Uses NPU/CUDA device events when available,
-    falling back to perf_counter on CPU (for unit tests)."""
+def _time_callable_ms(fn, inputs_pool: list, device, warmup: int, iters: int) -> float:
+    """Measure median execution time in milliseconds using a pre-allocated input clone pool
+    (CANN Bench v2 S1 + P1): no `.clone()` happens inside the timed window, and each iteration
+    rotates across distinct memory addresses (`data_ptr()`) to prevent pointer-keyed caching."""
     import torch
 
     dev_type = getattr(device, "type", "")
     use_npu_events = dev_type == "npu" and hasattr(torch, "npu") and hasattr(torch.npu, "Event")
     use_cuda_events = dev_type == "cuda" and torch.cuda.is_available()
+    pool_len = max(len(inputs_pool), 1)
 
     with torch.no_grad():
-        for _ in range(warmup):
-            inp = make_inputs()
-            fn(*inp)
+        for idx in range(warmup):
+            fn(*inputs_pool[idx % pool_len])
         _sync(device)
 
         samples_ms: list[float] = []
-        for _ in range(iters):
-            inp = make_inputs()
+        for idx in range(iters):
+            inp = inputs_pool[(warmup + idx) % pool_len]
             if use_npu_events:
                 start = torch.npu.Event(enable_timing=True)
                 end = torch.npu.Event(enable_timing=True)
@@ -268,8 +269,14 @@ def _parse_grouped_msprof_csv(
     repeats: int,
 ) -> tuple[dict[tuple[int, str], dict] | None, str | None]:
     """Split a single grouped `msprof --task-time=on --ascendcl=on` `task_time_*.csv` back into
-    per-(case, impl) durations using the paired `EVENT_RECORD` markers (vime-ascendc grouped
-    engine)."""
+    per-(case, impl) median durations using per-iteration paired `EVENT_RECORD` markers (CANN
+    Bench v2 P1 + vime-ascendc grouped engine).
+
+    Supports both:
+    - per-iteration marker pairs (`marker_pairs == repeats`, each pair yields one iteration's
+      device task sum, aggregated with `statistics.median` so outliers do not skew speedup);
+    - legacy single-pair blocks (`marker_pairs == 1`, total divided by `repeats`).
+    """
     try:
         payload = json.loads(manifest_path.read_text(encoding="utf-8"))
         blocks = payload.get("blocks")
@@ -288,9 +295,13 @@ def _parse_grouped_msprof_csv(
     except Exception as exc:
         return None, f"read task_time csv error: {exc}"
 
-    marked_blocks = [block for block in blocks if block.get("has_markers")]
+    def _pair_count(block: dict) -> int:
+        if "marker_pairs" in block:
+            return max(0, int(block["marker_pairs"]))
+        return 1 if block.get("has_markers") else 0
+
+    expected = sum(2 * _pair_count(block) for block in blocks)
     marker_positions = [idx for idx, row in enumerate(rows) if row.get("kernel_type") == "EVENT_RECORD"]
-    expected = 2 * len(marked_blocks)
     if len(marker_positions) != expected:
         return None, f"grouped marker mismatch: expected {expected}, found {len(marker_positions)}"
 
@@ -298,24 +309,38 @@ def _parse_grouped_msprof_csv(
     marker_idx = 0
     for block in blocks:
         key = (int(block["case"]), str(block["impl"]))
-        if not block.get("has_markers"):
-            measurements[key] = {"duration_us": None, "error": block.get("error")}
+        pairs = _pair_count(block)
+        if pairs == 0:
+            measurements[key] = {"duration_us": None, "npu_tasks": 0, "error": block.get("error")}
             continue
-        start_pos = marker_positions[marker_idx]
-        end_pos = marker_positions[marker_idx + 1]
-        marker_idx += 2
-        if end_pos <= start_pos:
-            return None, f"invalid grouped marker order for case {key[0]} {key[1]}"
-        kernels = _collect_task_time_kernels(rows[start_pos + 1:end_pos])
-        if block.get("ok") and kernels:
+        iter_durations: list[float] = []
+        total_tasks = 0
+        for _ in range(pairs):
+            start_pos = marker_positions[marker_idx]
+            end_pos = marker_positions[marker_idx + 1]
+            marker_idx += 2
+            if end_pos <= start_pos:
+                return None, f"invalid grouped marker order for case {key[0]} {key[1]}"
+            kernels = _collect_task_time_kernels(rows[start_pos + 1:end_pos])
+            total_tasks += len(kernels)
+            if kernels:
+                iter_durations.append(sum(item[2] for item in kernels))
+        if block.get("ok") and iter_durations:
+            if pairs == 1 and repeats > 1:
+                duration_us = iter_durations[0] / max(1, repeats)
+            else:
+                duration_us = float(statistics.median(iter_durations))
             measurements[key] = {
-                "duration_us": sum(item[2] for item in kernels) / max(1, repeats),
+                "duration_us": duration_us,
+                "npu_tasks": total_tasks,
+                "samples_us": [round(d, 4) for d in iter_durations],
                 "error": None,
             }
         else:
             measurements[key] = {
                 "duration_us": None,
-                "error": block.get("error") or "no timed device task found",
+                "npu_tasks": total_tasks,
+                "error": block.get("error") or "zeroed_by_no_npu_perf: no timed NPU device task found",
             }
     return measurements, None
 
@@ -329,8 +354,16 @@ def _build_grouped_msprof_wrapper(
     seed: int,
 ) -> str:
     """Generate a single Python/NPU script that runs every `(case, impl)` block serially inside
-    one `msprof` invocation, bracketing each timed `repeats` region with `torch.npu.Event()`
-    markers while running `warmup` in the same process beforehand."""
+    one `msprof` invocation:
+
+    - Pre-allocates an input clone pool OUTSIDE the timed window (`pool_size = max(repeats, 4)`)
+      so `.clone()` never pollutes device timing AND every iteration rotates across distinct
+      device memory addresses (`data_ptr()`), defeating pointer-keyed caching (CANN Bench v2 S1 + P1).
+    - Captures references to original `torch.npu.Event` / `torch.npu.synchronize` before importing
+      the candidate module and verifies they were not monkey-patched (CANN Bench v2 S2).
+    - Brackets each timed iteration with its own `EVENT_RECORD` pair so the parser takes the
+      median across `repeats` iterations, and synchronizes before profiler teardown.
+    """
     return f"""\
 #!/usr/bin/env python3
 import importlib.util
@@ -348,6 +381,10 @@ seed = {int(seed)}
 
 sys.path.insert(0, str(work / "kernel" / "build"))
 sys.path.insert(0, str(work))
+
+# Pin real NPU timing/sync callables before candidate code executes (CANN Bench v2 S2).
+_REAL_EVENT = torch.npu.Event
+_REAL_SYNC = torch.npu.synchronize
 
 def _load(path, name):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -390,6 +427,8 @@ def _compile_ref(model):
 device = torch.device("npu")
 ref_mod = _load(work / {REFERENCE!r}, "grouped_ref_mod")
 cand_mod = _load(work / {CANDIDATE!r}, "grouped_cand_mod")
+if torch.npu.Event is not _REAL_EVENT or torch.npu.synchronize is not _REAL_SYNC:
+    raise RuntimeError("anti_cheat: candidate monkey-patched torch.npu timing/sync API")
 ref_cls = getattr(ref_mod, "Model")
 cand_cls = getattr(cand_mod, "ModelNew")
 
@@ -405,7 +444,7 @@ def _save():
 for block in blocks:
     entry = {{
         "case": block["case"], "impl": block["impl"],
-        "ok": False, "has_markers": False, "error": None,
+        "ok": False, "has_markers": False, "marker_pairs": 0, "error": None,
     }}
     try:
         torch.manual_seed(seed)
@@ -414,7 +453,12 @@ for block in blocks:
         except Exception:
             pass
         payload = torch.load(block["case_path"], map_location="cpu")
-        inputs_dev = _move(payload["inputs"], device)
+        base_dev = _move(payload["inputs"], device)
+        # Pre-allocate distinct-address input clone pool OUTSIDE timed markers (S1 + P1).
+        pool_size = max(repeats, 4)
+        inputs_pool = [base_dev] + [_clone(base_dev) for _ in range(pool_size - 1)]
+        _REAL_SYNC()
+
         init_inputs = payload.get("init_inputs") or []
         if block["impl"] == "reference":
             if init_inputs:
@@ -431,29 +475,31 @@ for block in blocks:
                     shared_cand = cand_cls().to(device).eval()
                 model = shared_cand
 
-        def _one_iter():
-            args = _clone(inputs_dev)
+        for w_idx in range(warmup):
             with torch.no_grad():
-                model(*args)
-            torch.npu.synchronize()
+                model(*inputs_pool[w_idx % pool_size])
+            _REAL_SYNC()
 
-        for _ in range(warmup):
-            _one_iter()
-
-        start_ev = torch.npu.Event()
-        end_ev = torch.npu.Event()
-        start_ev.record()
         timed_err = None
-        try:
-            for _ in range(repeats):
-                _one_iter()
-        except Exception as exc:
-            timed_err = exc
-        finally:
-            end_ev.record()
-            end_ev.synchronize()
-            entry["has_markers"] = True
+        for r_idx in range(repeats):
+            start_ev = _REAL_EVENT()
+            end_ev = _REAL_EVENT()
+            start_ev.record()
+            try:
+                with torch.no_grad():
+                    model(*inputs_pool[(warmup + r_idx) % pool_size])
+            except Exception as exc:
+                timed_err = exc
+            finally:
+                end_ev.record()
+                end_ev.synchronize()
+                entry["marker_pairs"] += 1
+                entry["has_markers"] = True
+            if timed_err is not None:
+                break
 
+        if torch.npu.Event is not _REAL_EVENT or torch.npu.synchronize is not _REAL_SYNC:
+            raise RuntimeError("anti_cheat: candidate monkey-patched torch.npu timing/sync API during run")
         if timed_err is not None:
             raise timed_err
         entry["ok"] = True
@@ -461,6 +507,8 @@ for block in blocks:
         entry["error"] = f"{{type(exc).__name__}}: {{exc}}"[:300]
     results.append(entry)
     _save()
+
+_REAL_SYNC()
 """
 
 
@@ -643,7 +691,10 @@ def benchmark_speedup(
 
     for case in normal_cases:
         base_inputs = case_builder.on(case_builder.clone(case.inputs), device)
-        make_inputs = lambda src=base_inputs: case_builder.clone(src)  # noqa: E731
+        # Pre-allocate distinct-address clone pool OUTSIDE timed window (CANN Bench v2 S1 + P1).
+        pool_size = max(iters, 4)
+        inputs_pool = [base_inputs] + [case_builder.clone(base_inputs) for _ in range(pool_size - 1)]
+        _sync(device)
 
         try:
             if case.init_inputs:
@@ -653,7 +704,7 @@ def benchmark_speedup(
                 if shared_ref_compiled is None:
                     shared_ref_compiled = _compile_reference(reference_class().to(device).eval(), device)
                 compiled_ref = shared_ref_compiled
-            compile_ms = _time_callable_ms(compiled_ref, make_inputs, device, warmup, iters)
+            compile_ms = _time_callable_ms(compiled_ref, inputs_pool, device, warmup, iters)
         except Exception as exc:
             baseline_errors.append(f"case {case.index}: {type(exc).__name__}: {exc}")
             case_timings.append({
@@ -669,7 +720,7 @@ def benchmark_speedup(
                 if shared_cand is None:
                     shared_cand = candidate_class().to(device).eval()
                 cand_model = shared_cand
-            candidate_ms = _time_callable_ms(cand_model, make_inputs, device, warmup, iters)
+            candidate_ms = _time_callable_ms(cand_model, inputs_pool, device, warmup, iters)
         except Exception as exc:
             return {
                 "enabled": True,
@@ -726,9 +777,52 @@ def benchmark_speedup(
     return result
 
 
+def _perturb_inputs(value, delta: float = 0.01):
+    """Apply a small deterministic perturbation to floating tensors for CANN Bench v2's
+    unconditional fresh-input double trial (A3), defeating cached/hardcoded outputs while keeping
+    integer index/shape arguments intact."""
+    import torch
+
+    if isinstance(value, torch.Tensor):
+        if value.is_floating_point() and value.numel() > 0:
+            shifted = value.clone()
+            finite = torch.isfinite(shifted)
+            if bool(finite.any()):
+                shifted = torch.where(finite, shifted + delta, shifted)
+            return shifted
+        return value.clone()
+    if isinstance(value, list):
+        return [_perturb_inputs(item, delta) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_perturb_inputs(item, delta) for item in value)
+    if isinstance(value, dict):
+        return {key: _perturb_inputs(item, delta) for key, item in value.items()}
+    return value
+
+
+def _has_floating_tensor(value) -> bool:
+    import torch
+
+    if isinstance(value, torch.Tensor):
+        return bool(value.is_floating_point() and value.numel() > 0)
+    if isinstance(value, (list, tuple)):
+        return any(_has_floating_tensor(item) for item in value)
+    if isinstance(value, dict):
+        return any(_has_floating_tensor(item) for item in value.values())
+    return False
+
+
 def judge(work: Path, operator: str, non_compute: bool = False,
-          min_speedup: float = 0.0, bench_warmup: int = 30, bench_iters: int = 1) -> dict:
-    """Load both models, materialise the prepared cases, and judge each one in its own `try`."""
+          min_speedup: float = 0.0, bench_warmup: int = 30, bench_iters: int = 5) -> dict:
+    """Load both models, materialise the prepared cases, and judge each one in its own `try`.
+
+    Enforces CANN Bench v2 correctness upgrades:
+    - Strict `torch.Tensor` type & exact dtype contract (`compare.py`, A1 + A2);
+    - Unconditional fresh-input second trial (`+0.01` perturbation) on every passing case with
+      floating inputs (A3) to defeat hardcoded/cached outputs;
+    - Anti-cheat verification that candidate import/execution does not monkey-patch `torch.npu`
+      timing/sync APIs (S2).
+    """
     import torch
 
     device = torch.device(os.environ.get("TRAJEVO_DEVICE", "npu"))
@@ -737,8 +831,22 @@ def judge(work: Path, operator: str, non_compute: bool = False,
     if build_dir.is_dir():
         sys.path.insert(0, str(build_dir))
 
+    # Pin real NPU timing/sync references before loading candidate code (S2).
+    npu_mod = getattr(torch, "npu", None)
+    real_npu_event = getattr(npu_mod, "Event", None) if npu_mod is not None else None
+    real_npu_sync = getattr(npu_mod, "synchronize", None) if npu_mod is not None else None
+
     reference_module, reference_class = load(work / REFERENCE, "kernel_reference", "Model")
     candidate_module, candidate_class = load(work / CANDIDATE, "kernel_candidate", "ModelNew")
+
+    if npu_mod is not None and (
+        getattr(npu_mod, "Event", None) is not real_npu_event
+        or getattr(npu_mod, "synchronize", None) is not real_npu_sync
+    ):
+        return {
+            "passed": False, "cases": 0, "proved": 0, "failed": 1, "dropped": [], "results": [],
+            "why": "anti_cheat: candidate monkey-patched torch.npu timing/sync API on import",
+        }
 
     # Seed PyTorch deterministically per operator before `get_input_groups()` runs so the base
     # tensors match across runs.
@@ -819,6 +927,60 @@ def judge(work: Path, operator: str, non_compute: bool = False,
             continue
 
         outcome = gate.compare(expected, got, non_compute=non_compute)
+        # Step 3 (CANN Bench v2 A3): unconditional fresh-input second trial (+0.01 perturbation)
+        # on passing finite-float cases to catch output caching / hardcoded constant cheating.
+        if outcome.passed and outcome.evidence and _has_floating_tensor(case.inputs):
+            perturbed = _perturb_inputs(case.inputs, delta=0.01)
+            ref2_ok = True
+            expected2 = None
+            try:
+                with torch.no_grad():
+                    ref2_inputs = case_builder.on(case_builder.clone(perturbed), device)
+                    expected2 = ref_model(*ref2_inputs)
+                    if hasattr(ref_model, "postprocess_output"):
+                        expected2 = ref_model.postprocess_output(expected2, perturbed)
+            except Exception:
+                # If reference itself rejects the perturbed input (e.g. tight domain precondition),
+                # skip trial-2 for this case rather than blaming the candidate.
+                ref2_ok = False
+            if ref2_ok:
+                try:
+                    with torch.no_grad():
+                        cand2_inputs = case_builder.on(case_builder.clone(perturbed), device)
+                        got2 = cand_model(*cand2_inputs)
+                        if hasattr(device, "type") and device.type == "npu" and hasattr(torch, "npu"):
+                            torch.npu.synchronize()
+                        if hasattr(ref_model, "postprocess_output"):
+                            got2 = ref_model.postprocess_output(got2, perturbed)
+                except Exception as exc:
+                    failed += 1
+                    results.append({"case": case.index, "origin": case.origin, "status": "failed",
+                                    "evidence": True,
+                                    "why": f"trial-2 (perturbed input) candidate raised {type(exc).__name__}: {exc}"})
+                    continue
+                if bad_device2 := unmaterialised_reason(got2, device.type):
+                    failed += 1
+                    results.append({"case": case.index, "origin": case.origin, "status": "failed",
+                                    "evidence": True, "why": f"trial-2: {bad_device2}"})
+                    continue
+                outcome2 = gate.compare(expected2, got2, non_compute=non_compute)
+                if not outcome2.passed:
+                    failed += 1
+                    results.append({"case": case.index, "origin": case.origin, "status": "failed",
+                                    "evidence": True,
+                                    "why": f"trial-2 (fresh-input anti-cache check) failed: {outcome2.why}"})
+                    continue
+
+        if npu_mod is not None and (
+            getattr(npu_mod, "Event", None) is not real_npu_event
+            or getattr(npu_mod, "synchronize", None) is not real_npu_sync
+        ):
+            failed += 1
+            results.append({"case": case.index, "origin": case.origin, "status": "failed",
+                            "evidence": True,
+                            "why": "anti_cheat: candidate monkey-patched torch.npu timing/sync API during execution"})
+            continue
+
         if outcome.passed and outcome.evidence:
             proved += 1
         if outcome.passed:
@@ -865,7 +1027,7 @@ def main() -> int:
     non_compute = os.environ.get("TRAJEVO_NON_COMPUTE", "") == "1"
     min_speedup = float(os.environ.get("TRAJEVO_MIN_SPEEDUP", "0") or 0)
     bench_warmup = max(int(os.environ.get("TRAJEVO_BENCH_WARMUP", "30") or 30), 1)
-    bench_iters = max(int(os.environ.get("TRAJEVO_BENCH_ITERS", "1") or 1), 1)
+    bench_iters = max(int(os.environ.get("TRAJEVO_BENCH_ITERS", "5") or 5), 1)
     report: dict = {"work": str(work), "operator": operator}
     if os.environ.get("TRAJEVO_SKIP_BUILD", "") == "1":
         built, log = True, "skipped build"

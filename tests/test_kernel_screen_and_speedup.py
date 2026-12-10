@@ -63,7 +63,7 @@ def test_package_writes_speedup_config_and_instruction(tmp_path):
     assert speedup_cfg["min_speedup"] == 1.2
     assert speedup_cfg["baseline"] == "torch.compile"
     assert speedup_cfg["warmup"] == 30
-    assert speedup_cfg["iters"] == 1
+    assert speedup_cfg["iters"] == 5
 
     meta = json.loads((task / "trajevo.json").read_text(encoding="utf-8"))
     assert meta["target_arch"] == "A3"
@@ -380,26 +380,53 @@ def test_measure_benchmark_speedup_logic_unit():
 
 def test_prepared_suite_capped_at_30_preserving_public_ranges_and_primes(tmp_path):
     """Combined public + private suite must not exceed `kernel.max_cases` (default 30), while
-    keeping every public case, the 7 CANN Bench value ranges, and prime unaligned cases."""
+    keeping every public case (balanced across CANN Bench v2's 7 purpose categories, C1+C2),
+    large-shape throughput cases, the 7 CANN Bench value ranges, and prime unaligned cases."""
     from trajevo.production import kernel_cases
 
-    # Build 40 distinct seed rows across float16 and float32, multiple ranks.
-    seed_rows = []
-    for i in range(40):
+    # Build 40 distinct seed rows covering all 7 purpose categories:
+    # distinct dtypes (float16, float32), distinct ranks (1D/2D/3D), distinct attributes,
+    # unaligned tail shapes, small boundary, and a large throughput shape.
+    seed_rows = [
+        {"inputs": [{"name": "x", "type": "tensor", "dtype": "float16", "shape": [8]}, {"name": "dim", "type": "int", "value": 0}]},  # boundary
+        {"inputs": [{"name": "x", "type": "tensor", "dtype": "float16", "shape": [256]}, {"name": "dim", "type": "int", "value": 0}]},  # hotspot
+        {"inputs": [{"name": "x", "type": "tensor", "dtype": "float16", "shape": [131]}, {"name": "dim", "type": "int", "value": 0}]},  # tail (unaligned)
+        {"inputs": [{"name": "x", "type": "tensor", "dtype": "float32", "shape": [128]}, {"name": "dim", "type": "int", "value": 0}]},  # dtype
+        {"inputs": [{"name": "x", "type": "tensor", "dtype": "float16", "shape": [4, 64]}, {"name": "dim", "type": "int", "value": 0}]},  # shape (2D)
+        {"inputs": [{"name": "x", "type": "tensor", "dtype": "float16", "shape": [4, 64]}, {"name": "dim", "type": "int", "value": 1}]},  # attribute
+        {"inputs": [{"name": "x", "type": "tensor", "dtype": "float16", "shape": [1024, 1024]}, {"name": "dim", "type": "int", "value": 0}]},  # throughput (1M)
+    ]
+    for i in range(33):
         dtype = "float16" if i % 2 == 0 else "float32"
         rank = (i % 3) + 1
-        shape = [64 + i * 2] if rank == 1 else ([4, 32 + i * 2] if rank == 2 else [2, 4, 16 + i * 2])
-        seed_rows.append({"inputs": [{"name": "x", "type": "tensor", "dtype": dtype, "shape": shape}]})
+        shape = [128 + i * 4] if rank == 1 else ([4, 64 + i * 4] if rank == 2 else [2, 4, 32 + i * 4])
+        seed_rows.append({"inputs": [{"name": "x", "type": "tensor", "dtype": dtype, "shape": shape},
+                                     {"name": "dim", "type": "int", "value": 0}]})
 
     public_rows = kernel_cases.select_public_rows(seed_rows)
     suite = kernel_cases.construct_suite_rows(seed_rows, public_rows=public_rows)
-    assert len(public_rows) == 5
+    assert len(public_rows) == 7
     assert len(suite) == 30
+
+    # Public subset covers distinct dtypes, ranks, attributes, unaligned tail, boundary, and throughput,
+    # while keeping local cases lightweight (reserving the heaviest 1M stress case for private when others exist).
+    pub_dtypes = {r["inputs"][0]["dtype"] for r in public_rows}
+    pub_ranks = {len(r["inputs"][0]["shape"]) for r in public_rows}
+    pub_dims = {r["inputs"][1]["value"] for r in public_rows}
+    assert {"float16", "float32"} <= pub_dtypes
+    assert len(pub_ranks) >= 2
+    assert {0, 1} <= pub_dims
+    assert any(kernel_cases._is_unaligned_512b(r) for r in public_rows)
+    assert any(kernel_cases._primary_numel(r) <= 16 for r in public_rows)
 
     # Every public case is contained in the capped suite.
     suite_keys = {kernel_cases._dedup_key(r, r["trajevo_range"]) for r in suite}
     for pub in public_rows:
         assert kernel_cases._dedup_key(pub, "default") in suite_keys
+
+    # Largest throughput stress case ([1024, 1024]) is guaranteed in the capped suite (C1).
+    assert any(r["inputs"][0]["shape"] == [1024, 1024] for r in suite)
+    assert all("trajevo_purpose" in r for r in suite)
 
     # All 7 CANN Bench value ranges are preserved.
     ranges = {r["trajevo_range"] for r in suite}
@@ -408,15 +435,16 @@ def test_prepared_suite_capped_at_30_preserving_public_ranges_and_primes(tmp_pat
     # Prime unaligned cases are present.
     assert any(str(r.get("trajevo_note", "")).startswith("prime unaligned") for r in suite)
 
-    # Also verify end-to-end through `prepare_operator_cases` with a custom cap.
+    # Also verify end-to-end through `prepare_operator_cases`.
     ref = tmp_path / "10_BigOp.py"
     cases_file = tmp_path / "10_BigOp.json"
-    ref.write_text("import torch, torch.nn as nn\nclass Model(nn.Module):\n    def forward(self, x): return x\n", encoding="utf-8")
+    ref.write_text("import torch, torch.nn as nn\nclass Model(nn.Module):\n    def forward(self, x, dim=0): return x\n", encoding="utf-8")
     cases_file.write_text("".join(json.dumps(r) + "\n" for r in seed_rows), encoding="utf-8")
     suite_dir, manifest = kernel_cases.prepare_operator_cases(tmp_path, "10_BigOp", ref, cases_file)
     assert manifest["prepared_cases"] == 30
-    assert manifest["public_cases"] == 5
-    assert manifest["private_cases"] == 25
+    assert manifest["public_cases"] == 7
+    assert manifest["private_cases"] == 23
+    assert "purposes" in manifest and "throughput" in manifest["purposes"]
     assert len((suite_dir / "prepared_cases.json").read_text(encoding="utf-8").splitlines()) == 30
 
 
@@ -483,6 +511,41 @@ def test_grouped_msprof_csv_parser_and_skills_sync(tmp_path):
         assert parsed is not None
         assert parsed[(0, "reference")]["duration_us"] == 40.0
         assert parsed[(0, "candidate")]["duration_us"] == 20.0
+
+        # 3. Per-iteration marker pairs (CANN Bench v2 P1 median across 3 iterations) + zero-task anti-cheat (S2)
+        (out_dir / "task_time_0.csv").write_text(
+            "kernel_type,kernel_name,task_start(us),task_time(us)\n"
+            "EVENT_RECORD,r0,10,0\nAI_VECTOR_CORE,ref_op,11,100.0\nEVENT_RECORD,r1,12,0\n"
+            "EVENT_RECORD,r2,20,0\nAI_VECTOR_CORE,ref_op,21,40.0\nEVENT_RECORD,r3,22,0\n"
+            "EVENT_RECORD,r4,30,0\nAI_VECTOR_CORE,ref_op,31,42.0\nEVENT_RECORD,r5,32,0\n"
+            # Candidate with NO NPU kernels (CPU fallback / empty kernel) -> must be rejected with zeroed_by_no_npu_perf
+            "EVENT_RECORD,c0,40,0\nEVENT_RECORD,c1,42,0\n",
+            encoding="utf-8",
+        )
+        manifest.write_text(json.dumps({
+            "blocks": [
+                {"case": 0, "impl": "reference", "ok": True, "has_markers": True, "marker_pairs": 3, "error": None},
+                {"case": 0, "impl": "candidate", "ok": True, "has_markers": True, "marker_pairs": 1, "error": None},
+            ]
+        }), encoding="utf-8")
+        parsed2, err2 = kernel_measure._parse_grouped_msprof_csv(prof_dir, manifest, repeats=3)
+        assert err2 is None and parsed2 is not None
+        # Median of [100.0, 40.0, 42.0] = 42.0 (outlier 100.0 rejected)
+        assert parsed2[(0, "reference")]["duration_us"] == 42.0
+        assert parsed2[(0, "candidate")]["duration_us"] is None
+        assert "zeroed_by_no_npu_perf" in str(parsed2[(0, "candidate")]["error"])
+
+        # 4. Generated grouped wrapper allocates input clone pool OUTSIDE EVENT_RECORD markers and pins torch.npu APIs
+        wrapper_src = kernel_measure._build_grouped_msprof_wrapper(
+            tmp_path, [{"case": 0, "impl": "candidate", "case_path": "c.pt"}], manifest,
+            warmup=30, repeats=5, seed=0,
+        )
+        assert "inputs_pool" in wrapper_src
+        assert "_REAL_EVENT = torch.npu.Event" in wrapper_src
+        assert "anti_cheat: candidate monkey-patched" in wrapper_src
+        # No `_clone` call inside the timed loop between start_ev.record() and end_ev.record()
+        timed_section = wrapper_src.split("start_ev.record()")[1].split("end_ev.record()")[0]
+        assert "_clone(" not in timed_section
     finally:
         if saved_torch is None:
             sys.modules.pop("torch", None)
@@ -496,5 +559,143 @@ def test_grouped_msprof_csv_parser_and_skills_sync(tmp_path):
             sys.modules.pop("compare", None)
         else:
             sys.modules["compare"] = saved_compare
+
+
+def test_cannbench2_compare_fp8_strict_dtype_and_small_value_guard():
+    """Verify CANN Bench v2 A1 (strict torch.Tensor + strict dtype), A2 (FP8 E4M3/E5M2 tolerances
+    and packed FP4 exact byte check), and zero-cost small-value guard in `compare.py`."""
+    import importlib.util
+    import math as _math
+    import types
+
+    fake_torch = types.ModuleType("torch")
+
+    class FakeTensor:
+        def __init__(self, values, dtype="fp16", shape=None):
+            self._values = list(values)
+            self.dtype = dtype
+            self.shape = tuple(shape) if shape is not None else (len(self._values),)
+
+        def numel(self):
+            return len(self._values)
+
+        def detach(self):
+            return self
+
+        def contiguous(self):
+            return self
+
+        def view(self, dt):
+            return FakeTensor(self._values, dtype=dt, shape=self.shape)
+
+        def is_floating_point(self):
+            return self.dtype in ("fp16", "bf16", "fp32", "fp64", "fp8_e4m3", "fp8_e5m2")
+
+        def is_complex(self):
+            return False
+
+        def to(self, dt):
+            return FakeTensor(self._values, dtype=dt, shape=self.shape)
+
+        def __getitem__(self, mask):
+            if isinstance(mask, FakeTensor):
+                return FakeTensor([v for v, m in zip(self._values, mask._values) if m], dtype=self.dtype)
+            return self
+
+        def __sub__(self, other):
+            return FakeTensor([a - b for a, b in zip(self._values, other._values)], dtype=self.dtype)
+
+        def __add__(self, other):
+            if isinstance(other, (int, float)):
+                return FakeTensor([a + other for a in self._values], dtype=self.dtype)
+            return FakeTensor([a + b for a, b in zip(self._values, other._values)], dtype=self.dtype)
+
+        def __truediv__(self, other):
+            return FakeTensor([a / b for a, b in zip(self._values, other._values)], dtype=self.dtype)
+
+        def __lt__(self, other):
+            return FakeTensor([a < other for a in self._values], dtype="bool")
+
+        def __le__(self, other):
+            return FakeTensor([a <= other for a in self._values], dtype="bool")
+
+        def __ne__(self, other):
+            return FakeTensor([a != b for a, b in zip(self._values, other._values)], dtype="bool")
+
+        def __and__(self, other):
+            return FakeTensor([bool(a and b) for a, b in zip(self._values, other._values)], dtype="bool")
+
+        def abs(self):
+            return FakeTensor([abs(v) for v in self._values], dtype=self.dtype)
+
+        def sum(self):
+            return sum(1 if isinstance(v, bool) and v else (0 if isinstance(v, bool) else v) for v in self._values)
+
+        def any(self):
+            return any(bool(v) for v in self._values)
+
+        def mean(self):
+            return sum(self._values) / max(len(self._values), 1)
+
+        def max(self):
+            return max(self._values)
+
+    class SubclassTensor(FakeTensor):
+        pass
+
+    fake_torch.Tensor = FakeTensor
+    fake_torch.float16 = "fp16"
+    fake_torch.bfloat16 = "bf16"
+    fake_torch.float32 = "fp32"
+    fake_torch.float64 = "fp64"
+    fake_torch.float8_e4m3fn = "fp8_e4m3"
+    fake_torch.float8_e5m2 = "fp8_e5m2"
+    fake_torch.float4_e2m1fn_x2 = "fp4_x2"
+    fake_torch.uint8 = "uint8"
+    fake_torch.bool = "bool"
+    fake_torch.isnan = lambda t: FakeTensor([_math.isnan(v) for v in t._values], dtype="bool")
+    fake_torch.isinf = lambda t: FakeTensor([_math.isinf(v) for v in t._values], dtype="bool")
+    fake_torch.isfinite = lambda t: FakeTensor([_math.isfinite(v) for v in t._values], dtype="bool")
+    fake_torch.equal = lambda a, b: a.dtype == b.dtype and a.shape == b.shape and a._values == b._values
+    fake_torch.zeros_like = lambda t: FakeTensor([0.0] * len(t._values), dtype=t.dtype)
+    fake_torch.where = lambda cond, a, b: FakeTensor(
+        [va if c else vb for c, va, vb in zip(cond._values, a._values, b._values)], dtype=a.dtype
+    )
+
+    saved_torch = sys.modules.get("torch")
+    sys.modules["torch"] = fake_torch
+    try:
+        spec = importlib.util.spec_from_file_location("kernel_compare_v2", ASSETS / "kernel/compare.py")
+        assert spec is not None and spec.loader is not None
+        comp = importlib.util.module_from_spec(spec)
+        sys.modules["kernel_compare_v2"] = comp
+        spec.loader.exec_module(comp)
+
+        # A1: strict dtype & strict torch.Tensor identity
+        v_dtype = comp.compare_tensor(FakeTensor([1.0], "fp16"), FakeTensor([1.0], "fp32"), "out")
+        assert not v_dtype.passed and "strict dtype contract" in v_dtype.reason
+        v_sub = comp.compare_tensor(FakeTensor([1.0], "fp16"), SubclassTensor([1.0], "fp16"), "out")
+        assert not v_sub.passed and "exact torch.Tensor" in v_sub.reason
+
+        # A2: FP8 E4M3 tolerance = 2^-3 = 0.125 -> 0.05 relative error passes; 0.2 fails
+        assert comp.tolerance("fp8_e4m3") == 2.0 ** -3
+        assert comp.tolerance("fp8_e5m2") == 2.0 ** -2
+        assert comp.compare_tensor(FakeTensor([1.0, 2.0], "fp8_e4m3"), FakeTensor([1.05, 2.1], "fp8_e4m3"), "out").passed
+        assert not comp.compare_tensor(FakeTensor([1.0, 2.0], "fp8_e4m3"), FakeTensor([1.2, 2.4], "fp8_e4m3"), "out").passed
+
+        # A2: packed FP4 verified as exact uint8 bytes
+        assert comp.compare_tensor(FakeTensor([0x12, 0x34], "fp4_x2"), FakeTensor([0x12, 0x34], "fp4_x2"), "out").passed
+        v_fp4_bad = comp.compare_tensor(FakeTensor([0x12, 0x34], "fp4_x2"), FakeTensor([0x12, 0x35], "fp4_x2"), "out")
+        assert not v_fp4_bad.passed and "packed FP4 bytes" in v_fp4_bad.reason
+
+        # Zero-cost small-value guard: |ref|=1e-5 < 2^-11 and |diff|=1e-5 <= 2^-16 passes without spurious MARE failure
+        v_small = comp.compare_tensor(FakeTensor([1e-5, 1.0], "fp16"), FakeTensor([2e-5, 1.0], "fp16"), "out")
+        assert v_small.passed
+    finally:
+        if saved_torch is None:
+            sys.modules.pop("torch", None)
+        else:
+            sys.modules["torch"] = saved_torch
+
 
 

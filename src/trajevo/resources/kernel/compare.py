@@ -34,13 +34,50 @@ from dataclasses import dataclass, field
 
 import torch
 
-# Mean relative error a dtype may have; the maximum may be ten times it.
-TOLERANCE = {
+# Mean relative error a dtype may have; the maximum may be ten times it (CANN Bench v2 Appendix A).
+TOLERANCE: dict[object, float] = {
     torch.float16: 2.0 ** -10,
     torch.bfloat16: 2.0 ** -7,
     torch.float32: 2.0 ** -13,
     torch.float64: 2.0 ** -13,
 }
+# CANN Bench v2 activates FP8 E4M3FN and E5M2 rows when available in PyTorch.
+for _fp8_name, _fp8_tol in (
+    ("float8_e4m3fn", 2.0 ** -3),
+    ("float8_e4m3fnuz", 2.0 ** -3),
+    ("float8_e5m2", 2.0 ** -2),
+    ("float8_e5m2fnuz", 2.0 ** -2),
+):
+    _dt = getattr(torch, _fp8_name, None)
+    if _dt is not None:
+        TOLERANCE[_dt] = _fp8_tol
+
+# CANN Bench v2 packed FP4 tensor dtypes verified as exact uint8 bytes and shape.
+PACKED_FP4_DTYPES: frozenset[object] = frozenset(
+    dt for name in ("float4_e2m1fn_x2", "float4_e1m2fn_x2")
+    if (dt := getattr(torch, name, None)) is not None
+)
+
+# Zero-cost small-value protection (aligned with CANN Bench v2 Appendix A small-value bounds):
+# when |ref| < small_threshold and |cand - ref| <= error_bound, treat element error as 0 so
+# near-zero elements are not spuriously rejected by relative-error division while still running
+# NPU same-precision reference (zero extra CPU FP64 cost).
+SMALL_VALUE_GUARD: dict[object, tuple[float, float]] = {
+    torch.float16: (2.0 ** -11, 2.0 ** -16),
+    torch.bfloat16: (2.0 ** -8, 2.0 ** -16),
+    torch.float32: (2.0 ** -14, 2.0 ** -30),
+    torch.float64: (2.0 ** -14, 2.0 ** -30),
+}
+for _fp8_name, _guard in (
+    ("float8_e4m3fn", (2.0 ** -4, 2.0 ** -6)),
+    ("float8_e4m3fnuz", (2.0 ** -4, 2.0 ** -6)),
+    ("float8_e5m2", (2.0 ** -3, 2.0 ** -5)),
+    ("float8_e5m2fnuz", (2.0 ** -3, 2.0 ** -5)),
+):
+    _dt = getattr(torch, _fp8_name, None)
+    if _dt is not None:
+        SMALL_VALUE_GUARD[_dt] = _guard
+
 DEFAULT_TOLERANCE = 2.0 ** -13
 # The denominator's floor, so that a reference of exactly zero does not divide by it.
 EPSILON = 1e-7
@@ -109,7 +146,16 @@ def compare_floats(reference: torch.Tensor, candidate: torch.Tensor, where: str)
                        reason=f"{where}: nothing finite to compare ({reference.numel()} elements)")
     left = reference[finite].to(torch.float32)
     right = candidate[finite].to(torch.float32)
-    error = (right - left).abs() / (left.abs() + EPSILON)
+    abs_diff = (right - left).abs()
+    error = abs_diff / (left.abs() + EPSILON)
+    # Zero-cost small-value guard: near-zero elements whose absolute error stays within the
+    # CANN Bench v2 small-value error bound do not trigger false MARE rejections.
+    guard = SMALL_VALUE_GUARD.get(reference.dtype)
+    if guard is not None:
+        small_thresh, err_bound = guard
+        within_small = (left.abs() < small_thresh) & (abs_diff <= err_bound)
+        if bool(within_small.any()):
+            error = torch.where(within_small, torch.zeros_like(error), error)
     mean_error, max_error = float(error.mean()), float(error.max())
     limit = tolerance(reference.dtype)
     if not math.isfinite(mean_error) or not math.isfinite(max_error):
@@ -122,7 +168,15 @@ def compare_floats(reference: torch.Tensor, candidate: torch.Tensor, where: str)
 
 
 def compare_bit_exact(reference: torch.Tensor, candidate: torch.Tensor, where: str) -> Verdict:
-    """Bit-for-bit equality across any dtype, including floating-point NaN/Inf patterns."""
+    """Bit-for-bit equality across any dtype, including floating-point NaN/Inf patterns and
+    packed FP4 tensors viewed as uint8 bytes."""
+    if reference.dtype in PACKED_FP4_DTYPES:
+        left_b = reference.contiguous().view(torch.uint8)
+        right_b = candidate.contiguous().view(torch.uint8)
+        if torch.equal(left_b, right_b):
+            return Verdict(True)
+        wrong = int((left_b != right_b).sum())
+        return Verdict(False, reason=f"{where}: {wrong} of {left_b.numel()} packed FP4 bytes differ")
     if reference.is_floating_point() or reference.is_complex():
         if problem := non_finite(reference, candidate):
             return Verdict(False, reason=f"{where}: {problem}")
@@ -148,17 +202,21 @@ def bytes_view_dtype(element_size: int) -> torch.dtype:
 
 def compare_tensor(reference: torch.Tensor, candidate: torch.Tensor, where: str,
                    non_compute: bool = False) -> Verdict:
-    """One output tensor. Shape and dtype come first: an output of the wrong shape is wrong however
-    close its numbers are, and this is the only thing an empty output can be judged on."""
+    """One output tensor. Shape, strict `torch.Tensor` type, and exact dtype come first: an output
+    of the wrong shape, subclass proxy, or upcast dtype is rejected immediately."""
+    if type(candidate) is not torch.Tensor:
+        return Verdict(False, reason=f"{where}: returned {type(candidate).__name__}, must be exact torch.Tensor")
     if reference.shape != candidate.shape:
         return Verdict(False, reason=f"{where}: shape {tuple(candidate.shape)}, expected {tuple(reference.shape)}")
     if reference.dtype != candidate.dtype:
-        return Verdict(False, reason=f"{where}: dtype {candidate.dtype}, expected {reference.dtype}")
+        return Verdict(False, reason=f"{where}: dtype {candidate.dtype}, expected {reference.dtype} (strict dtype contract)")
     if reference.numel() == 0:
         # Nothing was computed, so nothing about the arithmetic is settled. Saying "passed" here and
         # counting it would let a kernel be accepted on the strength of shapes alone.
         return Verdict(True, evidence=False, reason=f"{where}: no elements")
     left, right = reference.detach(), candidate.detach()
+    if left.dtype in PACKED_FP4_DTYPES:
+        return compare_bit_exact(left, right, where)
     if non_compute:
         if left.is_complex():
             return compare_bit_exact(torch.view_as_real(left), torch.view_as_real(right), where)

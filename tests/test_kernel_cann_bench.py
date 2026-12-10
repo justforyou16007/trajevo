@@ -193,6 +193,9 @@ def _make_fake_torch() -> types.ModuleType:
         def __lt__(self, other):
             return self._bin(other, lambda a, b: a < b, torch.bool)
 
+        def __le__(self, other):
+            return self._bin(other, lambda a, b: a <= b, torch.bool)
+
         def __gt__(self, other):
             return self._bin(other, lambda a, b: a > b, torch.bool)
 
@@ -233,6 +236,7 @@ def _make_fake_torch() -> types.ModuleType:
         return Tensor([fill] * len(t._data), t.shape, t.dtype, t.device.type)
 
     torch.full_like = full_like
+    torch.zeros_like = lambda t: full_like(t, 0.0)
 
     def rand(shape, generator: Generator | None = None, dtype: Dtype = torch.float32, device: str = "cpu") -> Tensor:
         rng = generator.rng if generator else _global_rng
