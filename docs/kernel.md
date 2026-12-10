@@ -47,6 +47,10 @@ kernel:
     ssh_options: ["-o", "StrictHostKeyChecking=accept-new"]
     install:                         # 每个新环境都跑一遍
       - npm install -g @anthropic-ai/claude-code@2.1.153
+    ready_timeout_s: 900             # 异步创建轮询超时（默认 900s，适配 5-10 分钟拉起）
+    destroy_timeout_s: 600           # 异步停止/销毁轮询超时（默认 600s）
+    poll_interval_s: 5               # 状态轮询间隔（秒）
+    create_retries: 3                # 创建失败或超时后的自动销毁重建次数
     create_fields: {pool: ascend-910b}   # 原样透传给 create 调用
 ```
 

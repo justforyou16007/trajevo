@@ -24,8 +24,11 @@ into that process.
     TRAJEVO_SANDBOX_SSH_OPTS   extra ssh arguments, space separated
     TRAJEVO_SANDBOX_INSTALL    commands run in every new environment, one per line
     TRAJEVO_SANDBOX_CREATE     JSON object merged into the create call
-    TRAJEVO_SANDBOX_TIMEOUT    seconds for one API call (default 120)
-    TRAJEVO_SANDBOX_READY      seconds to wait for a started environment (default 600)
+    TRAJEVO_SANDBOX_TIMEOUT         seconds for one API call (default 120)
+    TRAJEVO_SANDBOX_READY           seconds to wait for an async create to become ready (default 900)
+    TRAJEVO_SANDBOX_DESTROY_TIMEOUT seconds to wait for an async stop/destroy to finish (default 600)
+    TRAJEVO_SANDBOX_POLL            polling interval in seconds for async status checks (default 5)
+    TRAJEVO_SANDBOX_CREATE_RETRIES  attempts to recreate a sandbox if async create fails/times out (default 3)
 
 **The REST calls are a placeholder.** Their shape is the contract the rest of this is written
 against — create returns something addressable by SSH, destroy takes it away — but the paths and
@@ -100,21 +103,39 @@ def pack_skills_directory(source: Path) -> bytes:
 
 
 class Sandbox:
-    """A started environment, as the provider describes it: an address to reach it at, and an id to
-    take it away by."""
+    """A started environment, as the provider describes it: an id to poll/destroy it by, plus an
+    SSH address that may arrive immediately on create or later once async provisioning finishes."""
 
     def __init__(self, reply: dict):
-        missing = [key for key in ("id", "host") if not reply.get(key)]
-        if missing:
-            raise ProviderError(f"the provider's reply names no {', '.join(missing)}: {reply}")
+        if not reply.get("id"):
+            raise ProviderError(f"the provider's reply names no id: {reply}")
         self.id = str(reply["id"])
-        self.host = str(reply["host"])
+        self.host = str(reply.get("host") or "")
         self.port = int(reply.get("port") or 22)
         self.workdir = str(reply.get("workdir") or setting("WORKDIR", DEFAULT_WORKDIR))
+        self.state = str(reply.get("state") or reply.get("status") or "").strip().lower()
+
+    def update(self, reply: dict) -> None:
+        """Refresh connection fields from a status-poll reply once the container is ready."""
+        if reply.get("host"):
+            self.host = str(reply["host"])
+        if reply.get("port"):
+            self.port = int(reply["port"])
+        if reply.get("workdir"):
+            self.workdir = str(reply["workdir"])
+        raw_state = reply.get("state") or reply.get("status")
+        if raw_state is not None:
+            self.state = str(raw_state).strip().lower()
 
     @property
     def label(self) -> str:
-        return f"{self.host}:{self.port}/{self.id}"
+        addr = f"{self.host}:{self.port}" if self.host else "<pending>"
+        return f"{addr}/{self.id}"
+
+
+READY_STATES = frozenset({"ready", "running", "active", "started", "succeeded"})
+FAILED_STATES = frozenset({"failed", "error", "errored", "terminated", "deleted", "stopped", "crashed", "cancelled", "canceled"})
+DELETED_STATES = frozenset({"deleted", "terminated", "stopped", "removed", "destroyed", "not_found", "gone"})
 
 
 class Provider:
@@ -142,29 +163,85 @@ class Provider:
     # --- placeholder: the three calls a real provider has to answer -------------------------
 
     def create(self, image: str, label: str) -> Sandbox:
-        """Start an environment from `image`. The reply must say how to reach it over SSH."""
+        """Request an environment from `image`. Because provider creation is asynchronous (often
+        5–10 minutes), `host` may not be populated yet; `wait_ready()` polls until the container is
+        running and `host` is available."""
         extra = json.loads(setting("CREATE", "{}") or "{}")
         return Sandbox(self.call("POST", "/sandboxes", {"image": image, "label": label, **extra}))
 
     def destroy(self, sandbox: Sandbox) -> None:
-        """Take it away. What was in it goes with it; nothing of one task reaches the next."""
-        self.call("DELETE", f"/sandboxes/{sandbox.id}")
-
-    def wait_ready(self, sandbox: Sandbox) -> None:
-        """Wait until it answers. Starting a container is not instant, and a first command that
-        arrives too early fails as though the task had."""
-        deadline = time.monotonic() + float(setting("READY", "600"))
+        """Request async stop/destroy and poll until the container is actually gone (or returns
+        404), so the NPU slot is genuinely released before the next job uses it."""
+        try:
+            reply = self.call("DELETE", f"/sandboxes/{sandbox.id}")
+        except ProviderError as exc:
+            if "(404)" in str(exc):
+                return
+            raise
+        initial_state = str(reply.get("state") or reply.get("status") or "").strip().lower()
+        if initial_state in DELETED_STATES:
+            return
+        poll_s = max(float(setting("POLL", "5")), 0.1)
+        timeout_s = float(setting("DESTROY_TIMEOUT", "600"))
+        deadline = time.monotonic() + timeout_s
         while True:
             try:
-                state = self.call("GET", f"/sandboxes/{sandbox.id}").get("state")
-            except ProviderError:
-                state = None
-            if state in (None, "ready", "running"):
+                status_reply = self.call("GET", f"/sandboxes/{sandbox.id}")
+            except ProviderError as exc:
+                if "(404)" in str(exc):
+                    return
+                if time.monotonic() > deadline:
+                    raise ProviderError(
+                        f"{sandbox.label} destroy polling timed out after {timeout_s:.0f}s: {exc}"
+                    ) from exc
+                time.sleep(poll_s)
+                continue
+            state = str(status_reply.get("state") or status_reply.get("status") or "").strip().lower()
+            if not status_reply or state in DELETED_STATES:
+                return
+            if state in ("failed", "error", "errored"):
+                reason = status_reply.get("error") or status_reply.get("message") or state
+                raise ProviderError(f"{sandbox.label} failed to destroy: {reason}")
+            if time.monotonic() > deadline:
+                raise ProviderError(
+                    f"{sandbox.label} did not finish destroying within {timeout_s:.0f}s (state {state!r})"
+                )
+            time.sleep(poll_s)
+
+    def wait_ready(self, sandbox: Sandbox) -> None:
+        """Poll until async container creation completes (5–10 min) and returns a reachable SSH
+        `host`. Fails fast when the provider reports a terminal failure state (`failed`/`error`/...)
+        so the caller can destroy the broken container and recreate a fresh one."""
+        poll_s = max(float(setting("POLL", "5")), 0.1)
+        timeout_s = float(setting("READY", "900"))
+        deadline = time.monotonic() + timeout_s
+        last_error = ""
+        while True:
+            try:
+                reply = self.call("GET", f"/sandboxes/{sandbox.id}")
+            except ProviderError as exc:
+                last_error = str(exc)
+                if "(404)" in last_error:
+                    raise ProviderError(f"{sandbox.label} vanished while waiting to become ready: {exc}") from exc
+                if time.monotonic() > deadline:
+                    raise ProviderError(
+                        f"{sandbox.label} was not ready within {timeout_s:.0f}s (last poll error: {last_error})"
+                    ) from exc
+                time.sleep(poll_s)
+                continue
+            sandbox.update(reply)
+            state = sandbox.state
+            if state in FAILED_STATES:
+                reason = reply.get("error") or reply.get("message") or state
+                raise ProviderError(f"{sandbox.label} entered failed state {state!r}: {reason}")
+            if (not state or state in READY_STATES) and sandbox.host:
                 return
             if time.monotonic() > deadline:
-                raise ProviderError(f"{sandbox.label} was not ready within "
-                                    f"{setting('READY', '600')}s (state {state!r})")
-            time.sleep(2)
+                raise ProviderError(
+                    f"{sandbox.label} was not ready within {timeout_s:.0f}s "
+                    f"(state {state!r}, host {sandbox.host!r})"
+                )
+            time.sleep(poll_s)
 
 
 class LeasedEnvironment(BaseEnvironment):
@@ -189,22 +266,66 @@ class LeasedEnvironment(BaseEnvironment):
 
     # --- lifecycle ---------------------------------------------------------------------------
 
+    async def _wait_ssh_reachable(self) -> None:
+        """Even after the REST status says `running`, sshd inside the newly created container may
+        need extra seconds to come up. Poll with `true` until SSH answers or `READY` expires."""
+        poll_s = max(float(setting("POLL", "5")), 0.1)
+        timeout_s = min(float(setting("READY", "900")), 180.0)
+        deadline = time.monotonic() + timeout_s
+        last_err = ""
+        while True:
+            code, _, err = await self.run("true", timeout=min(float(setting("TIMEOUT", "120")), 30.0))
+            if code == 0:
+                return
+            last_err = err.decode("utf-8", "replace").strip()[-300:]
+            if time.monotonic() > deadline:
+                raise ProviderError(
+                    f"{self.sandbox.label if self.sandbox else '<sandbox>'} SSH not reachable within "
+                    f"{timeout_s:.0f}s: {last_err}"
+                )
+            await asyncio.sleep(poll_s)
+
     async def start(self, force_build: bool) -> None:
         image = getattr(self.task_env_config, "docker_image", None) or setting("IMAGE")
         if not image:
             raise ValueError("this environment is started from an image: give the task an "
                              "`[environment].docker_image` or set kernel.sandbox.image")
-        self.sandbox = await asyncio.to_thread(self.provider.create, image, self.environment_name)
-        try:
-            await asyncio.to_thread(self.provider.wait_ready, self.sandbox)
-            await self.prepare()
-            await self._upload_environment_dir_after_start()
-            if getattr(self, "_enable_environment_dir_upload", True):
-                await self.install_skills()
-        except BaseException:
-            # A half-prepared environment is nobody's; it goes back before the failure is reported.
-            await self.stop(delete=True)
-            raise
+        max_attempts = max(int(setting("CREATE_RETRIES", "3") or 3), 1)
+        poll_s = max(float(setting("POLL", "5")), 0.1)
+        last_error: ProviderError | None = None
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                self.sandbox = await asyncio.to_thread(self.provider.create, image, self.environment_name)
+                await asyncio.to_thread(self.provider.wait_ready, self.sandbox)
+                await self._wait_ssh_reachable()
+                await self.prepare()
+                await self._upload_environment_dir_after_start()
+                if getattr(self, "_enable_environment_dir_upload", True):
+                    await self.install_skills()
+                return
+            except ProviderError as exc:
+                last_error = exc
+                # Clean up the failed/timed-out sandbox before retrying with a fresh create.
+                try:
+                    await self.stop(delete=True)
+                except Exception:
+                    self.sandbox = None
+                    self._resolved_workdir = None
+                if attempt < max_attempts:
+                    await asyncio.sleep(min(poll_s, 10.0))
+                    continue
+                raise ProviderError(
+                    f"sandbox creation failed after {max_attempts} attempt(s): {last_error}"
+                ) from exc
+            except BaseException:
+                # Non-provider interruption (e.g. CancelledError): clean up without retrying.
+                try:
+                    await self.stop(delete=True)
+                except Exception:
+                    self.sandbox = None
+                    self._resolved_workdir = None
+                raise
 
     async def prepare(self) -> None:
         """Empty the workspace and install the agent, in every environment. What an earlier task

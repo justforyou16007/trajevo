@@ -127,6 +127,9 @@ def leased_environment(config: Config) -> tuple[dict, dict[str, str]]:
            "TRAJEVO_SANDBOX_CREATE": json.dumps(sandbox.create_fields),
            "TRAJEVO_SANDBOX_TIMEOUT": str(sandbox.timeout_s),
            "TRAJEVO_SANDBOX_READY": str(sandbox.ready_timeout_s),
+           "TRAJEVO_SANDBOX_DESTROY_TIMEOUT": str(sandbox.destroy_timeout_s),
+           "TRAJEVO_SANDBOX_POLL": str(sandbox.poll_interval_s),
+           "TRAJEVO_SANDBOX_CREATE_RETRIES": str(sandbox.create_retries),
            "PYTHONPATH": os.pathsep.join(filter(None, [str(source), os.environ.get("PYTHONPATH", "")]))}
     if sandbox.key:
         env["TRAJEVO_SANDBOX_KEY"] = str(Path(sandbox.key).expanduser())

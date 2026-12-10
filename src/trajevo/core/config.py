@@ -251,7 +251,10 @@ class SandboxProviderSettings(Settings):
     key: str | None = None  # private key (PEM) for reaching them over ssh
     ssh_options: list[str] = Field(default_factory=list)
     timeout_s: float = Field(default=120, gt=0)  # one API call
-    ready_timeout_s: float = Field(default=600, gt=0)  # waiting for a started environment to answer
+    ready_timeout_s: float = Field(default=900, gt=0)  # waiting for an async create (5-10 min) to become ready + SSH reachable
+    destroy_timeout_s: float = Field(default=600, gt=0)  # waiting for an async stop/destroy to finish
+    poll_interval_s: float = Field(default=5, gt=0)  # polling interval for async create / destroy status
+    create_retries: int = Field(default=3, ge=1)  # how many times to recreate the sandbox if async create fails/times out
     create_fields: dict[str, Any] = Field(default_factory=dict)  # passed through to the create call
     # The agent is installed into every environment, because one left over from an earlier task is
     # not the version this run records against. Empty skips it (the image already holds it).

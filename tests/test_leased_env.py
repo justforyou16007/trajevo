@@ -214,3 +214,121 @@ async def test_leased_environment_uploads_environment_provisions_skills_and_reso
     await env_obj.stop(delete=True)
     assert destroyed == ["sbx-1"]
 
+
+async def test_async_rest_create_poll_recreate_on_failure_and_async_destroy(tmp_path, monkeypatch):
+    """Async REST provider bugfix:
+    1. `create()` may return only `{id, state: 'creating'}` without `host` yet; `wait_ready()`
+       polls until state becomes `running` and populates `host`/`port`.
+    2. If an async create transitions into `failed` (or SSH never becomes reachable), `start()`
+       destroys the failed container and automatically recreates a fresh one up to `create_retries`.
+    3. `destroy()` sends DELETE and polls until the async stop/destroy completes (`deleted` or 404).
+    """
+    import importlib.util
+    import types
+
+    fake_harbor = types.ModuleType("harbor")
+    fake_envs = types.ModuleType("harbor.environments")
+    fake_base = types.ModuleType("harbor.environments.base")
+
+    class ExecResult:
+        def __init__(self, stdout: str = "", stderr: str = "", return_code: int = 0):
+            self.stdout, self.stderr, self.return_code = stdout, stderr, return_code
+
+    class BaseEnvironment:
+        def __init__(self, environment_dir: Path, environment_name: str, docker_image: str):
+            self.environment_dir = environment_dir
+            self.environment_name = environment_name
+            self.task_env_config = types.SimpleNamespace(docker_image=docker_image, workdir=None)
+            self._enable_environment_dir_upload = False
+
+        async def _upload_environment_dir_after_start(self) -> None:
+            return None
+
+    fake_base.BaseEnvironment = BaseEnvironment
+    fake_base.ExecResult = ExecResult
+    monkeypatch.setitem(sys.modules, "harbor", fake_harbor)
+    monkeypatch.setitem(sys.modules, "harbor.environments", fake_envs)
+    monkeypatch.setitem(sys.modules, "harbor.environments.base", fake_base)
+
+    spec = importlib.util.spec_from_file_location("leased_env_async_test", LEASED)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    monkeypatch.setenv("TRAJEVO_SANDBOX_URL", "https://sandbox.invalid/api")
+    monkeypatch.setenv("TRAJEVO_SANDBOX_POLL", "0.1")
+    monkeypatch.setenv("TRAJEVO_SANDBOX_READY", "5")
+    monkeypatch.setenv("TRAJEVO_SANDBOX_DESTROY_TIMEOUT", "5")
+    monkeypatch.setenv("TRAJEVO_SANDBOX_CREATE_RETRIES", "3")
+
+    # Simulate an async REST provider:
+    # - 1st create (`sbx-1`): creating -> failed (must destroy and recreate)
+    # - 2nd create (`sbx-2`): creating (no host yet) -> creating -> running (with host+port)
+    # - DELETE `sbx-1`: deleting -> 404 (gone)
+    # - DELETE `sbx-2`: stopping -> deleted
+    create_count = 0
+    poll_counts: dict[str, int] = {}
+    destroy_polls: dict[str, int] = {}
+    deleted_ids: list[str] = []
+
+    def fake_call(method: str, path: str, body=None):
+        nonlocal create_count
+        if method == "POST" and path == "/sandboxes":
+            create_count += 1
+            sid = f"sbx-{create_count}"
+            return {"id": sid, "state": "creating"}
+        if method == "GET" and path.startswith("/sandboxes/"):
+            sid = path.split("/")[-1]
+            if sid in destroy_polls:
+                destroy_polls[sid] += 1
+                if sid == "sbx-1":
+                    if destroy_polls[sid] >= 2:
+                        raise mod.ProviderError(f"GET {path} failed (404): not found")
+                    return {"id": sid, "state": "deleting"}
+                if destroy_polls[sid] >= 2:
+                    return {"id": sid, "state": "deleted"}
+                return {"id": sid, "state": "stopping"}
+            poll_counts[sid] = poll_counts.get(sid, 0) + 1
+            if sid == "sbx-1":
+                if poll_counts[sid] == 1:
+                    return {"id": sid, "state": "creating"}
+                return {"id": sid, "state": "failed", "error": "npu card init failed"}
+            if sid == "sbx-2":
+                if poll_counts[sid] < 2:
+                    return {"id": sid, "state": "creating"}
+                return {"id": sid, "state": "running", "host": "10.0.0.9", "port": 2222}
+        if method == "DELETE" and path.startswith("/sandboxes/"):
+            sid = path.split("/")[-1]
+            deleted_ids.append(sid)
+            destroy_polls[sid] = 0
+            return {"id": sid, "state": "deleting"}
+        raise AssertionError(f"unexpected call {method} {path}")
+
+    env_obj = mod.LeasedEnvironment(tmp_path, "trial-async", "cann:8")
+    monkeypatch.setattr(env_obj.provider, "call", fake_call)
+
+    # SSH probe (`true`) fails once while sshd warms up, then succeeds; `prepare` succeeds.
+    ssh_probes = 0
+
+    async def fake_run(command: str, stdin=None, timeout=None):
+        nonlocal ssh_probes
+        if command == "true":
+            ssh_probes += 1
+            return (0, b"", b"") if ssh_probes >= 2 else (255, b"", b"Connection refused")
+        return 0, b"/root/workspace\n", b""
+
+    monkeypatch.setattr(env_obj, "run", fake_run)
+
+    await env_obj.start(force_build=False)
+    assert create_count == 2
+    assert env_obj.sandbox is not None and env_obj.sandbox.id == "sbx-2"
+    assert env_obj.sandbox.host == "10.0.0.9" and env_obj.sandbox.port == 2222
+    assert deleted_ids == ["sbx-1"] and destroy_polls["sbx-1"] == 2
+    assert ssh_probes == 2
+
+    await env_obj.stop(delete=True)
+    assert deleted_ids == ["sbx-1", "sbx-2"]
+    assert destroy_polls["sbx-2"] == 2
+    assert env_obj.sandbox is None
+
+
