@@ -1,40 +1,54 @@
-"""Native Harbor jobs and result interpretation. No task execution in this module."""
+"""Containerised task evaluation backed by `ascendc_sandbox` + `polar.runtime` (`ProRL-Agent-Server`).
+
+Harbor CLI has been completely removed on this branch: `Harbor` (kept under the same class name so
+`submit.py`, `cli.py`, and existing callers need zero churn) now delegates every containerised
+evaluation job (`nop`, `oracle`, `solver-001`, …) directly to the standalone `ascendc_sandbox`
+package, which runs on `polar.runtime` (`remote_ssh` for REST+SSH NPU sandboxes and `docker` for
+local containers). SFT data production (TrajEvo) and RL rollouts therefore execute inside the
+exact same sandbox implementation.
+"""
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import math
 import os
-import shutil
 from pathlib import Path
 import re
+import sys
 import time
-from datetime import datetime
 import tomllib
 
 import yaml
 
-from trajevo.core.config import Config, ConfigError
+# Allow importing `ascendc_sandbox` and `polar.runtime` directly from the repo checkout / submodule
+# even before `pip install -e` is run.
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+for _extra in (
+    _REPO_ROOT / "packages/ascendc-sandbox/src",
+    _REPO_ROOT / "third_party/ProRL-Agent-Server/src",
+):
+    if _extra.is_dir() and str(_extra) not in sys.path:
+        sys.path.insert(0, str(_extra))
+
+from ascendc_sandbox import (
+    EpisodeResult,
+    KernelSandbox,
+    ModelEndpoint,
+    RuntimeConfig,
+    lint_task_package,
+)
 from trajevo.agents.deployment import ASSETS, Deployment
+from trajevo.core.config import Config, ConfigError
 from trajevo.core.fsutil import read_json, write_json
-from trajevo.data.gateway import wait_drained
-from trajevo.core.process import host_env, process_alive, run
 from trajevo.core.state import Store
+from trajevo.data.gateway import wait_drained
 
-# The Claude Code and Codex versions baked into the runtime image; Harbor must not install others.
-# Read from the image's Dockerfile, the one place they are set.
-def _harness_versions() -> dict[str, str]:
-    from trajevo.agents.deployment import ASSETS
-    text = (ASSETS / "images/runtime.Dockerfile").read_text(encoding="utf-8")
-    found = dict(re.findall(r"^ARG (CLAUDE_CODE|CODEX)_VERSION=(\S+)", text, re.M))
-    return {"claude-code": found["CLAUDE_CODE"], "codex": found["CODEX"]}
-
-
-HARNESS_VERSIONS = _harness_versions()
 AGENT_FAILURES = {"AgentTimeoutError", "AgentSafetyRefusalError", "NonZeroAgentExitCodeError"}
-JUDGE_ERROR = ("reward-details.json reports an error: `error`/`errors` keys mean the grader itself failed; "
-               "record why an output is wrong or missing under another key, e.g. `reason`")
+JUDGE_ERROR = (
+    "reward-details.json reports an error: `error`/`errors` keys mean the grader itself failed; "
+    "record why an output is wrong or missing under another key, e.g. `reason`"
+)
 
 
 def check_dockerfile(file: Path, approved: set[str]) -> None:
@@ -55,9 +69,9 @@ def check_dockerfile(file: Path, approved: set[str]) -> None:
 
 def validate_task(task: Path, config: Config, run_images: set[str] | frozenset[str] = frozenset(),
                   reference: bool = True) -> dict:
-    """TrajEvo policy beyond `harbor lint`: references, approved images (the configured ones and the
-    run's own base images) and host isolation. `reference` is false for a problem imported from a
-    benchmark, which has no reference solution to require and never claims to."""
+    """TrajEvo policy beyond static task linting: references, approved images (the configured ones
+    and the run's own base images) and host isolation. `reference` is false for a problem imported
+    from a benchmark, which has no reference solution to require and never claims to."""
     wanted = ("solution/solve.sh", "tests/test.sh") if reference else ("tests/test.sh",)
     for relative in wanted:
         if not (task / relative).is_file():
@@ -108,12 +122,6 @@ def judge_error(value: object) -> bool:
     return any(judge_error(v) for v in value) if isinstance(value, list) else False
 
 
-def _polar_runtime_src() -> Path:
-    """Locate `third_party/ProRL-Agent-Server/src` beside the repository root so Harbor's external
-    process can import `polar.runtime` directly from the git submodule."""
-    return Path(__file__).resolve().parents[3] / "third_party/ProRL-Agent-Server/src"
-
-
 def _sandbox_enabled(sandbox) -> bool:
     return bool(
         sandbox.url
@@ -122,20 +130,38 @@ def _sandbox_enabled(sandbox) -> bool:
     )
 
 
-def leased_environment(config: Config) -> tuple[dict, dict[str, str]]:
-    """How Harbor is told to start remote environments via `polar.runtime.RemoteSshRuntime`
-    (`third_party/ProRL-Agent-Server` submodule).
+def _parse_extra_ssh_options(options: list[str]) -> list[str]:
+    extra: list[str] = []
+    idx = 0
+    while idx < len(options):
+        tok = options[idx]
+        if tok == "-o" and idx + 1 < len(options):
+            extra.append(options[idx + 1])
+            idx += 2
+        elif tok.startswith("-o") and len(tok) > 2:
+            extra.append(tok[2:])
+            idx += 1
+        else:
+            extra.append(tok)
+            idx += 1
+    return extra
 
-    Harbor runs in its own process, so `leased_env.py` and the submodule's `src/` are put on
-    `PYTHONPATH` and the full `RemoteSshRuntime` kwargs (`rest_api`, `ssh`, `fast_init`,
-    `gateway_url`) cross as JSON in `TRAJEVO_POLAR_RUNTIME_KWARGS`. With no remote sandbox
-    configured, Harbor keeps its own local Docker."""
+
+def build_runtime_config(config: Config) -> RuntimeConfig:
+    """Translate TrajEvo's `config.kernel` into an `ascendc_sandbox.RuntimeConfig` backed by
+    `polar.runtime` (`remote_ssh` when a remote sandbox/pool is configured, else `docker`)."""
     sandbox = config.kernel.sandbox
+    skills = Path(config.kernel.skills_dir or str(ASSETS / "kernel/cannbot/skills.tar.gz")).expanduser()
+
     if not _sandbox_enabled(sandbox):
-        return dict(config.harbor.environment), {}
-    source = ASSETS / "harbor"
-    polar_src = _polar_runtime_src()
-    skills = config.kernel.skills_dir or str(ASSETS / "kernel/cannbot/skills.tar.gz")
+        return RuntimeConfig(
+            backend="docker",
+            image=sandbox.image,
+            workdir=sandbox.workdir,
+            install_commands=tuple(sandbox.install),
+            skills_source=skills if skills.exists() else None,
+            prepare_timeout_sec=max(sandbox.timeout_s, 180.0),
+        )
 
     rest_api: dict = {
         "base_url": sandbox.url,
@@ -151,22 +177,7 @@ def leased_environment(config: Config) -> tuple[dict, dict[str, str]]:
     if sandbox.token is not None and not rest_api.get("auth_token"):
         rest_api["auth_token"] = sandbox.token.get_secret_value()
 
-    # Translate flat `-o Key=Val` pairs from legacy `ssh_options` into `extra_ssh_options` (`Key=Val`).
-    extra_ssh_opts: list[str] = []
-    tokens = list(sandbox.ssh_options)
-    idx = 0
-    while idx < len(tokens):
-        tok = tokens[idx]
-        if tok == "-o" and idx + 1 < len(tokens):
-            extra_ssh_opts.append(tokens[idx + 1])
-            idx += 2
-        elif tok.startswith("-o") and len(tok) > 2:
-            extra_ssh_opts.append(tok[2:])
-            idx += 1
-        else:
-            extra_ssh_opts.append(tok)
-            idx += 1
-
+    extra_ssh_opts = _parse_extra_ssh_options(list(sandbox.ssh_options))
     ssh_cfg: dict = {
         "user": sandbox.ssh_user,
         "server_alive_interval_sec": sandbox.ssh_keepalive_interval_s,
@@ -182,34 +193,22 @@ def leased_environment(config: Config) -> tuple[dict, dict[str, str]]:
     if sandbox.key and not ssh_cfg.get("pem_path"):
         ssh_cfg["pem_path"] = str(Path(sandbox.key).expanduser())
 
-    runtime_kwargs: dict = {
-        "rest_api": rest_api,
-        "ssh": ssh_cfg,
-    }
-    if sandbox.fast_init:
-        runtime_kwargs["fast_init"] = dict(sandbox.fast_init)
-    if sandbox.gateway_url:
-        runtime_kwargs["gateway_url"] = sandbox.gateway_url
-
-    py_paths = [str(source)]
-    if polar_src.is_dir():
-        py_paths.append(str(polar_src))
-    if existing := os.environ.get("PYTHONPATH", ""):
-        py_paths.append(existing)
-
-    env = {
-        "TRAJEVO_POLAR_RUNTIME_KWARGS": json.dumps(runtime_kwargs),
-        "TRAJEVO_SANDBOX_IMAGE": sandbox.image,
-        "TRAJEVO_SANDBOX_WORKDIR": sandbox.workdir,
-        "TRAJEVO_SANDBOX_SKILLS": str(Path(skills).expanduser()),
-        "TRAJEVO_SANDBOX_INSTALL": "\n".join(sandbox.install),
-        "TRAJEVO_SANDBOX_TIMEOUT": str(max(sandbox.timeout_s, 120.0)),
-        "PYTHONPATH": os.pathsep.join(py_paths),
-    }
-    return {"import_path": "leased_env:LeasedEnvironment"}, env
+    return RuntimeConfig(
+        backend="remote_ssh",
+        image=sandbox.image,
+        workdir=sandbox.workdir,
+        rest_api=rest_api,
+        ssh=ssh_cfg,
+        fast_init=dict(sandbox.fast_init or {}),
+        gateway_url=sandbox.gateway_url,
+        install_commands=tuple(sandbox.install),
+        skills_source=skills if skills.exists() else None,
+        prepare_timeout_sec=max(sandbox.timeout_s, 180.0),
+    )
 
 
 def read_trial(path: Path) -> dict:
+    """Interpret a trial directory's `result.json` + `verifier/reward-details.json`."""
     data = read_json(path / "result.json")
     error = data.get("exception_info") or {}
     kind = error.get("exception_type")
@@ -239,187 +238,215 @@ def read_trial(path: Path) -> dict:
     return {**base, "graded": True, "passed": passed, "score": score, "rewards": rewards}
 
 
+def _episode_to_trial_dict(episode: EpisodeResult, trial_dir: Path) -> dict:
+    """Persist standard `result.json` under `trial_dir` and return TrajEvo's verdict dict."""
+    exc_info = (
+        {"exception_type": episode.exception_type, "message": episode.exception_message or episode.verify.reason}
+        if episode.exception_type
+        else None
+    )
+    payload: dict = {
+        "session_id": episode.session_id,
+        "task_name": episode.task_name,
+        "mode": episode.mode,
+        "elapsed_s": episode.elapsed_sec,
+        "exception_info": exc_info,
+        "agent": {
+            "return_code": episode.agent.return_code,
+            "timed_out": episode.agent.timed_out,
+            "elapsed_s": episode.agent.elapsed_sec,
+            "claude_sessions": [str(p) for p in episode.agent.claude_sessions],
+        },
+        "verifier_result": {
+            "rewards": episode.verify.rewards,
+            "graded": episode.verify.graded,
+            "passed": episode.verify.passed,
+            "score": episode.verify.score,
+            "infra_error": episode.verify.infra_error,
+            "reason": episode.verify.reason,
+            "performance": episode.verify.performance,
+        },
+    }
+    write_json(trial_dir / "result.json", payload)
+
+    if episode.exception_type and episode.exception_type not in AGENT_FAILURES:
+        return {
+            "trial": str(trial_dir),
+            "exception": exc_info,
+            "graded": False,
+            "passed": False,
+            "score": None,
+            "problem": episode.exception_message or episode.verify.reason,
+        }
+    if episode.exception_type in AGENT_FAILURES and not episode.verify.graded:
+        return {
+            "trial": str(trial_dir),
+            "exception": exc_info,
+            "graded": True,
+            "passed": False,
+            "score": 0.0,
+        }
+    if not episode.verify.graded:
+        return {
+            "trial": str(trial_dir),
+            "exception": exc_info,
+            "graded": False,
+            "passed": False,
+            "score": None,
+            "problem": episode.verify.reason or "verifier did not grade the attempt",
+        }
+    out: dict = {
+        "trial": str(trial_dir),
+        "exception": None,
+        "graded": True,
+        "passed": episode.verify.passed,
+        "score": episode.verify.score,
+        "rewards": episode.verify.rewards,
+    }
+    if episode.verify.performance is not None:
+        out["performance"] = episode.verify.performance
+    return out
+
+
 class Harbor:
+    """Polar-backed task evaluation runner (drop-in replacement for the removed Harbor CLI)."""
+
     def __init__(self, store: Store, config: Config, deployment: Deployment):
         self.store, self.config, self.deployment = store, config, deployment
         self.retry_failed = False
 
     def environment_kind(self) -> str:
-        """Which kind of environment this run's jobs start: containers here, or ones a provider
-        starts for us. Both wait in the same queue; this only says which is which in a report."""
-        return "provider" if _sandbox_enabled(self.config.kernel.sandbox) else str(
-            self.config.harbor.environment.get("type", "docker"))
+        return "polar:remote_ssh" if _sandbox_enabled(self.config.kernel.sandbox) else "polar:docker"
 
     async def preflight(self) -> None:
+        """Verify `polar.runtime` from the `ProRL-Agent-Server` submodule is importable."""
         if getattr(self, "checked_version", False):
             return
-        version = (await run(self.config.harbor.command + ["--version"])).strip()
-        if version != self.config.harbor.version:
-            raise ConfigError(f"Harbor {self.config.harbor.version} required; found {version}")
+        try:
+            import polar.runtime  # noqa: F401
+        except ImportError as exc:
+            raise ConfigError(
+                "polar.runtime is unavailable; initialize submodule third_party/ProRL-Agent-Server "
+                "(git submodule update --init --recursive)"
+            ) from exc
         self.checked_version = True
 
     async def lint(self, task: Path) -> list[str]:
-        """Harbor's default static task rules; any finding makes the package invalid."""
-        ignore = [arg for rule in self.config.harbor.lint_ignore for arg in ("--ignore", rule)]
-        output = await run(self.config.harbor.command + ["lint", "--json", *ignore, str(task)],
-                           env=host_env(), separate_stderr=True, check=False, timeout=120)
-        try:
-            findings = json.loads(output)
-        except ValueError as exc:
-            raise RuntimeError(f"harbor lint reported no findings list: {output[-500:]}") from exc
-        problems = []
-        for finding in findings:
-            path = Path(finding.get("path") or task)
-            where = path.relative_to(task).as_posix() if path.is_relative_to(task) else path.name
-            line = f":{finding['line']}" if finding.get("line") else ""
-            problems.append(f"{finding['rule']} ({where}{line}): {finding['message']}")
-        return problems
+        """Static task validation (replaces external `harbor lint`)."""
+        return lint_task_package(task)
 
     def solver_env(self) -> dict[str, str]:
-        """Claude Code compacts the solver's context at the export limit, so a long run becomes several
-        segments of trainable length instead of one too long to keep."""
         role = self.config.role("solver")
-        window = {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(self.config.export.max_tokens)} if role.harness == "claude-code" else {}
+        window = (
+            {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(self.config.export.max_tokens)}
+            if role.harness == "claude-code"
+            else {}
+        )
         return {**window, **role.options.get("env", {})}
 
-    def agent(self, role_name: str, log_id: str) -> tuple[dict, dict]:
+    def model_endpoint(self, role_name: str, log_id: str) -> ModelEndpoint:
         role = self.config.role(role_name)
-        env = self.deployment.model_env(role_name, log_id)
-        key = f"TRAJEVO_{role_name.upper()}_KEY"
+        env = self.deployment.model_env(role_name, log_id, local=_sandbox_enabled(self.config.kernel.sandbox))
         anthropic = role.harness == "claude-code"
-        variable = "ANTHROPIC_API_KEY" if anthropic else "OPENAI_API_KEY"
-        base = "ANTHROPIC_BASE_URL" if anthropic else "OPENAI_BASE_URL"
-        return {"name": role.harness, "model_name": role.model, "base_url": env[base],
-                "model_api_key_name": key, "model_api_format": "anthropic_messages" if anthropic else "openai_responses",
-                "skip_model_parsing": True, "kwargs": {"version": HARNESS_VERSIONS[role.harness], **{k: v for k, v in role.options.items() if k != "env"}},
-                "env": {**(self.solver_env() if role_name == "solver" else role.options.get("env", {})), key: "${" + key + "}"}}, {key: env[variable]}
-
-    async def _wait_for(self, pid_file: Path, what: str) -> None:
-        """Wait for a detached Harbor command that an interrupted TrajEvo process left running, so its
-        paid work is collected instead of bought again. `harbor.timeout_s` bounds the wait."""
-        deadline = None if self.config.harbor.timeout_s is None else time.monotonic() + self.config.harbor.timeout_s
-        while True:
-            running = read_json(pid_file) if pid_file.exists() else {}
-            if not (running.get("running") and process_alive(running["pid"], running.get("created"))):
-                return
-            if deadline is not None and time.monotonic() >= deadline:
-                raise RuntimeError(f"{what} is still running; no second executor was started")
-            await asyncio.sleep(1)
+        key_var = "ANTHROPIC_API_KEY" if anthropic else "OPENAI_API_KEY"
+        base_var = "ANTHROPIC_BASE_URL" if anthropic else "OPENAI_BASE_URL"
+        extra_env = self.solver_env() if role_name == "solver" else dict(role.options.get("env", {}))
+        return ModelEndpoint(
+            model_name=role.model or self.config.model,
+            base_url=env[base_var],
+            api_key=env[key_var],
+            api_format="anthropic_messages" if anthropic else "openai_responses",
+            harness=role.harness,
+            env=extra_env,
+        )
 
     def _may_buy(self, what: str) -> None:
-        """Every paid launch, first attempts and retries alike, honours a requested stop."""
         if self.store.layout.stop.exists():
-            raise RuntimeError(f"production stop requested; no new Harbor {what} started")
+            raise RuntimeError(f"production stop requested; no new Polar {what} started")
 
-    def _archive(self, directory: Path, job_id: str) -> None:
-        history = self.store.layout.failed_trials / job_id / str(time.time_ns())
-        history.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(directory, history)
+    def _make_sandbox(self) -> KernelSandbox:
+        return KernelSandbox(build_runtime_config(self.config))
 
     async def job(self, key: str, task: Path, name: str, root: Path | None = None) -> dict:
-        """One native Harbor job of `task` (oracle, nop or the solver), its evidence under `root`
-        (the revision's evaluations by default)."""
+        """Run one task episode (`nop`, `oracle`, or `solver-NNN`) through `ascendc_sandbox` +
+        `polar.runtime` without invoking Harbor CLI. Finished jobs are reused without re-buying."""
         job_id = f"{key}-{name}"
         root = root or self.store.layout.evaluations / key
         directory = root / name
-        model_env = {}
-        agent = {"name": name} if name in ("oracle", "nop") else None
-        if agent is None:
-            agent, model_env = self.agent("solver", job_id)
-        judge_env = self.deployment.model_env("judge", job_id + "-judge")
-        environment, sandbox_env = leased_environment(self.config)
-        model_env.update(sandbox_env)
-        payload = {"job_name": name, "jobs_dir": str(root), "n_attempts": 1, "n_concurrent_trials": 1,
-            "retry": {"max_retries": self.config.harbor.retries}, "quiet": True,
-            "environment": environment,
-            "agents": [agent], "tasks": [{"path": str(task)}],
-            "verifier": {"env": {"LITELLM_DROP_PARAMS": "true", **self.config.role("judge").options.get("env", {}),
-                "ANTHROPIC_BASE_URL": judge_env["ANTHROPIC_BASE_URL"],
-                "ANTHROPIC_API_KEY": "${TRAJEVO_JUDGE_KEY}", "OPENAI_API_KEY": "${TRAJEVO_JUDGE_KEY}",
-                "OPENAI_BASE_URL": judge_env["OPENAI_BASE_URL"],
-                "REWARDKIT_JUDGE": self.config.role("judge").options.get("judge", "anthropic/" + self.config.role("judge").model),
-                "REWARDKIT_MODEL": self.config.role("judge").model}},
+        saved = root / f"{name}.json"
+
+        # Reuse an already-completed job result instead of paying for a second attempt.
+        if saved.is_file():
+            existing = read_json(saved)
+            if existing.get("graded") or not self.retry_failed:
+                return existing
+
+        self._may_buy("job")
+        mode = name if name in ("oracle", "nop") else "agent"
+        endpoint = self.model_endpoint("solver", job_id) if mode == "agent" else None
+        judge_env = self.deployment.model_env("judge", job_id + "-judge", local=_sandbox_enabled(self.config.kernel.sandbox))
+        judge_model = self.config.role("judge").model or self.config.model
+        verifier_env = {
+            "LITELLM_DROP_PARAMS": "true",
+            **{str(k): str(v) for k, v in self.config.role("judge").options.get("env", {}).items()},
+            "ANTHROPIC_BASE_URL": judge_env["ANTHROPIC_BASE_URL"],
+            "ANTHROPIC_API_KEY": judge_env["ANTHROPIC_API_KEY"],
+            "OPENAI_BASE_URL": judge_env["OPENAI_BASE_URL"],
+            "OPENAI_API_KEY": judge_env["OPENAI_API_KEY"],
+            "REWARDKIT_JUDGE": self.config.role("judge").options.get("judge", "anthropic/" + judge_model),
+            "REWARDKIT_MODEL": judge_model,
         }
-        model_env["TRAJEVO_JUDGE_KEY"] = judge_env["ANTHROPIC_API_KEY"]
-        control = self.store.layout.jobs / f"{job_id}.json"
-        write_json(control, payload)
-        logs = self.store.layout.job_logs
+
+        sandbox = self._make_sandbox()
         started = time.monotonic()
-        pid_file = control.with_suffix(".pid.json")
-        paid = {"env": host_env(model_env), "timeout": self.config.harbor.timeout_s, "pid_file": pid_file, "detach": True}
+        episode = await sandbox.run_episode(
+            task,
+            session_id=job_id,
+            work_dir=directory,
+            mode=mode,
+            model=endpoint,
+            verifier_env=verifier_env,
+        )
+        result = _episode_to_trial_dict(episode, directory)
 
-        def finished() -> bool:
-            return (directory / "result.json").exists() and bool(read_json(directory / "result.json").get("finished_at"))
+        # If the verifier hit an infrastructure error (`exit 2`), re-verify the already-collected
+        # artifacts up to `harbor.retries` times without re-running the paid agent.
+        if (
+            not result["graded"]
+            and episode.verify.infra_error
+            and episode.agent.artifacts_dir is not None
+            and episode.agent.artifacts_dir.is_dir()
+        ):
+            for retry_idx in range(1, max(self.config.harbor.retries, 0) + 1):
+                self._may_buy("regrade")
+                from ascendc_sandbox import load_task_package
+                task_pkg = load_task_package(task)
+                re_verify = await sandbox.verify(
+                    task_pkg,
+                    episode.agent.artifacts_dir,
+                    session_id=f"{job_id}-regrade-{retry_idx:03}",
+                    work_dir=root / f"{name}-regrade-{retry_idx:03}",
+                    verifier_env=verifier_env,
+                )
+                episode.verify = re_verify
+                result = _episode_to_trial_dict(episode, directory)
+                if result["graded"]:
+                    break
 
-        # A previous TrajEvo process may have left this job running, possibly still starting up.
-        await self._wait_for(pid_file, "Harbor job")
-        if directory.exists() and not finished():
-            if not pid_file.exists():
-                raise RuntimeError("unfinished Harbor job has no process evidence; inspect it before resuming")
-            if not finished():
-                if not list(directory.glob("*/config.json")):
-                    # Native CLI failed before any trial existed: resume pending work, not a second attempt.
-                    self._may_buy("job")
-                    await run(self.config.harbor.command + ["jobs", "resume", "-p", str(directory)],
-                              log=logs / f"{job_id}.resume.log", **paid)
-                elif self.retry_failed:
-                    # Its executor died mid-trial (stopped or killed); continuing authorizes buying it again.
-                    self._archive(directory, job_id)
-        if not directory.exists():
-            self._may_buy("job")
-            await run(self.config.harbor.command + ["run", "--config", str(control), "--yes"],
-                      log=logs / f"{job_id}.log", **paid)
-        paths = sorted(p.parent for p in directory.glob("*/result.json"))
-        if not (directory / "result.json").exists() or len(paths) != 1:
-            raise RuntimeError(f"incomplete Harbor job: {directory}; no implicit second paid attempt "
-                               "(continuing the run retries it)")
-        result = read_trial(paths[0])
-        kind = (result.get("exception") or {}).get("exception_type", "")
-        if self.retry_failed and not result["graded"] and kind and not any(x in kind for x in ("Verifier", "Reward")):
-            # Explicit operator resume authorizes a new attempt after a definite infrastructure error.
-            # Keep the native evidence that Harbor's error filter removes.
-            history = self.store.layout.failed_trials / job_id / str(time.time_ns())
-            shutil.copytree(paths[0], history)
-            self._may_buy("job")
-            await run(self.config.harbor.command + ["jobs", "resume", "-p", str(directory), "-f", kind],
-                      log=logs / f"{job_id}.resume.log", **paid)
-            paths = sorted(p.parent for p in directory.glob("*/result.json"))
-            if len(paths) != 1:
-                raise RuntimeError("native retry did not produce exactly one trial")
-            result = read_trial(paths[0])
-        regrades = sorted(root.glob(name + "-regrade-*"))
-        for previous in regrades:
-            await self._wait_for(control.with_name(job_id + previous.name[len(name):] + ".pid.json"), "Harbor regrade")
-            trials = list(previous.glob("*/result.json"))
-            if len(trials) == 1 and (previous / "result.json").exists():
-                result = read_trial(trials[0].parent)
-        # `harbor.retries` regrades in total across restarts; an explicit continue authorizes one more.
-        for index in range(max(self.config.harbor.retries - len(regrades), int(self.retry_failed))):
-            kind = (result.get("exception") or {}).get("exception_type", "")
-            can_regrade = not result["graded"] and ("Verifier" in kind or "Reward" in kind or result.get("problem") == JUDGE_ERROR)
-            if not can_regrade:
-                break
-            regrade_name = f"{name}-regrade-{len(regrades) + index + 1:03}"
-            regrade = {**payload, "job_name": regrade_name,
-                       "source_jobs": [{"type": "local", "action": "regrade", "path": str(directory)}]}
-            regrade_config = control.with_name(job_id + f"-regrade-{len(regrades) + index + 1:03}.json")
-            write_json(regrade_config, regrade)
-            self._may_buy("regrade")
-            await run(self.config.harbor.command + ["run", "--config", str(regrade_config), "--yes"],
-                      log=logs / regrade_config.with_suffix(".log").name, **{**paid, "pid_file": regrade_config.with_suffix(".pid.json")})
-            trials = list((root / regrade_name).glob("*/result.json"))
-            if len(trials) != 1:
-                raise RuntimeError("native regrade did not produce one result")
-            result = read_trial(trials[0].parent)
-        base = f"http://127.0.0.1:{self.store.data['services']['gateway']['port']}"
-        if not await wait_drained(base, job_id):
-            return {**result, "graded": False, "problem": "model recording is still in flight"}
-        native = read_json(directory / "result.json")
-        elapsed = (datetime.fromisoformat(native["finished_at"]) - datetime.fromisoformat(native["started_at"])).total_seconds() if native.get("finished_at") and native.get("started_at") else time.monotonic() - started
-        result.update(log=str(self.store.layout.trial_calls / f"{job_id}.jsonl"),
-                      elapsed_s=round(elapsed, 3), job=str(directory))
+        gateway_port = (self.store.data.get("services", {}).get("gateway") or {}).get("port")
+        if gateway_port and mode == "agent":
+            base = f"http://127.0.0.1:{gateway_port}"
+            if not await wait_drained(base, job_id):
+                return {**result, "graded": False, "problem": "model recording is still in flight"}
+
+        elapsed = episode.elapsed_sec or round(time.monotonic() - started, 3)
+        result.update(
+            log=str(self.store.layout.trial_calls / f"{job_id}.jsonl"),
+            elapsed_s=elapsed,
+            job=str(directory),
+        )
         log = Path(result["log"])
         if log.is_file():
             result["record_sha256"] = hashlib.sha256(log.read_bytes()).hexdigest()
-        write_json(root / f"{name}.json", result)
+        write_json(saved, result)
         return result

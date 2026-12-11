@@ -13,7 +13,7 @@
 
 | 角色 | 在哪 | 要有什么 |
 | --- | --- | --- |
-| trajevo | 任意一台能 ssh 到环境的机器 | Python 3.11+、Harbor、`ssh`；**不需要** Docker，也不需要卡 |
+| trajevo | 任意一台能 ssh 到环境的机器 | Python 3.11+、`ssh`、子模块 `third_party/ProRL-Agent-Server` 与 `packages/ascendc-sandbox`；**不需要 Harbor**，也不需要本地 Docker 和卡 |
 | 环境 provider | 你那边的服务 | 按镜像起/停/销毁环境的 REST API，并告知 ssh 地址 |
 | 环境镜像 | provider 能起的镜像 | CANN 工具链、`torch_npu`、`python3`、`bash`、`tar`、`timeout`、能装 Claude Code 的 node |
 
@@ -70,25 +70,23 @@ kernel:
       - npm install -g @anthropic-ai/claude-code@2.1.153
 ```
 
-- **底层容器与 SSH 能力完全由 `third_party/ProRL-Agent-Server`（`justforyou16007/ProRL-Agent-Server` `feat/ascendc-rl-t2a-remote-ssh` 分支）子模块提供**：异步 REST 创建/停止/删除轮询与失败自动重建、SSH 反向隧道看门狗、断线 `rc=255` 传输重试、脱离终端的 `nohup setsid` 长命令断线续等，以及 `fast_init` 复用容器池全部复用 `polar.runtime.RemoteSshRuntime`，`resources/harbor/leased_env.py` 只保留极薄的 Harbor 适配壳。
+- **零 Harbor 依赖，SFT 与 RL 共用独立包 `packages/ascendc-sandbox`**：采样、初始化、源码收集与独立验证器执行全部抽到独立子包 `packages/ascendc-sandbox`（基于 `third_party/ProRL-Agent-Server` 的 `polar.runtime`，支持 `remote_ssh` 和 `docker` 两种后端），TrajEvo 直接调用它替代了原有 Harbor CLI；RL 训练框架也可独立 `pip install -e packages/ascendc-sandbox` 直接复用同一套沙箱（用法见 [packages/ascendc-sandbox/README.md](../packages/ascendc-sandbox/README.md)）。
 - **克隆/更新仓库后请拉取子模块**：`git submodule update --init --recursive`。
 - **REST API 适配位置**：全部接口路径与字段解析集中在子模块的 `third_party/ProRL-Agent-Server/src/polar/runtime/rest_client.py`（也可通过 `kernel.sandbox.rest_api` 直接在配置里覆盖）。
 - `install` 里的命令**每个环境都跑**。把 Claude Code 装在这里而不是烤进镜像，是因为这次运行记录的是哪个版本，就得是哪个版本。
-- 没配 `url`（且未启用带预创建容器的 `fast_init`）时这条路整个不启用，Harbor 照旧用它自己的 Docker。
+- 没配 `url`（且未启用带预创建容器的 `fast_init`）时自动使用 `polar.runtime` 的本地 `docker` 后端。
 
 ### 其余
 
 ```yaml
 harbor:
   approved_images: [trajevo-runtime:24.04, cann:8.5.2]   # 环境镜像也要在这里
-  concurrency: 2                # 同时跑几道题
+  concurrency: 4                # 同时跑几道题
 review:
   enabled: false                # 题是固定的，没有可审的
 ```
 
-**`harbor.concurrency` 是作业队列的长度**，本机 docker 容器和 provider 起的环境都在这同一条队列里——两者抢的是同一批机器，分成两个上限的话各自都满足、加起来却是机器数的两倍。
-
-按**容器数**算的话要注意：一个作业峰值占两个容器。Harbor 在验证阶段才停掉 agent 环境，所以独立验证器起来的时候 agent 环境还活着。provider 能同时给 8 个环境，就设 `concurrency: 4`。
+**`harbor.concurrency` 是作业并发槽数**（配置键名沿用兼容）。`ascendc-sandbox` 在拉起独立验证容器前会**先释放采样容器**，因此单个作业峰值只占 **1 个容器**（不再像旧 Harbor 那样峰值占 2 个容器）。provider 能同时给 8 个环境，就可以设 `concurrency: 8`。
 
 `trajevo status` 的 `harbor_queue` 和运行概况里能看到队列里有什么、各是哪种环境。
 

@@ -1,51 +1,62 @@
-"""Tests for the Harbor `LeasedEnvironment` adapter backed by `polar.runtime.RemoteSshRuntime`
-(`third_party/ProRL-Agent-Server` git submodule)."""
+"""Tests for the standalone `ascendc-sandbox` package and its Polar (`ProRL-Agent-Server`)
+integration replacing Harbor in TrajEvo."""
 from __future__ import annotations
 
 import ast
 import asyncio
-import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
 import sys
-import types
 
 from conftest import config
 
-from trajevo.evaluation.harbor import leased_environment
+from trajevo.evaluation.harbor import Harbor, build_runtime_config
+from ascendc_sandbox import (
+    KernelSandbox,
+    ModelEndpoint,
+    RuntimeConfig,
+    lint_task_package,
+    load_task_package,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-LEASED = REPO_ROOT / "src/trajevo/resources/harbor/leased_env.py"
-POLAR_SRC = REPO_ROOT / "third_party/ProRL-Agent-Server/src"
+SANDBOX_PKG = REPO_ROOT / "packages/ascendc-sandbox/src/ascendc_sandbox"
 
 
 def provider(**sandbox):
     return config(kernel={"sandbox": {"url": "https://sandbox.invalid/api", "image": "cann:8", **sandbox}})
 
 
-def test_without_a_provider_harbor_keeps_its_own_docker():
-    spec, env = leased_environment(config())
-    assert spec == {"type": "docker"} and env == {}
+def test_ascendc_sandbox_package_is_independent_of_trajevo_and_harbor():
+    """`ascendc-sandbox` must be independently pip-installable by RL trainers with zero imports
+    from `trajevo` or `harbor`."""
+    for py_file in sorted(SANDBOX_PKG.glob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported |= {alias.name.split(".")[0] for alias in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                imported.add(node.module.split(".")[0])
+        assert "trajevo" not in imported, f"{py_file.name} must not import trajevo"
+        assert "harbor" not in imported, f"{py_file.name} must not import harbor"
 
 
-def test_harbor_is_pointed_at_leased_env_and_polar_submodule_src():
-    spec, env = leased_environment(provider())
-    assert spec == {"import_path": "leased_env:LeasedEnvironment"}
-    py_paths = env["PYTHONPATH"].split(os.pathsep)
-    assert str(LEASED.parent) in py_paths
-    assert str(POLAR_SRC) in py_paths
+def test_build_runtime_config_switches_between_docker_and_polar_remote_ssh(tmp_path):
+    # Default (no sandbox URL / no fast_init containers) -> local polar Docker backend
+    docker_cfg = build_runtime_config(config())
+    assert docker_cfg.backend == "docker"
 
-
-def test_settings_translate_to_polar_runtime_kwargs(tmp_path):
+    # Remote REST + SSH + fast_init -> polar remote_ssh backend
     key = tmp_path / "npu.pem"
     key.write_text("-----BEGIN PRIVATE KEY-----\n", encoding="utf-8")
-    _, env = leased_environment(
+    remote_cfg = build_runtime_config(
         provider(
             key=str(key),
             token="secret-token",
-            install=["npm i -g @anthropic-ai/claude-code@2.1.153", "node --version"],
+            install=["npm i -g @anthropic-ai/claude-code@2.1.153"],
             ssh_options=["-o", "StrictHostKeyChecking=accept-new"],
             create_fields={"pool": "ascend-910b"},
             reverse_tunnel_enabled=True,
@@ -54,184 +65,194 @@ def test_settings_translate_to_polar_runtime_kwargs(tmp_path):
             fast_init={
                 "enabled": True,
                 "pool_size": 2,
-                "containers": [
-                    {"container_id": "pre-1", "host": "10.0.0.1", "port": 2222, "user": "root"},
-                ],
+                "containers": [{"container_id": "pre-1", "host": "10.0.0.1", "port": 2222}],
             },
         )
     )
-    polar_kwargs = json.loads(env["TRAJEVO_POLAR_RUNTIME_KWARGS"])
-    assert polar_kwargs["rest_api"]["base_url"] == "https://sandbox.invalid/api"
-    assert polar_kwargs["rest_api"]["auth_token"] == "secret-token"
-    assert polar_kwargs["rest_api"]["create_extra_payload"] == {"pool": "ascend-910b"}
-    assert polar_kwargs["rest_api"]["start_timeout_sec"] == 900.0
-    assert polar_kwargs["rest_api"]["stop_timeout_sec"] == 600.0
-    assert polar_kwargs["rest_api"]["delete_timeout_sec"] == 600.0
-    assert polar_kwargs["rest_api"]["create_max_attempts"] == 3
+    assert remote_cfg.backend == "remote_ssh"
+    kwargs = remote_cfg.to_polar_kwargs()
+    assert kwargs["rest_api"]["base_url"] == "https://sandbox.invalid/api"
+    assert kwargs["rest_api"]["auth_token"] == "secret-token"
+    assert kwargs["rest_api"]["create_extra_payload"] == {"pool": "ascend-910b"}
+    assert kwargs["rest_api"]["start_timeout_sec"] == 900.0
+    assert kwargs["ssh"]["pem_path"] == str(key)
+    assert kwargs["ssh"]["reverse_tunnel_enabled"] is True
+    assert kwargs["ssh"]["tunnel_remote_port"] == 18100
+    assert kwargs["ssh"]["exec_detached"] is True
+    assert "StrictHostKeyChecking=accept-new" in kwargs["ssh"]["extra_ssh_options"]
+    assert kwargs["gateway_url"] == "http://127.0.0.1:8200"
+    assert kwargs["fast_init"]["enabled"] is True and kwargs["fast_init"]["pool_size"] == 2
+    assert remote_cfg.install_commands == ("npm i -g @anthropic-ai/claude-code@2.1.153",)
 
-    assert polar_kwargs["ssh"]["pem_path"] == str(key)
-    assert polar_kwargs["ssh"]["reverse_tunnel_enabled"] is True
-    assert polar_kwargs["ssh"]["tunnel_remote_port"] == 18100
-    assert polar_kwargs["ssh"]["exec_detached"] is True
-    assert "StrictHostKeyChecking=accept-new" in polar_kwargs["ssh"]["extra_ssh_options"]
-    assert polar_kwargs["gateway_url"] == "http://127.0.0.1:8200"
-    assert polar_kwargs["fast_init"]["enabled"] is True
-    assert polar_kwargs["fast_init"]["pool_size"] == 2
-    assert env["TRAJEVO_SANDBOX_IMAGE"] == "cann:8"
-    assert env["TRAJEVO_SANDBOX_INSTALL"].splitlines() == [
-        "npm i -g @anthropic-ai/claude-code@2.1.153",
-        "node --version",
-    ]
-
-
-def test_fast_init_static_containers_enables_leased_environment_without_rest_url(tmp_path):
-    key = tmp_path / "npu.pem"
-    key.write_text("-----BEGIN PRIVATE KEY-----\n", encoding="utf-8")
-    cfg = config(
-        kernel={
-            "sandbox": {
-                "image": "cann:8",
-                "key": str(key),
-                "fast_init": {
-                    "enabled": True,
-                    "containers": [{"container_id": "pre-1", "host": "10.0.0.10", "port": 22}],
-                },
+    # Pre-created static containers without REST URL also select remote_ssh
+    static_cfg = build_runtime_config(
+        config(
+            kernel={
+                "sandbox": {
+                    "image": "cann:8",
+                    "key": str(key),
+                    "fast_init": {
+                        "enabled": True,
+                        "containers": [{"container_id": "pre-1", "host": "10.0.0.10", "port": 22}],
+                    },
+                }
             }
-        }
+        )
     )
-    spec, env = leased_environment(cfg)
-    assert spec == {"import_path": "leased_env:LeasedEnvironment"}
-    polar_kwargs = json.loads(env["TRAJEVO_POLAR_RUNTIME_KWARGS"])
-    assert polar_kwargs["fast_init"]["enabled"] is True
-    assert polar_kwargs["fast_init"]["containers"][0]["host"] == "10.0.0.10"
+    assert static_cfg.backend == "remote_ssh"
 
 
-def test_leased_env_delegates_all_http_and_ssh_to_polar_runtime():
-    """`leased_env.py` must import only stdlib, `harbor`, and `polar` (never `trajevo`), and
-    contain zero direct `urllib`/`ssh` transport logic of its own."""
-    source = LEASED.read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    imported = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported |= {alias.name.split(".")[0] for alias in node.names}
-        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-            imported.add(node.module.split(".")[0])
-    assert "trajevo" not in imported
-    assert "polar" in imported
-    outside = imported - set(sys.stdlib_module_names) - {"harbor", "polar"}
-    assert not outside, f"only stdlib, harbor, and polar: {sorted(outside)}"
-    assert "urllib" not in imported
-    assert "urlopen" not in source
+def _make_sample_task(root: Path) -> Path:
+    task = root / "10_Relu"
+    (task / "environment").mkdir(parents=True)
+    (task / "tests").mkdir(parents=True)
+    (task / "task.toml").write_text(
+        'schema_version = "1.4"\n'
+        "[agent]\ntimeout_sec = 60\n"
+        '[environment]\ndocker_image = "cann:8"\n'
+        '[verifier]\nenvironment_mode = "separate"\ntimeout_sec = 60\n'
+        '[verifier.environment]\ndocker_image = "cann:8"\n',
+        encoding="utf-8",
+    )
+    (task / "instruction.md").write_text("Generate AscendC kernel for ReLU.\n", encoding="utf-8")
+    (task / "environment/CLAUDE.md").write_text("# Ascend C\n", encoding="utf-8")
+    (task / "environment/model.py").write_text("class Model: pass\n", encoding="utf-8")
+    (task / "tests/test.sh").write_text(
+        "#!/bin/bash\n"
+        "set -e\n"
+        'ART="${TRAJEVO_ARTIFACTS:-/logs/artifacts}"\n'
+        'VER="${TRAJEVO_VERIFIER_DIR:-/logs/verifier}"\n'
+        'if [ -f "$ART/model_new_ascendc.py" ] && [ -f "$ART/kernel/op.cpp" ]; then\n'
+        '  echo \'{"task_completed_correctly": 1, "partial_credit": 1.0}\' > "$VER/reward.json"\n'
+        '  echo \'{"passed": true, "reason": "ok", "performance": {"geomean_speedup": 1.65}}\' > "$VER/reward-details.json"\n'
+        "else\n"
+        '  echo \'{"task_completed_correctly": 0, "partial_credit": 0.0}\' > "$VER/reward.json"\n'
+        '  echo \'{"passed": false, "reason": "missing kernel"}\' > "$VER/reward-details.json"\n'
+        "fi\n",
+        encoding="utf-8",
+    )
+    return task
 
 
-def _load_leased_module(monkeypatch, name: str):
-    fake_harbor = types.ModuleType("harbor")
-    fake_envs = types.ModuleType("harbor.environments")
-    fake_base = types.ModuleType("harbor.environments.base")
-
-    class ExecResult:
-        def __init__(self, stdout: str = "", stderr: str = "", return_code: int = 0):
-            self.stdout, self.stderr, self.return_code = stdout, stderr, return_code
-
-    class BaseEnvironment:
-        def __init__(self, environment_dir: Path, environment_name: str, docker_image: str):
-            self.environment_dir = environment_dir
-            self.environment_name = environment_name
-            self.task_env_config = types.SimpleNamespace(docker_image=docker_image, workdir=None)
-            self._enable_environment_dir_upload = True
-
-        async def _upload_environment_dir_after_start(self) -> None:
-            if self._enable_environment_dir_upload and self.environment_dir.is_dir():
-                res = await self.exec("pwd")
-                await self.upload_dir(self.environment_dir, res.stdout.strip())
-
-    fake_base.BaseEnvironment = BaseEnvironment
-    fake_base.ExecResult = ExecResult
-    monkeypatch.setitem(sys.modules, "harbor", fake_harbor)
-    monkeypatch.setitem(sys.modules, "harbor.environments", fake_envs)
-    monkeypatch.setitem(sys.modules, "harbor.environments.base", fake_base)
-
-    spec = importlib.util.spec_from_file_location(name, LEASED)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-async def test_leased_environment_builds_real_polar_remote_ssh_runtime_and_provisions_workspace(
+async def test_kernel_sandbox_full_episode_agent_and_separate_verifier_on_polar_runtime(
     tmp_path, monkeypatch
 ):
-    """End-to-end integration test with real `polar.runtime.RemoteSshRuntime` constructed via
-    `create_runtime` from the `third_party/ProRL-Agent-Server` submodule:
-    - Verifies `LeasedEnvironment` instantiates real `RemoteSshRuntime` with parsed `RestApiConfig`,
-      `SshRuntimeConfig`, and `FastInitPoolConfig`.
-    - Stubs only the remote execution/file-transfer boundary on that `RemoteSshRuntime` instance
-      to verify workspace preparation, `.cannbot/skills/` provisioning (zero `.claude/skills/`),
-      relative artifact download, and `stop()` delegation."""
-    mod = _load_leased_module(monkeypatch, "leased_env_polar_e2e")
+    """End-to-end test of `KernelSandbox.run_episode()` using real `polar.runtime.RemoteSshRuntime`
+    instantiation (with local fs transport bound to two isolated container root dirs: one for agent,
+    one for verifier):
+    1. `nop` mode fails verification (`passed=False`, `graded=True`).
+    2. `agent` mode provisions `.cannbot/skills/` (zero `.claude/skills/`), runs agent with
+       reverse-tunnel `gateway_url_override`, collects pure sources & native Claude `.jsonl`
+       transcripts, stops the agent container BEFORE launching the separate verifier container,
+       and returns structured `VerifyResult` with `geomean_speedup=1.65`."""
+    from polar.runtime import ExecResult as PolarExecResult, RemoteSshRuntime
+
+    task_dir = _make_sample_task(tmp_path)
+    assert lint_task_package(task_dir) == []
+    pkg = load_task_package(task_dir)
+    assert pkg.separate_verifier is True
 
     pem = tmp_path / "id.pem"
     pem.write_text("-----BEGIN PRIVATE KEY-----\nfake\n-----END PRIVATE KEY-----\n", encoding="utf-8")
-    remote_home = tmp_path / "remote_home"
-    remote_home.mkdir()
-    task_env = tmp_path / "task_environment"
-    task_env.mkdir()
-    (task_env / "CLAUDE.md").write_text("# Ascend C\n", encoding="utf-8")
-    (task_env / "model.py").write_text("class Model: pass\n", encoding="utf-8")
-
     skills_src = tmp_path / "cannbot-skills"
     (skills_src / "ops/npu-arch").mkdir(parents=True)
     (skills_src / "ops/npu-arch/SKILL.md").write_text("# npu-arch\n", encoding="utf-8")
-    (skills_src / "community/ops/tilelang2ascend-translator/scripts").mkdir(parents=True)
-    (skills_src / "community/ops/tilelang2ascend-translator/SKILL.md").write_text("# tr\n", encoding="utf-8")
     (skills_src / "community/ops/tilelang2ascend-case-simplifier").mkdir(parents=True)
     (skills_src / "community/ops/tilelang2ascend-case-simplifier/SKILL.md").write_text("bad\n", encoding="utf-8")
 
-    polar_kwargs = {
-        "rest_api": {
-            "base_url": "https://sandbox.invalid/api",
-            "auth_token": "tok",
-            "start_timeout_sec": 900.0,
-            "create_max_attempts": 3,
-        },
-        "ssh": {
-            "pem_path": str(pem),
-            "user": "root",
-            "reverse_tunnel_enabled": False,
-            "exec_detached": True,
-        },
-    }
-    monkeypatch.setenv("TRAJEVO_POLAR_RUNTIME_KWARGS", json.dumps(polar_kwargs))
-    monkeypatch.setenv("TRAJEVO_SANDBOX_WORKDIR", "~/workspace")
-    monkeypatch.setenv("TRAJEVO_SANDBOX_SKILLS", str(skills_src))
+    # Fake `claude` binary in PATH that writes deliverables & a native session jsonl transcript.
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_claude = fake_bin / "claude"
+    fake_claude.write_text(
+        "#!/bin/bash\n"
+        "set -e\n"
+        'echo "BASE=$ANTHROPIC_BASE_URL MODEL=$ANTHROPIC_MODEL"\n'
+        "mkdir -p 10_Relu/kernel 10_Relu/kernel/build \"$HOME/.claude/projects/demo\"\n"
+        'echo "class ModelNew: pass" > 10_Relu/model_new_ascendc.py\n'
+        'echo "// ascendc kernel" > 10_Relu/kernel/op.cpp\n'
+        'echo "build artifact" > 10_Relu/kernel/build/ignore.so\n'
+        'echo \'{"type":"assistant","message":"done"}\' > "$HOME/.claude/projects/demo/session.jsonl"\n',
+        encoding="utf-8",
+    )
+    fake_claude.chmod(0o755)
 
-    env_obj = mod.LeasedEnvironment(task_env, "trial-polar-1", "cann:8")
+    sandbox = KernelSandbox(
+        RuntimeConfig(
+            backend="remote_ssh",
+            image="cann:8",
+            workdir=str(tmp_path / "container_ws"),
+            rest_api={"base_url": "https://sandbox.invalid/api", "auth_token": "tok"},
+            ssh={
+                "pem_path": str(pem),
+                "user": "root",
+                "reverse_tunnel_enabled": True,
+                "tunnel_remote_port": 18100,
+                "exec_detached": True,
+            },
+            skills_source=skills_src,
+        )
+    )
 
-    # Build the real `polar.runtime.RemoteSshRuntime` and wire its transport methods to local fs.
-    real_build = env_obj._build_runtime
-    lifecycle_events: list[str] = []
+    events: list[tuple[str, str]] = []
+    real_create = sandbox._create_polar_runtime
 
-    def build_and_attach_local_transport(image: str):
-        rt = real_build(image)
-        assert isinstance(rt, mod.RemoteSshRuntime)
-        assert rt._rest_config.base_url == "https://sandbox.invalid/api"
-        assert rt._rest_config.create_max_attempts == 3
-        assert rt._ssh_config.pem_path == str(pem)
-        assert rt._ssh_config.exec_detached is True
+    def create_local_backed_polar(*, image, session_id, session_dir, gateway_url_override=None):
+        rt = real_create(
+            image=image,
+            session_id=session_id,
+            session_dir=session_dir,
+            gateway_url_override=gateway_url_override,
+        )
+        assert isinstance(rt, RemoteSshRuntime)
+        assert rt.gateway_url_override == "http://127.0.0.1:18100"
+
+        # Each runtime gets its own isolated simulated container filesystem (HOME, /logs, /tests).
+        croot = tmp_path / f"ctr_{session_id}"
+        chome = croot / "home"
+        chome.mkdir(parents=True, exist_ok=True)
+        clogs = croot / "logs"
+        ctests = croot / "tests"
+        cws = croot / "ws"
+
+        def _rewrite(cmd: str) -> str:
+            import re
+            out = cmd.replace(str(tmp_path / "container_ws"), str(cws))
+            out = re.sub(r"(?<![A-Za-z0-9_./-])/logs(?=[/\s\"']|$)", str(clogs), out)
+            out = re.sub(r"(?<![A-Za-z0-9_./-])/tests(?=[/\s\"']|$)", str(ctests), out)
+            return out
+
+        def _map_path(remote_path: str) -> Path:
+            p = remote_path
+            if p.startswith(str(tmp_path / "container_ws")):
+                p = p.replace(str(tmp_path / "container_ws"), str(cws), 1)
+            elif p == "/logs/artifacts" or p.startswith("/logs/"):
+                p = p.replace("/logs", str(clogs), 1)
+            elif p == "/tests" or p.startswith("/tests/"):
+                p = p.replace("/tests", str(ctests), 1)
+            elif p.startswith("/tmp/trajevo_agent_logs"):
+                p = p.replace("/tmp/trajevo_agent_logs", str(croot / "tmp_agent_logs"), 1)
+            return Path(p)
 
         async def fake_start():
-            lifecycle_events.append("start")
+            events.append(("start", session_id))
 
         async def fake_stop():
-            lifecycle_events.append("stop")
+            events.append(("stop", session_id))
 
-        async def local_exec(command: str, *, cwd: str | None = None, env: dict[str, str] | None = None,
-                             timeout_sec: float | None = None):
-            from polar.runtime import ExecResult as PolarExecResult
-
-            proc_env = {**os.environ, "HOME": str(remote_home), **(env or {})}
-            full = f"cd {cwd} && {command}" if cwd and cwd != "/" else command
+        async def fake_exec(command: str, *, cwd: str | None = None, env: dict[str, str] | None = None,
+                            timeout_sec: float | None = None):
+            rewritten = _rewrite(command).replace("/tmp/trajevo_agent_logs", str(croot / "tmp_agent_logs"))
+            mapped_cwd = _map_path(cwd) if cwd and cwd != "/" else None
+            proc_env = {
+                **os.environ,
+                "HOME": str(chome),
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "TRAJEVO_ARTIFACTS": str(clogs / "artifacts"),
+                "TRAJEVO_VERIFIER_DIR": str(clogs / "verifier"),
+                **(env or {}),
+            }
+            full = f"cd {mapped_cwd} && {rewritten}" if mapped_cwd else rewritten
             proc = await asyncio.create_subprocess_exec(
                 "bash", "-c", full,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -244,13 +265,13 @@ async def test_leased_environment_builds_real_polar_remote_ssh_runtime_and_provi
                 return_code=proc.returncode or 0,
             )
 
-        async def local_upload_file(local_path: str, remote_path: str):
-            dst = Path(remote_path.replace("~", str(remote_home)))
+        async def fake_upload_file(local_path: str, remote_path: str):
+            dst = _map_path(remote_path)
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(local_path, dst)
 
-        async def local_upload_dir(local_path: str, remote_path: str):
-            dst = Path(remote_path.replace("~", str(remote_home)))
+        async def fake_upload_dir(local_path: str, remote_path: str):
+            dst = _map_path(remote_path)
             dst.mkdir(parents=True, exist_ok=True)
             for item in Path(local_path).rglob("*"):
                 rel = item.relative_to(local_path)
@@ -260,15 +281,12 @@ async def test_leased_environment_builds_real_polar_remote_ssh_runtime_and_provi
                     (dst / rel).parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(item, dst / rel)
 
-        async def local_download_file(remote_path: str, local_path: str):
-            src = Path(remote_path.replace("~", str(remote_home)))
-            Path(local_path).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, local_path)
-
-        async def local_download_dir(remote_path: str, local_path: str):
-            src = Path(remote_path.replace("~", str(remote_home)))
+        async def fake_download_dir(remote_path: str, local_path: str):
+            src = _map_path(remote_path)
             dst = Path(local_path)
             dst.mkdir(parents=True, exist_ok=True)
+            if not src.is_dir():
+                return
             for item in src.rglob("*"):
                 rel = item.relative_to(src)
                 if item.is_dir():
@@ -279,37 +297,55 @@ async def test_leased_environment_builds_real_polar_remote_ssh_runtime_and_provi
 
         monkeypatch.setattr(rt, "start", fake_start)
         monkeypatch.setattr(rt, "stop", fake_stop)
-        monkeypatch.setattr(rt, "exec", local_exec)
-        monkeypatch.setattr(rt, "upload_file", local_upload_file)
-        monkeypatch.setattr(rt, "upload_dir", local_upload_dir)
-        monkeypatch.setattr(rt, "download_file", local_download_file)
-        monkeypatch.setattr(rt, "download_dir", local_download_dir)
+        monkeypatch.setattr(rt, "exec", fake_exec)
+        monkeypatch.setattr(rt, "upload_file", fake_upload_file)
+        monkeypatch.setattr(rt, "upload_dir", fake_upload_dir)
+        monkeypatch.setattr(rt, "download_dir", fake_download_dir)
         return rt
 
-    monkeypatch.setattr(env_obj, "_build_runtime", build_and_attach_local_transport)
+    monkeypatch.setattr(sandbox, "_create_polar_runtime", create_local_backed_polar)
 
-    await env_obj.start(force_build=False)
-    ws = remote_home / "workspace"
-    assert env_obj.workdir() == str(ws)
-    assert lifecycle_events == ["start"]
-    assert (ws / "CLAUDE.md").is_file() and (ws / "model.py").is_file()
-    assert (ws / ".cannbot/skills/npu-arch/SKILL.md").is_file()
-    assert (ws / ".cannbot/skills/tilelang2ascend-translator/SKILL.md").is_file()
-    assert not (ws / ".claude/skills").exists()
-    assert not (remote_home / ".claude/skills").exists()
-    assert not (ws / ".cannbot/skills/tilelang2ascend-case-simplifier").exists()
+    # 1. nop episode must be graded and fail (score 0)
+    nop_ep = await sandbox.run_episode(
+        task_dir, session_id="ep-nop", work_dir=tmp_path / "run_nop", mode="nop"
+    )
+    assert nop_ep.graded is True
+    assert nop_ep.passed is False
+    assert nop_ep.verify.score == 0.0
 
-    # Relative artifact download resolves against `workdir()`
-    (ws / "model_new_ascendc.py").write_text("class ModelNew: pass\n", encoding="utf-8")
-    (ws / "kernel/op_host").mkdir(parents=True)
-    (ws / "kernel/op_host/op.cpp").write_text("// ok\n", encoding="utf-8")
-    collected_file = tmp_path / "collected/model_new_ascendc.py"
-    collected_dir = tmp_path / "collected/kernel"
-    await env_obj.download_file("model_new_ascendc.py", collected_file)
-    await env_obj.download_dir("kernel", collected_dir)
-    assert collected_file.read_text() == "class ModelNew: pass\n"
-    assert (collected_dir / "op_host/op.cpp").read_text() == "// ok\n"
-
-    await env_obj.stop(delete=True)
-    assert lifecycle_events == ["start", "stop"]
-    assert env_obj.runtime is None
+    # 2. agent episode succeeds end-to-end across two sequential isolated containers
+    events.clear()
+    ep = await sandbox.run_episode(
+        task_dir,
+        session_id="ep-agent",
+        work_dir=tmp_path / "run_agent",
+        mode="agent",
+        model=ModelEndpoint(
+            model_name="qwen3-coder",
+            base_url="http://127.0.0.1:8200",
+            api_key="rl-token",
+            harness="claude-code",
+        ),
+    )
+    assert ep.graded is True and ep.passed is True
+    assert ep.verify.score == 1.0
+    assert ep.verify.performance == {"geomean_speedup": 1.65}
+    # Reverse tunnel override was applied to in-container ANTHROPIC_BASE_URL
+    assert "BASE=http://127.0.0.1:18100" in ep.agent.stdout
+    # Pure sources collected (build/ excluded) and native Claude session jsonl pulled
+    assert (ep.work_dir / "artifacts/model_new_ascendc.py").is_file()
+    assert (ep.work_dir / "artifacts/kernel/op.cpp").is_file()
+    assert not (ep.work_dir / "artifacts/kernel/build").exists()
+    assert len(ep.agent.claude_sessions) == 1
+    # Skills provisioned under .cannbot/skills/ only, never .claude/skills/
+    agent_ws = tmp_path / "ctr_ep-agent/ws"
+    assert (agent_ws / ".cannbot/skills/npu-arch/SKILL.md").is_file()
+    assert not (agent_ws / ".claude/skills").exists()
+    assert not (agent_ws / ".cannbot/skills/tilelang2ascend-case-simplifier").exists()
+    # Agent container was stopped BEFORE separate verifier container started (peak = 1 container)
+    assert events == [
+        ("start", "ep-agent"),
+        ("stop", "ep-agent"),
+        ("start", "ep-agent-eval"),
+        ("stop", "ep-agent-eval"),
+    ]

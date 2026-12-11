@@ -104,24 +104,32 @@ def test_native_task_rejects_host_mount_escape(tmp_path):
 
 
 async def test_native_harbor_completed_job_is_not_purchased_twice(tmp_path, monkeypatch):
+    from ascendc_sandbox import AgentRunResult, EpisodeResult, VerifyResult
+
     store, config = store_at(tmp_path)
     deployment = Deployment(store, config)
     adapter = Harbor(store, config, deployment)
     calls = []
 
-    async def native(argv, **kwargs):
-        calls.append(argv)
-        payload = read_json(Path(argv[argv.index("--config") + 1]))
-        assert "upstream-private-key" not in json.dumps(payload)
-        job = Path(payload["jobs_dir"]) / payload["job_name"]
-        write_json(job / "result.json", {"finished_at": "done"})
-        write_json(job / "trial/result.json", {"verifier_result": {"rewards": {"task_completed_correctly": 1}}})
-        return ""
+    async def fake_run_episode(self, task_or_dir, *, session_id, work_dir, mode="agent", model=None, verifier_env=None, agent_timeout_sec=None):
+        calls.append((session_id, mode, model))
+        assert model is not None
+        assert "upstream-private-key" not in model.api_key
+        work_dir.mkdir(parents=True, exist_ok=True)
+        return EpisodeResult(
+            session_id=session_id,
+            task_name=Path(task_or_dir).name,
+            mode=mode,
+            agent=AgentRunResult(mode=mode, return_code=0, artifacts_dir=work_dir / "artifacts"),
+            verify=VerifyResult(graded=True, passed=True, score=1.0, rewards={"task_completed_correctly": 1.0}),
+            work_dir=work_dir,
+            elapsed_sec=1.2,
+        )
 
     async def drained(*args, **kwargs):
         return True
 
-    monkeypatch.setattr("trajevo.evaluation.harbor.run", native)
+    monkeypatch.setattr("ascendc_sandbox.KernelSandbox.run_episode", fake_run_episode)
     monkeypatch.setattr("trajevo.evaluation.harbor.wait_drained", drained)
     task = task_at(tmp_path / "task")
     assert (await adapter.job("key", task, "solver-001"))["passed"]
@@ -149,28 +157,43 @@ def test_responses_recording_keeps_tool_calls_and_restores_linked_history(tmp_pa
 
 
 async def test_native_regrade_reuses_saved_solver_artifacts(tmp_path, monkeypatch):
+    from ascendc_sandbox import AgentRunResult, EpisodeResult, VerifyResult
+
     store, config = store_at(tmp_path)
     adapter = Harbor(store, config, Deployment(store, config))
-    calls = []
-    async def native(argv, **kwargs):
-        payload = read_json(Path(argv[argv.index("--config") + 1]))
-        calls.append(payload)
-        job = Path(payload["jobs_dir"]) / payload["job_name"]
-        write_json(job / "result.json", {"finished_at": "done"})
-        result = ({"exception_info": {"exception_type": "RewardFileNotFoundError"}} if len(calls) == 1 else
-                  {"verifier_result": {"rewards": {"reward": 1}}})
-        write_json(job / "trial/result.json", result)
-        return ""
+    episode_calls = []
+    reverify_calls = []
+
+    async def fake_run_episode(self, task_or_dir, *, session_id, work_dir, mode="agent", model=None, verifier_env=None, agent_timeout_sec=None):
+        episode_calls.append(session_id)
+        artifacts = work_dir / "artifacts"
+        artifacts.mkdir(parents=True, exist_ok=True)
+        (artifacts / "model_new_ascendc.py").write_text("class ModelNew: pass\n", encoding="utf-8")
+        return EpisodeResult(
+            session_id=session_id,
+            task_name=Path(task_or_dir).name,
+            mode=mode,
+            agent=AgentRunResult(mode=mode, return_code=0, artifacts_dir=artifacts),
+            verify=VerifyResult(graded=False, passed=False, score=0.0, infra_error=True, reason="RewardFileNotFoundError"),
+            work_dir=work_dir,
+            elapsed_sec=2.0,
+        )
+
+    async def fake_verify(self, task, artifacts_dir, *, session_id, work_dir, verifier_env=None, existing_runtime=None, existing_workdir=None):
+        reverify_calls.append((session_id, artifacts_dir))
+        return VerifyResult(graded=True, passed=True, score=1.0, rewards={"reward": 1.0})
+
     async def drained(*args, **kwargs):
         return True
-    monkeypatch.setattr("trajevo.evaluation.harbor.run", native)
+
+    monkeypatch.setattr("ascendc_sandbox.KernelSandbox.run_episode", fake_run_episode)
+    monkeypatch.setattr("ascendc_sandbox.KernelSandbox.verify", fake_verify)
     monkeypatch.setattr("trajevo.evaluation.harbor.wait_drained", drained)
     result = await adapter.job("key", task_at(tmp_path / "task"), "solver-001")
-    assert result["passed"] and len(calls) == 2
-    assert calls[1]["source_jobs"][0]["action"] == "regrade"
-    assert calls[1]["source_jobs"][0]["path"].endswith("solver-001")
+    assert result["passed"] and len(episode_calls) == 1 and len(reverify_calls) == 1
+    assert "regrade" in reverify_calls[0][0]
     await adapter.job("key", tmp_path / "task", "solver-001")
-    assert len(calls) == 2
+    assert len(episode_calls) == 1 and len(reverify_calls) == 1
 
 
 def test_usage_report_keeps_provider_counters_and_unknown_price(tmp_path):
