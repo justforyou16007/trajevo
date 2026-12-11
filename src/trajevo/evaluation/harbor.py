@@ -108,39 +108,104 @@ def judge_error(value: object) -> bool:
     return any(judge_error(v) for v in value) if isinstance(value, list) else False
 
 
-def leased_environment(config: Config) -> tuple[dict, dict[str, str]]:
-    """How Harbor is told to start environments through the sandbox provider, and what that needs.
+def _polar_runtime_src() -> Path:
+    """Locate `third_party/ProRL-Agent-Server/src` beside the repository root so Harbor's external
+    process can import `polar.runtime` directly from the git submodule."""
+    return Path(__file__).resolve().parents[3] / "third_party/ProRL-Agent-Server/src"
 
-    Harbor runs in a process of its own, installed beside TrajEvo rather than inside it, so the
-    environment class reaches it as a file on the import path and its settings as variables. With
-    no provider configured this says nothing and Harbor keeps its own Docker."""
+
+def _sandbox_enabled(sandbox) -> bool:
+    return bool(
+        sandbox.url
+        or (sandbox.rest_api or {}).get("base_url")
+        or ((sandbox.fast_init or {}).get("enabled") and (sandbox.fast_init or {}).get("containers"))
+    )
+
+
+def leased_environment(config: Config) -> tuple[dict, dict[str, str]]:
+    """How Harbor is told to start remote environments via `polar.runtime.RemoteSshRuntime`
+    (`third_party/ProRL-Agent-Server` submodule).
+
+    Harbor runs in its own process, so `leased_env.py` and the submodule's `src/` are put on
+    `PYTHONPATH` and the full `RemoteSshRuntime` kwargs (`rest_api`, `ssh`, `fast_init`,
+    `gateway_url`) cross as JSON in `TRAJEVO_POLAR_RUNTIME_KWARGS`. With no remote sandbox
+    configured, Harbor keeps its own local Docker."""
     sandbox = config.kernel.sandbox
-    if not sandbox.url:
+    if not _sandbox_enabled(sandbox):
         return dict(config.harbor.environment), {}
     source = ASSETS / "harbor"
+    polar_src = _polar_runtime_src()
     skills = config.kernel.skills_dir or str(ASSETS / "kernel/cannbot/skills.tar.gz")
-    env = {"TRAJEVO_SANDBOX_URL": sandbox.url, "TRAJEVO_SANDBOX_IMAGE": sandbox.image,
-           "TRAJEVO_SANDBOX_WORKDIR": sandbox.workdir,
-           "TRAJEVO_SANDBOX_SKILLS": str(Path(skills).expanduser()),
-           "TRAJEVO_SANDBOX_SSH_OPTS": " ".join(sandbox.ssh_options),
-           "TRAJEVO_SANDBOX_SSH_ALIVE_INTERVAL": str(sandbox.ssh_keepalive_interval_s),
-           "TRAJEVO_SANDBOX_SSH_ALIVE_COUNT": str(sandbox.ssh_keepalive_count_max),
-           "TRAJEVO_SANDBOX_SSH_RETRIES": str(sandbox.ssh_retries),
-           "TRAJEVO_SANDBOX_SSH_RETRY_DELAY": str(sandbox.ssh_retry_delay_s),
-           "TRAJEVO_SANDBOX_EXEC_POLL": str(sandbox.exec_poll_interval_s),
-           "TRAJEVO_SANDBOX_REVERSE_TUNNELS": json.dumps(sandbox.reverse_tunnels),
-           "TRAJEVO_SANDBOX_INSTALL": "\n".join(sandbox.install),
-           "TRAJEVO_SANDBOX_CREATE": json.dumps(sandbox.create_fields),
-           "TRAJEVO_SANDBOX_TIMEOUT": str(sandbox.timeout_s),
-           "TRAJEVO_SANDBOX_READY": str(sandbox.ready_timeout_s),
-           "TRAJEVO_SANDBOX_DESTROY_TIMEOUT": str(sandbox.destroy_timeout_s),
-           "TRAJEVO_SANDBOX_POLL": str(sandbox.poll_interval_s),
-           "TRAJEVO_SANDBOX_CREATE_RETRIES": str(sandbox.create_retries),
-           "PYTHONPATH": os.pathsep.join(filter(None, [str(source), os.environ.get("PYTHONPATH", "")]))}
-    if sandbox.key:
-        env["TRAJEVO_SANDBOX_KEY"] = str(Path(sandbox.key).expanduser())
-    if sandbox.token is not None:
-        env["TRAJEVO_SANDBOX_TOKEN"] = sandbox.token.get_secret_value()
+
+    rest_api: dict = {
+        "base_url": sandbox.url,
+        "request_timeout_sec": sandbox.timeout_s,
+        "poll_interval_sec": sandbox.poll_interval_s,
+        "start_timeout_sec": sandbox.ready_timeout_s,
+        "stop_timeout_sec": sandbox.destroy_timeout_s,
+        "delete_timeout_sec": sandbox.destroy_timeout_s,
+        "create_max_attempts": sandbox.create_retries,
+        "create_extra_payload": dict(sandbox.create_fields),
+        **dict(sandbox.rest_api or {}),
+    }
+    if sandbox.token is not None and not rest_api.get("auth_token"):
+        rest_api["auth_token"] = sandbox.token.get_secret_value()
+
+    # Translate flat `-o Key=Val` pairs from legacy `ssh_options` into `extra_ssh_options` (`Key=Val`).
+    extra_ssh_opts: list[str] = []
+    tokens = list(sandbox.ssh_options)
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "-o" and idx + 1 < len(tokens):
+            extra_ssh_opts.append(tokens[idx + 1])
+            idx += 2
+        elif tok.startswith("-o") and len(tok) > 2:
+            extra_ssh_opts.append(tok[2:])
+            idx += 1
+        else:
+            extra_ssh_opts.append(tok)
+            idx += 1
+
+    ssh_cfg: dict = {
+        "user": sandbox.ssh_user,
+        "server_alive_interval_sec": sandbox.ssh_keepalive_interval_s,
+        "server_alive_count_max": sandbox.ssh_keepalive_count_max,
+        "ssh_retry_attempts": sandbox.ssh_retries,
+        "ssh_retry_backoff_sec": sandbox.ssh_retry_delay_s,
+        "reverse_tunnel_enabled": sandbox.reverse_tunnel_enabled,
+        "tunnel_remote_port": sandbox.tunnel_remote_port,
+        "exec_detached": True,
+        **({"extra_ssh_options": extra_ssh_opts} if extra_ssh_opts else {}),
+        **dict(sandbox.ssh or {}),
+    }
+    if sandbox.key and not ssh_cfg.get("pem_path"):
+        ssh_cfg["pem_path"] = str(Path(sandbox.key).expanduser())
+
+    runtime_kwargs: dict = {
+        "rest_api": rest_api,
+        "ssh": ssh_cfg,
+    }
+    if sandbox.fast_init:
+        runtime_kwargs["fast_init"] = dict(sandbox.fast_init)
+    if sandbox.gateway_url:
+        runtime_kwargs["gateway_url"] = sandbox.gateway_url
+
+    py_paths = [str(source)]
+    if polar_src.is_dir():
+        py_paths.append(str(polar_src))
+    if existing := os.environ.get("PYTHONPATH", ""):
+        py_paths.append(existing)
+
+    env = {
+        "TRAJEVO_POLAR_RUNTIME_KWARGS": json.dumps(runtime_kwargs),
+        "TRAJEVO_SANDBOX_IMAGE": sandbox.image,
+        "TRAJEVO_SANDBOX_WORKDIR": sandbox.workdir,
+        "TRAJEVO_SANDBOX_SKILLS": str(Path(skills).expanduser()),
+        "TRAJEVO_SANDBOX_INSTALL": "\n".join(sandbox.install),
+        "TRAJEVO_SANDBOX_TIMEOUT": str(max(sandbox.timeout_s, 120.0)),
+        "PYTHONPATH": os.pathsep.join(py_paths),
+    }
     return {"import_path": "leased_env:LeasedEnvironment"}, env
 
 
@@ -182,7 +247,7 @@ class Harbor:
     def environment_kind(self) -> str:
         """Which kind of environment this run's jobs start: containers here, or ones a provider
         starts for us. Both wait in the same queue; this only says which is which in a report."""
-        return "provider" if self.config.kernel.sandbox.url else str(
+        return "provider" if _sandbox_enabled(self.config.kernel.sandbox) else str(
             self.config.harbor.environment.get("type", "docker"))
 
     async def preflight(self) -> None:

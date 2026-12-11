@@ -39,31 +39,42 @@ kernel:
   bench_warmup: 30              # 测速预热轮数（与 vime-ascendc 单次分组 msprof 保持一致）
   bench_iters: 5                # 正式采集迭代轮数（每轮成对 EVENT_RECORD 取中位数，输入轮换池放在计时外）
   sandbox:
-    url: https://your-provider/api   # 起停环境的 REST API
+    url: https://your-provider/api   # 透传给 ProRL-Agent-Server (polar.runtime) 的 REST API base_url
     token: <令牌>
     image: cann:8.5.2                # 环境从这个镜像起（也要加进 harbor.approved_images）
-    workdir: ~/workspace             # 每次初始化都清空
+    workdir: /opt/workspace/agent_workdir
     key: ~/.ssh/env.pem              # 连环境用的私钥（PEM）
+    ssh_user: root
     ssh_options: ["-o", "StrictHostKeyChecking=accept-new"]
-    ssh_keepalive_interval_s: 30     # SSH 保活心跳间隔（秒），同时驱动后台常驻保活连接
-    ssh_keepalive_count_max: 10      # 连续无响应容忍次数（默认 10 次 = 5 分钟）
-    ssh_retries: 5                   # 短命令与文件传输遇到 SSH 瞬断 (rc=255) 时的自动重试次数
-    ssh_retry_delay_s: 3             # 重试与隧道重连的基础退避间隔（秒）
-    exec_poll_interval_s: 2          # 脱离终端的长命令状态轮询上限间隔（秒）
-    reverse_tunnels: []              # 可选：需看门狗守护的反向隧道列表，如 ["127.0.0.1:18100:127.0.0.1:8100"]
-    install:                         # 每个新环境都跑一遍
-      - npm install -g @anthropic-ai/claude-code@2.1.153
+    ssh_keepalive_interval_s: 15     # ServerAliveInterval（秒）
+    ssh_keepalive_count_max: 3       # ServerAliveCountMax
+    ssh_retries: 5                   # SSH 瞬断 (rc=255) 重试次数
+    ssh_retry_delay_s: 2             # 退避基数（秒）
+    reverse_tunnel_enabled: false    # 需要反向隧道时设为 true 并填 gateway_url
+    tunnel_remote_port: 18100
+    gateway_url: ""                  # 可选：指向本机网关地址供 ssh -R 反向转发
     ready_timeout_s: 900             # 异步创建轮询超时（默认 900s，适配 5-10 分钟拉起）
     destroy_timeout_s: 600           # 异步停止/销毁轮询超时（默认 600s）
     poll_interval_s: 5               # 状态轮询间隔（秒）
     create_retries: 3                # 创建失败或超时后的自动销毁重建次数
-    create_fields: {pool: ascend-910b}   # 原样透传给 create 调用
+    create_fields: {pool: ascend-910b}
+    # 以下三段直接透传给 submodule `polar.runtime.RemoteSshRuntime`（可按需精细覆盖）
+    rest_api: {}                     # 覆盖 create_path / status_path / ssh_info_path / stop_path / delete_path 等
+    ssh: {}                          # 覆盖 polar SshRuntimeConfig 任意字段
+    fast_init:                       # 可选：启用复用容器池模式（免每次 5-10 分钟重建）
+      enabled: false
+      pool_size: 4
+      acquire_timeout_sec: 7200
+      containers: []                 # 可填预创建容器列表 [{container_id, host, port, user, pem_path}]
+    install:                         # 每个新环境都跑一遍
+      - npm install -g @anthropic-ai/claude-code@2.1.153
 ```
 
-- **REST API 目前是 placeholder**（`resources/harbor/leased_env.py` 里的 `Provider` 类）：形状定了（`create` 返回一个能 ssh 到的地址、`destroy` 收回、`wait_ready` 等就绪），路径和 payload 是编的。换成真的只改那一个类。
+- **底层容器与 SSH 能力完全由 `third_party/ProRL-Agent-Server`（`justforyou16007/ProRL-Agent-Server` `feat/ascendc-rl-t2a-remote-ssh` 分支）子模块提供**：异步 REST 创建/停止/删除轮询与失败自动重建、SSH 反向隧道看门狗、断线 `rc=255` 传输重试、脱离终端的 `nohup setsid` 长命令断线续等，以及 `fast_init` 复用容器池全部复用 `polar.runtime.RemoteSshRuntime`，`resources/harbor/leased_env.py` 只保留极薄的 Harbor 适配壳。
+- **克隆/更新仓库后请拉取子模块**：`git submodule update --init --recursive`。
+- **REST API 适配位置**：全部接口路径与字段解析集中在子模块的 `third_party/ProRL-Agent-Server/src/polar/runtime/rest_client.py`（也可通过 `kernel.sandbox.rest_api` 直接在配置里覆盖）。
 - `install` 里的命令**每个环境都跑**。把 Claude Code 装在这里而不是烤进镜像，是因为这次运行记录的是哪个版本，就得是哪个版本。
-- ssh 不会向人要任何输入（`BatchMode` 固定开着，口令提示会把作业挂到超时）；ssh 自己的提示默认静音（`LogLevel=ERROR`），因为它和被执行命令共用错误流，而读那条流的人正在判断构建成没成。第一次连某台机器要么主机密钥已在 `known_hosts`，要么加上面那个 `ssh_options`。
-- 没配 `url` 时这条路整个不启用，Harbor 照旧用它自己的 Docker。
+- 没配 `url`（且未启用带预创建容器的 `fast_init`）时这条路整个不启用，Harbor 照旧用它自己的 Docker。
 
 ### 其余
 
@@ -289,10 +300,9 @@ flowchart LR
 
 | 症状 | 多半是 |
 | --- | --- |
-| `TRAJEVO_SANDBOX_URL is not set` | `kernel.sandbox.url` 没配，Harbor 不知道去哪起环境 |
-| `cannot reach the sandbox provider at ...` | provider 地址不对或没起；它是 placeholder，确认你那边接口已经替换 |
-| `the provider's reply names no id, host` | provider 的 create 回复缺字段；它必须给出一个能 ssh 到的地址 |
-| `... was not ready within 600s` | 环境起得慢，调 `kernel.sandbox.ready_timeout_s` |
+| `TRAJEVO_POLAR_RUNTIME_KWARGS is not set` | `kernel.sandbox.url`（或 `fast_init.containers`）没配，Harbor 没拿到 Polar 远端运行配置 |
+| `rest_client` 连接失败 / HTTP 4xx/5xx | REST 接口路径或认证头未对齐；检查 `kernel.sandbox.rest_api` 或子模块 `third_party/ProRL-Agent-Server/src/polar/runtime/rest_client.py` |
+| `remote_ssh failed to create container` | 容器拉起失败或超时，检查 `kernel.sandbox.ready_timeout_s` / `create_retries` |
 | `the workspace could not be emptied` / ssh 报错 | 私钥权限、主机密钥没认过、`workdir` 不可写 |
 | `the environment could not be prepared: npm ...` | `install` 里的命令在镜像里跑不通（node 没装、装不上网） |
 | `prebuilt image is not approved` | 环境镜像没进 `harbor.approved_images` |
@@ -304,5 +314,5 @@ flowchart LR
 ## 6. 现在还没有的
 
 - **出题**。这个版本只直采原题。下个版本给这种方向自己的 build 和 derive 派单：出新算子题、在通过的题上派生变体。
-- **provider 的 REST API 是 placeholder**。`resources/harbor/leased_env.py` 里的 `Provider` 类是唯一要替换的地方：三个调用，加一个通用的 `call`。
-- **环境的回收靠 Harbor 的生命周期**。Harbor 跑完一个作业会 `stop(delete=True)`，于是环境被销毁。Harbor 进程被强杀时，环境会留在 provider 那边，要靠 provider 自己的超时回收。
+- **REST API 平台适配位点**：集中在子模块 `third_party/ProRL-Agent-Server/src/polar/runtime/rest_client.py`（标有 `TODO(rest-api-adapt)`），也可直接通过 `kernel.sandbox.rest_api` 覆盖路径与字段。
+- **环境的回收靠 Harbor 的生命周期**（或 `fast_init` 复用池归还重置）。Harbor 进程被强杀时，标准模式下残留容器要靠平台侧超时回收。

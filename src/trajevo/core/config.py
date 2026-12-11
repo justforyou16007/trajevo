@@ -239,32 +239,37 @@ class LeakageConfig(Settings):
 
 
 class SandboxProviderSettings(Settings):
-    """The service that runs environments on the machines holding the accelerators. It starts them
-    from a Docker image and is asked over HTTP, so TrajEvo's own machine needs no Docker and no
-    device; files move over SSH to the address it hands back.
+    """Remote sandbox container settings forwarded to `polar.runtime.RemoteSshRuntime`
+    (`third_party/ProRL-Agent-Server` submodule).
 
-    Its API is a placeholder (`devices/provider.py`): the shape is settled, the endpoints are not."""
-    url: str = ""  # the provider's base URL; empty means no leased environments are configured
+    The submodule handles async REST lifecycle (create / poll / ssh_info / stop / delete +
+    recreate-on-failure), SSH+PEM disconnect recovery (reverse-tunnel watchdog, tar-stream retry,
+    detached `exec()`), and optional `fast_init` reusable container pooling."""
+    url: str = ""  # REST API base URL; empty (with no fast_init.containers) keeps Harbor's local Docker
     token: SecretStr | None = None
     image: str = ""  # the image environments are started from, when a task names none
-    workdir: str = "~/workspace"  # emptied and filled again for every environment
-    key: str | None = None  # private key (PEM) for reaching them over ssh
+    workdir: str = "/opt/workspace/agent_workdir"  # remote workspace inside the container
+    key: str | None = None  # private key (PEM) for reaching containers over ssh
+    ssh_user: str = "root"
     ssh_options: list[str] = Field(default_factory=list)
-    ssh_keepalive_interval_s: int = Field(default=30, ge=5)  # ServerAliveInterval + background heartbeat cadence
-    ssh_keepalive_count_max: int = Field(default=10, ge=1)  # ServerAliveCountMax before declaring dead
-    ssh_retries: int = Field(default=5, ge=1)  # retries on SSH transport drop (rc=255) for short commands & transfers
-    ssh_retry_delay_s: float = Field(default=3.0, gt=0)  # base backoff delay between SSH retries / tunnel reconnects
-    exec_poll_interval_s: float = Field(default=2.0, gt=0)  # max polling interval for detached remote exec jobs
-    # Optional SSH reverse tunnels (`-R <spec>`) kept alive by a watchdog, e.g. ["127.0.0.1:18100:127.0.0.1:8100"].
-    reverse_tunnels: list[str] = Field(default_factory=list)
-    timeout_s: float = Field(default=120, gt=0)  # one API call
-    ready_timeout_s: float = Field(default=900, gt=0)  # waiting for an async create (5-10 min) to become ready + SSH reachable
-    destroy_timeout_s: float = Field(default=600, gt=0)  # waiting for an async stop/destroy to finish
-    poll_interval_s: float = Field(default=5, gt=0)  # polling interval for async create / destroy status
-    create_retries: int = Field(default=3, ge=1)  # how many times to recreate the sandbox if async create fails/times out
-    create_fields: dict[str, Any] = Field(default_factory=dict)  # passed through to the create call
-    # The agent is installed into every environment, because one left over from an earlier task is
-    # not the version this run records against. Empty skips it (the image already holds it).
+    ssh_keepalive_interval_s: int = Field(default=15, ge=5)
+    ssh_keepalive_count_max: int = Field(default=3, ge=1)
+    ssh_retries: int = Field(default=5, ge=1)
+    ssh_retry_delay_s: float = Field(default=2.0, gt=0)
+    reverse_tunnel_enabled: bool = False
+    tunnel_remote_port: int = Field(default=18100, ge=1, le=65535)
+    gateway_url: str = ""  # optional Polar/TrajEvo gateway URL for SSH -R reverse tunnel
+    timeout_s: float = Field(default=30, gt=0)  # one REST API call
+    ready_timeout_s: float = Field(default=900, gt=0)  # async create status poll timeout
+    destroy_timeout_s: float = Field(default=600, gt=0)  # async stop/delete status poll timeout
+    poll_interval_s: float = Field(default=5, gt=0)
+    create_retries: int = Field(default=3, ge=1)
+    create_fields: dict[str, Any] = Field(default_factory=dict)  # merged into REST create payload
+    # Direct pass-through dicts for `polar.runtime.RemoteSshRuntime` (`rest_api`, `ssh`, `fast_init`).
+    rest_api: dict[str, Any] = Field(default_factory=dict)
+    ssh: dict[str, Any] = Field(default_factory=dict)
+    fast_init: dict[str, Any] = Field(default_factory=dict)
+    # Commands run in every started environment (e.g. installing the recorded Claude Code version).
     install: list[str] = Field(default_factory=list)
 
 
