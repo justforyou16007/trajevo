@@ -173,10 +173,10 @@ flowchart LR
         B1 -->|"通过"| B2 -->|"启动 nop"| B3
     end
 
-    subgraph S3["阶段三：远端 NPU 沙箱 A (采样)"]
+    subgraph S3["阶段三：远端 NPU 沙箱 A (单会话采样)"]
         direction LR
-        C1["7. 初始化沙箱 A<br/>清工作区 + 装 CC + 挂 Skills"]
-        C2["8. 主控+子代理开发<br/>(详见图 2，流量经 Gateway)"]
+        C1["7. 初始化沙箱 A<br/>清工作区 + 装 CC + 挂 .cannbot/ 本地文档"]
+        C2["8. 单主会话按需读文档开发<br/>(零子代理/零Hook，详见图 2)"]
         C3["9. 收集纯源码 &amp; 销毁 A<br/>model_new_ascendc.py + kernel/"]
         C1 -->|"工作区就绪"| C2 -->|"纯源码"| C3
     end
@@ -208,40 +208,40 @@ flowchart LR
     D4 -.->|"exit 2 基础设施故障：retrying() 重试"| B2
 ```
 
-### 图 2：沙箱 A 内部 Agent 采样与自动修复回环
+### 图 2：沙箱 A 内部单主会话分级读文档与修复回环
 
 ```mermaid
 flowchart LR
-    P0["Phase 0<br/>探测 SOC_VERSION &amp; 算子分流"]
-    P1["Phase 1<br/>复制 model.py+公开集 &amp; 初始化 kernel/"]
+    L0["极简 CLAUDE.md<br/>角色 + 入口路径 + 目标目录"]
+    L1["Read 一级工作流文档<br/>.cannbot/docs/ascendc-dev-workflow/SKILL.md"]
+    P0["Phase 0/1<br/>探测芯片 + 初始化 output_dir/kernel/"]
 
-    subgraph P3["Phase 3：设计表达 (双路径)"]
+    subgraph P2["Phase 2：按需读二级分支文档与 .cannbot/skills/ 手册"]
         direction LR
-        P3S["简单算子<br/>DESIGN / PLAN / WALKTHROUGH"]
-        P3C["复杂算子<br/>TileLang Block/Tile 设计 + 性能迭代"]
-        P3C -.->|"TileLang 失败重修 (≤5 轮) / 调优 (≤3 轮)"| P3C
+        P2S["分支 A：简单算子<br/>Read simple-op-path.md → 直写 AscendC"]
+        P2C["分支 B：复杂算子<br/>Read tilelang-path.md → TileLang + 泛化转译"]
+        P2C -.->|"TileLang 失败重修 / 调优"| P2C
     end
 
-    subgraph P4["Phase 4：AscendC 实现与三重门禁"]
+    subgraph P3["Phase 3：三重本地验证与排障闭环 (无 Hook)"]
         direction LR
-        P4G["编写 / 转译 kernel/ &amp; model_new_ascendc.py"]
-        G1["门禁 1：AST 防退化<br/>validate_ascendc_impl.py"]
-        G2["门禁 2：编译与初验<br/>evaluate_ascendc.sh (Hook 打标)"]
-        G3["门禁 3：严格精度<br/>verify_cannbench_precision.py"]
-        P4G --> G1 -->|"通过"| G2 -->|"通过"| G3
-        G1 -.->|"A 类：AST 退化 (a_retry ≤ 5)"| P4G
-        G2 -.->|"A 类：编译/崩溃 (a_retry ≤ 5)"| P4G
-        G2 -.->|"D 类：精度不匹配 → 主控重入子代理 (d_retry ≤ 12)"| P4G
-        G3 -.->|"D 类：MERE/MARE 超标 → 主控重入子代理 (D1≤7 + D2≤5)"| P4G
+        P3G["编写 / 修改 kernel/ &amp; model_new_ascendc.py"]
+        G1["1. AST 防退化<br/>eval/validate_ascendc_impl.py"]
+        G2["2. 编译与初验<br/>.cannbot/skills/.../evaluate_ascendc.sh"]
+        G3["3. CANN Bench 严格精度<br/>eval/verify_cannbench_precision.py"]
+        P3G --> G1 -->|"通过"| G2 -->|"通过"| G3
+        G1 -.->|"A 类退化 → 修复"| P3G
+        G2 -.->|"A/D 类 → Read debug-and-perf-loop.md"| P3G
+        G3 -.->|"D 类超标 → Read 精度排障手册"| P3G
     end
 
-    P5["Phase 5<br/>msprof --quick → performance.json"]
-    P7["Phase 7<br/>trace.md + 知识沉淀 + 同步源码至根目录"]
+    P4["Phase 4<br/>msprof --quick → performance.json + 同步源码至根目录"]
 
-    P0 --> P1
-    P1 -->|"Index/Gather/Scatter 等"| P3S --> P4G
-    P1 -->|"Elementwise/Norm/MatMul 等"| P3C --> P4G
-    G3 -->|"全部通过 (d_class_active=false)"| P5 --> P7
+    L0 --> L1 --> P0
+    P0 -->|"Index/Gather/Scatter 等"| P2S --> P3G
+    P0 -->|"Elementwise/Norm/MatMul 等"| P2C --> P3G
+    G3 -->|"全部通过"| P4
+    P4 -.->|"加速比不足 → Read ascendc-perf-optimize 优化并复验"| P3G
 ```
 
 ### 各阶段输入、动作与传输明细（复现清单）
@@ -250,18 +250,18 @@ flowchart LR
 | --- | --- | --- |
 | **1. 校验种子** | `kernel.operators()` 检查 `<id>_<Op>.py` 与 `.json` 成对存在、校验引用文件名不缺失、读取顶层 `type`（`compute` / `non_compute`） | `Operator` 元信息与种子文件路径 |
 | **1.5 架构筛选** | `kernel_screen.screen_operators()` 从 `cannbot-skills/ops/npu-arch` 读取目标芯片（默认 `A2`）规格，结合 `model.py` 与用例摘要调用 `judge` 模型筛除不支持或无加速价值的算子，结果缓存至 `.trajevo/kernel_screen/<arch>/` | 保留算子列表 + `filtered` 过滤清单 |
-| **2. 构造测试集** | `kernel_cases.py` 挑 3～5 条覆盖 `(dtype, rank)` 的干净种子为 `public_cases.json`；识别 `chunk(k)` 与偶数轴约束，扩展 1D～5D 非 512B 对齐尾块（≥50%）与 7 类值域并去重为 `prepared_cases.json`，按 `seed_digest` 缓存至 `.trajevo/kernel_cases/<op>/` | `suite_dir`（含公开集与全量集）+ `manifest` |
-| **3. 打包任务** | `kernel.package()` 生成 `task.toml`、`instruction.md`（写明目标架构与 `>1.2x` 加速比要求）、`environment/`（`model.py` + 公开集 + `validate_ascendc_impl.py` + `CLAUDE.md` + 子代理 + Hook）与 `tests/`（完整参考 + `prepared_cases.json` + `speedup.json` + 仓库内置 5 个判分脚本） | 原生 Harbor 任务目录 `tasks/<op>/` |
+| **2. 构造测试集** | `kernel_cases.py` 按 CANN Bench 2 的 7 类用途（`hotspot`/`shape`/`tail`/`dtype`/`attribute`/`boundary`/`throughput`）挑轻量化公开集（上限 7 条）与全量集（上限 30 条，保底大 shape 吞吐、7 类值域与非 512B 对齐尾块），按 `seed_digest` 缓存至 `.trajevo/kernel_cases/<op>/` | `suite_dir`（含公开集与全量集）+ `manifest` |
+| **3. 打包任务** | `kernel.package()` 生成 `task.toml`（不挂 `.claude/skills`）、`instruction.md`、`environment/`（`model.py` + 公开集 + `eval/{validate_ascendc_impl,verify_cannbench_precision}.py` + 极简 `CLAUDE.md` + `.cannbot/docs/ascendc-dev-workflow/`，零子代理、零 Hook）与 `tests/`（完整参考 + `prepared_cases.json` + `speedup.json` + 判分脚本） | 原生 Harbor 任务目录 `tasks/<op>/` |
 | **4～6. 调度与门禁** | `submit.py` 快照任务并跑 `check_task()`（跳过参考解与同运行查重），经 `slots/harbor` 排队；先跑 `nop` 空操作验证必须得 0 分，再启动 `solver-001`；基础设施报错触发 `retrying()` 重试 | 环境变量（provider 地址/密钥/镜像/`skills.tar.gz`）+ 任务包 |
-| **7～9. 沙箱 A 采样** | `LeasedEnvironment` 调 REST API 申请独占 NPU 容器，SSH 清空 `~/workspace`、装指定版 Claude Code、上传 `environment/` 并解压挂载 23 项技能；主控编排前台调度子代理完成 Phase 0/1/3/4/5/7（A/D 类失败自动回环修复），全部模型流量经宿主机 Model Gateway 落盘；结束前收集纯源码（排除 `build/dist/*.so/*.whl`）并销毁沙箱 A | 纯源码 `artifacts`（`model_new_ascendc.py` + `kernel/`）+ 网关模型调用日志 |
-| **10～13. 沙箱 B 判分** | 另起独占 NPU 容器，上传 `tests/` 与纯源码；`verify.py` 先跑 `validate_ascendc_impl.py`（退出码一票否决），再由 `measure.py` 从零 `cmake`/`make`/`bdist_wheel`/`pip install` 编译，按确定性种子实例化公开+私有全量集（上限 30 条），逐 case 按 CANN Bench 误差门限比对；全部正确后采用与 `vime-ascendc` 对齐的单次分组 `msprof --task-time=on`（同一进程预热 30 轮 + 成对 `EVENT_RECORD` 切分全部正常用例）对比 `torch.compile(Model)` 测速，要求几何平均加速比 `> 1.2x`；销毁沙箱 B | `/logs/verifier/reward.json`（`1`/`0`）+ `reward-details.json`（含加速比明细）；基础设施或 `torch.compile` 基线不可用则 `exit 2` 不写 reward |
-| **14～15. 导出数据** | `trajectory.py` 从网关日志重建并拆分 `main`、`subagent`、`continuation`、`compaction` 段，做截断/未闭合工具调用/脱敏质检后写入哈希链账本 `ledger.jsonl`；`export.py` 导出 `trajectories.jsonl`（含主/子全部 `segments`）与 `sft.jsonl`（每段一行，通过 `meta.kind` 区分 `main` / `subagent`） | `export/{sft,trajectories,rollouts}.jsonl` + `manifest.json` |
+| **7～9. 沙箱 A 采样** | `LeasedEnvironment` 经异步 REST 轮询申请独占 NPU 容器（含 SSH 保活、反向隧道看门狗、断线重试与脱离终端长命令续等），SSH 清空 `~/workspace`、装指定版 Claude Code、上传 `environment/` 并将精简后的参考文档解压至 `.cannbot/skills/`（不装入 `.claude/skills/`，避免系统提示词被技能描述污染）；单主会话按需 `Read` 分级文档完成开发与验证；结束前收集纯源码并异步销毁沙箱 A | 纯源码 `artifacts`（`model_new_ascendc.py` + `kernel/`）+ 网关模型调用日志 |
+| **10～13. 沙箱 B 判分** | 另起独占 NPU 容器，上传 `tests/` 与纯源码；`verify.py` 先跑 `validate_ascendc_impl.py`（退出码一票否决），再由 `measure.py` 从零重编译，实例化公开+私有全量集（上限 30 条），逐 case 严检 `torch.Tensor` 与 dtype + CANN Bench 2 精度表 + 第二组扰动输入（`+0.01`）防缓存复验；全部正确后采用单次分组 `msprof --task-time=on`（预热 30 轮 + 计时外输入克隆轮换池 + 5 轮中位数 + 防 API 篡改/防零 NPU 任务）对比 `torch.compile(Model)`，要求几何平均加速比 `> 1.2x`；销毁沙箱 B | `/logs/verifier/reward.json`（`1`/`0`）+ `reward-details.json`（含加速比明细）；基础设施或 `torch.compile` 基线不可用则 `exit 2` 不写 reward |
+| **14～15. 导出数据** | `trajectory.py` 从网关日志重建轨迹并质检入账；所有分级文档与技能手册均以工具调用返回形式出现（训练时自动 mask），实现文档版本与训练数据的彻底隔离 | `export/{sft,trajectories,rollouts}.jsonl` + `manifest.json` |
 
 ### 关键设计约束
 
 1. **两个隔离环境，源码从零重编译**：沙箱 A（采样）与沙箱 B（判分）均由 provider 现起且独占 NPU；验证器只收纯源码并从头编译，杜绝 Agent 环境污染判分。
-2. **公开/私有集分离**：`environment/` 只放 3～5 条代表公开用例用于快速验证和明确契约；`tests/task/prepared_cases.json` 放公开 + 私有全量集用于最终判分。
-3. **主/子双层采样与同步导出**：对齐 `AscendOpGenSFT` 的主控编排 + 子代理前台阻塞模式；TrajEvo 导出器原生将 `main` 与 `subagent` 均列入 `TRAINABLE_KINDS`，在 `trajectories.jsonl` 与 `sft.jsonl` 中同步导出。
+2. **公开/私有集分离**：`environment/` 只放最多 7 条覆盖 7 类用途的轻量化公开用例用于快速验证；`tests/task/prepared_cases.json` 放公开 + 私有全量集（上限 30 条）用于最终判分。
+3. **极简 `CLAUDE.md` + 分级本地文档版本隔离（单主会话、零子代理、零 Hook）**：`CLAUDE.md` 只保留角色、一级文档路径和目标目录结构，不向 `.claude/skills/` 注册 20+ 技能描述，避免系统提示词膨胀与绑定技能版本；Agent 按需用工具读取 `.cannbot/docs/` 与 `.cannbot/skills/` 文档，工具返回在训练时被 mask，后续升级算子生成技能不影响已有轨迹。
 4. **判分与基础设施故障严格分界**：
 
 | 情况 | 结果 |

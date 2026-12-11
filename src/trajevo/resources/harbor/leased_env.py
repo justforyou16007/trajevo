@@ -57,7 +57,14 @@ import uuid
 from harbor.environments.base import BaseEnvironment, ExecResult
 
 DEFAULT_WORKDIR = "~/workspace"
-EXCLUDED_SKILLS = frozenset({"tilelang2ascend-case-simplifier", "ascendc-case-simplifier"})
+EXCLUDED_SKILLS = frozenset({
+    "tilelang2ascend-case-simplifier",
+    "ascendc-case-simplifier",
+    "tilelang2ascend-trace-recorder",
+    "tilelang2ascendc-knowledge",
+    "tilelang-op-test-design",
+    "ascendc-testcase-design",
+})
 REMOTE_JOBS_DIR = "/tmp/trajevo_exec_jobs"
 SSH_TRANSPORT_ERROR = 255  # OpenSSH convention: 255 means transport/handshake failure, not remote rc
 
@@ -81,10 +88,8 @@ def shell_path(path: str) -> str:
 
 def pack_skills_directory(source: Path) -> bytes:
     """Pack a host `cannbot-skills` checkout or flat skills directory into the layout `install_skills`
-    expects (`ops/<name>`, `community/ops/<name>`, or `local/<name>`), dereferencing internal symlinks,
-    excluding any test-case simplification skills, and always layering TrajEvo's unified
-    `ascendc-testcase-design` skill when present beside this package."""
-    builtin_testcase_skill = Path(__file__).resolve().parents[1] / "skills/ascendc-testcase-design"
+    expects (`ops/<name>`, `community/ops/<name>`, or `local/<name>`), dereferencing internal
+    symlinks and excluding retired/redundant skills (`EXCLUDED_SKILLS`)."""
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz", dereference=True) as archive:
         if (source / "ops").is_dir() or (source / "community/ops").is_dir():
@@ -95,19 +100,12 @@ def pack_skills_directory(source: Path) -> bytes:
                 for child in sorted(root.iterdir()):
                     if child.is_dir() and child.name not in EXCLUDED_SKILLS and "triton" not in child.name.lower():
                         archive.add(child, arcname=f"{group}/{child.name}")
-            for extra in ("knowledge", "scripts"):
-                if (source / extra).exists():
-                    archive.add(source / extra, arcname=extra)
-            if builtin_testcase_skill.is_dir() and not (source / "local/ascendc-testcase-design").is_dir():
-                archive.add(builtin_testcase_skill, arcname="local/ascendc-testcase-design")
+            if (source / "scripts").exists():
+                archive.add(source / "scripts", arcname="scripts")
         else:
-            seen_local = set()
             for child in sorted(source.iterdir()):
                 if child.is_dir() and child.name not in EXCLUDED_SKILLS and "triton" not in child.name.lower():
                     archive.add(child, arcname=f"local/{child.name}")
-                    seen_local.add(child.name)
-            if builtin_testcase_skill.is_dir() and "ascendc-testcase-design" not in seen_local:
-                archive.add(builtin_testcase_skill, arcname="local/ascendc-testcase-design")
     return buffer.getvalue()
 
 
@@ -526,9 +524,11 @@ class LeasedEnvironment(BaseEnvironment):
             await self.must(command, f"the environment could not be prepared: {command}")
 
     async def install_skills(self) -> None:
-        """Provision `cannbot-skills` into the solver workspace so both Cl4vd3 C0d3's Skill tool
-        (`.claude/skills/<name>` and `~/.claude/skills/<name>`) and cross-skill relative paths
-        (`ops/<name>`, `community/ops/<name>`) resolve inside the container."""
+        """Provision local reference manuals & evaluation scripts under `.cannbot/skills/` (plus
+        `ops/` and `community/ops/` for relative script imports). Deliberately installs NOTHING
+        under `.claude/skills/` or `~/.claude/skills/` so Claude Code's system prompt is never
+        polluted with 20+ skill descriptions — agents read documents on demand via tool calls
+        (masked during SFT training for version isolation)."""
         configured = setting("SKILLS")
         if not configured:
             return
@@ -541,23 +541,22 @@ class LeasedEnvironment(BaseEnvironment):
         where = shell_path(self.workdir())
         script = (
             f"set -e; cd {where}; "
-            "rm -rf .cannbot-bundle && mkdir -p .cannbot-bundle .claude/skills \"$HOME/.claude/skills\"; "
+            "rm -rf .cannbot-bundle .cannbot/skills .claude/skills \"$HOME/.claude/skills\"; "
+            "mkdir -p .cannbot-bundle .cannbot/skills; "
             "tar -xzf - -C .cannbot-bundle; "
             "if [ -d .cannbot-bundle/ops ]; then rm -rf ops && mv .cannbot-bundle/ops ops; fi; "
             "if [ -d .cannbot-bundle/community/ops ]; then mkdir -p community && rm -rf community/ops && mv .cannbot-bundle/community/ops community/ops; fi; "
-            "if [ -d .cannbot-bundle/knowledge ]; then rm -rf .claude/knowledge && mv .cannbot-bundle/knowledge .claude/knowledge; fi; "
-            "if [ -d .cannbot-bundle/scripts ]; then mkdir -p .claude/scripts && cp -r .cannbot-bundle/scripts/. .claude/scripts/ && chmod +x .claude/scripts/*.sh 2>/dev/null || true; fi; "
+            "if [ -d .cannbot-bundle/scripts ]; then mkdir -p .cannbot/scripts && cp -r .cannbot-bundle/scripts/. .cannbot/scripts/ && chmod +x .cannbot/scripts/*.sh 2>/dev/null || true; fi; "
             "for grp in ops community/ops .cannbot-bundle/local; do "
             "  if [ -d \"$grp\" ]; then "
             "    for s in \"$grp\"/*; do "
             "      [ -d \"$s\" ] || continue; "
             "      name=$(basename \"$s\"); "
             "      if [ \"$grp\" = \".cannbot-bundle/local\" ]; then "
-            "        rm -rf \".claude/skills/$name\" && mv \"$s\" \".claude/skills/$name\"; "
+            "        rm -rf \".cannbot/skills/$name\" && mv \"$s\" \".cannbot/skills/$name\"; "
             "      else "
-            "        ln -sfn \"$(cd \"$s\" && pwd)\" \".claude/skills/$name\"; "
+            "        ln -sfn \"$(cd \"$s\" && pwd)\" \".cannbot/skills/$name\"; "
             "      fi; "
-            "      ln -sfn \"$(cd \".claude/skills/$name\" && pwd)\" \"$HOME/.claude/skills/$name\"; "
             "    done; "
             "  fi; "
             "done; "

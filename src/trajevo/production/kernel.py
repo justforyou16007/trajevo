@@ -42,23 +42,6 @@ DEFAULT_TYPE = "compute"
 EVAL_DIR = "eval"
 REFERENCE = "model.py"
 
-CLAUDE_SETTINGS_JSON = json.dumps({
-    "hooks": {
-        "PreToolUse": [
-            {
-                "matcher": "Bash",
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": "python3 .claude/hooks/skill_script_hook.py",
-                        "async": False,
-                    }
-                ],
-            }
-        ]
-    }
-}, indent=2) + "\n"
-
 
 @dataclass(frozen=True)
 class Operator:
@@ -159,7 +142,6 @@ timeout_sec = {settings.kernel.agent_timeout_s:.0f}
 
 [environment]
 docker_image = "{image}"
-skills_dir = ".claude/skills"
 
 [verifier]
 environment_mode = "separate"
@@ -197,9 +179,9 @@ def instruction(operator: Operator, domain: list[str] | None = None,
     arch_display = kernel_screen.ARCH_DISPLAY.get(arch_family, arch_family)
     speedup_note = (
         f"性能验收门禁（必过）：在全部正常有限值用例上，交付的 AscendC kernel 相对 `torch.compile(Model)` "
-        f"的几何平均加速比必须 **> {min_speedup:.2f}x**，否则最终判分为 0；请在 Phase 3 / Phase 5 重点完成并行切分、UB 复用与访存性能优化。"
+        f"的几何平均加速比必须 **> {min_speedup:.2f}x**，否则最终判分为 0；请在设计与优化阶段重点完成并行切分、UB 复用与访存性能优化。"
         if min_speedup > 0 else
-        "性能分析：请在 Phase 5 产出 `performance.json` 记录算子性能数据。"
+        "性能分析：产出 `performance.json` 记录算子性能数据。"
     )
     domain_block = ""
     if domain:
@@ -215,62 +197,34 @@ def instruction(operator: Operator, domain: list[str] | None = None,
         "工作区随 `model.py` 提供了少量公开代表用例（用于明确输入接口、参数契约与快速自测验证）。"
     )
 
-    return f"""使用当前agent生成ascendC算子，npu=0，目标硬件架构为 {arch_display}，算子描述文件为 model.py，输出到 {operator.name}/，重要约束：必须在当前会话中前台阻塞完成整个流程，不得将 tilelang2ascendc-kernel-generator 放入后台运行；必须完整执行工作流各阶段，产出 {operator.name}/model_new_ascendc.py、{operator.name}/kernel/、{operator.name}/trace.md 和 {operator.name}/performance.json（并在收尾时将已验证通过的 model_new_ascendc.py 与 kernel/ 源码同步到当前工作区根目录），才会话结束。
+    return f"""在当前主会话中独立生成 Ascend C 算子（不使用子代理），npu=0，目标硬件架构为 {arch_display}，算子描述文件为 model.py，输出到 {operator.name}/，最终产出 {operator.name}/model_new_ascendc.py、{operator.name}/kernel/ 和 {operator.name}/performance.json，并在收尾时将已验证通过的 model_new_ascendc.py 与 kernel/ 源码同步复制到工作区根目录。
 
 ## 任务说明与泛化要求
 
 `model.py` 定义了该算子 `{operator.name}` 的 PyTorch 参考模型 `Model`，即算子语义的唯一标准。目标硬件架构：**{arch_display}**。
 
 {public_note}最终独立评测会在 **公开集 + 大量隐藏私有集**（包含非 512B 对齐尾块、质数/奇数边界形状、多核余数切分以及多种极端数值分布与特殊值）上全量验收。严禁针对公开用例中的固定形状或输入硬编码，严禁退化为 PyTorch 算子调用，也严禁修改 `Model` 定义或删改公开用例。{domain_block}
-## 验证与交付核验
+## 验收标准
 
-在开发流程中（`CLAUDE.md` 与 `.claude/agents/tilelang2ascendc-kernel-generator.md`，所需官方与社区 Skill 均位于 `.claude/skills/<skill-name>/`）：
-
-1. **防 PyTorch 退化静态预检**：
-   ```bash
-   python3 {EVAL_DIR}/validate_ascendc_impl.py {operator.name}/model_new_ascendc.py
-   ```
-   确保 `ModelNew` 内部调用你编译注册的 `torch.ops.npu.<op_name>(...)` 自定义 AscendC 算子，不含 `torch.*` / `F.*` / `torch_npu.*` 计算回退或逐元素 Python 循环。
-2. **直接使用公开用例验证 + 严格精度自检**：
-   - Phase 1 将 `model.py` 及同目录下的公开用例 JSON 复制到 `{operator.name}/` 后即可直接运行 `evaluate_tilelang.sh`、`evaluate_ascendc.sh` 与 `verify_cannbench_precision.py`，**无需额外花费轮次从零构造自测用例集**。
-   - **泛化设计要求**：虽然本地只需用公开用例快速验证，你的 Tiling 与 Kernel 实现必须原生支持任意合法 shape（含非 32B/512B 对齐尾块与多核余数）、全部支持 dtype 与极端数值防溢出（如 FP16/BF16 升 FP32 累加）。
-3. **精度、性能与交付标准**：
-   - {precision_note}
+1. **防 PyTorch 退化静态预检**：`python3 {EVAL_DIR}/validate_ascendc_impl.py {operator.name}/model_new_ascendc.py` 必须通过，确保调用你编译注册的 `torch.ops.npu.<op_name>(...)` 自定义算子，不含 `torch.*` / `F.*` / `torch_npu.*` 计算回退或逐元素 Python 循环。
+2. **严格精度验收**：{precision_note}
+3. **性能与交付标准**：
    - {speedup_note}
    - 隔离评测环境仅收集源码（`model_new_ascendc.py` 与 `kernel/` 源码，`build/`、`dist/`、`*.whl`、`*.so` 会被丢弃并从零重编译验证），请确保 `kernel/` 可由全新的 `cmake` + `make` + `python3 setup.py bdist_wheel` 独立编译安装。
 """
 
 
 def _stage_cannbot_environment(environment: Path, resources: Path) -> None:
-    """Populate `environment/` with the synchronized CANNBot orchestrator (`CLAUDE.md`), subagent
-    definition, workflows, and `skill_script_hook.py` (with Phase 2 and Phase 6 excised)."""
+    """Populate `environment/` with the minimal single-session `CLAUDE.md` and hierarchical local
+    workflow documentation under `.cannbot/docs/ascendc-dev-workflow/` (zero subagents, zero hooks,
+    and zero `.claude/skills/` entries so skill descriptions never pollute the system prompt)."""
     cannbot = resources / "kernel/cannbot"
     shutil.copy2(cannbot / "CLAUDE.md", environment / "CLAUDE.md")
-
-    agents_dir = environment / ".claude/agents"
-    hooks_dir = environment / ".claude/hooks"
-    workflows_dir = environment / ".claude/workflows/templates"
-    skills_dir = environment / ".claude/skills"
-    for directory in (agents_dir, hooks_dir, workflows_dir, skills_dir):
-        directory.mkdir(parents=True, exist_ok=True)
-
-    shutil.copy2(
-        cannbot / "agents/tilelang2ascendc-kernel-generator.md",
-        agents_dir / "tilelang2ascendc-kernel-generator.md",
-    )
-    shutil.copy2(
-        cannbot / "hooks/skill_script_hook.py",
-        hooks_dir / "skill_script_hook.py",
-    )
-    write_text(environment / ".claude/settings.json", CLAUDE_SETTINGS_JSON)
-    shutil.copy2(
-        cannbot / "workflows/kernel-generalization.md",
-        environment / ".claude/workflows/kernel-generalization.md",
-    )
-    shutil.copy2(
-        cannbot / "workflows/templates/design-template.md",
-        workflows_dir / "design-template.md",
-    )
+    workflow_src = cannbot / "docs/ascendc-dev-workflow"
+    workflow_dst = environment / ".cannbot/docs/ascendc-dev-workflow"
+    if workflow_dst.exists():
+        shutil.rmtree(workflow_dst)
+    shutil.copytree(workflow_src, workflow_dst)
 
 
 def package(operator: Operator, destination: Path, image: str, resources: Path, settings: Config,
@@ -328,6 +282,8 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
         shutil.copy2(suite_dir / "public_cases.json", environment / other.name)
     shutil.copy2(resources / "kernel/eval/validate_ascendc_impl.py",
                  environment / EVAL_DIR / "validate_ascendc_impl.py")
+    shutil.copy2(resources / "skills/ascendc-testcase-design/scripts/verify_cannbench_precision.py",
+                 environment / EVAL_DIR / "verify_cannbench_precision.py")
     _stage_cannbot_environment(environment, resources)
 
     # Verifier workspace (`tests/`): full unmodified reference, the operator-bound prepared test

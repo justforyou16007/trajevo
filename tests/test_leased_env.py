@@ -197,13 +197,14 @@ async def test_leased_environment_uploads_environment_provisions_skills_and_reso
     ws = remote_home / "workspace"
     assert env_obj.workdir() == str(ws)
     assert (ws / "CLAUDE.md").is_file() and (ws / "model.py").is_file()
-    assert (ws / ".claude/skills/npu-arch/SKILL.md").is_file()
-    assert (ws / ".claude/skills/tilelang2ascend-translator/SKILL.md").is_file()
-    assert (ws / ".claude/skills/ascendc-testcase-design/SKILL.md").is_file()
+    # Skills live under `.cannbot/skills/` (never `.claude/skills/` or `~/.claude/skills/`) so
+    # Claude Code never injects 20+ skill descriptions into the system prompt.
+    assert (ws / ".cannbot/skills/npu-arch/SKILL.md").is_file()
+    assert (ws / ".cannbot/skills/tilelang2ascend-translator/SKILL.md").is_file()
     assert (ws / "ops/npu-arch/SKILL.md").is_file()
-    assert (remote_home / ".claude/skills/npu-arch/SKILL.md").is_file()
-    assert (remote_home / ".claude/skills/ascendc-testcase-design/SKILL.md").is_file()
-    assert not (ws / ".claude/skills/tilelang2ascend-case-simplifier").exists()
+    assert not (ws / ".claude/skills").exists()
+    assert not (remote_home / ".claude/skills").exists()
+    assert not (ws / ".cannbot/skills/tilelang2ascend-case-simplifier").exists()
     assert not (ws / "community/ops/tilelang2ascend-case-simplifier").exists()
 
     # Relative artifact collection resolves against `workdir`, never `/`.
