@@ -396,23 +396,46 @@ async def screen_operators(
     deployment: Deployment | None,
     project_root: Path,
     min_speedup: float,
+    *,
+    dag_dedup: bool | None = None,
+    dag_threshold: float | None = None,
 ) -> tuple[list[Operator], list[dict], list[dict]]:
-    """Screen `picked` operators against `arch`. Returns `(kept_operators, kept_reports, filtered_reports)`.
+    """Screen `picked` operators in two stages:
 
-    Raises `ConfigError` if the screening model call fails to produce a valid verdict, rather than
-    silently dropping or accepting operators on a broken gateway.
+    1. **Fast local PyTorch reference DAG similarity deduplication** (`kernel_dag.dedup_operators`):
+       collapses identical or near-identical computation graphs in milliseconds before any LLM call
+       is issued (`category="dag_duplicate"`).
+    2. **Hardware-architecture LLM screening** against `arch` (`ops/npu-arch`): runs only on the
+       deduplicated cluster representatives.
+
+    Returns `(kept_operators, kept_reports, filtered_reports)`. Raises `ConfigError` if the
+    screening model call fails to produce a valid verdict.
     """
+    from trajevo.production import kernel_dag
+
+    use_dag = config.kernel.dag_dedup_enabled if dag_dedup is None else dag_dedup
+    threshold = config.kernel.dag_similarity_threshold if dag_threshold is None else float(dag_threshold)
+
+    filtered_reports: list[dict] = []
+    if use_dag and threshold > 0 and len(picked) > 1:
+        candidates, dup_reports, dags, _ = kernel_dag.dedup_operators(picked, threshold=threshold)
+        filtered_reports.extend(dup_reports)
+    else:
+        candidates = list(picked)
+        dags = {}
+
     arch_spec = load_arch_spec(arch, resources, config.kernel.skills_dir)
     kept_ops: list[Operator] = []
     kept_reports: list[dict] = []
-    filtered_reports: list[dict] = []
-    for operator in picked:
+    for operator in candidates:
         verdict = await screen_operator(operator, arch, arch_spec, config, deployment, project_root, min_speedup)
         if not verdict["graded"]:
             raise ConfigError(
                 f"hardware architecture screening failed for {operator.name} ({verdict['category']}): "
                 f"{verdict['reason']}"
             )
+        if operator.name in dags:
+            verdict = {**verdict, "dag": dags[operator.name].summary, "dag_signature": dags[operator.name].signature}
         if verdict["keep"]:
             kept_ops.append(operator)
             kept_reports.append(verdict)

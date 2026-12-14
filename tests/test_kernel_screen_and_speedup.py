@@ -698,4 +698,115 @@ def test_cannbench2_compare_fp8_strict_dtype_and_small_value_guard():
             sys.modules["torch"] = saved_torch
 
 
+def test_dag_extraction_and_similarity_distinguishes_equivalent_vs_distinct_ops():
+    """Static PyTorch DAG extraction normalizes equivalent APIs (`F.relu` == `torch.relu` ==
+    `nn.ReLU`), distinguishes distinct ops (`relu` vs `sigmoid`), and distinguishes reordered
+    fusions (`silu(a) * b` vs `silu(a * b)`)."""
+    from trajevo.production import kernel_dag
+
+    src_relu_f = (
+        "import torch, torch.nn as nn, torch.nn.functional as F\n"
+        "class Model(nn.Module):\n"
+        "    def forward(self, x): return F.relu(x)\n"
+    )
+    src_relu_nn = (
+        "import torch, torch.nn as nn\n"
+        "class Model(nn.Module):\n"
+        "    def __init__(self):\n"
+        "        super().__init__()\n"
+        "        self.act = nn.ReLU()\n"
+        "    def forward(self, x): return self.act(x.contiguous())\n"
+    )
+    src_sigmoid = (
+        "import torch, torch.nn as nn\n"
+        "class Model(nn.Module):\n"
+        "    def forward(self, x): return torch.sigmoid(x)\n"
+    )
+    src_swiglu_1 = (
+        "import torch, torch.nn as nn, torch.nn.functional as F\n"
+        "class Model(nn.Module):\n"
+        "    def forward(self, x):\n"
+        "        a, b = torch.chunk(x, 2, dim=-1)\n"
+        "        return F.silu(a) * b\n"
+    )
+    src_swiglu_reordered = (
+        "import torch, torch.nn as nn, torch.nn.functional as F\n"
+        "class Model(nn.Module):\n"
+        "    def forward(self, x):\n"
+        "        a, b = torch.chunk(x, 2, dim=-1)\n"
+        "        return F.silu(a * b)\n"
+    )
+
+    d_relu_f = kernel_dag.extract_dag(src_relu_f)
+    d_relu_nn = kernel_dag.extract_dag(src_relu_nn)
+    d_sig = kernel_dag.extract_dag(src_sigmoid)
+    d_sw1 = kernel_dag.extract_dag(src_swiglu_1)
+    d_sw2 = kernel_dag.extract_dag(src_swiglu_reordered)
+
+    assert kernel_dag.dag_similarity(d_relu_f, d_relu_nn) == 1.0
+    assert d_relu_f.signature == d_relu_nn.signature
+    assert kernel_dag.dag_similarity(d_relu_f, d_sig) == 0.0
+    # Reordered fusion shares the same ops (chunk, silu, mul) but different edge topology -> well below 0.85
+    assert kernel_dag.dag_similarity(d_sw1, d_sw2) < 0.5
+
+
+async def test_dag_dedup_runs_before_llm_screening_and_skips_duplicate_llm_calls(tmp_path):
+    """Duplicate PyTorch operators are deduplicated locally via DAG similarity BEFORE the LLM
+    screening stage, so the judge model is only called once per distinct computation graph."""
+    seed = tmp_path / "dup_bench"
+    seed.mkdir()
+    specs = (
+        ("1_ReluA", "def forward(self, x): return F.relu(x)\n"),
+        ("2_ReluB", "def forward(self, x): return torch.relu(x.contiguous())\n"),
+        ("3_ReluC", "def __init__(self):\n        super().__init__()\n        self.r = nn.ReLU()\n    def forward(self, x): return self.r(x)\n"),
+        ("4_Sigmoid", "def forward(self, x): return torch.sigmoid(x)\n"),
+    )
+    for name, body in specs:
+        (seed / f"{name}.py").write_text(
+            "import torch, torch.nn as nn, torch.nn.functional as F\n"
+            "class Model(nn.Module):\n"
+            f"    {body}"
+            "def get_input_groups(): return [[torch.ones(16)]]\n",
+            encoding="utf-8",
+        )
+        (seed / f"{name}.json").write_text(
+            json.dumps({"inputs": [{"name": "x", "type": "tensor", "dtype": "float16", "shape": [16]}]}) + "\n",
+            encoding="utf-8",
+        )
+
+    llm_called_for: list[str] = []
+
+    async def judge_handler(request: web.Request):
+        body = await request.json()
+        text = body["messages"][-1]["content"]
+        for name, _ in specs:
+            if f"Name: {name}" in text:
+                llm_called_for.append(name)
+                break
+        reply = {"keep": True, "category": "ok", "reason": "Supported on A2."}
+        return web.json_response({"content": [{"type": "text", "text": json.dumps(reply)}], "stop_reason": "end_turn"})
+
+    runner, url = await _start_mock_judge(judge_handler)
+    try:
+        settings_ = config(
+            endpoints={"main": {"upstream": url, "api_key": "k"}},
+            harbor={"approved_images": ["cann:8"]},
+            kernel={"target_arch": "A2", "dag_dedup_enabled": True, "dag_similarity_threshold": 0.85},
+        )
+        store = run_at(tmp_path, settings_, directions=[
+            {"id": "ops", "title": "ops", "brief": "ops", "count": 4, "source": "import"}], target=4)
+
+        res = await kernel.import_tasks(store, settings_, "ops", seed, screen_only=True)
+        # Only 2 unique DAG representatives reached the LLM (1_ReluA and 4_Sigmoid);
+        # 2_ReluB and 3_ReluC were dropped locally as `dag_duplicate` with 0 LLM calls.
+        assert llm_called_for == ["1_ReluA", "4_Sigmoid"]
+        assert [item["operator"] for item in res["kept"]] == ["1_ReluA", "4_Sigmoid"]
+        dups = [item for item in res["filtered"] if item["category"] == "dag_duplicate"]
+        assert [d["operator"] for d in dups] == ["2_ReluB", "3_ReluC"]
+        assert all(d["duplicate_of"] == "1_ReluA" and d["similarity"] == 1.0 for d in dups)
+    finally:
+        await runner.cleanup()
+
+
+
 

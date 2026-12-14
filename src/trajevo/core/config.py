@@ -285,6 +285,10 @@ class KernelSettings(Settings):
     target_arch: str = "A2"
     screen_enabled: bool = True  # screen operator tasks against `target_arch` with the judge model before sampling
     screen_max_tokens: int = Field(default=2048, ge=256)
+    # Fast local PyTorch reference DAG similarity deduplication before LLM hardware screening
+    # (0 disables DAG dedup; default 0.85 drops operators with >= 85% structural DAG similarity).
+    dag_dedup_enabled: bool = True
+    dag_similarity_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
     # Maximum total verification test cases per operator (public + private combined).
     max_cases: int = Field(default=30, ge=1)
     # Performance gate inside the verifier: delivered kernel must beat `torch.compile` by more than

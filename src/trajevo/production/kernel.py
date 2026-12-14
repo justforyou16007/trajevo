@@ -363,10 +363,13 @@ def trouble(report: dict) -> str:
 async def import_tasks(store, config: Config, direction: str, source: Path, image: str | None = None,
                        only: list[str] | None = None, limit: int | None = None,
                        target_arch: str | None = None, min_speedup: float | None = None,
-                       screen_only: bool = False, skip_screen: bool = False) -> dict:
-    """Screen operators against the target NPU architecture, prepare each kept operator's bound
-    test suite, write its task package, and submit it."""
+                       screen_only: bool = False, skip_screen: bool = False,
+                       dag_threshold: float | None = None, skip_dag_dedup: bool = False) -> dict:
+    """Deduplicate operators by PyTorch reference DAG similarity, screen remaining representatives
+    against the target NPU architecture, prepare each kept operator's bound test suite, write its
+    task package, and submit it."""
     from trajevo.agents.deployment import ASSETS, Deployment
+    from trajevo.production import kernel_dag
     from trajevo.production.library import project_of
     from trajevo.production.submit import Submission
 
@@ -378,6 +381,12 @@ async def import_tasks(store, config: Config, direction: str, source: Path, imag
     speedup_gate = config.kernel.min_speedup if min_speedup is None else float(min_speedup)
     if speedup_gate < 0:
         raise ConfigError(f"min_speedup must be >= 0 (got {speedup_gate})")
+    effective_dag_threshold = (
+        config.kernel.dag_similarity_threshold if dag_threshold is None else float(dag_threshold)
+    )
+    if not 0.0 <= effective_dag_threshold <= 1.0:
+        raise ConfigError(f"dag_threshold must be in [0, 1] (got {effective_dag_threshold})")
+    use_dag = config.kernel.dag_dedup_enabled and not skip_dag_dedup and effective_dag_threshold > 0
 
     image = image or config.kernel.sandbox.image
     if not screen_only:
@@ -399,8 +408,13 @@ async def import_tasks(store, config: Config, direction: str, source: Path, imag
     if should_screen and picked:
         deployment = Deployment(store, config)
         picked, kept_reports, filtered_reports = await kernel_screen.screen_operators(
-            picked, arch, ASSETS, config, deployment, project, speedup_gate
+            picked, arch, ASSETS, config, deployment, project, speedup_gate,
+            dag_dedup=use_dag, dag_threshold=effective_dag_threshold,
         )
+    elif use_dag and len(picked) > 1:
+        # Even when LLM screening is skipped, fast local DAG dedup still eliminates duplicate ops.
+        picked, dup_reports, _, _ = kernel_dag.dedup_operators(picked, threshold=effective_dag_threshold)
+        filtered_reports.extend(dup_reports)
 
     if screen_only:
         return {

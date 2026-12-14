@@ -110,9 +110,14 @@ def parser() -> argparse.ArgumentParser:
                        help="minimum geomean speedup over torch.compile required in the verifier "
                             "(default: kernel.min_speedup = 1.2; set 0 to disable)")
     bring.add_argument("--screen-only", dest="screen_only", action="store_true",
-                       help="only run hardware-architecture screening and print kept/filtered operators without sampling")
+                       help="only run DAG dedup + hardware-architecture screening and print kept/filtered operators")
     bring.add_argument("--skip-screen", dest="skip_screen", action="store_true",
-                       help="skip pre-sampling hardware-architecture screening for this import")
+                       help="skip LLM hardware-architecture screening for this import")
+    bring.add_argument("--dag-threshold", dest="dag_threshold", type=float,
+                       help="PyTorch reference DAG similarity threshold in [0, 1] for pre-LLM deduplication "
+                            "(default: kernel.dag_similarity_threshold = 0.85; set 0 to disable)")
+    bring.add_argument("--skip-dag-dedup", dest="skip_dag_dedup", action="store_true",
+                       help="skip local PyTorch reference DAG similarity deduplication for this import")
     base = commands.add_parser("base", help="a build assignment's Harbor base image")
     base.add_argument("action", choices=["build"])
     run_command("stop", "stop a run")
@@ -623,7 +628,8 @@ async def dispatch(args: argparse.Namespace) -> dict | int:
         return await import_tasks(store, config, args.direction, args.source.expanduser().resolve(),
                                   args.image, only, args.limit,
                                   target_arch=args.arch, min_speedup=args.min_speedup,
-                                  screen_only=args.screen_only, skip_screen=args.skip_screen)
+                                  screen_only=args.screen_only, skip_screen=args.skip_screen,
+                                  dag_threshold=args.dag_threshold, skip_dag_dedup=args.skip_dag_dedup)
     if args.command == "wiki":
         return wiki_command(args, config, project)
     if args.command == "library":

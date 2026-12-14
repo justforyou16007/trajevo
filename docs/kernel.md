@@ -33,7 +33,9 @@ kernel:
   verifier_timeout_s: 7200      # 重新编译交付的 kernel 并测量
   skills_dir: null              # 可选：指向本机 cannbot-skills 仓以覆盖内置技能包
   target_arch: A2               # 目标 NPU 架构（默认 A2，支持 A2/A3/A5 或具体芯片名如 Ascend910B3）
-  screen_enabled: true          # 采样前用 judge 模型结合 ops/npu-arch 筛选算子
+  dag_dedup_enabled: true       # 先在本地按参考 PyTorch 计算图 (DAG) 相似度快速去重，再送 LLM 筛选
+  dag_similarity_threshold: 0.85 # DAG 相似度阈值（≥ 该值视为重复算子跳过，0 表示关闭）
+  screen_enabled: true          # 采样前用 judge 模型结合 ops/npu-arch 筛选去重后的代表算子
   max_cases: 30                 # 每个算子的总测试用例上限（公开集 + 私有集合计）
   min_speedup: 1.2              # 判分器加速比门禁（相对 torch.compile 的几何平均加速比，0 表示关闭）
   bench_warmup: 30              # 测速预热轮数（与 vime-ascendc 单次分组 msprof 保持一致）
@@ -107,17 +109,18 @@ cat > plan.json <<'JSON'
 JSON
 trajevo plan ops-1 plan.json
 
-# 3. 架构筛选 + 取题并测评
+# 3. DAG 去重 + 架构筛选 + 取题并测评
 trajevo import ops-1 ops \
   --from /path/to/benchmark/NPUKernelBench/level0 \
   --only 10_Relu,13_Elu,3_LogicalNot \
   --arch A2 \
+  --dag-threshold 0.85 \
   --min-speedup 1.2
 # 环境镜像默认取 kernel.sandbox.image，也可以 --image 覆盖
-# 先只看筛选清单不采样：加 --screen-only；临时跳过筛选：加 --skip-screen
+# 先只看去重和筛选清单不采样：加 --screen-only；跳过 LLM 筛选：--skip-screen；跳过 DAG 去重：--skip-dag-dedup
 ```
 
-`import` 先按目标架构（默认 `A2`）用筛选 Agent 过滤掉架构不支持或无加速价值的算子（结论缓存在 `.trajevo/kernel_screen/<arch>/`，被过滤项会在返回的 `filtered` 字段中列出），再对保留的算子逐道打包、提交、等判分，返回每道题的结论和不通过的原因。不给 `--only` 就取整个目录，`--limit N` 取前 N 道。
+`import` 先在宿主机本地解析每个算子的 PyTorch 参考代码提取计算图（DAG），按图结构相似度（默认阈值 `0.85`）毫秒级去重（重复算子记在 `filtered` 里、`category="dag_duplicate"`，不发任何 LLM 请求）；再把去重后的代表算子交给筛选 Agent 按目标架构（默认 `A2`）过滤掉架构不支持或无加速价值的算子（结论缓存在 `.trajevo/kernel_screen/<arch>/`）；最后对保留的算子逐道打包、提交、等判分。不给 `--only` 就取整个目录，`--limit N` 取前 N 道。
 
 ### 怎么比对，由用例数据说了算
 
@@ -164,14 +167,16 @@ benchmark 自带的 1009 个算子都没有声明 `type`，所以全部按容差
 
 ```mermaid
 flowchart LR
-    subgraph S1["阶段一：宿主机架构筛选与出题准备 (trajevo import)"]
+    subgraph S1["阶段一：宿主机去重、架构筛选与出题准备 (trajevo import)"]
         direction LR
         A1["1. 校验种子算子<br/>&lt;id&gt;_&lt;Op&gt;.py + .json"]
+        A1D["1.2 本地 PyTorch DAG 去重<br/>kernel_dag (相似度 ≥0.85)"]
         A1S["1.5 架构筛选 Agent<br/>ops/npu-arch (默认 A2)"]
-        A2["2. 拆分公开/私有集<br/>public(3~5) + prepared(全量)"]
-        A3["3. 打包 Harbor 任务<br/>tasks/&lt;op&gt;/ (+ speedup.json)"]
-        A1 -->|"Operator元信息"| A1S -->|"keep=true"| A2 -->|"suite_dir + manifest"| A3
-        A1S -.->|"keep=false：记 filtered"| R_FLT["跳过采样"]
+        A2["2. 拆分公开/私有集<br/>public(≤7) + prepared(≤30)"]
+        A3["3. 打包任务<br/>tasks/&lt;op&gt;/ (+ speedup.json)"]
+        A1 -->|"Operator元信息"| A1D -->|"唯一代表"| A1S -->|"keep=true"| A2 -->|"suite_dir + manifest"| A3
+        A1D -.->|"dag_duplicate"| R_FLT["跳过采样"]
+        A1S -.->|"keep=false：记 filtered"| R_FLT
     end
 
     subgraph S2["阶段二：宿主机调度与防放水 (submit.py)"]
