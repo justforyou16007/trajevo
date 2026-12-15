@@ -52,9 +52,11 @@ kernel:
     ssh_keepalive_count_max: 3       # ServerAliveCountMax
     ssh_retries: 5                   # SSH 瞬断 (rc=255) 重试次数
     ssh_retry_delay_s: 2             # 退避基数（秒）
-    reverse_tunnel_enabled: false    # 需要反向隧道时设为 true 并填 gateway_url
+    reverse_tunnel_enabled: true     # 开启 ssh -R 反向隧道，让容器通过 127.0.0.1:18100 访问宿主机进程版网关
     tunnel_remote_port: 18100
-    gateway_url: ""                  # 可选：指向本机网关地址供 ssh -R 反向转发
+    gateway_url: "http://127.0.0.1:8200"  # 指向宿主机 gateway（与 harbor.gateway_port 一致）
+    remote_session_dir: /home/ma-user/polar/session  # 非 root 容器需指定可写的 polar 会话根目录
+    logs_dir: /home/ma-user/trajevo-logs             # 非 root 容器需指定可写的 artifacts/tests/verifier 根目录
     ready_timeout_s: 900             # 异步创建轮询超时（默认 900s，适配 5-10 分钟拉起）
     destroy_timeout_s: 600           # 异步停止/销毁轮询超时（默认 600s）
     poll_interval_s: 5               # 状态轮询间隔（秒）
@@ -78,17 +80,21 @@ kernel:
 - `install` 里的命令**每个环境都跑**。把 Claude Code 装在这里而不是烤进镜像，是因为这次运行记录的是哪个版本，就得是哪个版本。
 - 没配 `url`（且未启用带预创建容器的 `fast_init`）时自动使用 `polar.runtime` 的本地 `docker` 后端。
 
-### 其余
+### 宿主机无 Docker Gateway 与并发配置
 
 ```yaml
 harbor:
-  approved_images: [trajevo-runtime:24.04, cann:8.5.2]   # 环境镜像也要在这里
+  gateway_process: true         # 宿主机直接以 Python 进程运行录屏网关（零 Docker 依赖，走宿主机代理 trust_env）
+  gateway_port: 8200            # 宿主机网关固定监听端口（与 sandbox.gateway_url 一致）
+  approved_images: [trajevo-runtime:24.04, vime-a2-sandbox:1.0.0]   # 环境镜像也要在这里
   concurrency: 4                # 同时跑几道题
 review:
   enabled: false                # 题是固定的，没有可审的
 ```
 
-**`harbor.concurrency` 是作业并发槽数**（配置键名沿用兼容）。`ascendc-sandbox` 在拉起独立验证容器前会**先释放采样容器**，因此单个作业峰值只占 **1 个容器**（不再像旧 Harbor 那样峰值占 2 个容器）。provider 能同时给 8 个环境，就可以设 `concurrency: 8`。
+- **宿主机零 Docker**：设置 `harbor.gateway_process: true` 后，录屏网关以宿主机 `python -m trajevo.data.gateway` 后台进程运行（不依赖本机 Docker 守护进程），通过 `ssh -R` 反向隧道（自动保留 `/r/<run_id>/agent/solver` 路径前缀）接收远端 NPU 容器内的模型请求并落盘。完整脱敏配置模板见 [configs/local.example.yaml](../configs/local.example.yaml)。
+- **为什么配置段仍叫 `harbor:`**：底层已经 100% 替换为 `ascendc-sandbox` + `ProRL-Agent-Server` (`polar.runtime`)，不再依赖 Harbor CLI；保留 `harbor:` 键名仅用于兼容既有配置与账本路径。
+- **`harbor.concurrency` 是作业并发槽数**：`ascendc-sandbox` 在拉起独立验证容器前会**先释放采样容器**，因此单个作业峰值只占 **1 个容器**（`nop` 空操作检查更直接跳过采样容器，只起验证容器确认空交付得 0 分）。provider 能同时给 8 个环境，就可以设 `concurrency: 8`。
 
 `trajevo status` 的 `harbor_queue` 和运行概况里能看到队列里有什么、各是哪种环境。
 
@@ -263,13 +269,14 @@ flowchart LR
 | 阶段 / 节点 | 做了什么（核心模块 / 脚本） | 传给下一步什么 |
 | --- | --- | --- |
 | **1. 校验种子** | `kernel.operators()` 检查 `<id>_<Op>.py` 与 `.json` 成对存在、校验引用文件名不缺失、读取顶层 `type`（`compute` / `non_compute`） | `Operator` 元信息与种子文件路径 |
+| **1.2 DAG 去重** | `kernel_dag.dedup_operators()` 本地 AST 提取 PyTorch 参考计算图，归一化等价写法并按图结构相似度（默认 `≥0.85`）毫秒级聚类去重，重复项不发 LLM 请求 | 唯一计算图代表算子 + `dag_duplicate` 清单 |
 | **1.5 架构筛选** | `kernel_screen.screen_operators()` 从 `cannbot-skills/ops/npu-arch` 读取目标芯片（默认 `A2`）规格，结合 `model.py` 与用例摘要调用 `judge` 模型筛除不支持或无加速价值的算子，结果缓存至 `.trajevo/kernel_screen/<arch>/` | 保留算子列表 + `filtered` 过滤清单 |
 | **2. 构造测试集** | `kernel_cases.py` 按 CANN Bench 2 的 7 类用途（`hotspot`/`shape`/`tail`/`dtype`/`attribute`/`boundary`/`throughput`）挑轻量化公开集（上限 7 条）与全量集（上限 30 条，保底大 shape 吞吐、7 类值域与非 512B 对齐尾块），按 `seed_digest` 缓存至 `.trajevo/kernel_cases/<op>/` | `suite_dir`（含公开集与全量集）+ `manifest` |
-| **3. 打包任务** | `kernel.package()` 生成 `task.toml`（不挂 `.claude/skills`）、`instruction.md`、`environment/`（`model.py` + 公开集 + `eval/{validate_ascendc_impl,verify_cannbench_precision}.py` + 极简 `CLAUDE.md` + `.cannbot/docs/ascendc-dev-workflow/`，零子代理、零 Hook）与 `tests/`（完整参考 + `prepared_cases.json` + `speedup.json` + 判分脚本） | 原生 Harbor 任务目录 `tasks/<op>/` |
-| **4～6. 调度与门禁** | `submit.py` 快照任务并跑 `check_task()`（跳过参考解与同运行查重），经 `slots/harbor` 排队；先跑 `nop` 空操作验证必须得 0 分，再启动 `solver-001`；基础设施报错触发 `retrying()` 重试 | 环境变量（provider 地址/密钥/镜像/`skills.tar.gz`）+ 任务包 |
-| **7～9. 沙箱 A 采样** | `LeasedEnvironment` 经异步 REST 轮询申请独占 NPU 容器（含 SSH 保活、反向隧道看门狗、断线重试与脱离终端长命令续等），SSH 清空 `~/workspace`、装指定版 Claude Code、上传 `environment/` 并将精简后的参考文档解压至 `.cannbot/skills/`（不装入 `.claude/skills/`，避免系统提示词被技能描述污染）；单主会话按需 `Read` 分级文档完成开发与验证；结束前收集纯源码并异步销毁沙箱 A | 纯源码 `artifacts`（`model_new_ascendc.py` + `kernel/`）+ 网关模型调用日志 |
-| **10～13. 沙箱 B 判分** | 另起独占 NPU 容器，上传 `tests/` 与纯源码；`verify.py` 先跑 `validate_ascendc_impl.py`（退出码一票否决），再由 `measure.py` 从零重编译，实例化公开+私有全量集（上限 30 条），逐 case 严检 `torch.Tensor` 与 dtype + CANN Bench 2 精度表 + 第二组扰动输入（`+0.01`）防缓存复验；全部正确后采用单次分组 `msprof --task-time=on`（预热 30 轮 + 计时外输入克隆轮换池 + 5 轮中位数 + 防 API 篡改/防零 NPU 任务）对比 `torch.compile(Model)`，要求几何平均加速比 `> 1.2x`；销毁沙箱 B | `/logs/verifier/reward.json`（`1`/`0`）+ `reward-details.json`（含加速比明细）；基础设施或 `torch.compile` 基线不可用则 `exit 2` 不写 reward |
-| **14～15. 导出数据** | `trajectory.py` 从网关日志重建轨迹并质检入账；所有分级文档与技能手册均以工具调用返回形式出现（训练时自动 mask），实现文档版本与训练数据的彻底隔离 | `export/{sft,trajectories,rollouts}.jsonl` + `manifest.json` |
+| **3. 打包任务** | `kernel.package()` 生成 `task.toml`、`instruction.md`、`environment/`（`model.py` + 公开集 + `eval/{validate_ascendc_impl,verify_cannbench_precision}.py` + 极简 `CLAUDE.md` + `.cannbot/docs/ascendc-dev-workflow/`，零子代理、零 Hook）与 `tests/`（完整参考 + `prepared_cases.json` + `speedup.json` + 判分脚本） | 任务目录 `tasks/<op>/` |
+| **4～6. 调度与门禁** | `submit.py` 快照任务并跑 `check_task()`（跳过参考解与同运行查重），启动宿主机进程版录屏网关（`gateway_process: true`），经 `slots/harbor` 排队；先跑 `nop` 空操作验证（跳过采样容器，直接用空产物起验证容器确认必得 0 分），再启动 `solver-001`；基础设施报错触发 `retrying()` 重试 | 宿主机网关地址 + `RuntimeConfig` + 任务包 |
+| **7～9. 沙箱 A 采样** | `ascendc_sandbox.KernelSandbox` 调用 `polar.runtime.RemoteSshRuntime`（异步 REST 创建/销毁轮询、失败重建、SSH 断连恢复、脱离终端 `exec`、`ssh -R` 反向隧道保留网关路径前缀，可选 `fast_init` 复用池），清空 `workdir` 与可写 `logs_dir`、下发 `environment/` 与 `.cannbot/skills/`（不装入 `.claude/skills/`）；单主会话按需 `Read` 分级文档完成开发；收集 `model_new_ascendc.py`、`kernel/` 纯源码与 `performance.json` 至 `<logs_dir>/artifacts` 并拉回宿主机，**先释放沙箱 A** | 纯源码与 `performance.json`（拉回 `evaluations/<key>/solver-001/artifacts/` 并归档至 `evidence/submissions/<key>/artifacts/`）+ 网关模型调用日志 |
+| **10～13. 沙箱 B 判分（5 闸）** | 另起干净 NPU 容器（或池中重置槽位），上传 `tests/` 与纯源码至 `<logs_dir>/{tests,artifacts}`；`verify.py` 依次过 5 闸：① 产物非空组装 → ② AST 防退化（含拦截 `torch_npu.*` 与张量比较/按位运算符） → ③ `measure.py` 从零重编译 → ④ `get_input_groups()` 与 `prepared_cases.json` 1:1 校验 + 全量正确性（严检 `torch.Tensor`/dtype + CANN Bench 2 精度表 + `+0.01` 第二组扰动输入防缓存） → ⑤ 单次分组 `msprof --task-time=on`（预热 30 轮 + 计时外输入克隆轮换池 + 5 轮中位数 + 防 API 篡改/零 NPU 任务拦截）对比 `torch.compile(Model)`，几何平均加速比 `> 1.2x`；销毁/归还沙箱 B | `<logs_dir>/verifier/reward.json`（`1`/`0`）+ `reward-details.json`（含加速比明细），同步写入 `evidence/submissions/<key>.json`；基础设施或 `torch.compile` 基线不可用则 `exit 2` 不写 reward |
+| **14～15. 导出数据** | `trajectory.py` 从宿主机网关日志重建轨迹并质检入账；所有分级文档与技能手册均以工具调用返回形式出现（训练时自动 mask），实现文档版本与训练数据的彻底隔离 | `export/{sft,trajectories,rollouts}.jsonl` + `manifest.json` + `evidence/submissions/<key>/artifacts/` |
 
 ### 关键设计约束
 

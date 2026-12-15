@@ -25,8 +25,9 @@ async def main() -> None:
     sandbox = KernelSandbox(
         RuntimeConfig(
             backend="remote_ssh",
-            image="cann:8.5.2",
-            workdir="/opt/workspace/agent_workdir",
+            image="vime-a2-sandbox:1.0.0",
+            workdir="/home/ma-user/trajevo-work",
+            logs_dir="/home/ma-user/trajevo-logs",   # 非 root 沙箱必须指向可写目录
             rest_api={
                 "base_url": "https://your-provider/api",
                 "auth_token": "<TOKEN>",
@@ -37,7 +38,8 @@ async def main() -> None:
             },
             ssh={
                 "pem_path": "/path/to/env.pem",
-                "user": "root",
+                "user": "ma-user",
+                "session_dir": "/home/ma-user/polar/session",
                 "reverse_tunnel_enabled": True,
                 "tunnel_remote_port": 18100,
                 "exec_detached": True,

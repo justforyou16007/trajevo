@@ -77,6 +77,12 @@ class HarborSettings(Settings):
     command: list[str] = Field(default_factory=lambda: ["harbor"], min_length=1)
     version: str = "0.25.0"
     gateway_host: str = "host.docker.internal"
+    # Fixed host port a host-process gateway binds (the reverse tunnel's target). The Docker form
+    # publishes a dynamic port and never reads this.
+    gateway_port: int = Field(default=8200, ge=1, le=65535)
+    # Run the recording gateway as a host process instead of a Docker container, for hosts whose
+    # Docker daemon cannot pull base images (a MITM egress proxy the daemon does not trust).
+    gateway_process: bool = False
     environment: dict[str, Any] = Field(default_factory=lambda: {"type": "docker"})
     concurrency: int = Field(default=2, ge=1)  # Harbor jobs at once in a run, at first; see `trajevo load`
     attempts: int = Field(default=1, ge=1)  # the model's tries of a task; every one that passes is data
@@ -259,6 +265,13 @@ class SandboxProviderSettings(Settings):
     reverse_tunnel_enabled: bool = False
     tunnel_remote_port: int = Field(default=18100, ge=1, le=65535)
     gateway_url: str = ""  # optional Polar/TrajEvo gateway URL for SSH -R reverse tunnel
+    # Remote scratch root for polar's per-session dirs (exec jobs, logs, artifacts). Empty keeps
+    # polar's default /polar/session; non-root sandboxes (e.g. ma-user) must point it at a writable
+    # path such as /home/<user>/polar/session.
+    remote_session_dir: str = ""
+    # Writable scratch root for collected artifacts, verifier outputs and uploaded test harness
+    # (defaults to /logs; non-root sandboxes must point it at a writable path such as /home/<user>/logs).
+    logs_dir: str = "/logs"
     timeout_s: float = Field(default=30, gt=0)  # one REST API call
     ready_timeout_s: float = Field(default=900, gt=0)  # async create status poll timeout
     destroy_timeout_s: float = Field(default=600, gt=0)  # async stop/delete status poll timeout

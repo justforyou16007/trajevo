@@ -12,13 +12,16 @@ import socket
 import hmac
 import hashlib
 import re
+import subprocess
+import sys
+import time
 
 from aiohttp import ClientError, ClientSession
 from filelock import FileLock
 
 from trajevo.core.config import ROLES, Config, ConfigError
 from trajevo.core.fsutil import read_json, write_json
-from trajevo.core.process import live_processes, run, terminate_tree
+from trajevo.core.process import detached_process, live_processes, process_alive, process_created, run, terminate_tree
 from trajevo.core.state import Store
 
 PACKAGE = Path(__file__).resolve().parents[1]
@@ -102,13 +105,6 @@ class Deployment:
         return item
 
     async def gateway(self) -> dict:
-        try:
-            await run(["docker", "version", "--format", "{{.Server.Version}}"], timeout=20)
-        except (RuntimeError, asyncio.TimeoutError) as exc:
-            raise DockerUnavailable("Docker engine is unavailable or did not respond within 20s; check Docker before resuming") from exc
-        if not await inspect(self.network):
-            await run(["docker", "network", "create", "--label", f"trajevo.run={self.store.data['id']}", self.network])
-        directory = self.store.layout.gateway_config
         endpoints = {}
         for name, token in self.tokens.items():
             if self.roles and name not in self.roles:
@@ -118,6 +114,15 @@ class Deployment:
             endpoints[name] = {"upstream": endpoint.upstream, "model": role.model,
                 "api_key": endpoint.api_key.get_secret_value() if endpoint.api_key else None,
                 "auth_header": endpoint.auth_header, "access_token": token, "log_group": LOG_GROUPS.get(name, "trials")}
+        if self.config.harbor.gateway_process:
+            return await self._gateway_process(endpoints)
+        try:
+            await run(["docker", "version", "--format", "{{.Server.Version}}"], timeout=20)
+        except (RuntimeError, asyncio.TimeoutError) as exc:
+            raise DockerUnavailable("Docker engine is unavailable or did not respond within 20s; check Docker before resuming") from exc
+        if not await inspect(self.network):
+            await run(["docker", "network", "create", "--label", f"trajevo.run={self.store.data['id']}", self.network])
+        directory = self.store.layout.gateway_config
         body = {"host": "0.0.0.0", "port": 8100, "log_dir": "/records", "endpoints": endpoints}
         path = directory / "gateway.json"
         changed = not path.exists() or read_json(path) != body
@@ -153,7 +158,7 @@ class Deployment:
             await run(["docker", "run", "-d", "--init", *(["--restart", "unless-stopped"] if self.persistent else []),
                        "--name", name, "--network", self.network,
                        "--network-alias", "gateway", "--label", f"trajevo.run={self.store.data['id']}",
-                       "-p", f"127.0.0.1:{previous_port}:8100", "--mount", f"type=bind,source={directory},target=/config,readonly",
+                       "-p", f"0.0.0.0:{previous_port}:8100", "--mount", f"type=bind,source={directory},target=/config,readonly",
                        "--mount", f"type=bind,source={sessions},target=/records/sessions",
                        "--mount", f"type=bind,source={trials},target=/records/trials", GATEWAY_IMAGE])
         item = await self.owned(name)
@@ -166,6 +171,58 @@ class Deployment:
                 self.store.data["services"]["gateway"] = service
                 write_json(self.store.path, self.store.data)
         await self.ready(f"http://127.0.0.1:{port}/_health")
+        return service
+
+    async def _gateway_process(self, endpoints: dict) -> dict:
+        """Run the recording gateway as a host process, for hosts whose Docker daemon cannot pull
+        base images (a MITM egress proxy the daemon does not trust breaks every build). It binds one
+        fixed port — the reverse tunnel's target — and logs through a `gateway-records` folder of
+        symlinks, because the container form mounts `/records/sessions` and `/records/trials` to two
+        different host paths a single `log_dir` cannot name."""
+        directory = self.store.layout.gateway_config
+        records = self.store.layout.private / "gateway-records"
+        sessions, trials = self.store.layout.session_calls, self.store.layout.trial_calls
+        sessions.mkdir(parents=True, exist_ok=True)
+        trials.mkdir(parents=True, exist_ok=True)
+        records.mkdir(parents=True, exist_ok=True)
+        for folder, target in (("sessions", sessions), ("trials", trials)):
+            link = records / folder
+            if not link.is_symlink() and not link.exists():
+                link.symlink_to(target, target_is_directory=True)
+        port = self.config.harbor.gateway_port
+        body = {"host": "0.0.0.0", "port": port, "log_dir": str(records), "endpoints": endpoints}
+        path = directory / "gateway.json"
+        changed = not path.exists() or read_json(path) != body
+        write_json(path, body)
+
+        name = f"{self.network}-gateway"
+        pid_file = self.store.layout.jobs / f"{name}.pid.json"
+        state = read_json(pid_file) if pid_file.is_file() else {}
+        pid, created = state.get("pid"), state.get("created")
+        alive = pid is not None and process_alive(pid, created)
+        if alive and not changed:
+            try:
+                await self.ready(f"http://127.0.0.1:{port}/_health")
+                return {"container": name, "port": port, "mode": "process"}
+            except RuntimeError:
+                pass
+        if alive and not await terminate_tree(pid, created):
+            raise RuntimeError(f"gateway process {pid} would not stop")
+        log_path = self.store.layout.logs / f"{name}.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        argv = [sys.executable, "-m", "trajevo.data.gateway", "--config", str(path), "--port", str(port)]
+        with log_path.open("wb") as out:
+            process = subprocess.Popen(argv, env=os.environ.copy(), stdin=subprocess.DEVNULL,
+                                       stdout=out, stderr=subprocess.STDOUT, **detached_process())
+        write_json(pid_file, {"pid": process.pid, "created": process_created(process.pid),
+                              "started_at": time.time(), "running": True})
+        await self.ready(f"http://127.0.0.1:{port}/_health")
+        service = {"container": name, "port": port, "mode": "process"}
+        if self.store.data["services"].get("gateway") != service:
+            with self.store.manifest_lock():
+                self.store.reload()
+                self.store.data["services"]["gateway"] = service
+                write_json(self.store.path, self.store.data)
         return service
 
     async def ready(self, url: str) -> None:
@@ -239,7 +296,10 @@ async def stop(store: Store, terminate_evaluations: bool = False) -> int:
             failures.append(f"{type(exc).__name__}: {exc}")
             return None
 
-    evaluations = live_processes(store.layout.jobs)
+    gateway_name = f"trajevo-{store.data['id']}-gateway"
+    gateway_pid_file = store.layout.jobs / f"{gateway_name}.pid.json"
+    all_live = live_processes(store.layout.jobs)
+    evaluations = [item for item in all_live if Path(item["pid_file"]) != gateway_pid_file]
     if terminate_evaluations:
         survivors = []
         for item in evaluations:
@@ -249,8 +309,22 @@ async def stop(store: Store, terminate_evaluations: bool = False) -> int:
                 failures.append(f"could not end Harbor process {item['pid']}")
                 survivors.append(item)
         evaluations = survivors
+    # Stop host-process gateway when no evaluations remain running (no Docker needed).
+    if not evaluations and gateway_pid_file.is_file():
+        gw_state = read_json(gateway_pid_file)
+        gw_pid, gw_created = gw_state.get("pid"), gw_state.get("created")
+        if gw_pid is not None and process_alive(gw_pid, gw_created):
+            if await terminate_tree(gw_pid, gw_created):
+                write_json(gateway_pid_file, {**gw_state, "running": False, "terminated": True})
+            else:
+                failures.append(f"could not end host gateway process {gw_pid}")
+    # If this host runs in host-process gateway mode without Docker, do not fail `stop()` on missing Docker.
+    if (store.data.get("services", {}).get("gateway") or {}).get("mode") == "process":
+        if failures:
+            raise RuntimeError("; ".join(failures))
+        return len(evaluations)
     # Evaluations still running keep what they work through: the gateway and the evaluation container.
-    kept = {f"trajevo-{store.data['id']}-gateway", f"trajevo-{store.data['id']}-eval"} if evaluations else set()
+    kept = {gateway_name, f"trajevo-{store.data['id']}-eval"} if evaluations else set()
     for name in (await docker("ps", "-a", "--filter", label, "--format", "{{.Names}}") or "").split():
         if name not in kept:
             await docker("rm", "-f", name)

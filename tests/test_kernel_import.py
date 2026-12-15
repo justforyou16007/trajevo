@@ -556,11 +556,33 @@ async def imported_run(tmp_path, monkeypatch, outcomes, names=("10_Relu", "11_Si
 
 
 async def test_an_imported_problem_is_judged_without_a_reference_run(tmp_path, monkeypatch):
-    _, jobs, reports = await imported_run(tmp_path, monkeypatch,
-                                          {"nop": FAILED, "solver-001": PASSED}, names=("10_Relu",))
+    # Stage realistic delivered artifacts in the solver attempt and verify they are archived under
+    # `evidence/submissions/<key>/artifacts/` and recorded in `submissions/<key>.json`.
+    art_src = tmp_path / "solver_out"
+    (art_src / "kernel").mkdir(parents=True)
+    (art_src / "model_new_ascendc.py").write_text("class ModelNew: pass\n", encoding="utf-8")
+    (art_src / "kernel/op.cpp").write_text("// ok\n", encoding="utf-8")
+    (art_src / "performance.json").write_text('{"geomean_speedup": 1.5}\n', encoding="utf-8")
+
+    store, jobs, reports = await imported_run(
+        tmp_path,
+        monkeypatch,
+        {"nop": FAILED, "solver-001": {**PASSED, "artifacts": str(art_src)}},
+        names=("10_Relu",),
+    )
     assert reports[0]["status"] == "accepted"
     assert jobs.bought == ["nop", "solver-001"]
     assert reports[0]["oracle"]["skipped"] == "imported problem: no reference solution"
+    key = reports[0]["key"]
+    archived = store.layout.submissions / key / "artifacts"
+    assert (archived / "model_new_ascendc.py").is_file()
+    assert (archived / "kernel/op.cpp").is_file()
+    assert (archived / "performance.json").is_file()
+    assert reports[0]["artifacts"] == str(archived)
+    assert reports[0]["collected_files"] == ["kernel/op.cpp", "model_new_ascendc.py", "performance.json"]
+    saved_sub = json.loads((store.layout.submissions / f"{key}.json").read_text(encoding="utf-8"))
+    assert saved_sub["artifacts"] == str(archived)
+    assert saved_sub["collected_files"] == ["kernel/op.cpp", "model_new_ascendc.py", "performance.json"]
 
 
 async def test_doing_nothing_must_still_fail_an_imported_problem(tmp_path, monkeypatch):

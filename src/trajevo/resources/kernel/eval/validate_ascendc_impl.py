@@ -116,6 +116,11 @@ FORBIDDEN_TENSOR_METHODS = {
     "dropout", "softplus", "hardtanh", "hardswish",
     # 比较（用于计算，非条件判断时）
     "eq", "ne", "lt", "gt", "le", "ge", "where",
+    "equal", "not_equal", "greater", "greater_equal", "less", "less_equal",
+    # 逻辑 / 按位（可退化为 PyTorch 原生布尔张量计算）
+    "logical_not", "logical_and", "logical_or", "logical_xor",
+    "bitwise_not", "bitwise_and", "bitwise_or", "bitwise_xor",
+    "invert",
 }
 
 # 已知的占位符导入名称（表示扩展模块未正确配置）
@@ -481,6 +486,10 @@ def _check_call_violation(node, qual, attr):
     if _is_allowed_npu_qual(qual):
         return None
 
+    if qual == "torch_npu" or (qual or "").startswith("torch_npu."):
+        return {"line": node.lineno, "call": f"{qual}.{attr}",
+                "reason": f"{qual}.{attr} 是 torch_npu 原生算子，核心计算必须在自定义 AscendC kernel 中实现"}
+
     if qual == "torch":
         if attr not in ALLOWED_TORCH_FUNCS_TYPE:
             return {"line": node.lineno, "call": f"torch.{attr}",
@@ -513,6 +522,20 @@ def _check_call_violation(node, qual, attr):
     return None
 
 
+def _forward_param_names(forward_node):
+    """Return the parameter names of a FunctionDef (the tensor inputs to forward)."""
+    names = set()
+    args = forward_node.args
+    names.update(a.arg for a in args.posonlyargs)
+    names.update(a.arg for a in args.args)
+    names.update(a.arg for a in args.kwonlyargs)
+    if args.vararg:
+        names.add(args.vararg.arg)
+    if args.kwarg:
+        names.add(args.kwarg.arg)
+    return names
+
+
 def check_forbidden_torch_ops(forward_node, known_class_methods=None, ext_aliases=None):
     """检查 forward 中是否使用了禁止的 torch 计算操作。
 
@@ -532,12 +555,30 @@ def check_forbidden_torch_ops(forward_node, known_class_methods=None, ext_aliase
     if ext_aliases is None:
         ext_aliases = {}
 
+    tensor_params = _forward_param_names(forward_node)
+    comparison_ops = (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)
+
     for node in ast.walk(forward_node):
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.MatMult):
             violations.append({
                 "line": node.lineno, "call": "@",
                 "reason": "矩阵乘法 @ 运算符必须在 AscendC kernel 中实现",
             })
+            continue
+        if (isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Invert)
+                and isinstance(node.operand, ast.Name) and node.operand.id in tensor_params):
+            violations.append({
+                "line": node.lineno, "call": "~",
+                "reason": "按位取反 ~ 作用于 tensor 属于 PyTorch 原生计算，必须在 AscendC kernel 中实现",
+            })
+            continue
+        if isinstance(node, ast.Compare) and any(isinstance(op, comparison_ops) for op in node.ops):
+            if ((isinstance(node.left, ast.Name) and node.left.id in tensor_params)
+                    or any(isinstance(c, ast.Name) and c.id in tensor_params for c in node.comparators)):
+                violations.append({
+                    "line": node.lineno, "call": "比较运算符 (==/!=/</>/<=/>=)",
+                    "reason": "比较运算符作用于 tensor 会退化为 PyTorch 原生布尔张量计算，必须在 AscendC kernel 中实现",
+                })
             continue
         if not isinstance(node, ast.Call):
             continue

@@ -108,21 +108,31 @@ def operators(directory: Path) -> list[Operator]:
 
 
 def collect_command(operator: Operator) -> str:
-    """Stage delivered sources from either `<operator>/` (`output_dir`) or workspace root into Harbor's
-    conventional `/logs/artifacts/` directory (and keep root copies synced), stripping build outputs."""
+    """Stage delivered sources (`model_new_ascendc.py`, pure `kernel/` sources, and optional
+    `performance.json`) from `<operator>/`, workspace root, or any nested output directory into
+    `${TRAJEVO_ARTIFACTS:-/logs/artifacts}` (non-root friendly when `logs_dir` is set), stripping
+    build outputs."""
     op = shlex.quote(operator.name)
     return (
-        "mkdir -p /logs/artifacts && "
-        f"for d in {op} .; do "
-        'if [ -f "$d/model_new_ascendc.py" ] && [ -d "$d/kernel" ]; then '
-        'cp -f "$d/model_new_ascendc.py" /logs/artifacts/model_new_ascendc.py && '
-        'rm -rf /logs/artifacts/kernel && mkdir -p /logs/artifacts/kernel && '
+        'ART="${TRAJEVO_ARTIFACTS:-/logs/artifacts}"; '
+        'mkdir -p "$ART" && '
+        'FOUND=""; '
+        f'for d in {op} . */{op} *; do '
+        'if [ -d "$d" ] && [ -f "$d/model_new_ascendc.py" ] && [ -d "$d/kernel" ]; then '
+        'FOUND="$d"; break; fi; done; '
+        'if [ -z "$FOUND" ]; then '
+        'FOUND=$(find . -maxdepth 3 -name model_new_ascendc.py -type f 2>/dev/null | head -n 1 | xargs -r dirname); '
+        'fi; '
+        'if [ -n "$FOUND" ] && [ -f "$FOUND/model_new_ascendc.py" ] && [ -d "$FOUND/kernel" ]; then '
+        'cp -f "$FOUND/model_new_ascendc.py" "$ART/model_new_ascendc.py" && '
+        'rm -rf "$ART/kernel" && mkdir -p "$ART/kernel" && '
         'tar --exclude=build --exclude=dist --exclude="*.so" --exclude="*.whl" --exclude="*.egg-info" '
-        '-cf - -C "$d/kernel" . | tar -xf - -C /logs/artifacts/kernel && '
-        'if [ "$d" != "." ]; then '
-        'cp -f "$d/model_new_ascendc.py" model_new_ascendc.py && '
-        'rm -rf kernel && cp -r /logs/artifacts/kernel kernel; '
-        "fi; break; fi; done"
+        '-cf - -C "$FOUND/kernel" . | tar -xf - -C "$ART/kernel" && '
+        'if [ -f "$FOUND/performance.json" ]; then cp -f "$FOUND/performance.json" "$ART/performance.json"; fi && '
+        'if [ "$FOUND" != "." ]; then '
+        'cp -f "$FOUND/model_new_ascendc.py" model_new_ascendc.py && '
+        'rm -rf kernel && cp -r "$ART/kernel" kernel; '
+        'fi; fi'
     )
 
 

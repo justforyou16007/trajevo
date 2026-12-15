@@ -171,6 +171,7 @@ async def test_kernel_sandbox_full_episode_agent_and_separate_verifier_on_polar_
         "mkdir -p 10_Relu/kernel 10_Relu/kernel/build \"$HOME/.claude/projects/demo\"\n"
         'echo "class ModelNew: pass" > 10_Relu/model_new_ascendc.py\n'
         'echo "// ascendc kernel" > 10_Relu/kernel/op.cpp\n'
+        'echo \'{"speedup": 1.65}\' > 10_Relu/performance.json\n'
         'echo "build artifact" > 10_Relu/kernel/build/ignore.so\n'
         'echo \'{"type":"assistant","message":"done"}\' > "$HOME/.claude/projects/demo/session.jsonl"\n',
         encoding="utf-8",
@@ -182,6 +183,7 @@ async def test_kernel_sandbox_full_episode_agent_and_separate_verifier_on_polar_
             backend="remote_ssh",
             image="cann:8",
             workdir=str(tmp_path / "container_ws"),
+            logs_dir=str(tmp_path / "container_logs"),
             rest_api={"base_url": "https://sandbox.invalid/api", "auth_token": "tok"},
             ssh={
                 "pem_path": str(pem),
@@ -207,31 +209,25 @@ async def test_kernel_sandbox_full_episode_agent_and_separate_verifier_on_polar_
         assert isinstance(rt, RemoteSshRuntime)
         assert rt.gateway_url_override == "http://127.0.0.1:18100"
 
-        # Each runtime gets its own isolated simulated container filesystem (HOME, /logs, /tests).
+        # Each runtime gets its own isolated simulated container filesystem (HOME, logs_dir, ws).
         croot = tmp_path / f"ctr_{session_id}"
         chome = croot / "home"
         chome.mkdir(parents=True, exist_ok=True)
         clogs = croot / "logs"
-        ctests = croot / "tests"
         cws = croot / "ws"
 
         def _rewrite(cmd: str) -> str:
-            import re
-            out = cmd.replace(str(tmp_path / "container_ws"), str(cws))
-            out = re.sub(r"(?<![A-Za-z0-9_./-])/logs(?=[/\s\"']|$)", str(clogs), out)
-            out = re.sub(r"(?<![A-Za-z0-9_./-])/tests(?=[/\s\"']|$)", str(ctests), out)
-            return out
+            return (
+                cmd.replace(str(tmp_path / "container_ws"), str(cws))
+                .replace(str(tmp_path / "container_logs"), str(clogs))
+            )
 
         def _map_path(remote_path: str) -> Path:
             p = remote_path
             if p.startswith(str(tmp_path / "container_ws")):
                 p = p.replace(str(tmp_path / "container_ws"), str(cws), 1)
-            elif p == "/logs/artifacts" or p.startswith("/logs/"):
-                p = p.replace("/logs", str(clogs), 1)
-            elif p == "/tests" or p.startswith("/tests/"):
-                p = p.replace("/tests", str(ctests), 1)
-            elif p.startswith("/tmp/trajevo_agent_logs"):
-                p = p.replace("/tmp/trajevo_agent_logs", str(croot / "tmp_agent_logs"), 1)
+            elif p.startswith(str(tmp_path / "container_logs")):
+                p = p.replace(str(tmp_path / "container_logs"), str(clogs), 1)
             return Path(p)
 
         async def fake_start():
@@ -242,15 +238,17 @@ async def test_kernel_sandbox_full_episode_agent_and_separate_verifier_on_polar_
 
         async def fake_exec(command: str, *, cwd: str | None = None, env: dict[str, str] | None = None,
                             timeout_sec: float | None = None):
-            rewritten = _rewrite(command).replace("/tmp/trajevo_agent_logs", str(croot / "tmp_agent_logs"))
+            rewritten = _rewrite(command)
             mapped_cwd = _map_path(cwd) if cwd and cwd != "/" else None
+            mapped_env = {
+                k: _rewrite(v) for k, v in (env or {}).items()
+            }
             proc_env = {
                 **os.environ,
                 "HOME": str(chome),
                 "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
-                "TRAJEVO_ARTIFACTS": str(clogs / "artifacts"),
                 "TRAJEVO_VERIFIER_DIR": str(clogs / "verifier"),
-                **(env or {}),
+                **mapped_env,
             }
             full = f"cd {mapped_cwd} && {rewritten}" if mapped_cwd else rewritten
             proc = await asyncio.create_subprocess_exec(
@@ -305,13 +303,15 @@ async def test_kernel_sandbox_full_episode_agent_and_separate_verifier_on_polar_
 
     monkeypatch.setattr(sandbox, "_create_polar_runtime", create_local_backed_polar)
 
-    # 1. nop episode must be graded and fail (score 0)
+    # 1. nop episode skips starting an agent container and directly verifies empty artifacts (score 0)
+    events.clear()
     nop_ep = await sandbox.run_episode(
         task_dir, session_id="ep-nop", work_dir=tmp_path / "run_nop", mode="nop"
     )
     assert nop_ep.graded is True
     assert nop_ep.passed is False
     assert nop_ep.verify.score == 0.0
+    assert events == [("start", "ep-nop-eval"), ("stop", "ep-nop-eval")]
 
     # 2. agent episode succeeds end-to-end across two sequential isolated containers
     events.clear()
@@ -322,7 +322,7 @@ async def test_kernel_sandbox_full_episode_agent_and_separate_verifier_on_polar_
         mode="agent",
         model=ModelEndpoint(
             model_name="qwen3-coder",
-            base_url="http://127.0.0.1:8200",
+            base_url="http://127.0.0.1:8200/r/ep-agent/agent/solver",
             api_key="rl-token",
             harness="claude-code",
         ),
@@ -330,12 +330,17 @@ async def test_kernel_sandbox_full_episode_agent_and_separate_verifier_on_polar_
     assert ep.graded is True and ep.passed is True
     assert ep.verify.score == 1.0
     assert ep.verify.performance == {"geomean_speedup": 1.65}
-    # Reverse tunnel override was applied to in-container ANTHROPIC_BASE_URL
-    assert "BASE=http://127.0.0.1:18100" in ep.agent.stdout
-    # Pure sources collected (build/ excluded) and native Claude session jsonl pulled
+    # Reverse tunnel override preserves the gateway path prefix `/r/ep-agent/agent/solver`
+    assert "BASE=http://127.0.0.1:18100/r/ep-agent/agent/solver" in ep.agent.stdout
+    # Pure sources + performance.json collected (build/ excluded) and native Claude session jsonl pulled
     assert (ep.work_dir / "artifacts/model_new_ascendc.py").is_file()
     assert (ep.work_dir / "artifacts/kernel/op.cpp").is_file()
+    assert (ep.work_dir / "artifacts/performance.json").is_file()
     assert not (ep.work_dir / "artifacts/kernel/build").exists()
+    assert "model_new_ascendc.py" in ep.agent.collected_files
+    assert "kernel/op.cpp" in ep.agent.collected_files
+    assert "performance.json" in ep.agent.collected_files
+    assert ep.agent.collect_error == ""
     assert len(ep.agent.claude_sessions) == 1
     # Skills provisioned under .cannbot/skills/ only, never .claude/skills/
     agent_ws = tmp_path / "ctr_ep-agent/ws"
@@ -349,3 +354,34 @@ async def test_kernel_sandbox_full_episode_agent_and_separate_verifier_on_polar_
         ("start", "ep-agent-eval"),
         ("stop", "ep-agent-eval"),
     ]
+
+
+async def test_host_process_gateway_starts_serves_health_and_stops_without_docker(tmp_path):
+    """When `harbor.gateway_process: true`, `Deployment.gateway()` starts a pure-Python host
+    gateway process (zero Docker calls) and `stop()` terminates it cleanly."""
+    import socket
+    from conftest import run_at
+    from trajevo.agents.deployment import Deployment, stop as stop_deployment
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        free_port = sock.getsockname()[1]
+
+    cfg = config(harbor={"gateway_process": True, "gateway_port": free_port})
+    store = run_at(tmp_path, cfg, directions=[
+        {"id": "ops", "title": "ops", "brief": "ops", "count": 1, "source": "import"}], target=1)
+    dep = Deployment(store, cfg)
+    service = await dep.gateway()
+    try:
+        assert service["port"] == free_port
+        assert service["mode"] == "process"
+        assert (store.layout.private / "gateway-records/trials").is_symlink()
+        # Idempotent second call reuses the running process
+        again = await dep.gateway()
+        assert again["port"] == free_port
+    finally:
+        await stop_deployment(store, terminate_evaluations=True)
+    gw_pid_file = store.layout.jobs / f"trajevo-{store.data['id']}-gateway.pid.json"
+    assert gw_pid_file.is_file()
+    assert json.loads(gw_pid_file.read_text(encoding="utf-8")).get("running") is False
+

@@ -308,20 +308,20 @@ def _resolve_model_call(config: Config, deployment: Deployment | None, call_id: 
         if gateway.get("port"):
             env = deployment.model_env("judge", call_id, local=True)
             return (
-                env["4NTHR0P1C_BASE_URL"].rstrip("/") + "/v1/messages",
-                {"x-api-key": env["4NTHR0P1C_API_KEY"], "4nthr0p1c-version": "2023-06-01"},
+                env["ANTHROPIC_BASE_URL"].rstrip("/") + "/v1/messages",
+                {"x-api-key": env["ANTHROPIC_API_KEY"], "anthropic-version": "2023-06-01"},
                 model,
             )
     endpoint = config.endpoints[role.endpoint]
     base = endpoint.upstream.rstrip("/")
     url = base + ("/messages" if base.endswith("/v1") else "/v1/messages")
-    headers = {"4nthr0p1c-version": "2023-06-01"}
+    headers = {"anthropic-version": "2023-06-01"}
     if endpoint.api_key is not None:
         secret = endpoint.api_key.get_secret_value()
-        if endpoint.auth_header.lower() == "authorization" and not secret.lower().startswith("bearer "):
-            headers[endpoint.auth_header] = f"Bearer {secret}"
-        else:
-            headers[endpoint.auth_header] = secret
+        if endpoint.auth_header in ("both", "bearer"):
+            headers["Authorization"] = f"Bearer {secret}"
+        if endpoint.auth_header in ("both", "x-api-key"):
+            headers["x-api-key"] = secret
     return url, headers, model
 
 
@@ -353,7 +353,7 @@ async def screen_operator(
     verdict: dict = {"graded": False, "keep": False, "category": "error", "reason": "no response"}
     for _ in range(2):
         try:
-            async with ClientSession(timeout=ClientTimeout(total=TIMEOUT_S)) as client:
+            async with ClientSession(timeout=ClientTimeout(total=TIMEOUT_S), trust_env=True) as client:
                 async with client.post(url, json=body, headers=headers) as response:
                     payload = await response.json(content_type=None)
                     if response.status != 200:

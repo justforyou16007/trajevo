@@ -30,6 +30,7 @@ import sys
 import tempfile
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 from ascendc_sandbox.models import (
     AgentRunResult,
@@ -88,6 +89,11 @@ class KernelSandbox:
 
     def __init__(self, runtime_config: RuntimeConfig) -> None:
         self.runtime_config = runtime_config
+
+    @property
+    def logs_dir(self) -> str:
+        """Writable scratch root for artifacts, verifier outputs, and uploaded test harness."""
+        return (self.runtime_config.logs_dir or "/logs").rstrip("/")
 
     def _create_polar_runtime(
         self,
@@ -148,10 +154,11 @@ class KernelSandbox:
     async def _prepare_workspace(self, runtime: Any, *, run_install: bool) -> str:
         raw = self.runtime_config.workdir
         where = _shell_path(raw)
+        logs = _shell_path(self.logs_dir)
         timeout = self.runtime_config.prepare_timeout_sec
         res = await runtime.exec(
-            f"rm -rf {where} /logs/artifacts /logs/verifier && "
-            f"mkdir -p {where} /logs/artifacts /logs/verifier && cd {where} && pwd",
+            f"rm -rf {where} {logs}/artifacts {logs}/verifier && "
+            f"mkdir -p {where} {logs}/artifacts {logs}/verifier && cd {where} && pwd",
             cwd="/",
             timeout_sec=timeout,
         )
@@ -235,7 +242,13 @@ class KernelSandbox:
     ) -> tuple[str, dict[str, str]]:
         """Build the in-container CLI command and environment variables for `claude-code` or
         `codex`. Honours `runtime.gateway_url_override` when SSH reverse tunneling is active."""
-        effective_base = getattr(runtime, "gateway_url_override", None) or endpoint.base_url
+        override = getattr(runtime, "gateway_url_override", None)
+        if override:
+            # The reverse tunnel rewrites only host:port; TrajEvo's gateway routes on
+            # `/r/{run_id}/{kind}/{endpoint}`, so preserve the endpoint's URL path prefix.
+            effective_base = override.rstrip("/") + urlparse(endpoint.base_url).path
+        else:
+            effective_base = endpoint.base_url
         env: dict[str, str] = {str(k): str(v) for k, v in endpoint.env.items()}
         q_prompt = shlex.quote(instruction_remote_path)
 
@@ -338,51 +351,89 @@ class KernelSandbox:
         workdir: str,
         task: TaskPackage,
         dest_dir: Path,
-    ) -> tuple[Path, Path, list[Path]]:
+    ) -> tuple[Path, Path, list[Path], list[str], str]:
         """Run the task's `verifier.collect` commands inside the agent container to stage pure
-        sources into `/logs/artifacts`, download `/logs/artifacts` to `dest_dir/artifacts/`, and
-        pull any native Claude Code `~/.claude/projects/**/*.jsonl` logs to `dest_dir/agent_logs/`.
+        sources (+ `performance.json`) into `<logs_dir>/artifacts`, download them to
+        `dest_dir/artifacts/`, and pull any native Claude Code `~/.claude/projects/**/*.jsonl`
+        transcripts to `dest_dir/agent_logs/`.
+
+        Returns `(artifacts_local, agent_logs_local, claude_sessions, collected_files, collect_error)`.
         """
         artifacts_local = dest_dir / "artifacts"
         agent_logs_local = dest_dir / "agent_logs"
         artifacts_local.mkdir(parents=True, exist_ok=True)
         agent_logs_local.mkdir(parents=True, exist_ok=True)
 
+        artifacts_remote = f"{self.logs_dir}/artifacts"
+        q_art = shlex.quote(artifacts_remote)
+        collect_errors: list[str] = []
+
         if task.collect_commands:
             for command, timeout_s in task.collect_commands:
-                await runtime.exec(command, cwd=workdir, timeout_sec=timeout_s)
+                # Re-point any legacy `/logs/artifacts` references in older task.toml files to the
+                # writable `logs_dir` and also expose `TRAJEVO_ARTIFACTS` to modern collect scripts.
+                effective_cmd = command.replace("/logs/artifacts", artifacts_remote) if artifacts_remote != "/logs/artifacts" else command
+                res = await runtime.exec(
+                    effective_cmd,
+                    cwd=workdir,
+                    env={"TRAJEVO_ARTIFACTS": artifacts_remote},
+                    timeout_sec=timeout_s,
+                )
+                if res.return_code != 0:
+                    collect_errors.append(
+                        f"collect command exited {res.return_code}: {(res.stderr or res.stdout or '')[-300:]}"
+                    )
         else:
-            # Default kernel source collection when `task.toml` has no explicit `verifier.collect`.
             op = shlex.quote(task.name)
             default_collect = (
-                "mkdir -p /logs/artifacts && "
-                f"for d in {op} .; do "
-                'if [ -f "$d/model_new_ascendc.py" ] && [ -d "$d/kernel" ]; then '
-                'cp -f "$d/model_new_ascendc.py" /logs/artifacts/model_new_ascendc.py && '
-                'rm -rf /logs/artifacts/kernel && mkdir -p /logs/artifacts/kernel && '
+                f"ART={q_art}; mkdir -p \"$ART\" && "
+                f"FOUND=''; "
+                f"for d in {op} . */{op} *; do "
+                'if [ -d "$d" ] && [ -f "$d/model_new_ascendc.py" ] && [ -d "$d/kernel" ]; then '
+                'FOUND="$d"; break; fi; done; '
+                'if [ -n "$FOUND" ]; then '
+                'cp -f "$FOUND/model_new_ascendc.py" "$ART/model_new_ascendc.py" && '
+                'rm -rf "$ART/kernel" && mkdir -p "$ART/kernel" && '
                 'tar --exclude=build --exclude=dist --exclude="*.so" --exclude="*.whl" --exclude="*.egg-info" '
-                '-cf - -C "$d/kernel" . | tar -xf - -C /logs/artifacts/kernel; break; fi; done'
+                '-cf - -C "$FOUND/kernel" . | tar -xf - -C "$ART/kernel" && '
+                'if [ -f "$FOUND/performance.json" ]; then cp -f "$FOUND/performance.json" "$ART/performance.json"; fi; '
+                'fi'
             )
-            await runtime.exec(default_collect, cwd=workdir, timeout_sec=60.0)
+            res = await runtime.exec(default_collect, cwd=workdir, timeout_sec=60.0)
+            if res.return_code != 0:
+                collect_errors.append(
+                    f"default collect exited {res.return_code}: {(res.stderr or res.stdout or '')[-300:]}"
+                )
 
-        with suppress(Exception):
-            await runtime.download_dir("/logs/artifacts", str(artifacts_local))
+        try:
+            await runtime.download_dir(artifacts_remote, str(artifacts_local))
+        except Exception as exc:
+            collect_errors.append(f"download {artifacts_remote} failed: {type(exc).__name__}: {exc}")
+            logger.warning("Failed to download artifacts from %s: %s", artifacts_remote, exc)
+
+        collected_files = sorted(
+            p.relative_to(artifacts_local).as_posix()
+            for p in artifacts_local.rglob("*")
+            if p.is_file()
+        )
 
         # Pull native Claude Code session transcripts (supplementary trajectory for RL/debugging).
         claude_sessions: list[Path] = []
+        tmp_logs = f"{self.logs_dir}/agent_logs_stage"
+        q_tmp = shlex.quote(tmp_logs)
         stage_logs = (
-            "rm -rf /tmp/trajevo_agent_logs && mkdir -p /tmp/trajevo_agent_logs && "
+            f"rm -rf {q_tmp} && mkdir -p {q_tmp} && "
             'if [ -d "$HOME/.claude/projects" ]; then '
-            'find "$HOME/.claude/projects" -name "*.jsonl" -exec cp --parents {} /tmp/trajevo_agent_logs/ \\; 2>/dev/null || '
-            'find "$HOME/.claude/projects" -name "*.jsonl" -exec cp {} /tmp/trajevo_agent_logs/ \\; 2>/dev/null || true; '
+            f'find "$HOME/.claude/projects" -name "*.jsonl" -exec cp --parents {{}} {q_tmp}/ \\; 2>/dev/null || '
+            f'find "$HOME/.claude/projects" -name "*.jsonl" -exec cp {{}} {q_tmp}/ \\; 2>/dev/null || true; '
             "fi"
         )
         with suppress(Exception):
             await runtime.exec(stage_logs, cwd=workdir, timeout_sec=60.0)
-            await runtime.download_dir("/tmp/trajevo_agent_logs", str(agent_logs_local))
+            await runtime.download_dir(tmp_logs, str(agent_logs_local))
             claude_sessions = sorted(agent_logs_local.rglob("*.jsonl"))
 
-        return artifacts_local, agent_logs_local, claude_sessions
+        return artifacts_local, agent_logs_local, claude_sessions, collected_files, "; ".join(collect_errors)
 
     # --- Step 4: independent clean-container verification ------------------------------------
 
@@ -515,25 +566,32 @@ class KernelSandbox:
             )
         try:
             assert runtime is not None and workdir is not None
+            tests_dir = f"{self.logs_dir}/tests"
+            artifacts_remote = f"{self.logs_dir}/artifacts"
+            verifier_remote = f"{self.logs_dir}/verifier"
             await runtime.exec(
-                "rm -rf /tests /logs/verifier /logs/artifacts && mkdir -p /tests /logs/verifier /logs/artifacts",
+                f"rm -rf {shlex.quote(tests_dir)} {shlex.quote(verifier_remote)} {shlex.quote(artifacts_remote)} && "
+                f"mkdir -p {shlex.quote(tests_dir)} {shlex.quote(verifier_remote)} {shlex.quote(artifacts_remote)}",
                 cwd="/",
                 timeout_sec=60.0,
             )
-            await runtime.upload_dir(str(task.tests_dir), "/tests")
+            await runtime.upload_dir(str(task.tests_dir), tests_dir)
             if artifacts_dir.is_dir() and any(artifacts_dir.iterdir()):
-                await runtime.upload_dir(str(artifacts_dir), "/logs/artifacts")
+                await runtime.upload_dir(str(artifacts_dir), artifacts_remote)
                 # Also mirror delivered sources into workdir for verifiers that inspect cwd.
                 await runtime.upload_dir(str(artifacts_dir), workdir)
 
+            judge_env = dict(verifier_env or {})
+            judge_env.setdefault("TRAJEVO_REWARD", f"{verifier_remote}/reward.json")
+            judge_env.setdefault("TRAJEVO_ARTIFACTS", artifacts_remote)
             res = await runtime.exec(
-                "chmod +x /tests/test.sh && bash /tests/test.sh",
+                f"chmod +x {shlex.quote(tests_dir)}/test.sh && bash {shlex.quote(tests_dir)}/test.sh",
                 cwd=workdir,
-                env=verifier_env,
+                env=judge_env,
                 timeout_sec=task.verifier_timeout_sec,
             )
             with suppress(Exception):
-                await runtime.download_dir("/logs/verifier", str(verifier_local))
+                await runtime.download_dir(verifier_remote, str(verifier_local))
             return self.parse_verifier_outputs(
                 verifier_local,
                 return_code=res.return_code,
@@ -560,10 +618,13 @@ class KernelSandbox:
         agent_timeout_sec: float | None = None,
     ) -> EpisodeResult:
         """Execute one complete episode:
-        `start_env (agent)` -> `run_agent` -> `collect_artifacts` -> `stop (agent)` ->
-        `verify (clean separate container)` -> `EpisodeResult`.
+        - `mode == "nop"`: skips starting an agent container altogether and runs the clean
+          verifier container directly against an empty `artifacts/` directory (halves container
+          startup time on async REST platforms while still proving empty work scores 0).
+        - `mode in ("agent", "oracle")`: `start_env (agent)` -> `run_agent` ->
+          `collect_artifacts` -> `stop (agent)` -> `verify (clean separate container)`.
 
-        Stopping the agent container BEFORE starting the separate verifier container also halves
+        Stopping the agent container BEFORE starting the separate verifier container halves
         peak NPU container usage from 2 to 1 per concurrent task.
         """
         started = time.monotonic()
@@ -576,9 +637,36 @@ class KernelSandbox:
         agent_workdir: str | None = None
         artifacts_dir = work_dir / "artifacts"
         agent_logs_dir = work_dir / "agent_logs"
-        agent_result = AgentRunResult(mode=mode, return_code=1)
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+        agent_logs_dir.mkdir(parents=True, exist_ok=True)
+        agent_result = AgentRunResult(
+            mode=mode,
+            return_code=0 if mode == "nop" else 1,
+            artifacts_dir=artifacts_dir,
+            agent_logs_dir=agent_logs_dir,
+        )
 
         try:
+            if mode == "nop":
+                # No agent container needed for `nop`: directly verify empty artifacts in a clean
+                # verifier container so the verifier proves it never awards marks to empty work.
+                verify_result = await self.verify(
+                    task,
+                    artifacts_dir,
+                    session_id=session_id,
+                    work_dir=work_dir,
+                    verifier_env=verifier_env,
+                )
+                return EpisodeResult(
+                    session_id=session_id,
+                    task_name=task.name,
+                    mode=mode,
+                    agent=agent_result,
+                    verify=verify_result,
+                    work_dir=work_dir,
+                    elapsed_sec=round(time.monotonic() - started, 3),
+                )
+
             agent_runtime, agent_workdir = await self.start_env(
                 task,
                 session_id=session_id,
@@ -594,12 +682,14 @@ class KernelSandbox:
                 model=model,
                 timeout_sec=agent_timeout_sec,
             )
-            artifacts_dir, agent_logs_dir, claude_sessions = await self.collect_artifacts(
-                agent_runtime, agent_workdir, task, work_dir
+            artifacts_dir, agent_logs_dir, claude_sessions, collected_files, collect_error = (
+                await self.collect_artifacts(agent_runtime, agent_workdir, task, work_dir)
             )
             agent_result.artifacts_dir = artifacts_dir
             agent_result.agent_logs_dir = agent_logs_dir
             agent_result.claude_sessions = claude_sessions
+            agent_result.collected_files = collected_files
+            agent_result.collect_error = collect_error
 
             if task.separate_verifier:
                 # Release agent NPU container before launching the independent verifier container.

@@ -869,6 +869,14 @@ def judge(work: Path, operator: str, non_compute: bool = False,
         raw_init = []
 
     prepared_entries = read_prepared(work)
+    # `groups` comes from `get_input_groups()` reading the full prepared suite beside the reference
+    # (`tests/task/<operator>.json`, up to 30 rows), so it must stay 1:1 with `prepared_entries`;
+    # a mismatch would mean a hidden case was silently dropped — a defect in judging, not the kernel.
+    if prepared_entries is not None and len(groups) != len(prepared_entries):
+        raise Unusable(
+            f"the reference materialised {len(groups)} input groups but the prepared suite holds "
+            f"{len(prepared_entries)} cases; they must stay 1:1 so no hidden case is dropped"
+        )
     usable = case_builder.build(reference_class, groups, raw_init, prepared_entries, operator, device)
     if not usable.cases:
         raise Unusable("no case could be run by the reference itself: " + "; ".join(usable.dropped[:5]))

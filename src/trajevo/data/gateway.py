@@ -259,7 +259,9 @@ class Gateway:
 
     async def _open_session(self, _app: web.Application) -> None:
         timeout = ClientTimeout(total=None, sock_connect=30, sock_read=self._read_timeout_s)
-        self._session = ClientSession(timeout=timeout)
+        # trust_env so HTTPS_PROXY/NO_PROXY route upstream model calls through the host proxy
+        # (the image bakes these in for Huawei's egress); otherwise aiohttp ignores them.
+        self._session = ClientSession(timeout=timeout, trust_env=True)
 
     async def _close_session(self, _app: web.Application) -> None:
         if self._session is not None:

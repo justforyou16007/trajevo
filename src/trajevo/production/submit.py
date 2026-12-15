@@ -24,7 +24,7 @@ from filelock import FileLock
 
 from trajevo.agents.deployment import Deployment
 from trajevo.core.config import Config, ConfigError
-from trajevo.core.fsutil import read_json, write_json, write_text
+from trajevo.core.fsutil import copy_tree, read_json, remove_tree, write_json, write_text
 from trajevo.core.process import detached_process, hidden_process, host_env, live_processes, process_alive, process_created
 from trajevo.core.secrets import credentials, redact, run_secrets
 from trajevo.core.slots import slot
@@ -265,6 +265,25 @@ class Submission:
             result["difficulty"] = difficulty(attempts, self.config)
             if reason := uncounted(result["difficulty"], self.config):
                 result["uncounted"] = reason
+        # Archive delivered artifacts under `evidence/submissions/<key>/artifacts/` (preferring the
+        # first passing attempt, else the first attempt with collected files) so deliverables are
+        # directly visible under `submissions/` alongside `<key>.json`.
+        chosen = next(
+            (a for a in attempts if a.get("passed") and a.get("artifacts") and Path(a["artifacts"]).is_dir() and any(Path(a["artifacts"]).iterdir())),
+            None,
+        ) or next(
+            (a for a in attempts if a.get("artifacts") and Path(a["artifacts"]).is_dir() and any(Path(a["artifacts"]).iterdir())),
+            None,
+        )
+        if chosen is not None:
+            src_art = Path(chosen["artifacts"])
+            dst_art = self.store.layout.submissions / key / "artifacts"
+            if dst_art.exists():
+                remove_tree(dst_art)
+            copy_tree(src_art, dst_art)
+            files = sorted(p.relative_to(dst_art).as_posix() for p in dst_art.rglob("*") if p.is_file())
+            result["artifacts"] = str(dst_art)
+            result["collected_files"] = files
         return {**result, "status": "accepted" if accepted else "rejected"}
 
     def stages(self, key: str, task: Path, track: str, prepared: dict):

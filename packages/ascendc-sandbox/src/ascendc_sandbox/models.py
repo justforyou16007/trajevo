@@ -39,6 +39,10 @@ class RuntimeConfig:
     backend: str = "remote_ssh"  # "remote_ssh" | "docker"
     image: str = ""
     workdir: str = "/opt/workspace/agent_workdir"
+    # Writable scratch root for collected artifacts (`<logs_dir>/artifacts`), verifier outputs
+    # (`<logs_dir>/verifier`) and uploaded test harness (`<logs_dir>/tests`). Defaults to `/logs`;
+    # non-root sandboxes (e.g. ma-user) must point it at a writable path such as `/home/<user>/logs`.
+    logs_dir: str = "/logs"
     rest_api: dict[str, Any] = field(default_factory=dict)
     ssh: dict[str, Any] = field(default_factory=dict)
     fast_init: dict[str, Any] = field(default_factory=dict)
@@ -95,6 +99,8 @@ class AgentRunResult:
     timed_out: bool = False
     elapsed_sec: float = 0.0
     artifacts_dir: Path | None = None
+    collected_files: list[str] = field(default_factory=list)
+    collect_error: str = ""
     agent_logs_dir: Path | None = None
     claude_sessions: list[Path] = field(default_factory=list)
     error: str = ""

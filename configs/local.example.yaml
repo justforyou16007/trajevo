@@ -3,9 +3,9 @@ mode: sft                       # sft: training trajectories; rl: Harbor tasks k
 model: deepseek-v4.1-flash-1017
 endpoints:
   main:
-    upstream: https://model-endpoint.example
+    upstream: https://model-endpoint.example   # Anthropic Messages-compatible upstream (e.g. an internal vLLM gateway)
     api_key: replace-with-your-key
-    auth_header: both
+    auth_header: both            # authorization | x-api-key | both
 # Each role can use a different endpoint/key, model and harness.
 roles:
   desk: {harness: claude-code, endpoint: main}      # the agent you talk to; Claude Code only; a new conversation picks up a changed model
@@ -29,13 +29,18 @@ desk:
   review_minutes: 30            # between the run reports a producing run sends the desk
 harbor:
   version: 0.25.0
+  gateway_host: host.docker.internal
+  gateway_port: 8200            # fixed host port a host-process gateway binds (the reverse tunnel's target)
+  # Run the recording gateway as a host process instead of a Docker container. Use true on hosts
+  # whose Docker daemon cannot pull base images (e.g. a MITM egress proxy the daemon does not trust).
+  gateway_process: false
   concurrency: 2                # Harbor jobs at once, over every kind of environment (`trajevo load
                                 # --harbor`). A job holds two containers at its peak: Harbor stops the
                                 # agent's only during verification, so a separate verifier overlaps it.
   attempts: 1                   # the model's tries of a Harbor task; every one that passes is exported (mode rl: at least 2)
   retries: 1                    # Harbor retries eligible infrastructure errors
   timeout_s: null                # no host command deadline; task.toml controls native phases
-  approved_images: [trajevo-runtime:24.04]
+  approved_images: [trajevo-runtime:24.04, vime-a2-sandbox:1.0.0]  # images a task may run in
   lint_ignore: []               # harbor lint rules to skip; any other finding refuses a task
 difficulty:                     # how hard a task is, by the share of the model's tries that passed
   max_pass_rate: null           # sft: a task passed more often does not count (it stays a parent; exported, marked)
@@ -90,21 +95,78 @@ leakage:
 kernel:                         # operator problems imported from a benchmark (`trajevo import`)
   agent_timeout_s: 7200         # one solving attempt, builds and runs included
   verifier_timeout_s: 7200      # building the delivered kernel again and measuring it
+  target_arch: A2               # target AscendC architecture (e.g. A2)
+  screen_enabled: true          # pre-screen candidate cases before judging (rejects trivially bad kernels early)
+  screen_max_tokens: 2048       # token cap for the screening judge call
+  dag_dedup_enabled: true       # local de-dup by reference PyTorch DAG similarity before sampling
+  dag_similarity_threshold: 0.85  # keep a candidate only if its DAG similarity is below this
+  max_cases: 30                 # max prepared cases per operator
+  min_speedup: 1.2              # delivered kernel must beat the reference by this factor to count as faster
+  bench_warmup: 30              # warmup iterations when benchmarking
+  bench_iters: 5                # timed iterations when benchmarking
   sandbox:                      # the service that runs environments on the machines with the
                                 # accelerators. The agent works inside one, on the machine with the
                                 # device, so its trajectory records cmake and make and nothing of ours.
-    url: ""                     # the provider's base URL; empty leaves Harbor on its own Docker
-    token: null
-    image: ""                   # what environments are started from (also needs harbor.approved_images)
-    workdir: ~/workspace        # emptied and filled again for every environment
-    key: null                   # private key (PEM) for reaching them over ssh
-    ssh_options: []             # e.g. ["-o", "StrictHostKeyChecking=accept-new"] for a first contact
-    install:                    # run in every new environment: the agent at this run's version,
-      []                        # never whatever the image happens to hold
+    url: "https://<csb-host>/csb/rest/saas/ei/eiwizard/demanager"  # provider base URL; empty leaves Harbor on its own Docker
+    token: replace-with-csb-token  # auth token sent as the `csb-token` header (see rest_api.auth_header)
+    image: vime-a2-sandbox:1.0.0  # what environments are started from (also needs harbor.approved_images)
+    workdir: /home/ma-user/trajevo-work    # emptied and filled again for every environment; keep OFF the shared EFS mount
+    key: /path/to/<keypair>.pem            # private key (PEM) for reaching them over ssh
+    ssh_user: ma-user                      # non-root user the sandbox runs as (vime-a2-sandbox runs as ma-user)
+    ssh_options: []               # e.g. ["-o", "StrictHostKeyChecking=accept-new"] for a first contact
+    install:                      # run in every new environment: the agent at this run's version,
+      []                          # never whatever the image happens to hold
       # - npm install -g @anthropic-ai/claude-code@2.1.153
-    create_fields: {}           # passed through to the provider's create call
-    timeout_s: 120              # one API call
-    ready_timeout_s: 600        # waiting for a started environment to answer
+    timeout_s: 30                 # one API call
+    ready_timeout_s: 900          # waiting for a started environment to answer
+    destroy_timeout_s: 600        # async stop/delete status poll timeout
+    poll_interval_s: 5            # seconds between status polls
+    create_retries: 3             # create attempts before giving up
+    reverse_tunnel_enabled: true  # import spawns `ssh -R` so the sandbox claude reaches this host's gateway
+    tunnel_remote_port: 18100     # remote port the sandbox dials; ANTHROPIC_BASE_URL points at it
+    gateway_url: "http://127.0.0.1:8200"  # gateway the tunnel forwards to (match harbor.gateway_port)
+    remote_session_dir: /home/ma-user/polar/session  # writable polar session root (non-root sandboxes cannot use /polar/session)
+    logs_dir: /home/ma-user/trajevo-logs            # writable root for artifacts/verifier/tests (non-root sandboxes cannot use /logs)
+    rest_api:                     # provider's REST lifecycle (create/status/ssh/delete) mapping
+      auth_header: csb-token      # header carrying `token`
+      auth_scheme: ""
+      verify_ssl: false
+      create_path: "/create?appid=<APPID>&vendor=<VENDOR>&region=<REGION>&version=<VERSION>&TENANTSPACEID=<TENANT_SPACE_ID>"
+      status_path: "/notebook?id={container_id}&appid=<APPID>&vendor=<VENDOR>&region=<REGION>"
+      ssh_info_path: "/notebook?id={container_id}&appid=<APPID>&vendor=<VENDOR>&region=<REGION>"
+      stop_path: "/delete?id={container_id}&networkType=green"
+      stop_method: DELETE
+      wait_for_stop: false
+      delete_path: "/delete?id={container_id}&networkType=green"
+      delete_method: DELETE
+      wait_for_delete: false
+      running_statuses: [running]
+      failed_statuses: [failed, error, create_failed, create_schedule_failed]
+      stopped_statuses: [stopped, deleted]
+      deleted_statuses: [deleted]
+    create_fields:               # passed through to the provider's create call (platform-specific)
+      requireCardType: D910B-376t-CJ
+      requireDriverVersion: "7.8.0.6.201-25.5.1"
+      requireCardNum: 1
+      duration: 259200000
+      leaseType: timing
+      networkType: green
+      flavor: modelarts.vm.arm.24u.npu.1snt9b3
+      poolId: replace-with-pool-id
+      keyPairSelect: replace-with-keypair-name
+      smartScheduleParamVo:
+        networkId: intranet-it-csv
+        networkLevel: 3
+        modelVersionId: replace-with-model-version-id
+      volume:
+        ownership: dedicated
+        category: efs
+        efs_id: replace-with-efs-id
+        uri: replace-with-efs-id.sfsturbo.internal:/bucket-<n>/<owner>/<workspace>/
+        urlAndPath: []
+      endpoints:
+        - service: SSH
+          key_pair_names: [replace-with-keypair-name]
 export:
   max_tokens: 131072            # Harbor Claude Code solver context window; it compacts at it (100000 at least)
   max_reasoning_chars: null     # a try with a reply reasoning longer than this is not SFT data (RL rollouts keep every try)

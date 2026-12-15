@@ -6,25 +6,28 @@
 
 产出有两条线，按数据要教的能力选择：
 - **自建 harness 线**（练特定领域的工具调用：选对工具、参数准确、链式依赖、先查再改、报错恢复、守政策、向客户澄清）：解题 agent 只有系统提示和业务工具，没有终端、文件，长上下文也不压缩，所以题目难在工具怎么用，并且在一段对话内能完成。环境是出题会话写的 MCP 工具服务加业务状态，在运行的测评容器里执行。
-- **Harbor 线**（需要终端、文件系统、真实软件或长程工作的任务）：按配置的 harness（Claude Code、Codex 等）解题，Harbor 负责每个任务的容器、参考解、空操作和独立验证。
+- **昇腾 AscendC 算子生成线（本分支核心，详见 [docs/kernel.md](docs/kernel.md)）**：零 Harbor、宿主机零 Docker 依赖，基于 `ProRL-Agent-Server` (`polar.runtime`) + 独立包 [packages/ascendc-sandbox](packages/ascendc-sandbox/README.md) 实现本地 PyTorch DAG 去重、硬件架构筛选、单主会话分级文档采样、产物归档与 5 闸独立验证（含 `>1.2x torch.compile` 加速比门禁），并与 RL 训练无缝共用同一套沙箱。
 
 | 文档 | 内容 |
 | --- | --- |
-| [docs/workflow.md](docs/workflow.md) | 完整运行流程、自建/Harbor 两条线、导出格式与调度规则细节 |
+| **[docs/kernel.md](docs/kernel.md)** | **昇腾 AscendC 算子生成分支完整指南（无 Docker 宿主机网关、REST/SSH 沙箱配置、DAG 去重、5 闸验证与复现流程图）** |
+| [packages/ascendc-sandbox/README.md](packages/ascendc-sandbox/README.md) | 独立可安装的算子采样与验证沙箱包（供 SFT 生产与 RL 训练共用） |
+| [docs/workflow.md](docs/workflow.md) | 完整运行流程、自建/终端两条线、导出格式与调度规则细节 |
 | [docs/architecture.md](docs/architecture.md) | 模块分工、监督进程调度与每个文件的写入方 |
-| [docs/environments.md](docs/environments.md) | 容器隔离、自建线环境规范与 Harbor 基础镜像 |
-| [docs/kernel.md](docs/kernel.md) | 昇腾 AscendC 算子生成分支的配置、测试集构造、自测技能与判分流程 |
+| [docs/environments.md](docs/environments.md) | 容器隔离、自建线环境规范与基础镜像 |
 | [docs/internals.md](docs/internals.md) | 进程模型、锁与槽位、网关增量存储、账本、查重、轨迹还原与版本格式 |
 | [docs/repository-layout.md](docs/repository-layout.md) | 源码目录划分、继续/分叉/归档与消息线程机制 |
 | [configs/README.md](configs/README.md) | 完整配置项说明与可在线调整字段 |
 
 ## 安装与配置
 
-需要 Python 3.11+、uv、可用的 Linux Docker 引擎（Windows 用 Docker Desktop），以及宿主的 Paseo CLI 和 Claude Code。
+> **昇腾 AscendC 算子分支（REST 远程 NPU 沙箱）不需要 Harbor，宿主机也不需要 Docker**：拉取子模块并安装依赖后，直接参考 [docs/kernel.md](docs/kernel.md) 与 [configs/local.example.yaml](configs/local.example.yaml) 运行即可。
 
 ```bash
-uv tool install harbor==0.25.0
-uv tool install .
+git submodule update --init --recursive
+uv pip install -e third_party/ProRL-Agent-Server --no-deps
+uv pip install -e packages/ascendc-sandbox --no-deps
+uv pip install -e .
 cp configs/local.example.yaml configs/local.yaml
 ```
 

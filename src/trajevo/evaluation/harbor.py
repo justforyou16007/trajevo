@@ -158,6 +158,7 @@ def build_runtime_config(config: Config) -> RuntimeConfig:
             backend="docker",
             image=sandbox.image,
             workdir=sandbox.workdir,
+            logs_dir=sandbox.logs_dir,
             install_commands=tuple(sandbox.install),
             skills_source=skills if skills.exists() else None,
             prepare_timeout_sec=max(sandbox.timeout_s, 180.0),
@@ -187,6 +188,7 @@ def build_runtime_config(config: Config) -> RuntimeConfig:
         "reverse_tunnel_enabled": sandbox.reverse_tunnel_enabled,
         "tunnel_remote_port": sandbox.tunnel_remote_port,
         "exec_detached": True,
+        **({"session_dir": sandbox.remote_session_dir} if sandbox.remote_session_dir else {}),
         **({"extra_ssh_options": extra_ssh_opts} if extra_ssh_opts else {}),
         **dict(sandbox.ssh or {}),
     }
@@ -197,6 +199,7 @@ def build_runtime_config(config: Config) -> RuntimeConfig:
         backend="remote_ssh",
         image=sandbox.image,
         workdir=sandbox.workdir,
+        logs_dir=sandbox.logs_dir,
         rest_api=rest_api,
         ssh=ssh_cfg,
         fast_init=dict(sandbox.fast_init or {}),
@@ -255,6 +258,9 @@ def _episode_to_trial_dict(episode: EpisodeResult, trial_dir: Path) -> dict:
             "return_code": episode.agent.return_code,
             "timed_out": episode.agent.timed_out,
             "elapsed_s": episode.agent.elapsed_sec,
+            "artifacts_dir": str(episode.agent.artifacts_dir) if episode.agent.artifacts_dir else None,
+            "collected_files": list(episode.agent.collected_files),
+            "collect_error": episode.agent.collect_error or None,
             "claude_sessions": [str(p) for p in episode.agent.claude_sessions],
         },
         "verifier_result": {
@@ -269,6 +275,14 @@ def _episode_to_trial_dict(episode: EpisodeResult, trial_dir: Path) -> dict:
     }
     write_json(trial_dir / "result.json", payload)
 
+    artifact_meta: dict = {}
+    if episode.agent.artifacts_dir is not None:
+        artifact_meta["artifacts"] = str(episode.agent.artifacts_dir)
+    if episode.agent.collected_files:
+        artifact_meta["collected_files"] = list(episode.agent.collected_files)
+    if episode.agent.collect_error:
+        artifact_meta["collect_error"] = episode.agent.collect_error
+
     if episode.exception_type and episode.exception_type not in AGENT_FAILURES:
         return {
             "trial": str(trial_dir),
@@ -277,6 +291,7 @@ def _episode_to_trial_dict(episode: EpisodeResult, trial_dir: Path) -> dict:
             "passed": False,
             "score": None,
             "problem": episode.exception_message or episode.verify.reason,
+            **artifact_meta,
         }
     if episode.exception_type in AGENT_FAILURES and not episode.verify.graded:
         return {
@@ -285,6 +300,7 @@ def _episode_to_trial_dict(episode: EpisodeResult, trial_dir: Path) -> dict:
             "graded": True,
             "passed": False,
             "score": 0.0,
+            **artifact_meta,
         }
     if not episode.verify.graded:
         return {
@@ -294,6 +310,7 @@ def _episode_to_trial_dict(episode: EpisodeResult, trial_dir: Path) -> dict:
             "passed": False,
             "score": None,
             "problem": episode.verify.reason or "verifier did not grade the attempt",
+            **artifact_meta,
         }
     out: dict = {
         "trial": str(trial_dir),
@@ -302,6 +319,7 @@ def _episode_to_trial_dict(episode: EpisodeResult, trial_dir: Path) -> dict:
         "passed": episode.verify.passed,
         "score": episode.verify.score,
         "rewards": episode.verify.rewards,
+        **artifact_meta,
     }
     if episode.verify.performance is not None:
         out["performance"] = episode.verify.performance
