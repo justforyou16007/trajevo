@@ -394,7 +394,7 @@ class KernelSandbox:
                 'if [ -n "$FOUND" ]; then '
                 'cp -f "$FOUND/model_new_ascendc.py" "$ART/model_new_ascendc.py" && '
                 'rm -rf "$ART/kernel" && mkdir -p "$ART/kernel" && '
-                'tar --exclude=build --exclude=dist --exclude="*.so" --exclude="*.whl" --exclude="*.egg-info" '
+                'tar -h --exclude=build --exclude=dist --exclude="*.so" --exclude="*.whl" --exclude="*.egg-info" '
                 '-cf - -C "$FOUND/kernel" . | tar -xf - -C "$ART/kernel" && '
                 'if [ -f "$FOUND/performance.json" ]; then cp -f "$FOUND/performance.json" "$ART/performance.json"; fi; '
                 'fi'
@@ -404,6 +404,11 @@ class KernelSandbox:
                 collect_errors.append(
                     f"default collect exited {res.return_code}: {(res.stderr or res.stdout or '')[-300:]}"
                 )
+
+        # Strip any residual symlinks inside the staged remote directory before `download_dir()`
+        # so Windows hosts without SeCreateSymbolicLinkPrivilege never hit `WinError 1314`.
+        with suppress(Exception):
+            await runtime.exec(f"find {q_art} -type l -delete 2>/dev/null || true", cwd=workdir, timeout_sec=30.0)
 
         try:
             await runtime.download_dir(artifacts_remote, str(artifacts_local))
@@ -424,9 +429,10 @@ class KernelSandbox:
         stage_logs = (
             f"rm -rf {q_tmp} && mkdir -p {q_tmp} && "
             'if [ -d "$HOME/.claude/projects" ]; then '
-            f'find "$HOME/.claude/projects" -name "*.jsonl" -exec cp --parents {{}} {q_tmp}/ \\; 2>/dev/null || '
-            f'find "$HOME/.claude/projects" -name "*.jsonl" -exec cp {{}} {q_tmp}/ \\; 2>/dev/null || true; '
-            "fi"
+            f'find "$HOME/.claude/projects" -name "*.jsonl" -exec cp -L --parents {{}} {q_tmp}/ \\; 2>/dev/null || '
+            f'find "$HOME/.claude/projects" -name "*.jsonl" -exec cp -L {{}} {q_tmp}/ \\; 2>/dev/null || true; '
+            "fi; "
+            f"find {q_tmp} -type l -delete 2>/dev/null || true"
         )
         with suppress(Exception):
             await runtime.exec(stage_logs, cwd=workdir, timeout_sec=60.0)

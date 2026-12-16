@@ -375,7 +375,17 @@ async def test_host_process_gateway_starts_serves_health_and_stops_without_docke
     try:
         assert service["port"] == free_port
         assert service["mode"] == "process"
-        assert (store.layout.private / "gateway-records/trials").is_symlink()
+        # No OS symlinks are created (Windows compatibility — avoids WinError 1314)
+        assert not (store.layout.private / "gateway-records/trials").is_symlink()
+        gw_cfg = json.loads((store.layout.gateway_config / "gateway.json").read_text(encoding="utf-8"))
+        assert gw_cfg["log_group_dirs"]["trials"] == str(store.layout.trial_calls)
+        assert gw_cfg["log_group_dirs"]["sessions"] == str(store.layout.session_calls)
+        # Verify Gateway routes trial logs directly to `store.layout.trial_calls`
+        from trajevo.data.gateway import Gateway, load_gateway_config
+        loaded_gw = load_gateway_config(store.layout.gateway_config / "gateway.json")
+        gw_obj = Gateway(loaded_gw.endpoints, loaded_gw.log_dir, log_group_dirs=loaded_gw.log_group_dirs)
+        assert gw_obj.log_path("run-1", "solver") == store.layout.trial_calls / "run-1.jsonl"
+        assert gw_obj.log_path("sess-1", "desk") == store.layout.session_calls / "sess-1.jsonl"
         # Idempotent second call reuses the running process
         again = await dep.gateway()
         assert again["port"] == free_port

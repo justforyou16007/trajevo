@@ -78,6 +78,9 @@ class GatewayConfig(_Cfg):
     host: str = "127.0.0.1"
     port: int = 8100
     log_dir: Path
+    # Optional per-log_group target directories (used by host-process gateway on Windows/Linux so
+    # `sessions` and `trials` write straight to their real directories without OS symlinks).
+    log_group_dirs: dict[str, Path] = Field(default_factory=dict)
     endpoints: dict[str, EndpointConfig] = Field(min_length=1)
     allowed_paths: list[str] = Field(default_factory=lambda: list(DEFAULT_ALLOWED_PATHS), min_length=1)
     read_timeout_s: float = Field(default=600, gt=0)
@@ -89,6 +92,12 @@ def load_gateway_config(path: str | Path) -> GatewayConfig:
     if "log_dir" in data:
         log_dir = Path(str(data["log_dir"])).expanduser()
         data["log_dir"] = log_dir if log_dir.is_absolute() else (path.parent / log_dir).resolve()
+    if isinstance(data.get("log_group_dirs"), dict):
+        resolved_groups: dict[str, Path] = {}
+        for group_name, raw_target in data["log_group_dirs"].items():
+            target = Path(str(raw_target)).expanduser()
+            resolved_groups[str(group_name)] = target if target.is_absolute() else (path.parent / target).resolve()
+        data["log_group_dirs"] = resolved_groups
     return GatewayConfig.model_validate(data)
 
 
@@ -228,9 +237,11 @@ class Gateway:
         log_dir: Path,
         read_timeout_s: float = 600,
         allowed_paths: Iterable[str] = DEFAULT_ALLOWED_PATHS,
+        log_group_dirs: Mapping[str, Path] | None = None,
     ) -> None:
         self._endpoints = dict(endpoints)
         self._log_dir = log_dir
+        self._log_group_dirs = dict(log_group_dirs or {})
         self._read_timeout_s = read_timeout_s
         self._allowed_paths = frozenset(p.strip("/") for p in allowed_paths)
         self._locks: dict[str, asyncio.Lock] = {}
@@ -246,6 +257,8 @@ class Gateway:
 
     def log_path(self, run_id: str, endpoint: str | None = None) -> Path:
         group = self._endpoints[endpoint].log_group if endpoint in self._endpoints else None
+        if group and group in self._log_group_dirs:
+            return self._log_group_dirs[group] / f"{run_id}{LOG_SUFFIX}"
         return (self._log_dir / group if group else self._log_dir) / f"{run_id}{LOG_SUFFIX}"
 
     def app(self) -> web.Application:
@@ -622,7 +635,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int)
     args = parser.parse_args(argv)
     config = load_gateway_config(args.config)
-    gateway = Gateway(config.endpoints, config.log_dir, config.read_timeout_s, config.allowed_paths)
+    gateway = Gateway(
+        config.endpoints,
+        config.log_dir,
+        config.read_timeout_s,
+        config.allowed_paths,
+        log_group_dirs=config.log_group_dirs,
+    )
     port = args.port or config.port
 
     async def serve() -> None:

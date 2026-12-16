@@ -174,23 +174,23 @@ class Deployment:
         return service
 
     async def _gateway_process(self, endpoints: dict) -> dict:
-        """Run the recording gateway as a host process, for hosts whose Docker daemon cannot pull
-        base images (a MITM egress proxy the daemon does not trust breaks every build). It binds one
-        fixed port — the reverse tunnel's target — and logs through a `gateway-records` folder of
-        symlinks, because the container form mounts `/records/sessions` and `/records/trials` to two
-        different host paths a single `log_dir` cannot name."""
+        """Run the recording gateway as a host process (zero Docker dependency). Maps `sessions`
+        and `trials` directly via `log_group_dirs` instead of OS directory symlinks so Windows
+        hosts without SeCreateSymbolicLinkPrivilege (`WinError 1314`) work out of the box."""
         directory = self.store.layout.gateway_config
         records = self.store.layout.private / "gateway-records"
         sessions, trials = self.store.layout.session_calls, self.store.layout.trial_calls
         sessions.mkdir(parents=True, exist_ok=True)
         trials.mkdir(parents=True, exist_ok=True)
         records.mkdir(parents=True, exist_ok=True)
-        for folder, target in (("sessions", sessions), ("trials", trials)):
-            link = records / folder
-            if not link.is_symlink() and not link.exists():
-                link.symlink_to(target, target_is_directory=True)
         port = self.config.harbor.gateway_port
-        body = {"host": "0.0.0.0", "port": port, "log_dir": str(records), "endpoints": endpoints}
+        body = {
+            "host": "0.0.0.0",
+            "port": port,
+            "log_dir": str(records),
+            "log_group_dirs": {"sessions": str(sessions), "trials": str(trials)},
+            "endpoints": endpoints,
+        }
         path = directory / "gateway.json"
         changed = not path.exists() or read_json(path) != body
         write_json(path, body)
