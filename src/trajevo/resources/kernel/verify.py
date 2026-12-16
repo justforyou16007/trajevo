@@ -99,6 +99,17 @@ def assemble(work: Path, operator: str = "") -> str | None:
                     ignore=shutil.ignore_patterns("build", "dist", "*.so", "*.whl", "*.egg-info"))
     if not any(path.is_file() for path in (work / "kernel").rglob("*")):
         return "the agent delivered an empty kernel directory"
+    # Overlay canonical build/packaging mechanism files from `tests/task/skeleton/kernel/` when
+    # present so the verifier always compiles with the exact same Release CMakeLists/setup/helper
+    # contract (preventing agent build-script tampering or drift).
+    canonical_kernel = TASK / "skeleton" / "kernel"
+    if canonical_kernel.is_dir():
+        for src in sorted(canonical_kernel.rglob("*")):
+            if not src.is_file():
+                continue
+            dst = work / "kernel" / src.relative_to(canonical_kernel)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
     return None
 
 

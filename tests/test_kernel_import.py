@@ -123,6 +123,18 @@ def test_the_agent_receives_public_subset_only_while_verifier_holds_private_suit
     assert (task / "environment/.cannbot/docs/ascendc-dev-workflow/references/debug-and-perf-loop.md").is_file()
     assert (task / "environment/.cannbot/docs/ascendc-dev-workflow/references/kernel-generalization.md").is_file()
     assert (task / "environment/.cannbot/docs/ascendc-dev-workflow/references/design-template.md").is_file()
+    # Pre-staged universal kernel skeleton inside `environment/<op_name>/`
+    op_dir = task / "environment/10_Relu"
+    assert (op_dir / "model.py").is_file()
+    assert (op_dir / "10_Relu.json").is_file()
+    assert (op_dir / "model_new_ascendc.py").is_file()
+    assert (op_dir / "kernel/CMakeLists.txt").is_file()
+    assert (op_dir / "kernel/setup.py").is_file()
+    assert (op_dir / "kernel/ops.h").is_file()
+    assert (op_dir / "kernel/register.cpp").is_file()
+    assert (op_dir / "kernel/op_host/op_10_Relu.cpp").is_file()
+    assert (op_dir / "kernel/op_kernel/op_10_Relu_kernel.cpp").is_file()
+    assert (op_dir / "kernel/utils/torch_kernel_helper.h").is_file()
     assert (task / "environment" / kernel.EVAL_DIR / "validate_ascendc_impl.py").is_file()
     assert (task / "environment" / kernel.EVAL_DIR / "verify_cannbench_precision.py").is_file()
     assert not (task / "environment" / kernel.EVAL_DIR / "evaluate_ascendc.sh").exists()
@@ -141,6 +153,13 @@ def test_the_agent_receives_public_subset_only_while_verifier_holds_private_suit
         r["trajevo_range"] for r in prepared_rows
     }
     assert (task / "tests/task/operator").read_text().strip() == "10_Relu"
+    # Verifier also receives canonical skeleton mechanism files so compilation is 100% consistent.
+    assert (task / "tests/task/skeleton/kernel/CMakeLists.txt").is_file()
+    assert (task / "tests/task/skeleton/kernel/setup.py").is_file()
+    assert (task / "tests/task/skeleton/kernel/utils/torch_kernel_helper.h").is_file()
+    assert (task / "tests/task/skeleton/kernel/CMakeLists.txt").read_text() == (
+        task / "environment/10_Relu/kernel/CMakeLists.txt"
+    ).read_text()
     for script in ("verify.py", "measure.py", "cases.py", "compare.py"):
         assert (task / "tests" / script).is_file()
 
@@ -262,7 +281,11 @@ def test_instruction_and_cannbot_sync_dataset_distillation_with_public_private_s
     assert "公开代表用例" in told and "隐藏私有集" in told
     assert "validate_ascendc_impl.py" in told
 
-    # Hierarchical workflow docs point to `.cannbot/skills/` and `eval/verify_cannbench_precision.py`
+    # Hierarchical workflow docs introduce the pre-initialized kernel project, point to
+    # `.cannbot/skills/` and `eval/verify_cannbench_precision.py`, and forbid reading outside workdir.
+    assert "已初始化的 kernel 工程介绍" in workflow_l1
+    assert "CMakeLists.txt" in claude_md and "/usr/local/Ascend" in claude_md
+    assert "ASCEND_RT_VISIBLE_DEVICES=0" in workflow_l1
     assert "references/simple-op-path.md" in workflow_l1
     assert "references/tilelang-path.md" in workflow_l1
     assert "references/debug-and-perf-loop.md" in workflow_l1

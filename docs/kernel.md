@@ -3,7 +3,7 @@
 这条分支让 solver 写昇腾 AscendC 算子，产出的是解题轨迹。和别的方向有三处不同，其余完全一样（同一个运行、同一套测评、同一份导出）：
 
 - **采样前先做硬件架构筛选**。在给算子列表生成测试集和申请 NPU 沙箱之前，宿主机先从 `cannbot-skills/ops/npu-arch` 读取目标芯片（默认 `A2`，支持 `A2` / `A3` / `A5` 等）的硬件能力，调用 `judge` 模型逐题审查是否适配当前硬件架构、是否具备自定义 kernel 的加速价值，把不合适的题直接过滤掉并缓存到 `.trajevo/kernel_screen/<arch>/`。
-- **题不是新编算子，测试集在出题准备阶段拆为「少量公开集 + 隐藏私有集」并绑定算子复用**。算子本身来自 benchmark，准备任务（`trajevo import`）时挑选 3～5 条干净的代表种子用例作为公开集放进 solver 环境（明确接口与契约、提速蒸馏采样），同时按 CANN Bench（arXiv:2607.20518）的方法扩展 1D～5D 非对齐尾块 shape（自动保留 `chunk(k)` 等整除轴约束）与 7 类极端值域作为完整评测集，固化到 `.trajevo/kernel_cases/<op>/` 随算子复用；独立判分器在 **公开集 + 私有集** 上全量验收。
+- **题不是新编算子，测试集在出题准备阶段拆为「少量公开集 + 隐藏私有集」并预置通用 `kernel/` 骨架**。算子本身来自 benchmark，准备任务（`trajevo import`）时挑选 3～5 条干净的代表种子用例作为公开集放进 solver 环境（明确接口与契约、提速蒸馏采样），并**按 `model.py` 自动预初始化 `<op_name>/` 通用工程骨架**（`CMakeLists.txt`、`setup.py`、`utils/torch_kernel_helper.h`、`ops.h`、`register.cpp`、`op_host/`、`op_kernel/`、`model_new_ascendc.py`），让采样 Agent 直接聚焦在算子设计与 kernel 实现上，而不是去翻 CANN 源码或重写构建脚本；同时按 CANN Bench（arXiv:2607.20518）的方法扩展 1D～5D 非对齐尾块 shape（自动保留 `chunk(k)` 等整除轴约束）与 7 类极端值域作为完整评测集，固化到 `.trajevo/kernel_cases/<op>/` 随算子复用；独立判分器在 **公开集 + 私有集** 上全量验收。
 - **环境由外部 provider 起**，起在有加速器的机器上，用 REST API 要、用 ssh 连。agent 就在里面干活，所以轨迹里记的是真实的编译与自测命令。
 - **判分结合退化检测、CANN Bench 精度闸与 `torch.compile` 加速比闸**：退化检测沿用上游 `validate_ascendc_impl.py`；数值比对在 NPU 上跑参考实现与候选 kernel，按每个 case 独立隔离执行，用 `mean(e) < τ` 且 `max(e) < 10τ` 判定并拒绝空张量白送分；全部用例算对后，在所有正常有限值用例上对比 `torch.compile(Model)` 测速，**几何平均加速比 > 1.2x** 才判通过（若 `torch.compile` 自身在全部正常用例上都不可用，则按基础设施故障 `exit 2` 处理，不冤枉 solver）。
 

@@ -6,11 +6,12 @@
 # 1) AST 防退化静态检查
 python3 eval/validate_ascendc_impl.py {output_dir}/model_new_ascendc.py
 
-# 2) 编译安装与功能初验
-bash .cannbot/skills/tilelang2ascend-translator/scripts/evaluate_ascendc.sh {output_dir}
+# 2) 编译安装与功能初验（显式指定当前卡与本机 SOC_VERSION）
+ASCEND_RT_VISIBLE_DEVICES=0 ASCENDC_SOC_VERSION="${SOC_VERSION:-Ascend910B2}" \
+  bash .cannbot/skills/tilelang2ascend-translator/scripts/evaluate_ascendc.sh {output_dir}
 
 # 3) CANN Bench 严格精度终验（non_compute 算子附加 --non-compute）
-python3 eval/verify_cannbench_precision.py {output_dir}
+ASCEND_RT_VISIBLE_DEVICES=0 python3 eval/verify_cannbench_precision.py {output_dir}
 ```
 
 CANN Bench 严格精度判定标准（与外部独立验证器对齐）：

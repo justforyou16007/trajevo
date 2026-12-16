@@ -57,22 +57,44 @@ class Unusable(Exception):
     """Judging could not happen. Nothing about the kernel follows from it."""
 
 
-def run(argv: list[str], cwd: Path, timeout: float) -> tuple[int, str]:
-    done = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+def run(argv: list[str], cwd: Path, timeout: float, env: dict[str, str] | None = None) -> tuple[int, str]:
+    done = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
     return done.returncode, (done.stdout or "") + (done.stderr or "")
+
+
+def _detect_soc_version() -> str:
+    """Resolve the active NPU SoC version consistently across agent & verifier containers.
+
+    Priority: explicit `ASCENDC_SOC_VERSION` -> container `SOC_VERSION` -> fallback `Ascend910B3`.
+    """
+    for key in ("ASCENDC_SOC_VERSION", "SOC_VERSION"):
+        value = os.environ.get(key, "").strip()
+        if value:
+            return value
+    return "Ascend910B3"
 
 
 def compile_kernel(work: Path, soc: str, clean: bool = True) -> tuple[bool, str]:
     """Configure, build, package and install the delivered AscendC kernel project. A failure here
-    is the kernel's — it did not compile — not ours."""
+    is the kernel's — it did not compile — not ours.
+
+    Both `kernel/build/<sym>_ext*.so` (direct `torch.ops.load_library` path) and the installed
+    wheel (`setup.py bdist_wheel` + `pip install`) are built deterministically in Release mode.
+    """
     kernel = work / "kernel"
     if not kernel.is_dir():
         return False, "no kernel/ directory was delivered"
     build = kernel / "build"
-    if clean and build.exists():
-        subprocess.run(["rm", "-rf", str(build)], check=False)
+    dist = kernel / "dist"
+    if clean:
+        for stale in (build, dist):
+            if stale.exists():
+                shutil.rmtree(stale, ignore_errors=True)
     build.mkdir(parents=True, exist_ok=True)
     home = os.environ.get("ASCEND_HOME_PATH", "")
+    build_env = {**os.environ, "SOC_VERSION": soc, "ASCENDC_SOC_VERSION": soc}
+    if home:
+        build_env["ASCEND_HOME_PATH"] = home
     steps = [
         (["cmake", str(kernel), f"-DSOC_VERSION={soc}", f"-DASCEND_CANN_PACKAGE_PATH={home}",
           "-DCMAKE_BUILD_TYPE=Release"], build),
@@ -81,15 +103,22 @@ def compile_kernel(work: Path, soc: str, clean: bool = True) -> tuple[bool, str]
     ]
     log = []
     for argv, where in steps:
-        code, output = run(argv, where, BUILD_TIMEOUT_S)
+        code, output = run(argv, where, BUILD_TIMEOUT_S, env=build_env)
         log.append(f"$ {' '.join(argv)}\n{output}")
         if code != 0:
             return False, "\n".join(log)[-6000:]
-    wheels = sorted((kernel / "dist").glob("*.whl"))
+    built_sos = sorted(build.glob("*.so"))
+    if not built_sos:
+        return False, "\n".join(log)[-4000:] + "\nthe build produced no shared library (.so) in kernel/build/"
+    wheels = sorted(dist.glob("*.whl"))
     if not wheels:
         return False, "\n".join(log)[-4000:] + "\nthe build produced no wheel"
-    code, output = run([sys.executable, "-m", "pip", "install", str(wheels[-1]), "--force-reinstall"],
-                       kernel, BUILD_TIMEOUT_S)
+    code, output = run(
+        [sys.executable, "-m", "pip", "install", str(wheels[-1]), "--force-reinstall", "--no-deps"],
+        kernel,
+        BUILD_TIMEOUT_S,
+        env=build_env,
+    )
     log.append(f"$ pip install {wheels[-1].name}\n{output}")
     return code == 0, "\n".join(log)[-6000:]
 
@@ -1031,7 +1060,7 @@ def judge(work: Path, operator: str, non_compute: bool = False,
 def main() -> int:
     work = Path(os.environ.get("TRAJEVO_WORK_DIR") or (sys.argv[1] if len(sys.argv) > 1 else "."))
     operator = os.environ.get("TRAJEVO_OP", "operator")
-    soc = os.environ.get("ASCENDC_SOC_VERSION", "Ascend910B3")
+    soc = _detect_soc_version()
     non_compute = os.environ.get("TRAJEVO_NON_COMPUTE", "") == "1"
     min_speedup = float(os.environ.get("TRAJEVO_MIN_SPEEDUP", "0") or 0)
     bench_warmup = max(int(os.environ.get("TRAJEVO_BENCH_WARMUP", "30") or 30), 1)

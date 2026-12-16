@@ -179,3 +179,49 @@ def test_a_type_naming_no_comparison_leaves_the_task_unscored(tmp_path):
     code, output, scored = judge(tmp_path, PASS_REPORT, 0, kind="bitwise")
     assert code == INFRASTRUCTURE and scored is None
     assert "names no comparison" in output
+
+
+def test_verifier_overlays_canonical_skeleton_mechanism_files_before_compile(tmp_path):
+    """When `tests/task/skeleton/kernel/` exists, `verify.py:assemble()` must overwrite the
+    agent-delivered CMakeLists.txt / setup.py / torch_kernel_helper.h with the canonical ones
+    while preserving the agent's op_host / op_kernel / register.cpp / ops.h sources."""
+    places = layout(tmp_path)
+    # Agent tampered with CMakeLists.txt and setup.py, and added real kernel code
+    (places["artifacts"] / "kernel/CMakeLists.txt").write_text("# tampered debug build\n", encoding="utf-8")
+    (places["artifacts"] / "kernel/setup.py").write_text("# tampered setup\n", encoding="utf-8")
+    (places["artifacts"] / "kernel/op_kernel").mkdir(parents=True, exist_ok=True)
+    (places["artifacts"] / "kernel/op_kernel/custom_relu.cpp").write_text("// real kernel\n", encoding="utf-8")
+
+    # Canonical skeleton mechanism staged by `kernel.py:package()` inside `tests/task/skeleton/`
+    skel_kernel = places["task"] / "skeleton/kernel"
+    (skel_kernel / "utils").mkdir(parents=True, exist_ok=True)
+    (skel_kernel / "CMakeLists.txt").write_text("# canonical release cmake\n", encoding="utf-8")
+    (skel_kernel / "setup.py").write_text("# canonical setup\n", encoding="utf-8")
+    (skel_kernel / "utils/torch_kernel_helper.h").write_text("// canonical helper\n", encoding="utf-8")
+
+    scripted_measure(places["measure"], PASS_REPORT, 0, tmp_path / "calls.jsonl")
+    reward = tmp_path / "logs/verifier/reward.json"
+    done = subprocess.run(
+        [sys.executable, str(VERIFY)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={
+            **os.environ,
+            "TRAJEVO_TASK": str(places["task"]),
+            "TRAJEVO_ARTIFACTS": str(places["artifacts"]),
+            "TRAJEVO_EVAL": str(places["eval"]),
+            "TRAJEVO_MEASURE": str(places["measure"]),
+            "TRAJEVO_REWARD": str(reward),
+            "TRAJEVO_WORK": str(tmp_path / "work"),
+        },
+    )
+    assert done.returncode == 0
+    work_kernel = tmp_path / "work/10_Relu/kernel"
+    assert (work_kernel / "CMakeLists.txt").read_text(encoding="utf-8") == "# canonical release cmake\n"
+    assert (work_kernel / "setup.py").read_text(encoding="utf-8") == "# canonical setup\n"
+    assert (work_kernel / "utils/torch_kernel_helper.h").read_text(encoding="utf-8") == "// canonical helper\n"
+    # Agent's actual implementation files stay untouched
+    assert (work_kernel / "op_host/relu.cpp").read_text(encoding="utf-8") == "// host\n"
+    assert (work_kernel / "op_kernel/custom_relu.cpp").read_text(encoding="utf-8") == "// real kernel\n"
+
