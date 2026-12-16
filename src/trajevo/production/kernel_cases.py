@@ -37,6 +37,8 @@ import json
 import math
 from pathlib import Path
 
+from filelock import FileLock
+
 from trajevo.core.fsutil import read_json, write_json, write_text
 
 SUITE_FORMAT = 4
@@ -770,68 +772,80 @@ def prepare_operator_cases(project_root: Path, operator_name: str, reference: Pa
     all_case_files = [primary_cases, *extra_cases]
     digest = seed_digest(reference, all_case_files, max_cases=max_cases)
 
-    if manifest_path.is_file():
+    def _cached_manifest() -> dict | None:
+        if not manifest_path.is_file():
+            return None
         try:
             existing = read_json(manifest_path)
         except (OSError, ValueError):
-            existing = {}
+            return None
         if (existing.get("format") == SUITE_FORMAT
                 and existing.get("seed_digest") == digest
                 and (store_dir / "prepared_cases.json").is_file()
                 and (store_dir / "public_cases.json").is_file()):
-            return store_dir, existing
+            return existing
+        return None
 
-    store_dir.mkdir(parents=True, exist_ok=True)
-    # Build prepared suite from the file the reference actually reads: if `extra_cases` holds a
-    # single differently-named file (like `AngleV2.json` for `6_AngleV2.py`), expand that file too.
-    target_source = extra_cases[0] if len(extra_cases) == 1 else primary_cases
-    seed_rows = read_seed_rows([target_source])
-    reference_source = reference.read_text(encoding="utf-8", errors="replace")
-    public_rows = select_public_rows(seed_rows, limit=min(PUBLIC_CASE_LIMIT, max_cases))
-    suite_rows = construct_suite_rows(
-        seed_rows, reference_source=reference_source, public_rows=public_rows, max_cases=max_cases
-    )
+    if cached := _cached_manifest():
+        return store_dir, cached
 
-    public_text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in public_rows)
-    write_text(store_dir / "public_cases.json", public_text)
+    store_dir.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = store_dir.parent / f".{operator_name}.lock"
+    with FileLock(str(lock_path), timeout=120):
+        if cached := _cached_manifest():
+            return store_dir, cached
 
-    jsonl_text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in suite_rows)
-    write_text(store_dir / "prepared_cases.json", jsonl_text)
-    # Write under the filenames the unmodified reference `get_input_groups()` opens so every
-    # prepared row is materialised natively by the reference's own input builder.
-    write_text(store_dir / primary_cases.name, jsonl_text)
-    write_text(store_dir / "model.json", jsonl_text)
-    for extra in extra_cases:
-        if extra == target_source:
-            write_text(store_dir / extra.name, jsonl_text)
-        else:
-            write_text(store_dir / extra.name, extra.read_text(encoding="utf-8", errors="replace"))
+        store_dir.mkdir(parents=True, exist_ok=True)
+        # Build prepared suite from the file the reference actually reads: if `extra_cases` holds a
+        # single differently-named file (like `AngleV2.json` for `6_AngleV2.py`), expand that file too.
+        target_source = extra_cases[0] if len(extra_cases) == 1 else primary_cases
+        seed_rows = read_seed_rows([target_source])
+        reference_source = reference.read_text(encoding="utf-8", errors="replace")
+        public_rows = select_public_rows(seed_rows, limit=min(PUBLIC_CASE_LIMIT, max_cases))
+        suite_rows = construct_suite_rows(
+            seed_rows, reference_source=reference_source, public_rows=public_rows, max_cases=max_cases
+        )
 
-    purpose_counts: dict[str, int] = {}
-    for r in suite_rows:
-        tag = str(r.get("trajevo_purpose", "hotspot"))
-        purpose_counts[tag] = purpose_counts.get(tag, 0) + 1
-    public_purposes = _classify_row_purposes(
-        public_rows,
-        median_numel=0.0,
-        max_numel=max((_primary_numel(r) for r in public_rows if _is_non_empty_row(r)), default=0),
-    )
-    summary = input_domain_summary(seed_rows)
-    manifest = {
-        "format": SUITE_FORMAT,
-        "operator": operator_name,
-        "seed_digest": digest,
-        "seed_cases": len(seed_rows),
-        "public_cases": len(public_rows),
-        "prepared_cases": len(suite_rows),
-        "private_cases": max(0, len(suite_rows) - len(public_rows)),
-        "ranges": sorted({r.get("trajevo_range", "default") for r in suite_rows}),
-        "purposes": purpose_counts,
-        "public_purposes": sorted(set(public_purposes)),
-        "domain": summary,
-    }
-    write_json(manifest_path, manifest)
-    return store_dir, manifest
+        public_text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in public_rows)
+        write_text(store_dir / "public_cases.json", public_text)
+
+        jsonl_text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in suite_rows)
+        write_text(store_dir / "prepared_cases.json", jsonl_text)
+        # Write under the filenames the unmodified reference `get_input_groups()` opens so every
+        # prepared row is materialised natively by the reference's own input builder.
+        write_text(store_dir / primary_cases.name, jsonl_text)
+        write_text(store_dir / "model.json", jsonl_text)
+        for extra in extra_cases:
+            if extra == target_source:
+                write_text(store_dir / extra.name, jsonl_text)
+            else:
+                write_text(store_dir / extra.name, extra.read_text(encoding="utf-8", errors="replace"))
+
+        purpose_counts: dict[str, int] = {}
+        for r in suite_rows:
+            tag = str(r.get("trajevo_purpose", "hotspot"))
+            purpose_counts[tag] = purpose_counts.get(tag, 0) + 1
+        public_purposes = _classify_row_purposes(
+            public_rows,
+            median_numel=0.0,
+            max_numel=max((_primary_numel(r) for r in public_rows if _is_non_empty_row(r)), default=0),
+        )
+        summary = input_domain_summary(seed_rows)
+        manifest = {
+            "format": SUITE_FORMAT,
+            "operator": operator_name,
+            "seed_digest": digest,
+            "seed_cases": len(seed_rows),
+            "public_cases": len(public_rows),
+            "prepared_cases": len(suite_rows),
+            "private_cases": max(0, len(suite_rows) - len(public_rows)),
+            "ranges": sorted({r.get("trajevo_range", "default") for r in suite_rows}),
+            "purposes": purpose_counts,
+            "public_purposes": sorted(set(public_purposes)),
+            "domain": summary,
+        }
+        write_json(manifest_path, manifest)
+        return store_dir, manifest
 
 
 def agent_reference_source(source: str) -> str:

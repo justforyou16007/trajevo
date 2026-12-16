@@ -395,3 +395,114 @@ async def test_host_process_gateway_starts_serves_health_and_stops_without_docke
     assert gw_pid_file.is_file()
     assert json.loads(gw_pid_file.read_text(encoding="utf-8")).get("running") is False
 
+
+async def test_concurrent_processes_reusing_gateway_update_snapshot_and_merge_manifest(tmp_path):
+    """Regression for multi-process `trajevo import` sharing one run:
+    Process B loads `run.json` before Process A starts the host-process gateway (so Process B holds
+    an empty `services: {}` snapshot). When Process B enters `gateway()` and hits the reuse branch,
+    it must reload + merge `services.gateway` into its own `store.data` without clobbering fields
+    written by Process A, so `model_env()` never raises `KeyError: 'gateway'`."""
+    import socket
+    from conftest import run_at
+    from trajevo.agents.deployment import Deployment, stop as stop_deployment
+    from trajevo.core.state import Store
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        free_port = sock.getsockname()[1]
+
+    cfg = config(harbor={"gateway_process": True, "gateway_port": free_port})
+    store_a = run_at(tmp_path, cfg, directions=[
+        {"id": "ops", "title": "ops", "brief": "ops", "count": 1, "source": "import"}], target=1)
+    # Process B and Process C open `run.json` BEFORE Process A starts the gateway.
+    store_b = Store(store_a.root)
+    store_c = Store(store_a.root)
+    assert "gateway" not in store_b.data["services"]
+    assert "gateway" not in store_c.data["services"]
+
+    dep_a = Deployment(store_a, cfg)
+    dep_b = Deployment(store_b, cfg)
+    dep_c = Deployment(store_c, cfg)
+    try:
+        svc_a = await dep_a.gateway()
+        assert svc_a["port"] == free_port
+        # Process A also writes another manifest field meanwhile; Process B must merge, not clobber.
+        store_a.update(custom_marker="from-process-a")
+
+        # Process B takes the reuse path (gateway process already alive & config unchanged).
+        svc_b = await dep_b.gateway()
+        assert svc_b["port"] == free_port
+        assert store_b.data["services"]["gateway"]["port"] == free_port
+        assert store_b.data.get("custom_marker") == "from-process-a"
+        env_b = dep_b.model_env("solver", "job-b", local=True)
+        assert f":{free_port}/r/job-b/agent/solver" in env_b["ANTHROPIC_BASE_URL"]
+
+        # Process C never called `gateway()`, still holding a stale empty snapshot:
+        # `model_env()` and `gateway_port()` must reload from disk and still succeed.
+        assert "gateway" not in store_c.data["services"]
+        env_c = dep_c.model_env("judge", "job-c", local=True)
+        assert f":{free_port}/r/job-c/agent/judge" in env_c["ANTHROPIC_BASE_URL"]
+        assert dep_c.gateway_port() == free_port
+    finally:
+        await stop_deployment(store_a, terminate_evaluations=True)
+
+
+async def test_trial_wait_drained_reloads_stale_snapshot_and_falls_back_to_gateway_port(tmp_path, monkeypatch):
+    """`Trials.trial()` must reload `run.json` before calling `wait_drained()` and fall back to
+    `config.harbor.gateway_port` in host-process mode so a stale snapshot never causes KeyError."""
+    from conftest import run_at
+    from trajevo.core.state import Store
+    from trajevo.harness.trial import Trials
+
+    cfg = config(harbor={"gateway_process": True, "gateway_port": 18299})
+    store = run_at(tmp_path, cfg, directions=[
+        {"id": "ops", "title": "ops", "brief": "ops", "count": 1, "source": "import"}], target=1)
+    stale = Store(store.root)
+    assert "gateway" not in stale.data["services"]
+
+    seen_bases: list[str] = []
+
+    async def fake_wait_drained(base: str, job_id: str, timeout_s: float = 30) -> bool:
+        seen_bases.append(base)
+        return True
+
+    async def fake_judged(*args, **kwargs):
+        return {"graded": True, "passed": True, "score": 1.0, "stop_reason": "end_turn"}
+
+    monkeypatch.setattr("trajevo.harness.trial.wait_drained", fake_wait_drained)
+    trials = Trials(stale, cfg, deployment=None)  # type: ignore[arg-type]
+    monkeypatch.setattr(trials, "judged", fake_judged)
+
+    # Case 1: `run.json` has no `services.gateway` yet -> falls back to `config.harbor.gateway_port`.
+    res1 = await trials.trial("k1", "solver-001", tmp_path, tmp_path, {}, {}, "tool_calling")
+    assert res1["graded"] is True
+    assert seen_bases[-1] == "http://127.0.0.1:18299"
+
+    # Case 2: Another process wrote port 18355 into `run.json` while `stale` still had empty cache.
+    store.update(services={"gateway": {"container": "gw", "port": 18355, "mode": "process"}})
+    stale.data["services"] = {}
+    res2 = await trials.trial("k2", "solver-001", tmp_path, tmp_path, {}, {}, "tool_calling")
+    assert res2["graded"] is True
+    assert seen_bases[-1] == "http://127.0.0.1:18355"
+
+
+async def test_slot_releases_lock_even_if_note_unlink_fails(tmp_path, monkeypatch):
+    """If another process holds the slot note JSON open on Windows and `note.unlink()` raises
+    `PermissionError`, `slot()` must still release the underlying FileLock so the slot never jams."""
+    from trajevo.core import slots
+
+    slots_dir = tmp_path / "slots"
+    real_unlink = Path.unlink
+
+    def failing_unlink(self, *args, **kwargs):
+        if self.suffix == ".json":
+            raise PermissionError("simulated Windows reader lock")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+    async with slots.slot(slots_dir, "harbor", lambda: 1, what="job-1", label="polar:remote_ssh") as idx:
+        assert idx == 0
+        assert slots.busy(slots_dir, "harbor", 1) == 1
+    assert slots.busy(slots_dir, "harbor", 1) == 0
+
+

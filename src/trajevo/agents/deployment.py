@@ -104,7 +104,39 @@ class Deployment:
             raise RuntimeError(f"container name collision: {name}")
         return item
 
+    def _record_gateway_service(self, service: dict) -> None:
+        """Merge `service` into `run.json` and refresh `self.store.data` under `manifest_lock()`.
+
+        Must run on BOTH start and reuse paths so a sibling process whose `Store` was opened
+        before the gateway started updates its own in-memory snapshot without clobbering fields
+        other processes wrote meanwhile.
+        """
+        with self.store.manifest_lock():
+            self.store.reload()
+            services = self.store.data.setdefault("services", {})
+            if services.get("gateway") != service:
+                services["gateway"] = service
+                write_json(self.store.path, self.store.data)
+
+    def gateway_port(self, *, reload_if_missing: bool = True) -> int | None:
+        """Return the gateway's listening port, reloading `run.json` when this process holds a
+        stale snapshot and falling back to `harbor.gateway_port` in host-process mode."""
+        port = (self.store.data.get("services") or {}).get("gateway", {}).get("port")
+        if port is None and reload_if_missing:
+            try:
+                self.store.reload()
+            except OSError:
+                pass
+            port = (self.store.data.get("services") or {}).get("gateway", {}).get("port")
+        if port is None and self.config.harbor.gateway_process:
+            port = self.config.harbor.gateway_port
+        return int(port) if port is not None else None
+
     async def gateway(self) -> dict:
+        with FileLock(str(self.store.layout.lock("gateway")), timeout=300, is_singleton=True):
+            return await self._gateway_locked()
+
+    async def _gateway_locked(self) -> dict:
         endpoints = {}
         for name, token in self.tokens.items():
             if self.roles and name not in self.roles:
@@ -164,12 +196,7 @@ class Deployment:
         item = await self.owned(name)
         port = int(item["NetworkSettings"]["Ports"]["8100/tcp"][0]["HostPort"])
         service = {"container": name, "port": port, "image_id": item["Image"]}
-        if self.store.data["services"].get("gateway") != service:
-            # Other processes of the run (submissions) may hold a stale manifest: merge, do not overwrite.
-            with self.store.manifest_lock():
-                self.store.reload()
-                self.store.data["services"]["gateway"] = service
-                write_json(self.store.path, self.store.data)
+        self._record_gateway_service(service)
         await self.ready(f"http://127.0.0.1:{port}/_health")
         return service
 
@@ -196,6 +223,7 @@ class Deployment:
         write_json(path, body)
 
         name = f"{self.network}-gateway"
+        service = {"container": name, "port": port, "mode": "process"}
         pid_file = self.store.layout.jobs / f"{name}.pid.json"
         state = read_json(pid_file) if pid_file.is_file() else {}
         pid, created = state.get("pid"), state.get("created")
@@ -203,7 +231,8 @@ class Deployment:
         if alive and not changed:
             try:
                 await self.ready(f"http://127.0.0.1:{port}/_health")
-                return {"container": name, "port": port, "mode": "process"}
+                self._record_gateway_service(service)
+                return service
             except RuntimeError:
                 pass
         if alive and not await terminate_tree(pid, created):
@@ -217,12 +246,7 @@ class Deployment:
         write_json(pid_file, {"pid": process.pid, "created": process_created(process.pid),
                               "started_at": time.time(), "running": True})
         await self.ready(f"http://127.0.0.1:{port}/_health")
-        service = {"container": name, "port": port, "mode": "process"}
-        if self.store.data["services"].get("gateway") != service:
-            with self.store.manifest_lock():
-                self.store.reload()
-                self.store.data["services"]["gateway"] = service
-                write_json(self.store.path, self.store.data)
+        self._record_gateway_service(service)
         return service
 
     async def ready(self, url: str) -> None:
@@ -240,8 +264,13 @@ class Deployment:
     def model_env(self, role_name: str, run_id: str, *, inside: bool = False, local: bool = False) -> dict[str, str]:
         role = self.config.role(role_name)
         host = "127.0.0.1" if local else self.config.harbor.gateway_host
-        root = "http://gateway:8100" if inside else (
-            f"http://{host}:{self.store.data['services']['gateway']['port']}")
+        if inside:
+            root = "http://gateway:8100"
+        else:
+            port = self.gateway_port(reload_if_missing=True)
+            if port is None:
+                raise KeyError("gateway")
+            root = f"http://{host}:{port}"
         kind = "sim" if role_name == "user" else "agent"
         base = f"{root}/r/{run_id}/{kind}/{role_name}"
         token = hmac.new(self.tokens[role_name].encode(), run_id.encode(), hashlib.sha256).hexdigest()

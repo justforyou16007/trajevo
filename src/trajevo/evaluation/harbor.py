@@ -451,7 +451,7 @@ class Harbor:
                 if result["graded"]:
                     break
 
-        gateway_port = (self.store.data.get("services", {}).get("gateway") or {}).get("port")
+        gateway_port = self.deployment.gateway_port(reload_if_missing=True)
         if gateway_port and mode == "agent":
             base = f"http://127.0.0.1:{gateway_port}"
             if not await wait_drained(base, job_id):

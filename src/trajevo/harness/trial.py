@@ -153,7 +153,16 @@ class Trials:
             attempt = await self.judged(job, task, environment_dir, environment, settings, mode, directory, role)
         attempt.update(trial=str(directory), elapsed_s=round(time.monotonic() - started, 3))
         if "stop_reason" in attempt and mode in ("tool_calling", "conversation"):
-            base = f"http://127.0.0.1:{self.store.data['services']['gateway']['port']}"
+            try:
+                self.store.reload()
+            except OSError:
+                pass
+            gateway_port = (self.store.data.get("services") or {}).get("gateway", {}).get("port")
+            if gateway_port is None and self.config.harbor.gateway_process:
+                gateway_port = self.config.harbor.gateway_port
+            if gateway_port is None:
+                raise KeyError("gateway")
+            base = f"http://127.0.0.1:{gateway_port}"
             if not await wait_drained(base, job):
                 attempt.update(graded=False, problem="model recording is still in flight")
             log = self.store.layout.trial_calls / f"{job}.jsonl"

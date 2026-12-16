@@ -349,7 +349,7 @@ class Submission:
 
     async def gateway(self) -> None:
         from filelock import FileLock
-        with FileLock(str(self.store.layout.lock("gateway")), timeout=300):
+        with FileLock(str(self.store.layout.lock("gateway")), timeout=300, is_singleton=True):
             await self.deployment.gateway()
 
     def transcript(self, key: str, index: int, attempt: dict, loaded=None, track: str = "harbor",

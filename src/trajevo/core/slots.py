@@ -26,6 +26,8 @@ from pathlib import Path
 
 from filelock import FileLock, Timeout
 
+from trajevo.core.fsutil import write_json
+
 WAIT_S = 2
 # Slots this process holds: POSIX file locks belong to a process, so it must not take one twice.
 _HELD: set[str] = set()
@@ -57,14 +59,20 @@ async def slot(directory: Path, kind: str, limit: Callable[[], int],
                 continue
             _HELD.add(path)
             note = _note_path(directory, kind, index)
-            if what:
-                note.write_text(json.dumps({"job": what, "label": label, "pid": os.getpid(),
-                                            "since": time.time()}), encoding="utf-8")
             try:
+                if what:
+                    try:
+                        write_json(note, {"job": what, "label": label, "pid": os.getpid(),
+                                          "since": time.time()})
+                    except OSError:
+                        pass
                 yield index
             finally:
                 _HELD.discard(path)
-                note.unlink(missing_ok=True)
+                try:
+                    note.unlink(missing_ok=True)
+                except OSError:
+                    pass
                 lock.release()
             return
         await asyncio.sleep(WAIT_S)

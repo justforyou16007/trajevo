@@ -23,14 +23,18 @@ What the solver agent receives vs. what the verifier holds:
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from filelock import FileLock
+
 from trajevo.core.config import Config, ConfigError
-from trajevo.core.fsutil import write_json, write_text
+from trajevo.core.fsutil import remove_tree, write_json, write_text
 from trajevo.production import kernel_cases, kernel_screen, kernel_skeleton
 
 # `<id>_<Name>.py` beside `<id>_<Name>.json`; `<id>_<Name>_all_case.json` is the unreduced case list
@@ -256,95 +260,116 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
         max_cases=settings.kernel.max_cases,
     )
 
+    destination.mkdir(parents=True, exist_ok=True)
     task = destination / operator.name
-    if task.exists():
-        shutil.rmtree(task)
-    environment, tests = task / "environment", task / "tests"
-    (environment / EVAL_DIR).mkdir(parents=True)
-    (tests / "task").mkdir(parents=True)
-    (tests / EVAL_DIR).mkdir(parents=True)
+    staging = Path(tempfile.mkdtemp(dir=destination, prefix=f".pkg-{operator.name}-"))
+    try:
+        environment, tests = staging / "environment", staging / "tests"
+        (environment / EVAL_DIR).mkdir(parents=True)
+        (tests / "task").mkdir(parents=True)
+        (tests / EVAL_DIR).mkdir(parents=True)
 
-    write_text(task / "task.toml", task_toml(operator, settings))
-    write_text(
-        task / "instruction.md",
-        instruction(operator, manifest.get("domain"), public_count=int(manifest.get("public_cases", 0)),
-                    target_arch=arch, min_speedup=speedup_gate),
-    )
-    write_json(task / "trajevo.json", {
-        "source": "benchmark",
-        "operator": operator.name,
-        "type": operator.type,
-        "target_arch": arch,
-        "min_speedup": speedup_gate,
-        "image": image,
-        "cases_digest": manifest["seed_digest"],
-        "public_cases": manifest.get("public_cases", 0),
-        "prepared_cases": manifest["prepared_cases"],
-    })
+        write_text(staging / "task.toml", task_toml(operator, settings))
+        write_text(
+            staging / "instruction.md",
+            instruction(operator, manifest.get("domain"), public_count=int(manifest.get("public_cases", 0)),
+                        target_arch=arch, min_speedup=speedup_gate),
+        )
+        write_json(staging / "trajevo.json", {
+            "source": "benchmark",
+            "operator": operator.name,
+            "type": operator.type,
+            "target_arch": arch,
+            "min_speedup": speedup_gate,
+            "image": image,
+            "cases_digest": manifest["seed_digest"],
+            "public_cases": manifest.get("public_cases", 0),
+            "prepared_cases": manifest["prepared_cases"],
+        })
 
-    # Agent workspace (`environment/`): reference `model.py` paired with the small public subset
-    # (3–5 clean representative cases under the exact filename(s) `get_input_groups()` opens),
-    # a pre-initialized flat AscendC project under `environment/<operator.name>/` (with signature
-    # mirrored from `model.py`), standalone AST/precision validators, and the hierarchical CANNBot
-    # workflow docs. The full public + hidden private suite stays strictly inside `tests/task/`.
-    shutil.copy2(operator.reference, environment / REFERENCE)
-    for name in operator.case_names():
-        shutil.copy2(suite_dir / "public_cases.json", environment / name)
-    for other in operator.also:
-        shutil.copy2(suite_dir / "public_cases.json", environment / other.name)
+        # Agent workspace (`environment/`): reference `model.py` paired with the small public subset
+        # (3–5 clean representative cases under the exact filename(s) `get_input_groups()` opens),
+        # a pre-initialized flat AscendC project under `environment/<operator.name>/` (with signature
+        # mirrored from `model.py`), standalone AST/precision validators, and the hierarchical CANNBot
+        # workflow docs. The full public + hidden private suite stays strictly inside `tests/task/`.
+        shutil.copy2(operator.reference, environment / REFERENCE)
+        for name in operator.case_names():
+            shutil.copy2(suite_dir / "public_cases.json", environment / name)
+        for other in operator.also:
+            shutil.copy2(suite_dir / "public_cases.json", environment / other.name)
 
-    op_dir = environment / operator.name
-    op_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(operator.reference, op_dir / REFERENCE)
-    for name in operator.case_names():
-        shutil.copy2(suite_dir / "public_cases.json", op_dir / name)
-    for other in operator.also:
-        shutil.copy2(suite_dir / "public_cases.json", op_dir / other.name)
-    kernel_skeleton.stage_kernel_skeleton(
-        op_dir,
-        operator.name,
-        operator.reference,
-        public_json=suite_dir / "public_cases.json",
-    )
+        op_dir = environment / operator.name
+        op_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(operator.reference, op_dir / REFERENCE)
+        for name in operator.case_names():
+            shutil.copy2(suite_dir / "public_cases.json", op_dir / name)
+        for other in operator.also:
+            shutil.copy2(suite_dir / "public_cases.json", op_dir / other.name)
+        kernel_skeleton.stage_kernel_skeleton(
+            op_dir,
+            operator.name,
+            operator.reference,
+            public_json=suite_dir / "public_cases.json",
+        )
 
-    shutil.copy2(resources / "kernel/eval/validate_ascendc_impl.py",
-                 environment / EVAL_DIR / "validate_ascendc_impl.py")
-    shutil.copy2(resources / "skills/ascendc-testcase-design/scripts/verify_cannbench_precision.py",
-                 environment / EVAL_DIR / "verify_cannbench_precision.py")
-    _stage_cannbot_environment(environment, resources)
+        shutil.copy2(resources / "kernel/eval/validate_ascendc_impl.py",
+                     environment / EVAL_DIR / "validate_ascendc_impl.py")
+        shutil.copy2(resources / "skills/ascendc-testcase-design/scripts/verify_cannbench_precision.py",
+                     environment / EVAL_DIR / "verify_cannbench_precision.py")
+        _stage_cannbot_environment(environment, resources)
 
-    # Verifier workspace (`tests/`): full unmodified reference, the operator-bound prepared test
-    # suite, and the CANN Bench verification scripts (`verify.py`, `measure.py`, `cases.py`,
-    # `compare.py`).
-    shutil.copy2(operator.reference, tests / "task" / REFERENCE)
-    shutil.copy2(suite_dir / "prepared_cases.json", tests / "task/prepared_cases.json")
-    for name in operator.case_names():
-        shutil.copy2(suite_dir / name, tests / "task" / name)
-    for other in operator.also:
-        shutil.copy2(suite_dir / other.name, tests / "task" / other.name)
-    write_text(tests / "task/operator", operator.name + "\n")
-    write_text(tests / "task/type", operator.type + "\n")
-    # Canonical skeleton mechanism files (`CMakeLists.txt`, `setup.py`, `utils/torch_kernel_helper.h`)
-    # so the verifier deterministically compiles with the exact same build recipe and prevents
-    # build-script tampering or drift.
-    kernel_skeleton.stage_skeleton_mechanism(tests / "task/skeleton", operator.name)
-    write_json(tests / "task/speedup.json", {
-        "min_speedup": speedup_gate,
-        "warmup": settings.kernel.bench_warmup,
-        "iters": settings.kernel.bench_iters,
-        "baseline": "torch.compile",
-    })
+        # Verifier workspace (`tests/`): full unmodified reference, the operator-bound prepared test
+        # suite, and the CANN Bench verification scripts (`verify.py`, `measure.py`, `cases.py`,
+        # `compare.py`).
+        shutil.copy2(operator.reference, tests / "task" / REFERENCE)
+        shutil.copy2(suite_dir / "prepared_cases.json", tests / "task/prepared_cases.json")
+        for name in operator.case_names():
+            shutil.copy2(suite_dir / name, tests / "task" / name)
+        for other in operator.also:
+            shutil.copy2(suite_dir / other.name, tests / "task" / other.name)
+        write_text(tests / "task/operator", operator.name + "\n")
+        write_text(tests / "task/type", operator.type + "\n")
+        # Canonical skeleton mechanism files (`CMakeLists.txt`, `setup.py`, `utils/torch_kernel_helper.h`)
+        # so the verifier deterministically compiles with the exact same build recipe and prevents
+        # build-script tampering or drift.
+        kernel_skeleton.stage_skeleton_mechanism(tests / "task/skeleton", operator.name)
+        write_json(tests / "task/speedup.json", {
+            "min_speedup": speedup_gate,
+            "warmup": settings.kernel.bench_warmup,
+            "iters": settings.kernel.bench_iters,
+            "baseline": "torch.compile",
+        })
 
-    for script in ("verify.py", "measure.py", "cases.py", "compare.py"):
-        shutil.copy2(resources / "kernel" / script, tests / script)
-    shutil.copy2(resources / "kernel/eval/validate_ascendc_impl.py",
-                 tests / EVAL_DIR / "validate_ascendc_impl.py")
-    write_text(tests / "test.sh", "#!/bin/bash\n"
-               "# Harbor's verifier entry point. Exit 2 means the judging itself could not run, so\n"
-               "# Harbor records a verifier error instead of scoring the task zero.\n"
-               "set -u\n"
-               'cd "$(dirname "$0")" || exit 2\n'
-               "exec python3 verify.py\n")
+        for script in ("verify.py", "measure.py", "cases.py", "compare.py"):
+            shutil.copy2(resources / "kernel" / script, tests / script)
+        shutil.copy2(resources / "kernel/eval/validate_ascendc_impl.py",
+                     tests / EVAL_DIR / "validate_ascendc_impl.py")
+        write_text(tests / "test.sh", "#!/bin/bash\n"
+                   "# Harbor's verifier entry point. Exit 2 means the judging itself could not run, so\n"
+                   "# Harbor records a verifier error instead of scoring the task zero.\n"
+                   "set -u\n"
+                   'cd "$(dirname "$0")" || exit 2\n'
+                   "exec python3 verify.py\n")
+
+        # Atomically swap the completed package into `destination / operator.name` under a
+        # per-operator lock so concurrent `import` processes never delete a directory another
+        # process is halfway through writing or freezing.
+        lock_path = destination / f".{operator.name}.pkg.lock"
+        with FileLock(str(lock_path), timeout=120):
+            stale: Path | None = None
+            if task.exists():
+                stale = destination / f".stale-{operator.name}-{os.getpid()}-{id(staging)}"
+                try:
+                    os.replace(task, stale)
+                except OSError:
+                    stale = None
+                    remove_tree(task)
+            os.replace(staging, task)
+            if stale is not None and stale.exists():
+                remove_tree(stale)
+    finally:
+        if staging.exists():
+            remove_tree(staging)
     return task
 
 

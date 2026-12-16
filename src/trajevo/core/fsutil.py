@@ -18,7 +18,15 @@ FILE, LINK, SPECIAL, DIRECTORY = "file", "link", "special", "directory"
 
 
 def read_json(path: Path) -> Any:
-    return json.loads(path.read_text(encoding="utf-8-sig"))
+    """Read a JSON file, retrying transient Windows sharing violations while another process
+    replaces it atomically."""
+    for attempt in range(30):
+        try:
+            return json.loads(path.read_text(encoding="utf-8-sig"))
+        except PermissionError:
+            if os.name != "nt" or attempt == 29:
+                raise
+            time.sleep(min(0.02 * (attempt + 1), 0.12))
 
 
 def _replace_file(source: str | Path, destination: Path) -> None:

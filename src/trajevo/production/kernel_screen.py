@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
+from filelock import FileLock
 
 from trajevo.core.config import Config, ConfigError
 from trajevo.core.fsutil import read_json, write_json
@@ -304,7 +305,11 @@ def _resolve_model_call(config: Config, deployment: Deployment | None, call_id: 
     role = config.role("judge")
     model = role.model or config.model
     if deployment is not None:
-        gateway = deployment.store.data.get("services", {}).get("gateway") or {}
+        try:
+            deployment.store.reload()
+        except OSError:
+            pass
+        gateway = (deployment.store.data.get("services") or {}).get("gateway") or {}
         if gateway.get("port"):
             env = deployment.model_env("judge", call_id, local=True)
             return (
@@ -338,54 +343,70 @@ async def screen_operator(
     family = normalize_arch(arch)
     digest = screen_digest(operator, family, min_speedup)
     saved = cache_path(project_root, family, operator.name)
-    if saved.is_file():
-        cached = read_json(saved)
+
+    def _read_cached() -> dict | None:
+        if not saved.is_file():
+            return None
+        try:
+            cached = read_json(saved)
+        except (OSError, ValueError):
+            return None
         if cached.get("graded") and cached.get("digest") == digest:
             return {**cached, "cached": True}
+        return None
 
-    url, headers, model = _resolve_model_call(config, deployment, f"kernel-screen-{family}-{operator.name}")
-    body = {
-        "model": model,
-        "max_tokens": config.kernel.screen_max_tokens,
-        "system": SYSTEM_PROMPT,
-        "messages": [{"role": "user", "content": build_user_prompt(operator, arch_spec, min_speedup)}],
-    }
-    verdict: dict = {"graded": False, "keep": False, "category": "error", "reason": "no response"}
-    for _ in range(2):
-        try:
-            async with ClientSession(timeout=ClientTimeout(total=TIMEOUT_S), trust_env=True) as client:
-                async with client.post(url, json=body, headers=headers) as response:
-                    payload = await response.json(content_type=None)
-                    if response.status != 200:
-                        raise ClientError(f"HTTP {response.status}: {str(payload)[:300]}")
-        except (ClientError, OSError, asyncio.TimeoutError, ValueError) as exc:
-            verdict = {"graded": False, "keep": False, "category": "error",
-                       "reason": f"{type(exc).__name__}: {exc}"}
-            break
-        text = "".join(block.get("text", "") for block in payload.get("content", []) if block.get("type") == "text")
-        verdict = parse_verdict(text)
-        if verdict["graded"] or payload.get("stop_reason") != "max_tokens":
-            break
+    if hit := _read_cached():
+        return hit
+
+    saved.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = saved.parent / f".{operator.name}.lock"
+    with FileLock(str(lock_path), timeout=TIMEOUT_S + 30):
+        if hit := _read_cached():
+            return hit
+
+        url, headers, model = _resolve_model_call(config, deployment, f"kernel-screen-{family}-{operator.name}")
         body = {
-            **body,
-            "messages": body["messages"] + [
-                {"role": "assistant", "content": text or "(incomplete)"},
-                {"role": "user", "content": "Reply now with the JSON object only."},
-            ],
+            "model": model,
+            "max_tokens": config.kernel.screen_max_tokens,
+            "system": SYSTEM_PROMPT,
+            "messages": [{"role": "user", "content": build_user_prompt(operator, arch_spec, min_speedup)}],
         }
+        verdict: dict = {"graded": False, "keep": False, "category": "error", "reason": "no response"}
+        for _ in range(2):
+            try:
+                async with ClientSession(timeout=ClientTimeout(total=TIMEOUT_S), trust_env=True) as client:
+                    async with client.post(url, json=body, headers=headers) as response:
+                        payload = await response.json(content_type=None)
+                        if response.status != 200:
+                            raise ClientError(f"HTTP {response.status}: {str(payload)[:300]}")
+            except (ClientError, OSError, asyncio.TimeoutError, ValueError) as exc:
+                verdict = {"graded": False, "keep": False, "category": "error",
+                           "reason": f"{type(exc).__name__}: {exc}"}
+                break
+            text = "".join(block.get("text", "") for block in payload.get("content", []) if block.get("type") == "text")
+            verdict = parse_verdict(text)
+            if verdict["graded"] or payload.get("stop_reason") != "max_tokens":
+                break
+            body = {
+                **body,
+                "messages": body["messages"] + [
+                    {"role": "assistant", "content": text or "(incomplete)"},
+                    {"role": "user", "content": "Reply now with the JSON object only."},
+                ],
+            }
 
-    record = {
-        "operator": operator.name,
-        "arch": family,
-        "digest": digest,
-        "graded": verdict["graded"],
-        "keep": verdict["keep"],
-        "category": verdict["category"],
-        "reason": verdict["reason"],
-    }
-    if record["graded"]:
-        write_json(saved, record)
-    return {**record, "cached": False}
+        record = {
+            "operator": operator.name,
+            "arch": family,
+            "digest": digest,
+            "graded": verdict["graded"],
+            "keep": verdict["keep"],
+            "category": verdict["category"],
+            "reason": verdict["reason"],
+        }
+        if record["graded"]:
+            write_json(saved, record)
+        return {**record, "cached": False}
 
 
 async def screen_operators(
