@@ -180,9 +180,14 @@ def test_oneshot_packaging_stages_the_brief_and_the_precision_gate(tmp_path):
 
 
 def test_agent_mode_is_untouched(tmp_path):
-    """The default has to package exactly as it did before this mode existed."""
+    """Opting back into `agent` has to package exactly as it did before this mode existed.
+
+    Spelled out rather than relying on the default, so switching the default does not silently turn
+    this test into a second copy of the oneshot one.
+    """
     operator = kernel.operators(benchmark(tmp_path))[0]
-    settings = config(kernel={"sandbox": {"url": "https://sandbox.invalid/api", "image": "cann:8"}})
+    settings = config(kernel={"instruction_mode": "agent",
+                              "sandbox": {"url": "https://sandbox.invalid/api", "image": "cann:8"}})
     task = kernel.package(operator, tmp_path / "tasks", "cann:8", ASSETS, settings)
 
     instruction = (task / "instruction.md").read_text(encoding="utf-8")

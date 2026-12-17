@@ -304,11 +304,15 @@ flowchart LR
 
 参考实现在任务包里放两份：solver 那份是题面，验证器那份在 `tests/` 下、solver 碰不到——一份它能改的参考等于让它自己定自己的分。
 
-## 4b. 单发模式（对齐 benchmark 判据）
+## 4b. 单发模式（默认，对齐 benchmark 判据）
 
-`kernel.instruction_mode: oneshot` 把 solver 的题面换成单发式 brief，并把 benchmark 自带的
-精度检查作为**前置闸**接进来。agent 本身完全不变（还是容器里的 claude-code，还是多轮），变的
-只是它被告诉了什么、以及判分多了一道。
+`kernel.instruction_mode` 默认是 `oneshot`：把 solver 的题面换成单发式 brief，把 benchmark
+自带的精度检查作为**前置闸**接进来，并在工作区放下编译探针。agent 本身完全不变（还是容器里
+的 claude-code，还是多轮），变的只是它被告诉了什么、以及判分多了一道。
+
+要回到从前的行为，显式设 `kernel.instruction_mode: agent`：题面换回 TrajEvo 自己的
+instruction，工作区铺 `CLAUDE.md` / `.cannbot/docs` / `.claude/skills`，不打包精度前置闸，
+也不下发编译探针。
 
 题面（`src/trajevo/resources/kernel/oneshot_brief/`）：
 

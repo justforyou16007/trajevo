@@ -19,9 +19,14 @@ ASSETS = Path(__file__).resolve().parents[1] / "src/trajevo/resources"
 
 
 def settings(image: str = "cann:8", **extra):
-    """A configuration whose environments come from `image`, started by a provider."""
+    """A configuration whose environments come from `image`, started by a provider.
+
+    Pinned to `instruction_mode: agent`: these tests describe what the agent-mode task package
+    looks like (its `CLAUDE.md`, its workflow docs, its precision wording). Naming the mode keeps
+    them about that, not about whichever mode happens to be the default."""
     return config(harbor={"approved_images": [image]},
-                  kernel={"sandbox": {"url": "https://sandbox.invalid/api", "image": image}, **extra})
+                  kernel={"instruction_mode": "agent",
+                          "sandbox": {"url": "https://sandbox.invalid/api", "image": image}, **extra})
 
 
 REFERENCE = '''import torch
