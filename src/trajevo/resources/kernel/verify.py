@@ -222,6 +222,57 @@ def explain(report: dict) -> str:
     return "\n".join(lines)[-6000:]
 
 
+def accuracy_settings() -> dict | None:
+    """The benchmark's accuracy stage, when the task was packaged for it (`tests/task/accuracy.json`).
+
+    Absent means the verifier judges exactly as before. Present means the delivery must additionally
+    clear this stage — its build, its `Result: pass|fail` line from `verification_ascendc.py` —
+    before the gates in `measure()` are even run.
+    """
+    marker = TASK / "accuracy.json"
+    if not marker.is_file():
+        return None
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise Infrastructure(f"{marker} is not readable JSON: {exc}") from exc
+    if not isinstance(data, dict) or not data.get("enabled"):
+        return None
+    script = TASK.parent / str(data.get("script") or "eval/cannbench2/evaluate_ascendc.sh")
+    if not script.is_file():
+        raise Infrastructure(f"the accuracy stage is not at {script}")
+    return {"script": script, "soc_version": str(data.get("soc_version") or "Ascend910B2")}
+
+
+def accuracy(work: Path, operator: str, settings: dict) -> tuple[bool, str]:
+    """Build the delivery and run the benchmark's accuracy check over it.
+
+    The check is the three-part one the benchmark defines: per-element `allclose` within
+    `atol + rtol*|golden|`, at least 90% of elements inside the bucketed small/normal tolerance,
+    and a mean relative error under the dtype's relative threshold — all three must hold.
+
+    It rebuilds the kernel from the delivered sources the same way `measure()` does, so a build the
+    agent left behind is never what is measured. The verdict is the `Result:` line the check prints;
+    its absence, or a non-zero exit without one, is ours and not the kernel's.
+    """
+    environment = {**os.environ}
+    environment.setdefault("ASCENDC_SOC_VERSION", settings["soc_version"])
+    environment.setdefault("SOC_VERSION", settings["soc_version"])
+    environment.setdefault("ASCENDC_CLEAN_BUILD", "1")
+    environment.setdefault("WORKDIR", str(work))
+    environment.setdefault("PYTHONWARNINGS", "ignore")
+    done = subprocess.run(["bash", str(settings["script"]), str(work)], capture_output=True, text=True,
+                          timeout=5400, env=environment)
+    output = (done.stdout or "") + (done.stderr or "")
+    verdicts = [line.strip() for line in output.splitlines() if line.strip().startswith("Result:")]
+    if not verdicts:
+        raise Infrastructure(f"the accuracy check said nothing readable "
+                             f"(exit {done.returncode}): {output.strip()[-800:]}")
+    passed = verdicts[-1].split(":", 1)[-1].strip().lower().startswith("pass")
+    tail = output.strip()[-6000:]
+    return passed, tail
+
+
 def judge(work: Path, operator: str, kind: str) -> tuple[bool, str, dict | None]:
     """What the upstream scripts say about this implementation. The order is the point: an
     implementation that computes with torch matches the reference perfectly, so measuring it would
@@ -229,6 +280,11 @@ def judge(work: Path, operator: str, kind: str) -> tuple[bool, str, dict | None]
     must_exist()
     if why := degraded(work):
         return False, f"the implementation does not use an AscendC kernel:\n{why}", None
+    accuracy_stage = accuracy_settings()
+    if accuracy_stage is not None:
+        passed, output = accuracy(work, operator, accuracy_stage)
+        if not passed:
+            return False, f"the benchmark's accuracy check refused it:\n{output}", None
     return measure(work, operator, kind)
 
 

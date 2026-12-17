@@ -104,6 +104,11 @@ kernel:                         # operator problems imported from a benchmark (`
   min_speedup: 1.2              # delivered kernel must beat the reference by this factor to count as faster
   bench_warmup: 30              # warmup iterations when benchmarking
   bench_iters: 5                # timed iterations when benchmarking
+  instruction_mode: agent       # agent: TrajEvo's own brief, with the CANNBot workflow docs and
+                                #   skills in the workspace. oneshot: the single-shot brief (bench
+                                #   spec + case rows + 910B2 knowledge + two worked examples), no
+                                #   workflow docs, and the benchmark's accuracy check as a
+                                #   precondition gate. The agent harness is the same either way.
   sandbox:                      # the service that runs environments on the machines with the
                                 # accelerators. The agent works inside one, on the machine with the
                                 # device, so its trajectory records cmake and make and nothing of ours.

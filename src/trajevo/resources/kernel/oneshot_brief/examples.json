@@ -1,0 +1,47 @@
+{
+ "examples": [
+  {
+   "op": "2_AddCustom",
+   "level": "level1",
+   "snake": "add_custom",
+   "dir": "2_AddCustom",
+   "files": [
+    "bench.py",
+    "bench.jsonl",
+    "kernel/op_kernel/add_custom.cpp",
+    "kernel/op_host/add_custom.cpp",
+    "kernel/ops.h",
+    "kernel/register.cpp",
+    "model_new_ascendc.py"
+   ]
+  },
+  {
+   "op": "139_RmsNorm",
+   "level": "level2",
+   "snake": "rms_norm",
+   "dir": "139_RmsNorm",
+   "files": [
+    "bench.py",
+    "bench.jsonl",
+    "kernel/op_kernel/rms_norm.cpp",
+    "kernel/op_host/rms_norm.cpp",
+    "kernel/ops.h",
+    "kernel/register.cpp",
+    "model_new_ascendc.py"
+   ]
+  }
+ ],
+ "gen_files": [
+  "kernel/op_kernel/{op}.cpp",
+  "kernel/op_host/{op}.cpp",
+  "kernel/ops.h",
+  "kernel/register.cpp",
+  "model_new_ascendc.py"
+ ],
+ "skeleton_files": [
+  "CMakeLists.txt",
+  "setup.py",
+  "torch_kernel_helper.h"
+ ],
+ "knowledge": "KNOWLEDGE_910B2.md"
+}

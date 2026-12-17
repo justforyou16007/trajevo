@@ -35,7 +35,7 @@ from filelock import FileLock
 
 from trajevo.core.config import Config, ConfigError
 from trajevo.core.fsutil import remove_tree, write_json, write_text
-from trajevo.production import kernel_cases, kernel_screen, kernel_skeleton
+from trajevo.production import kernel_cases, kernel_oneshot, kernel_screen, kernel_skeleton
 
 # `<id>_<Name>.py` beside `<id>_<Name>.json`; `<id>_<Name>_all_case.json` is the unreduced case list
 # the benchmark keeps next to the one its reference actually reads.
@@ -45,6 +45,9 @@ TYPES = {"compute": False, "non_compute": True}
 DEFAULT_TYPE = "compute"
 EVAL_DIR = "eval"
 REFERENCE = "model.py"
+# The SoC the accuracy stage compiles for. Kept beside the stage that packages it so the two never
+# drift apart.
+ACCURACY_SOC_VERSION = "Ascend910B2"
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,7 @@ class Operator:
     also: tuple[Path, ...] = ()
     absent: tuple[str, ...] = ()
     type: str = DEFAULT_TYPE
+    level: str = ""  # the benchmark level directory the operator came from (`level2`), when known
 
     @property
     def non_compute(self) -> bool:
@@ -102,7 +106,7 @@ def operators(directory: Path) -> list[Operator]:
         named = set(NAMED_CASES.findall(reference.read_text(encoding="utf-8", errors="replace")))
         wanted = sorted(named - {cases.name})
         found.append(Operator(name=reference.stem, reference=reference, cases=cases,
-                              type=declared_type(cases),
+                              type=declared_type(cases), level=directory.name,
                               also=tuple(directory / name for name in wanted if (directory / name).is_file()),
                               absent=tuple(name for name in wanted if not (directory / name).is_file())))
     if not found:
@@ -270,11 +274,27 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
         (tests / EVAL_DIR).mkdir(parents=True)
 
         write_text(staging / "task.toml", task_toml(operator, settings))
-        write_text(
-            staging / "instruction.md",
-            instruction(operator, manifest.get("domain"), public_count=int(manifest.get("public_cases", 0)),
-                        target_arch=arch, min_speedup=speedup_gate),
-        )
+        oneshot = settings.kernel.instruction_mode == "oneshot"
+        if oneshot:
+            # The case files the workspace stages, for the brief's `bench.py` fallback: the public
+            # subset under every filename the reference opens.
+            staged_cases = [suite_dir / "public_cases.json"]
+            staged_cases += [suite_dir / name for name in operator.case_names()]
+            staged_cases += [suite_dir / other.name for other in operator.also]
+            write_text(
+                staging / "instruction.md",
+                kernel_oneshot.brief(operator.name, operator.reference,
+                                     [suite_dir / "prepared_cases.json", operator.cases,
+                                      suite_dir / "public_cases.json"],
+                                     staged_cases, level=operator.level),
+            )
+        else:
+            write_text(
+                staging / "instruction.md",
+                instruction(operator, manifest.get("domain"),
+                            public_count=int(manifest.get("public_cases", 0)),
+                            target_arch=arch, min_speedup=speedup_gate),
+            )
         write_json(staging / "trajevo.json", {
             "source": "benchmark",
             "operator": operator.name,
@@ -303,6 +323,11 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
         shutil.copy2(operator.reference, op_dir / REFERENCE)
         for name in operator.case_names():
             shutil.copy2(suite_dir / "public_cases.json", op_dir / name)
+        if oneshot:
+            # The compile probe the brief tells the solver to run before paying for an evaluation:
+            # build, load the extension, and print only the distinct diagnostics.
+            for script in ("build_probe.py", "build_errors.py"):
+                shutil.copy2(resources / "kernel/oneshot_brief/scripts" / script, op_dir / script)
         for other in operator.also:
             shutil.copy2(suite_dir / "public_cases.json", op_dir / other.name)
         kernel_skeleton.stage_kernel_skeleton(
@@ -314,9 +339,10 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
 
         shutil.copy2(resources / "kernel/eval/validate_ascendc_impl.py",
                      environment / EVAL_DIR / "validate_ascendc_impl.py")
-        shutil.copy2(resources / "skills/ascendc-testcase-design/scripts/verify_cannbench_precision.py",
-                     environment / EVAL_DIR / "verify_cannbench_precision.py")
-        _stage_cannbot_environment(environment, resources)
+        if not oneshot:
+            shutil.copy2(resources / "skills/ascendc-testcase-design/scripts/verify_cannbench_precision.py",
+                         environment / EVAL_DIR / "verify_cannbench_precision.py")
+            _stage_cannbot_environment(environment, resources)
 
         # Verifier workspace (`tests/`): full unmodified reference, the operator-bound prepared test
         # suite, and the CANN Bench verification scripts (`verify.py`, `measure.py`, `cases.py`,
@@ -344,6 +370,17 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
             shutil.copy2(resources / "kernel" / script, tests / script)
         shutil.copy2(resources / "kernel/eval/validate_ascendc_impl.py",
                      tests / EVAL_DIR / "validate_ascendc_impl.py")
+        if oneshot:
+            # The benchmark's own accuracy stage: it builds the delivery, runs the three-part
+            # NPU-Benchmark check (per-element allclose, bucketed matched ratio, mean relative
+            # error) and writes `Result: pass|fail`. It is a *precondition* of the remaining gates,
+            # never a replacement for them.
+            shutil.copytree(resources / "kernel/eval/cannbench2", tests / EVAL_DIR / "cannbench2")
+            write_json(tests / "task/accuracy.json", {
+                "enabled": True,
+                "soc_version": ACCURACY_SOC_VERSION,
+                "script": f"{EVAL_DIR}/cannbench2/evaluate_ascendc.sh",
+            })
         write_text(tests / "test.sh", "#!/bin/bash\n"
                    "# Harbor's verifier entry point. Exit 2 means the judging itself could not run, so\n"
                    "# Harbor records a verifier error instead of scoring the task zero.\n"
