@@ -70,9 +70,9 @@ def test_package_writes_speedup_config_and_instruction(tmp_path):
     assert meta["min_speedup"] == 1.2
 
     instr = (task / "instruction.md").read_text(encoding="utf-8")
-    assert "Atlas A3" in instr
-    assert "1.20x" in instr
-    assert "torch.compile" in instr
+    assert "生成ascendC算子，npu=0，算子描述文件为 model.py，输出到 10_Relu/" in instr
+    assert "torch.compile" not in instr
+    assert "1.20x" not in instr
 
 
 def test_speedup_ratio_is_adjustable_in_existing_run_without_fork(tmp_path):
@@ -91,14 +91,14 @@ def test_speedup_ratio_is_adjustable_in_existing_run_without_fork(tmp_path):
     Store(store.root).check_config(cfg_00)
 
 
-def test_verify_local_sh_syntax_and_help():
-    script = ASSETS / "kernel/eval/verify_local.sh"
+def test_evaluate_ascendc_sh_syntax_and_help():
+    script = ASSETS / "kernel/eval/evaluate_ascendc.sh"
     assert script.is_file()
     syntax = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
     assert syntax.returncode == 0, syntax.stderr
     help_out = subprocess.run(["bash", str(script), "--help"], capture_output=True, text=True)
     assert help_out.returncode == 0
-    assert "--clean" in help_out.stdout and "--non-compute" in help_out.stdout and "--two-trial" in help_out.stdout
+    assert "evaluate_ascendc.sh" in help_out.stdout and "--non-compute" in help_out.stdout
 
 
 async def _start_mock_judge(handler):
@@ -475,20 +475,19 @@ def test_prepared_suite_capped_at_30_preserving_public_ranges_and_primes(tmp_pat
 
 
 def test_grouped_msprof_csv_parser_and_skills_sync(tmp_path):
-    """Verify bundled `skills.tar.gz` carries vime-ascendc's grouped msprof scripts and
-    `measure._parse_grouped_msprof_csv` accurately splits one task_time CSV by EVENT_RECORD pairs."""
+    """Verify bundled `skills.tar.gz` carries AscendOpGenSFT's performance analyzer + TrajEvo-backed
+    `evaluate_ascendc.sh` and `measure._parse_grouped_msprof_csv` accurately splits one task_time
+    CSV by EVENT_RECORD pairs."""
     import importlib.util
     import tarfile
     import types
 
-    # 1. Bundled skills.tar.gz has grouped msprof engine + warmup=30
+    # 1. Bundled skills.tar.gz carries ascendc-performance-analyzer and TrajEvo evaluate_ascendc.sh
     with tarfile.open(ASSETS / "kernel/cannbot/skills.tar.gz", "r:gz") as tf:
-        msprof_py = tf.extractfile("ops/ops-profiling/scripts/msprof_perf_summary.py").read().decode("utf-8")
-        msprof_sh = tf.extractfile("ops/ops-profiling/scripts/msprof_profile_run.sh").read().decode("utf-8")
-    assert "--quick-engine" in msprof_py
-    assert "EVENT_RECORD" in msprof_py
-    assert "default=30" in msprof_py
-    assert "--quick-engine" in msprof_sh
+        perf_py = tf.extractfile("skills/ascendc-performance-analyzer/script/performance.py").read().decode("utf-8")
+        eval_sh = tf.extractfile("skills/ascendc-translator/scripts/evaluate_ascendc.sh").read().decode("utf-8")
+    assert "WARMUP_DEFAULT" in perf_py
+    assert "verify_cannbench_precision.py" in eval_sh
 
     # 2. Grouped CSV parser splits two cases x two impls (4 blocks = 8 EVENT_RECORD markers)
     fake_torch = types.ModuleType("torch")

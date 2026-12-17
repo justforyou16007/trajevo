@@ -342,11 +342,11 @@ async def test_kernel_sandbox_full_episode_agent_and_separate_verifier_on_polar_
     assert "performance.json" in ep.agent.collected_files
     assert ep.agent.collect_error == ""
     assert len(ep.agent.claude_sessions) == 1
-    # Skills provisioned under .cannbot/skills/ only, never .claude/skills/
+    # Skills provisioned under .claude/skills/ with case-simplifier excluded
     agent_ws = tmp_path / "ctr_ep-agent/ws"
-    assert (agent_ws / ".cannbot/skills/npu-arch/SKILL.md").is_file()
-    assert not (agent_ws / ".claude/skills").exists()
-    assert not (agent_ws / ".cannbot/skills/tilelang2ascend-case-simplifier").exists()
+    assert (agent_ws / ".claude/skills/npu-arch/SKILL.md").is_file()
+    assert not (agent_ws / ".claude/skills/tilelang2ascend-case-simplifier").exists()
+    assert not (agent_ws / ".claude/skills/ascendc-case-simplifier").exists()
     # Agent container was stopped BEFORE separate verifier container started (peak = 1 container)
     assert events == [
         ("start", "ep-agent"),

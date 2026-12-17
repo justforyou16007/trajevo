@@ -150,8 +150,9 @@ def _read_npu_arch_docs(resources: Path, skills_dir: str | None = None) -> dict[
     """Read `ops/npu-arch/SKILL.md` and `ops/npu-arch/references/npu-hardware-params.md` from a
     host `skills_dir` override if configured, else from the bundled `cannbot/skills.tar.gz`."""
     wanted = {
-        "SKILL.md": ("ops/npu-arch/SKILL.md", "npu-arch/SKILL.md"),
+        "SKILL.md": ("skills/npu-arch/SKILL.md", "ops/npu-arch/SKILL.md", "npu-arch/SKILL.md"),
         "npu-hardware-params.md": (
+            "skills/npu-arch/references/npu-hardware-params.md",
             "ops/npu-arch/references/npu-hardware-params.md",
             "npu-arch/references/npu-hardware-params.md",
         ),

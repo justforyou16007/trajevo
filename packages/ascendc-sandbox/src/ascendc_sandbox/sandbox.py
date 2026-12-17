@@ -204,31 +204,26 @@ class KernelSandbox:
         q_tar = shlex.quote(remote_tar)
         script = (
             f"set -e; cd {where}; "
-            "rm -rf .cannbot-bundle .cannbot/skills .claude/skills \"$HOME/.claude/skills\"; "
-            "mkdir -p .cannbot-bundle .cannbot/skills; "
+            "rm -rf .cannbot-bundle .claude/skills \"$HOME/.claude/skills\"; "
+            "mkdir -p .cannbot-bundle .claude/skills; "
             f"tar -xzf {q_tar} -C .cannbot-bundle; rm -f {q_tar}; "
-            "if [ -d .cannbot-bundle/ops ]; then rm -rf ops && mv .cannbot-bundle/ops ops; fi; "
-            "if [ -d .cannbot-bundle/community/ops ]; then mkdir -p community && rm -rf community/ops && mv .cannbot-bundle/community/ops community/ops; fi; "
-            "if [ -d .cannbot-bundle/scripts ]; then mkdir -p .cannbot/scripts && cp -r .cannbot-bundle/scripts/. .cannbot/scripts/ && chmod +x .cannbot/scripts/*.sh 2>/dev/null || true; fi; "
-            "for grp in ops community/ops .cannbot-bundle/local; do "
+            "if [ -d .cannbot-bundle/archive_tasks ]; then rm -rf archive_tasks && mv .cannbot-bundle/archive_tasks archive_tasks; fi; "
+            "for grp in .cannbot-bundle/skills .cannbot-bundle/ops .cannbot-bundle/community/ops .cannbot-bundle/local; do "
             "  if [ -d \"$grp\" ]; then "
             "    for s in \"$grp\"/*; do "
             "      [ -d \"$s\" ] || continue; "
             "      name=$(basename \"$s\"); "
-            "      if [ \"$grp\" = \".cannbot-bundle/local\" ]; then "
-            "        rm -rf \".cannbot/skills/$name\" && mv \"$s\" \".cannbot/skills/$name\"; "
-            "      else "
-            "        ln -sfn \"$(cd \"$s\" && pwd)\" \".cannbot/skills/$name\"; "
-            "      fi; "
+            "      rm -rf \".claude/skills/$name\" && mv \"$s\" \".claude/skills/$name\"; "
             "    done; "
             "  fi; "
             "done; "
+            "find .claude/skills -type f -name '*.sh' -exec chmod +x {} + 2>/dev/null || true; "
             "rm -rf .cannbot-bundle"
         )
         res = await runtime.exec(script, cwd=workdir, timeout_sec=self.runtime_config.prepare_timeout_sec)
         if res.return_code != 0:
             raise RuntimeError(
-                f"cannot provision .cannbot/skills (rc={res.return_code}): {(res.stderr or res.stdout or '')[-500:]}"
+                f"cannot provision .claude/skills (rc={res.return_code}): {(res.stderr or res.stdout or '')[-500:]}"
             )
 
     # --- Step 2: run agent / nop / oracle ----------------------------------------------------

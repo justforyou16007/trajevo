@@ -35,7 +35,7 @@ from filelock import FileLock
 
 from trajevo.core.config import Config, ConfigError
 from trajevo.core.fsutil import remove_tree, write_json, write_text
-from trajevo.production import kernel_cases, kernel_screen, kernel_skeleton
+from trajevo.production import kernel_cases, kernel_screen
 
 # `<id>_<Name>.py` beside `<id>_<Name>.json`; `<id>_<Name>_all_case.json` is the unreduced case list
 # the benchmark keeps next to the one its reference actually reads.
@@ -174,74 +174,22 @@ docker_image = "{image}"
 def instruction(operator: Operator, domain: list[str] | None = None,
                 public_count: int = 0, target_arch: str = "A2",
                 min_speedup: float = 1.2) -> str:
-    """Synchronized with `AscendOpGenSFT/dataset_distillation/run_benchmark_ascendc.sh` under a
-    public/private split: `environment/` holds `model.py` plus a small public subset of clean
-    representative cases (3–5 cases) so the solver immediately knows the exact input contract and
-    can run `evaluate_tilelang.sh` / `evaluate_ascendc.sh` without spending turns constructing
-    synthetic test loaders, while the verifier judges on the full public + hidden private CANN
-    Bench suite."""
-    precision_note = (
-        "This operator moves or reinterprets data rather than computing arithmetic (`non_compute`): "
-        "outputs must match `Model` bit for bit across all supported dtypes (pass `--non-compute` when "
-        f"running `bash {EVAL_DIR}/verify_local.sh {operator.name}`)."
-        if operator.non_compute else
-        "Outputs are compared on the NPU against `Model` across both mean and maximum elementwise "
-        "relative error (`FP16: mean < 2^-10, max < 10*2^-10`; `BF16: mean < 2^-7, max < 10*2^-7`; "
-        "`FP32: mean < 2^-13, max < 10*2^-13`), exact agreement on integer/boolean outputs, and exact "
-        "NaN and ±Inf positions and signs."
+    """Short, direct task prompt aligned with `AscendOpGenSFT` single-session execution.
+
+    Deliberately avoids spelling out verifier precision tolerances or speedup thresholds in the
+    agent prompt so the solver stays focused on designing and writing the AscendC kernel rather
+    than trying to reverse-engineer or micro-align with PyTorch reference quirks."""
+    return (
+        f"生成ascendC算子，npu=0，算子描述文件为 model.py，输出到 {operator.name}/。\n"
     )
-    arch_family = kernel_screen.normalize_arch(target_arch)
-    arch_display = kernel_screen.ARCH_DISPLAY.get(arch_family, arch_family)
-    speedup_note = (
-        f"性能验收门禁（必过，由配置 `kernel.min_speedup` 设定）：在全部正常有限值用例上，交付的 AscendC kernel "
-        f"相对 `torch.compile(Model)` 的几何平均加速比必须 **> {min_speedup:.2f}x**，否则最终判分为 0；"
-        f"精度通过后最多做 4 轮针对性性能优化（连续 2 轮无提升立即停损，保留历史最优）。"
-        if min_speedup > 0 else
-        "性能分析（未启用加速比门禁）：精度通过后测一次速产出 `performance.json` 记录性能数据即可，无需多轮调优。"
-    )
-    domain_block = ""
-    if domain:
-        bullets = "\n".join(f"- {item}" for item in domain)
-        domain_block = (
-            "\n## Input Domain\n\n"
-            "Your implementation must handle the full parameter domain of `Model`, including:\n\n"
-            f"{bullets}\n"
-        )
-    public_note = (
-        f"工作区随 `model.py` 提供了 {public_count} 条公开代表用例（用于明确输入接口、参数契约与快速自测验证）。"
-        if public_count else
-        "工作区随 `model.py` 提供了少量公开代表用例（用于明确输入接口、参数契约与快速自测验证）。"
-    )
-    non_compute_flag = " --non-compute" if operator.non_compute else ""
-
-    return f"""在当前主会话中直接编写 Ascend C 算子（不使用子代理，不走 TileLang 中间层），npu=0，目标硬件架构为 {arch_display}，算子描述文件为 model.py，预初始化的算子工程目录为 {operator.name}/。最终交付 {operator.name}/model_new_ascendc.py、{operator.name}/kernel/ 和 {operator.name}/performance.json，并在收尾时将已验证通过的 model_new_ascendc.py 与 kernel/ 源码同步复制到工作区根目录。
-
-## 任务说明与泛化要求
-
-`model.py` 定义了算子 `{operator.name}` 的 PyTorch 参考模型 `Model`，是算子语义的唯一标准。目标硬件架构：**{arch_display}**。
-
-{public_note}工程目录 `{operator.name}/` 已在启动前预初始化好 `model.py`、公开用例 JSON、`model_new_ascendc.py` 以及可直接编译打包的 `kernel/` 骨架（`CMakeLists.txt`、`setup.py`、`utils/torch_kernel_helper.h` 等机制文件默认原样保留，无需重写或从外部搜索 CANN 源码模板）。最终独立评测会在 **公开集 + 大量隐藏私有集**（包含非 512B 对齐尾块、质数/奇数边界形状、多核余数切分以及多种极端数值分布与特殊值）上全量验收。严禁针对公开用例硬编码，严禁退化为 PyTorch / `at::*` / `aclnn*` 算子调用，也严禁修改 `model.py` 或公开用例。{domain_block}
-## 验收标准
-
-1. **一轮合并自测（AST 防退化 + 增量编译 + 严格精度）**：每次改完源码运行 `bash {EVAL_DIR}/verify_local.sh {operator.name}{non_compute_flag}`（默认增量编译，一轮验完三闸；收尾前加 `--clean --two-trial` 从零复验一次）。
-2. **严格精度验收**：{precision_note}
-3. **性能与交付标准**：
-   - {speedup_note}
-   - 隔离评测环境仅收集源码（`model_new_ascendc.py` 与 `kernel/` 源码，`build/`、`dist/`、`*.whl`、`*.so` 会被丢弃并从零重编译验证），请确保预置的 `kernel/` 工程保持可由 `cmake` + `make` + `python3 setup.py bdist_wheel` 独立编译安装。
-"""
 
 
 def _stage_cannbot_environment(environment: Path, resources: Path) -> None:
-    """Populate `environment/` with the minimal single-session `CLAUDE.md` and hierarchical local
-    workflow documentation under `.cannbot/docs/ascendc-dev-workflow/` (zero subagents, zero hooks,
-    and zero `.claude/skills/` entries so skill descriptions never pollute the system prompt)."""
+    """Populate `environment/` with the single-session `CLAUDE.md` (derived from AscendOpGenSFT's
+    `ascend-kernel-developer` system prompt, without subagent orchestration, hooks, or
+    case-simplifier phases)."""
     cannbot = resources / "kernel/cannbot"
     shutil.copy2(cannbot / "CLAUDE.md", environment / "CLAUDE.md")
-    workflow_src = cannbot / "docs/ascendc-dev-workflow"
-    workflow_dst = environment / ".cannbot/docs/ascendc-dev-workflow"
-    if workflow_dst.exists():
-        shutil.rmtree(workflow_dst)
-    shutil.copytree(workflow_src, workflow_dst)
 
 
 def package(operator: Operator, destination: Path, image: str, resources: Path, settings: Config,
@@ -267,7 +215,7 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
     staging = Path(tempfile.mkdtemp(dir=destination, prefix=f".pkg-{operator.name}-"))
     try:
         environment, tests = staging / "environment", staging / "tests"
-        (environment / EVAL_DIR).mkdir(parents=True)
+        environment.mkdir(parents=True)
         (tests / "task").mkdir(parents=True)
         (tests / EVAL_DIR).mkdir(parents=True)
 
@@ -290,36 +238,15 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
         })
 
         # Agent workspace (`environment/`): reference `model.py` paired with the small public subset
-        # (3–5 clean representative cases under the exact filename(s) `get_input_groups()` opens),
-        # a pre-initialized flat AscendC project under `environment/<operator.name>/` (with signature
-        # mirrored from `model.py`), standalone AST/precision validators, and the hierarchical CANNBot
-        # workflow docs. The full public + hidden private suite stays strictly inside `tests/task/`.
+        # (3–5 clean representative cases under the exact filename(s) `get_input_groups()` opens)
+        # and the AscendOpGenSFT single-session `CLAUDE.md`. Skills (including TrajEvo's
+        # `evaluate_ascendc.sh` verification script) are provisioned into `.claude/skills/` when
+        # the container starts. The full public + hidden private suite stays strictly inside `tests/task/`.
         shutil.copy2(operator.reference, environment / REFERENCE)
         for name in operator.case_names():
             shutil.copy2(suite_dir / "public_cases.json", environment / name)
         for other in operator.also:
             shutil.copy2(suite_dir / "public_cases.json", environment / other.name)
-
-        op_dir = environment / operator.name
-        op_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(operator.reference, op_dir / REFERENCE)
-        for name in operator.case_names():
-            shutil.copy2(suite_dir / "public_cases.json", op_dir / name)
-        for other in operator.also:
-            shutil.copy2(suite_dir / "public_cases.json", op_dir / other.name)
-        kernel_skeleton.stage_kernel_skeleton(
-            op_dir,
-            operator.name,
-            operator.reference,
-            public_json=suite_dir / "public_cases.json",
-        )
-
-        shutil.copy2(resources / "kernel/eval/validate_ascendc_impl.py",
-                     environment / EVAL_DIR / "validate_ascendc_impl.py")
-        shutil.copy2(resources / "skills/ascendc-testcase-design/scripts/verify_cannbench_precision.py",
-                     environment / EVAL_DIR / "verify_cannbench_precision.py")
-        shutil.copy2(resources / "kernel/eval/verify_local.sh",
-                     environment / EVAL_DIR / "verify_local.sh")
         _stage_cannbot_environment(environment, resources)
 
         # Verifier workspace (`tests/`): full unmodified reference, the operator-bound prepared test
@@ -333,10 +260,6 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
             shutil.copy2(suite_dir / other.name, tests / "task" / other.name)
         write_text(tests / "task/operator", operator.name + "\n")
         write_text(tests / "task/type", operator.type + "\n")
-        # Canonical skeleton mechanism files (`CMakeLists.txt`, `setup.py`, `utils/torch_kernel_helper.h`)
-        # so the verifier deterministically compiles with the exact same build recipe and prevents
-        # build-script tampering or drift.
-        kernel_skeleton.stage_skeleton_mechanism(tests / "task/skeleton", operator.name)
         write_json(tests / "task/speedup.json", {
             "min_speedup": speedup_gate,
             "warmup": settings.kernel.bench_warmup,

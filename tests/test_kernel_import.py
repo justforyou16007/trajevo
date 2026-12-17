@@ -117,29 +117,8 @@ def test_the_agent_receives_public_subset_only_while_verifier_holds_private_suit
     assert "class Model" in agent_model and "def get_input_groups" in agent_model
     assert (task / "environment/CLAUDE.md").is_file()
     assert not (task / "environment/.claude").exists()
-    assert (task / "environment/.cannbot/docs/ascendc-dev-workflow/SKILL.md").is_file()
-    assert (task / "environment/.cannbot/docs/ascendc-dev-workflow/references/simple-op-path.md").is_file()
-    assert not (task / "environment/.cannbot/docs/ascendc-dev-workflow/references/tilelang-path.md").exists()
-    assert (task / "environment/.cannbot/docs/ascendc-dev-workflow/references/debug-and-perf-loop.md").is_file()
-    assert not (task / "environment/.cannbot/docs/ascendc-dev-workflow/references/kernel-generalization.md").exists()
-    assert (task / "environment/.cannbot/docs/ascendc-dev-workflow/references/design-template.md").is_file()
-    # Pre-staged universal kernel skeleton inside `environment/<op_name>/`
-    op_dir = task / "environment/10_Relu"
-    assert (op_dir / "model.py").is_file()
-    assert (op_dir / "10_Relu.json").is_file()
-    assert (op_dir / "model_new_ascendc.py").is_file()
-    assert (op_dir / "kernel/CMakeLists.txt").is_file()
-    assert (op_dir / "kernel/setup.py").is_file()
-    assert (op_dir / "kernel/ops.h").is_file()
-    assert (op_dir / "kernel/register.cpp").is_file()
-    assert (op_dir / "kernel/op_host/op_10_Relu.cpp").is_file()
-    assert (op_dir / "kernel/op_kernel/op_10_Relu_kernel.cpp").is_file()
-    assert (op_dir / "kernel/utils/torch_kernel_helper.h").is_file()
-    assert (task / "environment" / kernel.EVAL_DIR / "validate_ascendc_impl.py").is_file()
-    assert (task / "environment" / kernel.EVAL_DIR / "verify_cannbench_precision.py").is_file()
-    assert (task / "environment" / kernel.EVAL_DIR / "verify_local.sh").is_file()
-    assert not (task / "environment" / kernel.EVAL_DIR / "evaluate_ascendc.sh").exists()
-    assert not (task / "environment" / kernel.EVAL_DIR / "verification_ascendc.py").exists()
+    assert not (task / "environment/.cannbot").exists()
+    assert not (task / "environment/10_Relu").exists()
 
     # Verifier workspace holds the full public + hidden private prepared suite and judging scripts.
     verifier_model = (task / "tests/task/model.py").read_text()
@@ -154,13 +133,6 @@ def test_the_agent_receives_public_subset_only_while_verifier_holds_private_suit
         r["trajevo_range"] for r in prepared_rows
     }
     assert (task / "tests/task/operator").read_text().strip() == "10_Relu"
-    # Verifier also receives canonical skeleton mechanism files so compilation is 100% consistent.
-    assert (task / "tests/task/skeleton/kernel/CMakeLists.txt").is_file()
-    assert (task / "tests/task/skeleton/kernel/setup.py").is_file()
-    assert (task / "tests/task/skeleton/kernel/utils/torch_kernel_helper.h").is_file()
-    assert (task / "tests/task/skeleton/kernel/CMakeLists.txt").read_text() == (
-        task / "environment/10_Relu/kernel/CMakeLists.txt"
-    ).read_text()
     for script in ("verify.py", "measure.py", "cases.py", "compare.py"):
         assert (task / "tests" / script).is_file()
 
@@ -237,12 +209,14 @@ def test_only_sources_are_collected_never_the_agents_build(tmp_path):
 
 
 def test_instruction_and_cannbot_sync_dataset_distillation_with_public_private_split(tmp_path):
-    """Verify minimal single-session `CLAUDE.md` + hierarchical local documentation under
-    `.cannbot/docs/ascendc-dev-workflow/` and `.cannbot/skills/`:
-    - Zero subagents, zero hooks, zero `.claude/skills/` (prevents 20+ skill descriptions from
-      polluting the system prompt; all docs are loaded on demand via tool calls and masked in SFT).
-    - Prunes trace-recorder, knowledge, and test-design skills from the solver bundle while keeping
-      `ascendc-testcase-design` available on the producer (`出题`) side."""
+    """Verify AscendOpGenSFT single-session alignment:
+    - `CLAUDE.md` is the AscendOpGenSFT `ascend-kernel-developer` system prompt directly in the
+      main session (no subagent dispatch, no hooks, no case-simplifier / Phase 2 / Phase 6).
+    - `instruction.md` is short and does not describe verifier strictness, precision formulas, or
+      speedup gates (preventing the agent from micro-aligning with torch quirks).
+    - `skills.tar.gz` bundles the 10 AscendOpGenSFT skills (excluding `ascendc-case-simplifier`)
+      with `ascendc-translator/scripts/evaluate_ascendc.sh` backed by TrajEvo's verification script.
+    - Producer (`出题`) sessions still carry `ascendc-testcase-design`."""
     import re
     import subprocess
     import tarfile
@@ -262,82 +236,61 @@ def test_instruction_and_cannbot_sync_dataset_distillation_with_public_private_s
     task = kernel.package(operator, tmp_path / "tasks", "cann:8", ASSETS, settings())
     told = (task / "instruction.md").read_text()
     claude_md = (task / "environment/CLAUDE.md").read_text()
-    workflow_l1 = (task / "environment/.cannbot/docs/ascendc-dev-workflow/SKILL.md").read_text()
-    simple_l2 = (task / "environment/.cannbot/docs/ascendc-dev-workflow/references/simple-op-path.md").read_text()
-    debug_l2 = (task / "environment/.cannbot/docs/ascendc-dev-workflow/references/debug-and-perf-loop.md").read_text()
 
-    # Minimal CLAUDE.md: role, level-1 doc pointer, target output layout — no subagent, no hook,
-    # no trace.md requirement, no skills navigation table.
-    assert len(claude_md.splitlines()) <= 40
-    assert ".cannbot/docs/ascendc-dev-workflow/SKILL.md" in claude_md
-    assert "model_new_ascendc.py" in claude_md and "performance.json" in claude_md
-    assert "trace.md" not in claude_md and "trace.md" not in told
-    assert "tilelang2ascendc-kernel-generator" not in claude_md and "tilelang2ascendc-kernel-generator" not in told
-    assert ".claude/skills" not in claude_md
-    assert "|" not in claude_md  # no skills navigation table
+    # Short instruction aligned with AscendOpGenSFT: no precision formulas, no speedup gates,
+    # no subagent instructions.
+    assert "生成ascendC算子，npu=0，算子描述文件为 model.py，输出到 10_Relu/" in told
+    assert len(told.splitlines()) <= 5
+    for leak in ("torch.compile", "min_speedup", "bit for bit", "2^-10", "2^-13", "隐藏私有集", "verify_local.sh", "hook"):
+        assert leak not in told, f"instruction.md must not mention {leak!r}"
 
-    assert "borrow" not in told and "gpuctl" not in told
-    assert "不使用子代理" in told
-    assert "公开代表用例" in told and "隐藏私有集" in told
-    assert "eval/verify_local.sh" in told
+    # Single-session CLAUDE.md aligned with AscendOpGenSFT ascend-kernel-developer:
+    assert "# Ascend Kernel Developer" in claude_md
+    assert "ascendc-design-doc-generator" in claude_md
+    assert "ascendc-code-gen" in claude_md
+    assert "ascendc-tilelang-designer" in claude_md
+    assert "ascendc-translator" in claude_md
+    assert "ascendc-performance-analyzer" in claude_md
+    assert "ascendc-precision-debug" in claude_md
+    assert "ascendc-precision-tuning" in claude_md
+    assert "ascendc-trace-recorder" in claude_md
+    assert ".claude/skills/ascendc-translator/scripts/evaluate_ascendc.sh" in claude_md
 
-    # Direct AscendC workflow (TileLang branch removed): level-1 doc includes pre-initialized
-    # project overview, real-path quick-reference card, one-shot incremental verify_local.sh,
-    # and direct-write templates in simple-op-path.md.
-    assert "已初始化的 kernel 工程介绍" in workflow_l1
-    assert "文档速查卡" in workflow_l1
-    assert "CMakeLists.txt" in claude_md and "/usr/local/Ascend" in claude_md
-    assert "eval/verify_local.sh" in workflow_l1 and "eval/verify_local.sh" in debug_l2
-    assert "references/simple-op-path.md" in workflow_l1
-    assert "references/tilelang-path.md" not in workflow_l1
-    assert "references/debug-and-perf-loop.md" in workflow_l1
-    assert "DataCopyPad" in simple_l2 and "EncodeDtype" in simple_l2
-    assert ".cannbot/skills/ops-profiling/scripts/msprof_profile_run.sh" in debug_l2
-
-    # Anti-hacking & TileLang pruning: no case-simplifier, no `.json.bak` restoration, no `ops-lab/`,
-    # no trace/knowledge skills, no TileLang designer/translator prompts.
+    # No hooks, no case-simplifier / Phase 2 / Phase 6, no .json.bak, no ops-lab/,
+    # and no verifier-strictness / speedup-gate descriptions.
     forbidden = re.compile(
-        r"测试用例精简|Case\s*精简|case-simplifier|\.json\.bak\.json|restore.*\.bak|ops-lab/|"
-        r"tilelang2ascend-trace-recorder|tilelang2ascendc-knowledge|"
-        r"tilelang2ascend-tilelang-designer|evaluate_tilelang\.sh|model_new_tilelang\.py"
+        r"Hook\s*机制|skill_script_hook|toolUse\s*hook|测试用例精简|Case\s*精简|case-simplifier|"
+        r"##\s*Phase\s*2:|##\s*Phase\s*6:|全量用例验证|\.json\.bak|ops-lab/|"
+        r"verify_cannbench|min_speedup|torch\.compile"
     )
-    for label, text in (
-        ("instruction.md", told),
-        ("CLAUDE.md", claude_md),
-        ("workflow_l1", workflow_l1),
-        ("simple_l2", simple_l2),
-        ("debug_l2", debug_l2),
-    ):
+    for label, text in (("instruction.md", told), ("CLAUDE.md", claude_md)):
         match = forbidden.search(text)
         assert match is None, f"{label} contains forbidden text: {match.group(0)!r}"
 
-    # Verify bundled `skills.tar.gz` keeps on-demand AscendC reference skills and excludes
-    # TileLang/translator/init/trace/knowledge/test-design/simplifier.
+    # Verify bundled `skills.tar.gz` holds the 10 AscendOpGenSFT skills (no case-simplifier),
+    # archive_tasks, and TrajEvo's verification-backed evaluate_ascendc.sh.
     bundle = ASSETS / "kernel/cannbot/skills.tar.gz"
     assert bundle.is_file()
     with tarfile.open(bundle, "r:gz") as archive:
         names = set(archive.getnames())
-    for removed in (
-        "case-simplifier",
-        "tilelang2ascend-trace-recorder",
-        "tilelang2ascendc-knowledge",
-        "tilelang-op-test-design",
-        "ascendc-testcase-design",
-        "tilelang-op-design",
-        "tilelang-op-develop",
-        "tilelang-perf-optimization",
-        "tilelang2ascend-tilelang-designer",
-        "tilelang2ascend-translator",
-        "tilelang2ascend-operator-project-init",
+        eval_sh = archive.extractfile("skills/ascendc-translator/scripts/evaluate_ascendc.sh").read().decode("utf-8")
+    assert not any("case-simplifier" in n for n in names)
+    for expected_skill in (
+        "ascendc-code-gen",
+        "ascendc-design-doc-generator",
+        "ascendc-operator-project-init",
+        "ascendc-performance-analyzer",
+        "ascendc-precision-debug",
+        "ascendc-precision-tuning",
+        "ascendc-tilelang-designer",
+        "ascendc-trace-recorder",
+        "ascendc-translator",
+        "npu-arch",
     ):
-        assert not any(removed in n for n in names), f"unexpected removed skill in bundle: {removed}"
-    assert "ops/npu-arch/SKILL.md" in names
-    assert "ops/ops-profiling/scripts/msprof_profile_run.sh" in names
-    assert "ops/ascendc-tiling-design/SKILL.md" in names
-    assert "ops/ascendc-api-best-practices/SKILL.md" in names
-    assert "ops/ascendc-precision-debug/SKILL.md" in names
-    assert "ops/ascendc-crash-debug/SKILL.md" in names
-    assert "ops/ascendc-perf-optimize/SKILL.md" in names
+        assert f"skills/{expected_skill}/SKILL.md" in names, f"missing skill {expected_skill}"
+    assert "skills/ascendc-translator/scripts/verify_cannbench_precision.py" in names
+    assert "verify_cannbench_precision.py" in eval_sh
+    assert "archive_tasks/_kernel_setup_common.py" in names
 
     # Functional smoke check: `expand_cannbench_cases.py` produces synchronized 1D-5D prime
     # unaligned shapes, medium-scale (>=1e7) stress case, 7 value distributions, and checks the
@@ -433,7 +386,7 @@ def test_the_case_data_says_how_its_output_is_compared(tmp_path):
                 for name, o in found.items()}
     assert (packages["7_Cast"] / "tests/task/type").read_text().strip() == "non_compute"
     assert (packages["29_AddRmsNormCast"] / "tests/task/type").read_text().strip() == "compute"
-    assert "bit for bit" in (packages["7_Cast"] / "instruction.md").read_text()
+    assert "bit for bit" not in (packages["7_Cast"] / "instruction.md").read_text()
 
 
 def test_case_data_that_cannot_be_acted_on_is_refused(tmp_path):
@@ -645,7 +598,7 @@ async def test_a_task_a_producer_wrote_is_still_checked_against_its_siblings(tmp
     operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
     task = kernel.package(operator, store.workspace("ops") / "tasks", "kernel-base:cann8", ASSETS, settings_)
     (task / "trajevo.json").unlink()
-    for copied in ("tests/task", f"tests/{kernel.EVAL_DIR}", f"environment/{kernel.EVAL_DIR}"):
+    for copied in ("tests/task", f"tests/{kernel.EVAL_DIR}"):
         shutil.rmtree(task / copied)
     (task / "solution").mkdir()
     (task / "solution/solve.sh").write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
