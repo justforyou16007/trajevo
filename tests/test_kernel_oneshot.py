@@ -15,6 +15,7 @@ recorded from it rather than recomputed here.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from conftest import config
@@ -52,11 +53,32 @@ SPEC_CASES = '{"case_id": "0", "shape": "[4, 64]", "dtype": "float16"}\n'
 
 
 def benchmark(tmp_path: Path, name: str = "81_ForeachNeg") -> Path:
+    """A seed directory for one operator.
+
+    The spec's callable is named after the operator so the generator resolves a signature from
+    annotations (its primary path) rather than falling back to `Model.forward`'s names, which would
+    make every operator look alike and hide a symbol mismatch.
+    """
     directory = tmp_path / LEVEL
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / f"{name}.py").write_text(SPEC, encoding="utf-8")
+    stem = name.split("_", 1)[-1]
+    callable_name = re.sub(r"[^0-9A-Za-z]", "", stem).lower()
+    (directory / f"{name}.py").write_text(
+        SPEC.replace("foreachneg", callable_name), encoding="utf-8")
     (directory / f"{name}.json").write_text(SPEC_CASES, encoding="utf-8")
     return directory
+
+
+def staged(tmp_path: Path, name: str) -> Path:
+    """A workspace whose generated pair a brief can quote back, built as `package` builds it."""
+    from trajevo.production import kernel_skeleton
+    op_dir = tmp_path / "ws" / name
+    op_dir.mkdir(parents=True, exist_ok=True)
+    spec = benchmark(tmp_path, name=name) / f"{name}.py"
+    kernel_skeleton.stage_named_skeleton(
+        op_dir, name, kernel_oneshot.op_snake(name), spec,
+        public_json=(spec.parent / f"{name}.json"))
+    return op_dir
 
 
 def one(settings) -> Path:
@@ -67,14 +89,13 @@ def test_the_brief_matches_the_reference_for_the_same_operator(tmp_path):
     """Everything the prompt is made of, in the brief's order and spelling."""
     spec = benchmark(tmp_path) / "81_ForeachNeg.py"
     text = kernel_oneshot.brief("81_ForeachNeg", spec, [spec.with_suffix(".json")], [spec],
-                                level=LEVEL)
+                                level=LEVEL, workspace=staged(tmp_path, "81_ForeachNeg"))
 
-    # The two spellings, both deliberate: the brief asks for snake-cased files, the scaffold it
-    # describes binds the lower-cased symbol.
+    # One spelling throughout: the files, the symbol the note quotes, and the registration.
     assert "===== FILE: kernel/op_kernel/foreach_neg.cpp =====" in text
     assert "===== FILE: kernel/op_host/foreach_neg.cpp =====" in text
     assert "===== FILE: model_new_ascendc.py =====" in text
-    assert 'm.def("foreachneg(Tensor[] inputs) -> Tensor");' in text
+    assert 'm.def("foreach_neg(' in text
 
     # The four sections the brief always carries, in its order.
     order = ["## 输出契约", "## 目标算子", "## 硬件与工程知识库", "## 参考实现", "## 要求"]
@@ -95,7 +116,7 @@ def test_the_probe_section_is_the_briefs_only_departure_from_the_reference(tmp_p
     """
     spec = benchmark(tmp_path) / "81_ForeachNeg.py"
     text = kernel_oneshot.brief("81_ForeachNeg", spec, [spec.with_suffix(".json")], [spec],
-                                level=LEVEL)
+                                level=LEVEL, workspace=staged(tmp_path, "81_ForeachNeg"))
     reference_tail = (
         "该情况单独评审，不得默认退化为 host 实现。\n\n"
         "1. 一次生成全部 5 个文件，直接给最终代码；假设所有输入已 contiguous。\n"
@@ -140,15 +161,38 @@ def test_the_scaffold_matches_the_reference_and_falls_back_to_the_model(tmp_path
     mine = {"kernel/ops.h": "// model's own\n", "kernel/register.cpp": "// model's own\n"}
     filled = kernel_oneshot.complete_with_scaffold("81_ForeachNeg", spec, dict(mine))
 
-    # Derived from the annotated module-level function, not from `Model.forward`'s names.
-    assert "at::Tensor foreachneg(at::TensorList inputs);" in filled["kernel/ops.h"]
-    assert 'm.def("foreachneg(Tensor[] inputs) -> Tensor");' in filled["kernel/register.cpp"]
+    # The signature comes from the annotated module-level function, not from `Model.forward`'s
+    # names — but the symbol is the brief's spelling, not the generator's (`foreachneg`).
+    assert "at::Tensor foreach_neg(at::TensorList inputs);" in filled["kernel/ops.h"]
+    assert 'm.def("foreach_neg(Tensor[] inputs) -> Tensor");' in filled["kernel/register.cpp"]
 
     # A spec whose signature cannot be derived keeps whatever the model produced.
     unparseable = tmp_path / LEVEL / "broken.py"
     unparseable.write_text("this is not python(\n", encoding="utf-8")
     kept = kernel_oneshot.complete_with_scaffold("broken", unparseable, dict(mine))
     assert kept == mine
+
+
+def test_one_spelling_reaches_the_brief_the_files_and_the_registration(tmp_path):
+    """A delivery that registers one name and calls another loads fine and fails at call time.
+
+    The probe cannot see it either, since nothing is ever invoked during a build. So the name the
+    brief asks the files to use, the symbol the generated pair declares and registers, and the name
+    the solver is told to call all have to be the same string — for every operator, including the
+    ones whose camel-case split differs from a plain lower-casing (`ForeachNeg` -> `foreach_neg`).
+    """
+    for name in ("81_ForeachNeg", "2_BasicMatmul", "5_Addcmul"):
+        spec = benchmark(tmp_path, name=name) / f"{name}.py"
+        symbol = kernel_oneshot.op_snake(name)
+        text = kernel_oneshot.brief(name, spec, [], [], level=LEVEL,
+                                workspace=staged(tmp_path, name))
+        filled = kernel_oneshot.complete_with_scaffold(name, spec, {})
+
+        assert f"kernel/op_host/{symbol}.cpp" in text, name
+        assert filled["kernel/ops.h"].count(f" {symbol}(") >= 1, name
+        assert f'm.def("{symbol}(' in filled["kernel/register.cpp"], name
+        # The note quotes the real declaration, not a `(...)` placeholder.
+        assert f"at::Tensor {symbol}(" in text, name
 
 
 def test_oneshot_packaging_stages_the_brief_and_the_precision_gate(tmp_path):
@@ -177,6 +221,59 @@ def test_oneshot_packaging_stages_the_brief_and_the_precision_gate(tmp_path):
     assert marker["enabled"] is True and marker["soc_version"] == "Ascend910B2"
     for name in ("evaluate_ascendc.sh", "verification_ascendc.py", "msprof_perf_summary.py"):
         assert (task / "tests/eval/cannbench2" / name).is_file(), name
+
+
+def test_the_workspace_is_named_the_way_the_brief_tells_the_solver_to_name_it(tmp_path):
+    """The pre-staged skeleton has to carry the brief's symbol, not one the directory implies.
+
+    `kernel_skeleton.op_symbol` sanitises the whole name (`81_ForeachNeg` -> `op_81_ForeachNeg`).
+    Handing that to a solver told to write `foreach_neg.cpp` leaves an `ops.h` nobody can link
+    against, and the failure only shows up as a symbol the delivery never declared.
+    """
+    operator = kernel.operators(benchmark(tmp_path))[0]
+    settings = config(kernel={"instruction_mode": "oneshot",
+                              "sandbox": {"url": "https://sandbox.invalid/api", "image": "cann:8"}})
+    task = kernel.package(operator, tmp_path / "tasks", "cann:8", ASSETS, settings)
+    workspace = task / "environment" / operator.name
+
+    symbol = kernel_oneshot.op_snake(operator.name)
+    register = (workspace / "kernel/register.cpp").read_text(encoding="utf-8")
+    assert f'm.def("{symbol}(' in register
+    assert (workspace / "kernel/op_host" / f"{symbol}.cpp").is_file()
+    assert f"kernel/op_host/{symbol}.cpp" in (task / "instruction.md").read_text(encoding="utf-8")
+
+
+def test_the_brief_quotes_the_declaration_its_workspace_actually_has(tmp_path):
+    """The signature the brief tells the solver to implement must be the one already on disk.
+
+    The two are derived by different code — the workspace by `kernel_skeleton`, the note by the
+    vendored generator — and they disagree on a parameter `model.py` annotates loosely (`value` is
+    a Tensor there, which the generator's name heuristic calls `float`). Quoting the staged file is
+    what keeps the promise and the file from drifting apart.
+    """
+    operator = kernel.operators(benchmark(tmp_path))[0]
+    settings = config(kernel={"instruction_mode": "oneshot",
+                              "sandbox": {"url": "https://sandbox.invalid/api", "image": "cann:8"}})
+    task = kernel.package(operator, tmp_path / "tasks", "cann:8", ASSETS, settings)
+    workspace = task / "environment" / operator.name
+
+    symbol = kernel_oneshot.op_snake(operator.name)
+
+    def declarations(text: str) -> list[str]:
+        return [line.strip() for line in text.splitlines()
+                if kernel_oneshot.DECLARATION.match(line.strip()) and f" {symbol}(" in line]
+
+    staged = declarations((workspace / "kernel/ops.h").read_text(encoding="utf-8"))
+    quoted = declarations((task / "instruction.md").read_text(encoding="utf-8"))
+    assert staged, "the staged ops.h declares nothing"
+    assert quoted == staged[:1], (quoted, staged[:1])
+
+    # And the registration the brief shows is the one on disk.
+    schema = [line.strip() for line in
+              (workspace / "kernel/register.cpp").read_text(encoding="utf-8").splitlines()
+              if "m.def" in line and symbol in line][0]
+    assert schema.split("m.def(", 1)[1].rstrip(";") in (task / "instruction.md").read_text(
+        encoding="utf-8")
 
 
 def test_agent_mode_is_untouched(tmp_path):

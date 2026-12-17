@@ -275,20 +275,7 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
 
         write_text(staging / "task.toml", task_toml(operator, settings))
         oneshot = settings.kernel.instruction_mode == "oneshot"
-        if oneshot:
-            # The case files the workspace stages, for the brief's `bench.py` fallback: the public
-            # subset under every filename the reference opens.
-            staged_cases = [suite_dir / "public_cases.json"]
-            staged_cases += [suite_dir / name for name in operator.case_names()]
-            staged_cases += [suite_dir / other.name for other in operator.also]
-            write_text(
-                staging / "instruction.md",
-                kernel_oneshot.brief(operator.name, operator.reference,
-                                     [suite_dir / "prepared_cases.json", operator.cases,
-                                      suite_dir / "public_cases.json"],
-                                     staged_cases, level=operator.level),
-            )
-        else:
+        if not oneshot:
             write_text(
                 staging / "instruction.md",
                 instruction(operator, manifest.get("domain"),
@@ -330,12 +317,39 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
                 shutil.copy2(resources / "kernel/oneshot_brief/scripts" / script, op_dir / script)
         for other in operator.also:
             shutil.copy2(suite_dir / "public_cases.json", op_dir / other.name)
-        kernel_skeleton.stage_kernel_skeleton(
-            op_dir,
-            operator.name,
-            operator.reference,
-            public_json=suite_dir / "public_cases.json",
-        )
+        if oneshot:
+            # The brief told the solver to name everything `kernel_oneshot.op_snake(...)`, so the
+            # workspace it is handed has to be named that too. The default skeleton derives its own
+            # symbol from the directory (`op_81_ForeachNeg`), which no delivery written to the brief
+            # could link against.
+            kernel_skeleton.stage_named_skeleton(
+                op_dir,
+                operator.name,
+                kernel_oneshot.op_snake(operator.name),
+                operator.reference,
+                public_json=suite_dir / "public_cases.json",
+            )
+        else:
+            kernel_skeleton.stage_kernel_skeleton(
+                op_dir,
+                operator.name,
+                operator.reference,
+                public_json=suite_dir / "public_cases.json",
+            )
+
+        if oneshot:
+            # Written after the workspace exists: the brief quotes the generated `ops.h` and
+            # `register.cpp` back to the solver, so the two cannot describe different signatures.
+            staged_cases = [suite_dir / "public_cases.json"]
+            staged_cases += [suite_dir / name for name in operator.case_names()]
+            staged_cases += [suite_dir / other.name for other in operator.also]
+            write_text(
+                staging / "instruction.md",
+                kernel_oneshot.brief(operator.name, operator.reference,
+                                     [suite_dir / "prepared_cases.json", operator.cases,
+                                      suite_dir / "public_cases.json"],
+                                     staged_cases, level=operator.level, workspace=op_dir),
+            )
 
         shutil.copy2(resources / "kernel/eval/validate_ascendc_impl.py",
                      environment / EVAL_DIR / "validate_ascendc_impl.py")

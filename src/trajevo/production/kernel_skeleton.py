@@ -1255,3 +1255,43 @@ def stage_kernel_skeleton(
         "ret_arity": sig.ret_arity,
         "notes": list(sig.notes),
     }
+
+
+def stage_named_skeleton(
+    target_dir: Path,
+    op_name: str,
+    symbol: str,
+    reference_model: Path,
+    public_json: Path | None = None,
+) -> dict[str, object]:
+    """Same skeleton as `stage_kernel_skeleton`, under a caller-chosen `symbol`.
+
+    `op_symbol` sanitises the whole directory name, so `81_ForeachNeg` becomes `op_81_ForeachNeg`.
+    A mode that already told the solver to use a different spelling cannot hand it a workspace named
+    after another one: the solver would write `foreach_neg.cpp` while the pre-staged `ops.h` declared
+    `op_81_ForeachNeg`, and the delivery could never link against what it was given. Every file here
+    is therefore rendered with `symbol` instead.
+    """
+    camel = _camel(symbol)
+    sig = _extract_op_signature(reference_model, public_json)
+    if sig is None:
+        sig = _OpSig(fwd=[_Param("x", "tensor")], notes=["model.py 解析失败，已回退单张量占位签名"])
+    ordered, schema_args, cpp_args = _ordered_params(sig)
+
+    files = {
+        "model_new_ascendc.py": _render_model_new(symbol, sig),
+        "kernel/CMakeLists.txt": _render_cmakelists(symbol),
+        "kernel/setup.py": _render_setup_py(symbol),
+        "kernel/ops.h": _render_ops_h(symbol, sig, cpp_args),
+        "kernel/register.cpp": _render_register_cpp(symbol, sig, ordered, schema_args),
+        f"kernel/op_host/{symbol}.cpp": _render_op_host_cpp(symbol, sig, ordered, cpp_args),
+        f"kernel/op_kernel/{symbol}_kernel.cpp": _render_op_kernel_cpp(symbol, camel, sig, ordered),
+        "kernel/utils/torch_kernel_helper.h": _render_torch_kernel_helper_h(),
+    }
+    for rel, content in files.items():
+        dst = target_dir / rel
+        if dst.exists():
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(content, encoding="utf-8")
+    return {"op_name": op_name, "symbol": symbol, "files": sorted(files)}

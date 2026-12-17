@@ -68,16 +68,18 @@ MODEL_FILE_KEYS = [key for key in GEN_FILE_KEYS if key.format(op="x") not in SCA
 
 
 def op_snake(op_name: str) -> str:
-    """The spelling the *brief* uses for the files it asks for: `81_ForeachNeg` -> `foreach_neg`.
+    """The single spelling of this operator: `81_ForeachNeg` -> `foreach_neg`.
 
-    There are two such spellings in play and they disagree by design:
-      - this one camel-case splits, and names the two source files the model is told to write, the
-        marker lines, and the `_ext` targets;
-      - `scaffold.op_snake` (in the vendored generator) only strips the numeric prefix, and names the
-        symbol inside the generated `ops.h` / `register.cpp`.
-    So a Foreach op is asked for as `foreach_neg.cpp` while its registered symbol is `foreachneg`.
-    Both are kept rather than reconciled: the brief is only faithful if it is the same text, and the
-    scaffold only matches if it derives the same symbol.
+    It names the files the brief asks for, the marker lines, the `_ext` target, the symbol the
+    generated `ops.h` / `register.cpp` declare and register, and the name `model_new_ascendc.py`
+    calls through `torch.ops.npu.<name>`.
+
+    These have to be one spelling. The vendored generator derives its own (`scaffold.op_snake` only
+    strips the numeric prefix, so it would say `foreachneg`), and a delivery that carries one name in
+    `register.cpp` and another in `model_new_ascendc.py` loads fine and then fails at call time with
+    an unregistered operator — the compile probe cannot see it, because nothing is ever called. So
+    `complete_with_scaffold` renders the pair with *this* symbol rather than letting the generator
+    pick one.
     """
     core = re.sub(r"^\d+_", "", op_name)
     first = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", core)
@@ -125,23 +127,42 @@ def _render_examples() -> list[str]:
     return rendered
 
 
-def _scaffold_note(reference: Path, operator: str) -> str:
-    """What is already generated, and the exact declaration the host file must implement."""
-    try:
-        sig = _scaffold_module().build_signature(operator, base=reference)
-    except Exception:
-        return ""
-    if not sig:
-        return ""
-    # The symbol the generated pair binds to, which is the one the files must be named after.
-    symbol = sig["snake"]
-    schema_args = ", ".join(sig["schema_args"])
+DECLARATION = re.compile(r"^(?:at::Tensor|std::[^ ]+)\s+\w+\s*\(.*\)\s*;$")
+SCHEMA = re.compile(r'^\s*m\.def\("(.+)"\);\s*$')
+
+
+def _scaffold_note(workspace: Path, operator: str) -> str:
+    """What is already generated, quoted from the files that were actually generated.
+
+    The note used to re-derive the signature through the vendored generator, which resolves types
+    differently from the skeleton that stages the workspace: `model.py` annotates `value` as a
+    Tensor, so the generator's name heuristic said `float value` while the staged `ops.h` said
+    `const at::Tensor &value`. The solver was told to implement a signature that no file in its
+    workspace declared. Quoting the staged files makes that impossible — there is nothing left to
+    disagree with.
+    """
+    symbol = op_snake(operator)
+    declaration = f"at::Tensor {symbol}(...);"
+    schema = f'm.def("{symbol}(...) -> Tensor");'
+    ops_h = workspace / "kernel" / "ops.h"
+    register = workspace / "kernel" / "register.cpp"
+    if ops_h.is_file():
+        for line in ops_h.read_text(encoding="utf-8", errors="replace").splitlines():
+            if DECLARATION.match(line.strip()):
+                declaration = line.strip()
+                break
+    if register.is_file():
+        for line in register.read_text(encoding="utf-8", errors="replace").splitlines():
+            found = SCHEMA.match(line)
+            if found:
+                schema = f'm.def("{found.group(1)}");'
+                break
     return (
         "\n## 已自动生成的脚手架（不要输出这两个文件）\n"
-        "`kernel/ops.h` 与 `kernel/register.cpp` 由算子签名确定性生成，内容为：\n"
+        "`kernel/ops.h` 与 `kernel/register.cpp` 已按算子签名预置在工作区，内容为：\n"
         "```cpp\n"
-        f"at::Tensor {symbol}(...);\n"
-        f'm.def("{symbol}({schema_args}) -> Tensor");\n'
+        f"{declaration}\n"
+        f"{schema}\n"
         "```\n"
         f"你的 `kernel/op_host/{symbol}.cpp` 必须实现 **完全相同的签名**"
         "（参数名/顺序/类型一致），否则链接或派发失败。\n"
@@ -177,11 +198,12 @@ def _bench_py(reference: Path, public_cases: list[Path]) -> str:
 
 
 def brief(operator: str, reference: Path, cases: list[Path], public_cases: list[Path],
-          level: str = "") -> str:
+          level: str = "", workspace: Path | None = None) -> str:
     """The prompt for one operator, in the single-shot brief's format.
 
     `operator` is the benchmark name (`5_Addcmul`), `reference` its `model.py`, `cases` the case
-    files that carry the rows, `public_cases` the public subset staged in the workspace.
+    files that carry the rows, `public_cases` the public subset staged in the workspace, and
+    `workspace` the directory whose generated `ops.h` / `register.cpp` the brief quotes back.
     """
     snake = op_snake(operator)
     title = op_title(operator)
@@ -190,7 +212,7 @@ def brief(operator: str, reference: Path, cases: list[Path], public_cases: list[
     rows = _case_rows(cases)
     knowledge = _knowledge()
     examples = "\n\n".join(_render_examples())
-    scaffold_note = _scaffold_note(reference, operator)
+    scaffold_note = _scaffold_note(workspace, operator) if workspace else ""
     out_files = "\n".join(f"- {key.format(op=snake)}" for key in MODEL_FILE_KEYS)
     level_text = f"level={level}" if level else "level=?"
 
@@ -315,14 +337,24 @@ def complete_with_scaffold(operator: str, reference: Path,
 
     Falls back to whatever the model produced when the signature cannot be derived: an unparseable
     operator behaves exactly as it did before the scaffold existed.
+
+    The symbol is forced to `op_snake(operator)` — the same one the brief asked the model to use —
+    rather than whatever the generator derives. See `op_snake` for why the two must not diverge.
     """
     out = dict(files)
+    scaffold = _scaffold_module()
     try:
-        generated = _scaffold_module().render_scaffold(operator, base=reference)
+        sig = scaffold.build_signature(operator, base=reference)
     except Exception:
         return out
-    if generated:
-        out.update(generated)
+    if not sig:
+        return out
+    sig = {**sig, "snake": op_snake(operator)}
+    try:
+        out["kernel/ops.h"] = scaffold.render_ops_h(sig)
+        out["kernel/register.cpp"] = scaffold.render_register(sig)
+    except Exception:
+        return out
     return out
 
 

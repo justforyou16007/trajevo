@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -46,6 +47,27 @@ def _run(argv: list[str], cwd: Path, timeout: float) -> tuple[int, str]:
     except FileNotFoundError as exc:
         return 127, f"{exc}"
     return done.returncode, (done.stdout or "") + (done.stderr or "")
+
+
+def _called_op_name(op_dir: Path) -> str:
+    """The operator name the solver's wrapper calls, or "" when it cannot be determined.
+
+    Reads `torch.ops.npu.<name>` out of `model_new_ascendc.py`, which is the one place that decides
+    what the rest of the world calls this operator. Empty means "do not check": a probe that cannot
+    tell what should be called must not fail a delivery over its own uncertainty.
+    """
+    wrapper = op_dir / "model_new_ascendc.py"
+    if not wrapper.is_file():
+        return ""
+    found = re.findall(r"torch\.ops\.npu\.([A-Za-z_][A-Za-z0-9_]*)", wrapper.read_text(
+        encoding="utf-8", errors="replace"))
+    if not found:
+        return ""
+    # The name invoked, not one mentioned in a comment: prefer the first that is also called with
+    # an opening parenthesis somewhere in the file.
+    called = [n for n in found if re.search(rf"torch\.ops\.npu\.{re.escape(n)}\s*\(", wrapper.read_text(
+        encoding="utf-8", errors="replace"))]
+    return (called or found)[0]
 
 
 def probe(op_dir: Path, keep_build: bool, timeout: float) -> dict:
@@ -87,6 +109,10 @@ def probe(op_dir: Path, keep_build: bool, timeout: float) -> dict:
         report.update(stage="load", log=f"no .so produced under {build}")
         return report
 
+    # Loading is not enough: a library whose registered name differs from the one `model_new_*
+    # .py` calls loads cleanly and only fails when something is actually invoked. So the probe
+    # resolves the callable too, by the name the solver's own wrapper module calls.
+    called = _called_op_name(op_dir)
     import_script = (
         "import glob, os, sys, torch\n"
         f"libs = sorted(glob.glob(os.path.join({str(build)!r}, '*.so')))\n"
@@ -94,6 +120,14 @@ def probe(op_dir: Path, keep_build: bool, timeout: float) -> dict:
         "    print('no .so to load'); sys.exit(1)\n"
         "torch.ops.load_library(libs[0])\n"
         "print('loaded', os.path.basename(libs[0]))\n"
+        f"called = {called!r}\n"
+        "if called:\n"
+        "    try:\n"
+        "        getattr(torch.ops.npu, called)\n"
+        "    except AttributeError:\n"
+        "        print(f'the library registered no operator named {called!r}; the wrapper would fail "
+        "at call time with \"no attribute {called}\"'); sys.exit(1)\n"
+        "    print('operator resolvable: torch.ops.npu.' + called)\n"
     )
     env = {**os.environ}
     torch_lib = _run([sys.executable, "-c",
