@@ -413,6 +413,11 @@ class Harbor:
             "OPENAI_API_KEY": judge_env["OPENAI_API_KEY"],
             "REWARDKIT_JUDGE": self.config.role("judge").options.get("judge", "anthropic/" + judge_model),
             "REWARDKIT_MODEL": judge_model,
+            # Always propagate the live configured speedup gate (`kernel.min_speedup` / warmup / iters)
+            # so editing `local.yaml` takes effect immediately even on already-packaged tasks.
+            "TRAJEVO_MIN_SPEEDUP": str(self.config.kernel.min_speedup),
+            "TRAJEVO_BENCH_WARMUP": str(self.config.kernel.bench_warmup),
+            "TRAJEVO_BENCH_ITERS": str(self.config.kernel.bench_iters),
         }
 
         sandbox = self._make_sandbox()

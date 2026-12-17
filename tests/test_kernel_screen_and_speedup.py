@@ -75,6 +75,32 @@ def test_package_writes_speedup_config_and_instruction(tmp_path):
     assert "torch.compile" in instr
 
 
+def test_speedup_ratio_is_adjustable_in_existing_run_without_fork(tmp_path):
+    """Changing `kernel.min_speedup` (e.g. 1.2 -> 0.8 or 0.0) in an existing run must be accepted
+    by `Store.check_config()` without forcing a new run, and `verify.py` must honour the live
+    `TRAJEVO_MIN_SPEEDUP` override from `local.yaml`."""
+    from conftest import run_at
+    from trajevo.core.state import Store
+
+    cfg_12 = config(harbor={"approved_images": ["cann:8"]}, kernel={"min_speedup": 1.2})
+    store = run_at(tmp_path, cfg_12, directions=[
+        {"id": "ops", "title": "ops", "brief": "ops", "count": 1, "source": "import"}], target=1)
+    cfg_08 = config(harbor={"approved_images": ["cann:8"]}, kernel={"min_speedup": 0.8})
+    cfg_00 = config(harbor={"approved_images": ["cann:8"]}, kernel={"min_speedup": 0.0})
+    Store(store.root).check_config(cfg_08)
+    Store(store.root).check_config(cfg_00)
+
+
+def test_verify_local_sh_syntax_and_help():
+    script = ASSETS / "kernel/eval/verify_local.sh"
+    assert script.is_file()
+    syntax = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+    assert syntax.returncode == 0, syntax.stderr
+    help_out = subprocess.run(["bash", str(script), "--help"], capture_output=True, text=True)
+    assert help_out.returncode == 0
+    assert "--clean" in help_out.stdout and "--non-compute" in help_out.stdout and "--two-trial" in help_out.stdout
+
+
 async def _start_mock_judge(handler):
     app = web.Application()
     app.router.add_post("/v1/messages", handler)

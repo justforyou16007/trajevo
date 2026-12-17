@@ -183,7 +183,7 @@ def instruction(operator: Operator, domain: list[str] | None = None,
     precision_note = (
         "This operator moves or reinterprets data rather than computing arithmetic (`non_compute`): "
         "outputs must match `Model` bit for bit across all supported dtypes (pass `--non-compute` when "
-        "running `evaluate_ascendc.sh` and `verify_cannbench_precision.py`)."
+        f"running `bash {EVAL_DIR}/verify_local.sh {operator.name}`)."
         if operator.non_compute else
         "Outputs are compared on the NPU against `Model` across both mean and maximum elementwise "
         "relative error (`FP16: mean < 2^-10, max < 10*2^-10`; `BF16: mean < 2^-7, max < 10*2^-7`; "
@@ -193,10 +193,11 @@ def instruction(operator: Operator, domain: list[str] | None = None,
     arch_family = kernel_screen.normalize_arch(target_arch)
     arch_display = kernel_screen.ARCH_DISPLAY.get(arch_family, arch_family)
     speedup_note = (
-        f"性能验收门禁（必过）：在全部正常有限值用例上，交付的 AscendC kernel 相对 `torch.compile(Model)` "
-        f"的几何平均加速比必须 **> {min_speedup:.2f}x**，否则最终判分为 0；请在设计与优化阶段重点完成并行切分、UB 复用与访存性能优化。"
+        f"性能验收门禁（必过，由配置 `kernel.min_speedup` 设定）：在全部正常有限值用例上，交付的 AscendC kernel "
+        f"相对 `torch.compile(Model)` 的几何平均加速比必须 **> {min_speedup:.2f}x**，否则最终判分为 0；"
+        f"精度通过后最多做 4 轮针对性性能优化（连续 2 轮无提升立即停损，保留历史最优）。"
         if min_speedup > 0 else
-        "性能分析：产出 `performance.json` 记录算子性能数据。"
+        "性能分析（未启用加速比门禁）：精度通过后测一次速产出 `performance.json` 记录性能数据即可，无需多轮调优。"
     )
     domain_block = ""
     if domain:
@@ -211,17 +212,18 @@ def instruction(operator: Operator, domain: list[str] | None = None,
         if public_count else
         "工作区随 `model.py` 提供了少量公开代表用例（用于明确输入接口、参数契约与快速自测验证）。"
     )
+    non_compute_flag = " --non-compute" if operator.non_compute else ""
 
-    return f"""在当前主会话中独立生成 Ascend C 算子（不使用子代理），npu=0，目标硬件架构为 {arch_display}，算子描述文件为 model.py，预初始化的算子工程目录为 {operator.name}/。最终交付 {operator.name}/model_new_ascendc.py、{operator.name}/kernel/ 和 {operator.name}/performance.json，并在收尾时将已验证通过的 model_new_ascendc.py 与 kernel/ 源码同步复制到工作区根目录。
+    return f"""在当前主会话中直接编写 Ascend C 算子（不使用子代理，不走 TileLang 中间层），npu=0，目标硬件架构为 {arch_display}，算子描述文件为 model.py，预初始化的算子工程目录为 {operator.name}/。最终交付 {operator.name}/model_new_ascendc.py、{operator.name}/kernel/ 和 {operator.name}/performance.json，并在收尾时将已验证通过的 model_new_ascendc.py 与 kernel/ 源码同步复制到工作区根目录。
 
 ## 任务说明与泛化要求
 
 `model.py` 定义了算子 `{operator.name}` 的 PyTorch 参考模型 `Model`，是算子语义的唯一标准。目标硬件架构：**{arch_display}**。
 
-{public_note}工程目录 `{operator.name}/` 已在启动前预初始化好 `model.py`、公开用例 JSON、`model_new_ascendc.py` 以及可直接编译打包的 `kernel/` 骨架（`CMakeLists.txt`、`setup.py`、`utils/torch_kernel_helper.h` 等机制文件默认原样保留，无需重写或从外部搜索 CANN 源码模板）。最终独立评测会在 **公开集 + 大量隐藏私有集**（包含非 512B 对齐尾块、质数/奇数边界形状、多核余数切分以及多种极端数值分布与特殊值）上全量验收。严禁针对公开用例硬编码，严禁退化为 PyTorch 算子调用，也严禁修改 `model.py` 或公开用例。{domain_block}
+{public_note}工程目录 `{operator.name}/` 已在启动前预初始化好 `model.py`、公开用例 JSON、`model_new_ascendc.py` 以及可直接编译打包的 `kernel/` 骨架（`CMakeLists.txt`、`setup.py`、`utils/torch_kernel_helper.h` 等机制文件默认原样保留，无需重写或从外部搜索 CANN 源码模板）。最终独立评测会在 **公开集 + 大量隐藏私有集**（包含非 512B 对齐尾块、质数/奇数边界形状、多核余数切分以及多种极端数值分布与特殊值）上全量验收。严禁针对公开用例硬编码，严禁退化为 PyTorch / `at::*` / `aclnn*` 算子调用，也严禁修改 `model.py` 或公开用例。{domain_block}
 ## 验收标准
 
-1. **防 PyTorch 退化静态预检**：`python3 {EVAL_DIR}/validate_ascendc_impl.py {operator.name}/model_new_ascendc.py` 必须通过，确保调用你编译注册的 `torch.ops.npu.<op_symbol>(...)` 自定义算子，不含 `torch.*` / `F.*` / `torch_npu.*` 计算回退或逐元素 Python 循环。
+1. **一轮合并自测（AST 防退化 + 增量编译 + 严格精度）**：每次改完源码运行 `bash {EVAL_DIR}/verify_local.sh {operator.name}{non_compute_flag}`（默认增量编译，一轮验完三闸；收尾前加 `--clean --two-trial` 从零复验一次）。
 2. **严格精度验收**：{precision_note}
 3. **性能与交付标准**：
    - {speedup_note}
@@ -316,6 +318,8 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
                      environment / EVAL_DIR / "validate_ascendc_impl.py")
         shutil.copy2(resources / "skills/ascendc-testcase-design/scripts/verify_cannbench_precision.py",
                      environment / EVAL_DIR / "verify_cannbench_precision.py")
+        shutil.copy2(resources / "kernel/eval/verify_local.sh",
+                     environment / EVAL_DIR / "verify_local.sh")
         _stage_cannbot_environment(environment, resources)
 
         # Verifier workspace (`tests/`): full unmodified reference, the operator-bound prepared test
