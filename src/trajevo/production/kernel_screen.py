@@ -439,8 +439,11 @@ async def screen_operators(
     threshold = config.kernel.dag_similarity_threshold if dag_threshold is None else float(dag_threshold)
 
     filtered_reports: list[dict] = []
-    if use_dag and threshold > 0 and len(picked) > 1:
-        candidates, dup_reports, dags, _ = kernel_dag.dedup_operators(picked, threshold=threshold)
+    if use_dag and threshold > 0 and picked:
+        known = kernel_dag.load_known_dags(project_root)
+        candidates, dup_reports, dags, _ = kernel_dag.dedup_operators(
+            picked, threshold=threshold, known=known,
+        )
         filtered_reports.extend(dup_reports)
     else:
         candidates = list(picked)
