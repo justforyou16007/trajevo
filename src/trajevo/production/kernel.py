@@ -394,9 +394,13 @@ async def import_tasks(store, config: Config, direction: str, source: Path, imag
             picked, arch, ASSETS, config, deployment, project, speedup_gate,
             dag_dedup=use_dag, dag_threshold=effective_dag_threshold,
         )
-    elif use_dag and len(picked) > 1:
-        # Even when LLM screening is skipped, fast local DAG dedup still eliminates duplicate ops.
-        picked, dup_reports, _, _ = kernel_dag.dedup_operators(picked, threshold=effective_dag_threshold)
+    elif use_dag and picked:
+        # Even when LLM screening is skipped, fast local DAG dedup eliminates duplicates both
+        # within this batch and against all previously imported operators in the project.
+        known = kernel_dag.load_known_dags(project)
+        picked, dup_reports, _, _ = kernel_dag.dedup_operators(
+            picked, threshold=effective_dag_threshold, known=known,
+        )
         filtered_reports.extend(dup_reports)
 
     if screen_only:
@@ -417,6 +421,22 @@ async def import_tasks(store, config: Config, direction: str, source: Path, imag
     submission = Submission(store, config)
     results = []
     for operator in picked:
+        if use_dag:
+            op_dag = kernel_dag.extract_dag(
+                operator.reference.read_text(encoding="utf-8", errors="replace")
+            )
+            conflict = kernel_dag.claim_operator_dag(
+                project,
+                operator.name,
+                op_dag,
+                effective_dag_threshold,
+                source=str(operator.reference),
+                run=store.root.name,
+                direction=direction,
+            )
+            if conflict is not None:
+                filtered_reports.append(conflict)
+                continue
         task = package(operator, workspace, image, ASSETS, config, project_root=project,
                        target_arch=arch, min_speedup=speedup_gate)
         report = await submission.submit(direction, task)

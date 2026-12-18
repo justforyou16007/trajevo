@@ -25,11 +25,18 @@ import ast
 from collections import Counter
 from dataclasses import dataclass
 import hashlib
+from pathlib import Path
 import re
 from typing import TYPE_CHECKING
 
+from filelock import FileLock
+
+from trajevo.core.fsutil import read_json, write_json
+
 if TYPE_CHECKING:
     from trajevo.production.kernel import Operator
+
+INDEX_FORMAT = 1
 
 # Pure device/layout/autograd calls that do not represent arithmetic computation.
 _PASSTHROUGH_METHODS = frozenset({
@@ -602,27 +609,282 @@ def extract_dag(source: str) -> OperatorDAG:
     )
 
 
+def _feature_similarity(a: Counter[str], b: Counter[str]) -> float:
+    """Weighted multiset Jaccard similarity in `[0.0, 1.0]` between two feature multisets."""
+    if not a or not b:
+        return 0.0
+    keys = set(a) | set(b)
+    inter = sum(min(a[k], b[k]) for k in keys)
+    union = sum(max(a[k], b[k]) for k in keys)
+    return (inter / union) if union > 0 else 0.0
+
+
 def dag_similarity(a: OperatorDAG, b: OperatorDAG) -> float:
     """Weighted multiset Jaccard similarity in `[0.0, 1.0]` between two operator computation DAGs."""
     if a.is_empty or b.is_empty:
         return 0.0
-    keys = set(a.features) | set(b.features)
-    if not keys:
-        return 0.0
-    inter = sum(min(a.features[k], b.features[k]) for k in keys)
-    union = sum(max(a.features[k], b.features[k]) for k in keys)
-    return (inter / union) if union > 0 else 0.0
+    return _feature_similarity(a.features, b.features)
+
+
+@dataclass(frozen=True)
+class IndexedOperatorDAG:
+    """Persisted DAG representative for cross-batch / cross-run deduplication."""
+
+    operator: str
+    signature: str
+    summary: str
+    features: Counter[str]
+    source: str = ""
+    run: str = ""
+    direction: str = ""
+
+
+def index_path(project_root: Path) -> Path:
+    """Project-level persisted DAG index shared by all `trajevo import` batches & runs."""
+    return project_root / ".trajevo/kernel_dag/index.json"
+
+
+def _index_lock(project_root: Path) -> FileLock:
+    path = index_path(project_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return FileLock(str(path.parent / ".index.lock"), timeout=60)
+
+
+def _read_index_entries(path: Path) -> dict[str, dict]:
+    if not path.is_file():
+        return {}
+    try:
+        data = read_json(path)
+    except (OSError, ValueError):
+        return {}
+    entries = data.get("entries") if isinstance(data, dict) else None
+    return dict(entries) if isinstance(entries, dict) else {}
+
+
+def _entry_to_indexed(name: str, raw: dict) -> IndexedOperatorDAG | None:
+    if not isinstance(raw, dict):
+        return None
+    feats_raw = raw.get("features")
+    if not isinstance(feats_raw, dict) or not feats_raw:
+        return None
+    features: Counter[str] = Counter()
+    for k, v in feats_raw.items():
+        try:
+            iv = int(v)
+        except (TypeError, ValueError):
+            continue
+        if iv > 0:
+            features[str(k)] = iv
+    if not features:
+        return None
+    return IndexedOperatorDAG(
+        operator=str(raw.get("operator") or name),
+        signature=str(raw.get("signature") or ""),
+        summary=str(raw.get("summary") or ""),
+        features=features,
+        source=str(raw.get("source") or ""),
+        run=str(raw.get("run") or ""),
+        direction=str(raw.get("direction") or ""),
+    )
+
+
+def _scan_existing_imported_models(project_root: Path) -> dict[str, IndexedOperatorDAG]:
+    """Backfill DAG entries from previously imported tasks already stored under
+    `<project_root>/runs/*/evidence/tasks/*`, `<project_root>/runs/*/work/*/tasks/*`,
+    or `<project_root>/.trajevo/library/tasks/*/task` so runs created before the persistent
+    index existed are also covered."""
+    discovered: dict[str, IndexedOperatorDAG] = {}
+    candidates: list[tuple[Path, str]] = []
+    runs_dir = project_root / "runs"
+    if runs_dir.is_dir():
+        for marker in sorted(runs_dir.glob("*/evidence/tasks/*/trajevo.json")):
+            candidates.append((marker.parent, marker.parents[3].name))
+        for marker in sorted(runs_dir.glob("*/work/*/tasks/*/trajevo.json")):
+            candidates.append((marker.parent, marker.parents[4].name))
+    lib_tasks = project_root / ".trajevo/library/tasks"
+    if lib_tasks.is_dir():
+        for marker in sorted(lib_tasks.glob("*/task/trajevo.json")):
+            candidates.append((marker.parent, "library"))
+
+    for task_dir, run_label in candidates:
+        try:
+            meta = read_json(task_dir / "trajevo.json")
+        except (OSError, ValueError):
+            continue
+        if not isinstance(meta, dict) or meta.get("source") != "benchmark":
+            continue
+        op_name = str(meta.get("operator") or task_dir.name)
+        if op_name in discovered:
+            continue
+        model_file = task_dir / "tests/task/model.py"
+        if not model_file.is_file():
+            model_file = task_dir / "environment/model.py"
+        if not model_file.is_file():
+            continue
+        dag = extract_dag(model_file.read_text(encoding="utf-8", errors="replace"))
+        if dag.is_empty:
+            continue
+        discovered[op_name] = IndexedOperatorDAG(
+            operator=op_name,
+            signature=dag.signature,
+            summary=dag.summary,
+            features=dag.features,
+            source=str(task_dir),
+            run=run_label,
+        )
+    return discovered
+
+
+def load_known_dags(project_root: Path) -> list[IndexedOperatorDAG]:
+    """Load all previously imported operator DAGs from the project-level index, automatically
+    backfilling any benchmark tasks already imported in earlier runs of this project."""
+    path = index_path(project_root)
+    entries = _read_index_entries(path)
+    known: dict[str, IndexedOperatorDAG] = {}
+    for name, raw in entries.items():
+        parsed = _entry_to_indexed(name, raw)
+        if parsed is not None:
+            known[parsed.operator] = parsed
+
+    backfilled = _scan_existing_imported_models(project_root)
+    new_entries: dict[str, dict] = {}
+    for op_name, item in backfilled.items():
+        if op_name not in known:
+            known[op_name] = item
+            new_entries[op_name] = {
+                "operator": item.operator,
+                "signature": item.signature,
+                "summary": item.summary,
+                "features": dict(item.features),
+                "source": item.source,
+                "run": item.run,
+                "direction": item.direction,
+            }
+
+    if new_entries:
+        try:
+            with _index_lock(project_root):
+                current = _read_index_entries(path)
+                changed = False
+                for op_name, payload in new_entries.items():
+                    if op_name not in current:
+                        current[op_name] = payload
+                        changed = True
+                if changed:
+                    write_json(path, {"format": INDEX_FORMAT, "entries": current})
+        except OSError:
+            pass
+
+    return list(known.values())
+
+
+def record_imported_dag(
+    project_root: Path,
+    operator_name: str,
+    dag: OperatorDAG,
+    *,
+    source: str = "",
+    run: str = "",
+    direction: str = "",
+) -> None:
+    """Persist an imported operator's DAG into `<project_root>/.trajevo/kernel_dag/index.json`
+    under a file lock so subsequent `trajevo import` batches & runs deduplicate against it."""
+    if dag.is_empty:
+        return
+    path = index_path(project_root)
+    with _index_lock(project_root):
+        entries = _read_index_entries(path)
+        entries[operator_name] = {
+            "operator": operator_name,
+            "signature": dag.signature,
+            "summary": dag.summary,
+            "features": dict(dag.features),
+            "source": source,
+            "run": run,
+            "direction": direction,
+        }
+        write_json(path, {"format": INDEX_FORMAT, "entries": entries})
+
+
+def claim_operator_dag(
+    project_root: Path,
+    operator_name: str,
+    dag: OperatorDAG,
+    threshold: float,
+    *,
+    source: str = "",
+    run: str = "",
+    direction: str = "",
+) -> dict | None:
+    """Atomically check-and-register `operator_name`'s DAG in `<project_root>/.trajevo/kernel_dag/index.json`.
+
+    Called right before importing/submitting each kept operator so concurrent `trajevo import`
+    processes sharing the same project never generate duplicate kernels for two operators with
+    similar computation graphs. Re-importing the exact same operator name is allowed (idempotent
+    resubmit/retry of the same task).
+
+    Returns a `dag_duplicate` report dict if a different existing entry matches at `>= threshold`,
+    or `None` when this operator has been claimed and persisted as the representative."""
+    if dag.is_empty or threshold <= 0:
+        return None
+    path = index_path(project_root)
+    with _index_lock(project_root):
+        entries = _read_index_entries(path)
+        best_rep_name: str | None = None
+        best_sim = 0.0
+        for name, raw in entries.items():
+            parsed = _entry_to_indexed(name, raw)
+            if parsed is None:
+                continue
+            if parsed.operator == operator_name:
+                continue
+            sim = _feature_similarity(dag.features, parsed.features)
+            if sim > best_sim:
+                best_sim = sim
+                best_rep_name = parsed.operator
+        if best_rep_name is not None and best_sim >= threshold:
+            return {
+                "operator": operator_name,
+                "stage": "dag_dedup",
+                "graded": True,
+                "keep": False,
+                "category": "dag_duplicate",
+                "duplicate_of": best_rep_name,
+                "similarity": round(best_sim, 4),
+                "dag": dag.summary,
+                "dag_signature": dag.signature,
+                "cached": True,
+                "reason": (
+                    f"PyTorch reference DAG matches previously imported {best_rep_name} "
+                    f"(similarity={best_sim:.3f} >= {threshold:.2f}, ops: {dag.summary})"
+                ),
+            }
+        entries[operator_name] = {
+            "operator": operator_name,
+            "signature": dag.signature,
+            "summary": dag.summary,
+            "features": dict(dag.features),
+            "source": source,
+            "run": run,
+            "direction": direction,
+        }
+        write_json(path, {"format": INDEX_FORMAT, "entries": entries})
+        return None
 
 
 def dedup_operators(
     operators: list[Operator],
     threshold: float = 0.85,
+    *,
+    known: list[IndexedOperatorDAG] | None = None,
 ) -> tuple[list[Operator], list[dict], dict[str, OperatorDAG], dict[str, list[tuple[Operator, float]]]]:
-    """Deduplicate candidate operators by reference PyTorch DAG similarity.
+    """Deduplicate candidate operators by reference PyTorch DAG similarity, both against
+    previously imported operators (`known`) and within the current batch.
 
-    Preserves input order: the first operator in each similarity cluster is kept as the cluster
-    representative; any subsequent operator with `dag_similarity(op, rep) >= threshold` is filtered
-    out with `category="dag_duplicate"`.
+    Preserves input order: any candidate matching a different previously imported operator (from
+    `known`) or an earlier representative in this batch with `dag_similarity >= threshold` is
+    filtered out with `category="dag_duplicate"`. Re-importing an operator with the exact same
+    name as its own previously indexed entry is allowed (idempotent retry).
 
     Returns `(kept_reps, duplicate_reports, dags_by_name, duplicates_by_rep)`.
     """
@@ -634,35 +896,47 @@ def dedup_operators(
     if threshold <= 0:
         return list(operators), [], dags, {op.name: [] for op in operators}
 
+    known_items = list(known or ())
     kept: list[Operator] = []
     duplicate_reports: list[dict] = []
     duplicates_by_rep: dict[str, list[tuple[Operator, float]]] = {}
 
     for op in operators:
         op_dag = dags[op.name]
-        best_rep: Operator | None = None
+        best_rep_name: str | None = None
         best_sim = 0.0
+        matched_known = False
         if not op_dag.is_empty:
+            for prev in known_items:
+                if prev.operator == op.name:
+                    continue
+                sim = _feature_similarity(op_dag.features, prev.features)
+                if sim > best_sim:
+                    best_sim = sim
+                    best_rep_name = prev.operator
+                    matched_known = True
             for rep in kept:
                 sim = dag_similarity(op_dag, dags[rep.name])
                 if sim > best_sim:
                     best_sim = sim
-                    best_rep = rep
-        if best_rep is not None and best_sim >= threshold:
-            duplicates_by_rep[best_rep.name].append((op, best_sim))
+                    best_rep_name = rep.name
+                    matched_known = False
+        if best_rep_name is not None and best_sim >= threshold:
+            duplicates_by_rep.setdefault(best_rep_name, []).append((op, best_sim))
+            scope_note = "previously imported " if matched_known else ""
             duplicate_reports.append({
                 "operator": op.name,
                 "stage": "dag_dedup",
                 "graded": True,
                 "keep": False,
                 "category": "dag_duplicate",
-                "duplicate_of": best_rep.name,
+                "duplicate_of": best_rep_name,
                 "similarity": round(best_sim, 4),
                 "dag": op_dag.summary,
                 "dag_signature": op_dag.signature,
-                "cached": False,
+                "cached": matched_known,
                 "reason": (
-                    f"PyTorch reference DAG matches {best_rep.name} "
+                    f"PyTorch reference DAG matches {scope_note}{best_rep_name} "
                     f"(similarity={best_sim:.3f} >= {threshold:.2f}, ops: {op_dag.summary})"
                 ),
             })
