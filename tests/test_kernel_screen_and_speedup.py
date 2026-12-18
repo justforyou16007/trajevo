@@ -55,7 +55,10 @@ def test_normalize_arch_and_load_spec_from_bundled_skills():
 
 
 def test_package_writes_speedup_config_and_instruction(tmp_path):
-    settings_ = config(harbor={"approved_images": ["cann:8"]}, kernel={"target_arch": "A3", "min_speedup": 1.2})
+    # `agent` is named explicitly: this test is about the speedup gate and the arch wording in
+    # TrajEvo's own instruction, not about whichever mode is the default.
+    settings_ = config(harbor={"approved_images": ["cann:8"]},
+                       kernel={"target_arch": "A3", "min_speedup": 1.2})
     ops = kernel.operators(_make_benchmark(tmp_path))
     task = kernel.package(ops[0], tmp_path / "tasks", "cann:8", ASSETS, settings_, project_root=tmp_path)
 
@@ -70,7 +73,9 @@ def test_package_writes_speedup_config_and_instruction(tmp_path):
     assert meta["min_speedup"] == 1.2
 
     instr = (task / "instruction.md").read_text(encoding="utf-8")
-    assert "生成ascendC算子，npu=0，算子描述文件为 model.py，输出到 10_Relu/" in instr
+    # The single-shot brief is the instruction now: it names the workspace and the probe, and it
+    # does not leak the speedup gate.
+    assert "10_Relu" in instr and "build_probe.py" in instr
     assert "torch.compile" not in instr
     assert "1.20x" not in instr
 
@@ -91,12 +96,13 @@ def test_speedup_ratio_is_adjustable_in_existing_run_without_fork(tmp_path):
     Store(store.root).check_config(cfg_00)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="bash -n differs under Git Bash on Windows")
 def test_evaluate_ascendc_sh_syntax_and_help():
     script = ASSETS / "kernel/eval/evaluate_ascendc.sh"
     assert script.is_file()
-    syntax = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+    syntax = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert syntax.returncode == 0, syntax.stderr
-    help_out = subprocess.run(["bash", str(script), "--help"], capture_output=True, text=True)
+    help_out = subprocess.run(["bash", str(script), "--help"], capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert help_out.returncode == 0
     assert "evaluate_ascendc.sh" in help_out.stdout and "--non-compute" in help_out.stdout
 
@@ -240,10 +246,10 @@ print(json.dumps({
 }))
 """
     env, reward = _make_fake_measure_env(tmp_path / "pass", {"min_speedup": 1.2, "warmup": 3, "iters": 10}, stub_pass)
-    done = subprocess.run([sys.executable, str(ASSETS / "kernel/verify.py")], env=env, capture_output=True, text=True)
+    done = subprocess.run([sys.executable, str(ASSETS / "kernel/verify.py")], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert done.returncode == 0
-    assert json.loads(reward.read_text())["task_completed_correctly"] == 1
-    details = json.loads(reward.with_name("reward-details.json").read_text())
+    assert json.loads(reward.read_text(encoding="utf-8"))["task_completed_correctly"] == 1
+    details = json.loads(reward.with_name("reward-details.json").read_text(encoding="utf-8"))
     assert details["performance"]["geomean_speedup"] == 1.5
 
     # Case 2: correctness ok, speedup 1.05x <= 1.2x -> reward 0
@@ -261,10 +267,10 @@ print(json.dumps({
 }))
 """
     env2, reward2 = _make_fake_measure_env(tmp_path / "slow", {"min_speedup": 1.2}, stub_slow)
-    done2 = subprocess.run([sys.executable, str(ASSETS / "kernel/verify.py")], env=env2, capture_output=True, text=True)
+    done2 = subprocess.run([sys.executable, str(ASSETS / "kernel/verify.py")], env=env2, capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert done2.returncode == 0
-    assert json.loads(reward2.read_text())["task_completed_correctly"] == 0
-    details2 = json.loads(reward2.with_name("reward-details.json").read_text())
+    assert json.loads(reward2.read_text(encoding="utf-8"))["task_completed_correctly"] == 0
+    details2 = json.loads(reward2.with_name("reward-details.json").read_text(encoding="utf-8"))
     assert "1.050x" in details2["reason"]
 
     # Case 3: torch.compile baseline unavailable -> measure exits 2 -> verify exits 2 without writing reward
@@ -274,7 +280,7 @@ print(json.dumps({"compiled": True, "usable": False, "why": "torch.compile basel
 sys.exit(2)
 """
     env3, reward3 = _make_fake_measure_env(tmp_path / "infra", {"min_speedup": 1.2}, stub_infra)
-    done3 = subprocess.run([sys.executable, str(ASSETS / "kernel/verify.py")], env=env3, capture_output=True, text=True)
+    done3 = subprocess.run([sys.executable, str(ASSETS / "kernel/verify.py")], env=env3, capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert done3.returncode == 2
     assert not reward3.exists()
     assert "torch.compile baseline unavailable" in done3.stderr

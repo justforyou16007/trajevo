@@ -309,6 +309,14 @@ class KernelSettings(Settings):
     min_speedup: float = Field(default=1.2, ge=0)
     bench_warmup: int = Field(default=30, ge=1)
     bench_iters: int = Field(default=5, ge=1)
+    # How the solver is briefed for imported operators.
+    #   `oneshot` (default): the single-shot brief — the bench spec, its case rows, the 910B2
+    #             knowledge base and two worked examples, in one prompt, with no workflow docs and
+    #             no skills, plus the benchmark's accuracy check as a precondition gate and the
+    #             compile probe. The agent harness itself is unchanged; only what it is told is.
+    #   `agent`:  TrajEvo's own instruction plus the CANNBot workflow docs and skills in the
+    #             workspace; the agent explores, reads references and iterates on its build.
+    instruction_mode: Literal["agent", "oneshot"] = "oneshot"
     sandbox: SandboxProviderSettings = Field(default_factory=SandboxProviderSettings)
 
 

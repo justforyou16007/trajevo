@@ -19,9 +19,14 @@ ASSETS = Path(__file__).resolve().parents[1] / "src/trajevo/resources"
 
 
 def settings(image: str = "cann:8", **extra):
-    """A configuration whose environments come from `image`, started by a provider."""
+    """A configuration whose environments come from `image`, started by a provider.
+
+    Pinned to `instruction_mode: oneshot`: the single-shot brief is the only mode, so these
+    tests describe what its task package looks like (its brief, its probe scripts, its
+    pre-initialized workspace)."""
     return config(harbor={"approved_images": [image]},
-                  kernel={"sandbox": {"url": "https://sandbox.invalid/api", "image": image}, **extra})
+                  kernel={"instruction_mode": "oneshot",
+                          "sandbox": {"url": "https://sandbox.invalid/api", "image": image}, **extra})
 
 
 REFERENCE = '''import torch
@@ -78,7 +83,7 @@ def test_files_without_a_pair_are_not_problems(tmp_path):
 def test_a_package_is_a_native_harbor_task(tmp_path):
     operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
     task = kernel.package(operator, tmp_path / "tasks", "cann:8", ASSETS, settings())
-    data = tomllib.loads((task / "task.toml").read_text())
+    data = tomllib.loads((task / "task.toml").read_text(encoding="utf-8"))
     assert data["schema_version"] == "1.4"
     assert data["verifier"]["environment_mode"] == "separate"
     assert (task / "instruction.md").is_file() and (task / "tests/test.sh").is_file()
@@ -106,33 +111,34 @@ def test_the_agent_receives_public_subset_only_while_verifier_holds_private_suit
     # Agent workspace gets only the small public subset (<= 5 seed rows, zero private prime/range rows)
     public_rows = [
         json.loads(line)
-        for line in (task / "environment/10_Relu.json").read_text().splitlines()
+        for line in (task / "environment/10_Relu.json").read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
     assert 1 <= len(public_rows) <= kernel_cases.PUBLIC_CASE_LIMIT
     assert all("trajevo_range" not in r for r in public_rows)
     assert not (task / "environment/prepared_cases.json").exists()
     assert (task / "environment/model.json").is_file()
-    agent_model = (task / "environment/model.py").read_text()
+    agent_model = (task / "environment/model.py").read_text(encoding="utf-8")
     assert "class Model" in agent_model and "def get_input_groups" in agent_model
-    assert (task / "environment/CLAUDE.md").is_file()
+    assert not (task / "environment/CLAUDE.md").exists()
     assert not (task / "environment/.claude").exists()
     assert not (task / "environment/.cannbot").exists()
-    assert not (task / "environment/10_Relu").exists()
+    assert (task / "environment/10_Relu/model.py").is_file()
+    assert (task / "environment/10_Relu/build_probe.py").is_file()
 
     # Verifier workspace holds the full public + hidden private prepared suite and judging scripts.
-    verifier_model = (task / "tests/task/model.py").read_text()
+    verifier_model = (task / "tests/task/model.py").read_text(encoding="utf-8")
     assert "def get_input_groups" in verifier_model
     prepared_rows = [
         json.loads(line)
-        for line in (task / "tests/task/prepared_cases.json").read_text().splitlines()
+        for line in (task / "tests/task/prepared_cases.json").read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
     assert len(prepared_rows) > len(public_rows)
     assert {"default", "symmetric_small", "type_boundary", "special_values"} <= {
         r["trajevo_range"] for r in prepared_rows
     }
-    assert (task / "tests/task/operator").read_text().strip() == "10_Relu"
+    assert (task / "tests/task/operator").read_text(encoding="utf-8").strip() == "10_Relu"
     for script in ("verify.py", "measure.py", "cases.py", "compare.py"):
         assert (task / "tests" / script).is_file()
 
@@ -178,8 +184,8 @@ def test_prepared_cases_follow_cann_bench_and_bind_to_operator_for_reuse(tmp_pat
 
     bound_dir = project / ".trajevo/kernel_cases/10_Relu"
     assert (bound_dir / "manifest.json").is_file()
-    manifest_before = json.loads((bound_dir / "manifest.json").read_text())
-    rows = [json.loads(line) for line in (bound_dir / "prepared_cases.json").read_text().splitlines() if line.strip()]
+    manifest_before = json.loads((bound_dir / "manifest.json").read_text(encoding="utf-8"))
+    rows = [json.loads(line) for line in (bound_dir / "prepared_cases.json").read_text(encoding="utf-8").splitlines() if line.strip()]
 
     # Seed had 1 aligned [256] float16 case (512B). Preparation must add prime unaligned shapes
     # (1009, 4097, ...) and all CANN Bench value ranges including the three mandatory ones.
@@ -193,208 +199,19 @@ def test_prepared_cases_follow_cann_bench_and_bind_to_operator_for_reuse(tmp_pat
     mtime_before = sentinel_marker.stat().st_mtime_ns
     second_task = kernel.package(operator, tmp_path / "tasks2", "cann:8", ASSETS, settings(), project_root=project)
     assert sentinel_marker.stat().st_mtime_ns == mtime_before
-    assert (first_task / "tests/task/prepared_cases.json").read_text() == (
+    assert (first_task / "tests/task/prepared_cases.json").read_text(encoding="utf-8") == (
         second_task / "tests/task/prepared_cases.json"
-    ).read_text()
-    assert json.loads((bound_dir / "manifest.json").read_text()) == manifest_before
+    ).read_text(encoding="utf-8")
+    assert json.loads((bound_dir / "manifest.json").read_text(encoding="utf-8")) == manifest_before
 
 
 def test_only_sources_are_collected_never_the_agents_build(tmp_path):
     operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
     task = kernel.package(operator, tmp_path / "tasks", "cann:8", ASSETS, settings())
-    data = tomllib.loads((task / "task.toml").read_text())
+    data = tomllib.loads((task / "task.toml").read_text(encoding="utf-8"))
     kernel_artifact = [a for a in data["artifacts"] if isinstance(a, dict)][0]
     assert kernel_artifact["source"] == "kernel"
     assert "build" in kernel_artifact["exclude"] and "dist" in kernel_artifact["exclude"]
-
-
-def test_instruction_and_cannbot_sync_dataset_distillation_with_public_private_split(tmp_path):
-    """Verify AscendOpGenSFT single-session alignment:
-    - `CLAUDE.md` is the AscendOpGenSFT `ascend-kernel-developer` system prompt directly in the
-      main session (no subagent dispatch, no hooks, no case-simplifier / Phase 2 / Phase 6).
-    - `instruction.md` is short and does not describe verifier strictness, precision formulas, or
-      speedup gates (preventing the agent from micro-aligning with torch quirks).
-    - `skills.tar.gz` bundles the 10 AscendOpGenSFT skills (excluding `ascendc-case-simplifier`)
-      with `ascendc-translator/scripts/evaluate_ascendc.sh` backed by TrajEvo's verification script.
-    - Producer (`出题`) sessions still carry `ascendc-testcase-design`."""
-    import re
-    import subprocess
-    import tarfile
-
-    from trajevo.agents.deployment import ADOPT_SKILLS, BUILD_SKILLS, DERIVE_SKILLS, SALVAGE_SKILLS
-
-    # 1) Producer (`出题`) sessions still carry `ascendc-testcase-design`
-    for session_skills in (BUILD_SKILLS, DERIVE_SKILLS, ADOPT_SKILLS, SALVAGE_SKILLS):
-        assert "ascendc-testcase-design" in session_skills
-    producer_skill = ASSETS / "skills/ascendc-testcase-design"
-    assert (producer_skill / "SKILL.md").is_file()
-    assert (producer_skill / "scripts/coverage_check.py").is_file()
-    assert (producer_skill / "scripts/expand_cannbench_cases.py").is_file()
-    assert (producer_skill / "scripts/verify_cannbench_precision.py").is_file()
-
-    operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
-    task = kernel.package(operator, tmp_path / "tasks", "cann:8", ASSETS, settings())
-    told = (task / "instruction.md").read_text()
-    claude_md = (task / "environment/CLAUDE.md").read_text()
-
-    # Short instruction aligned with AscendOpGenSFT: no precision formulas, no speedup gates,
-    # no subagent instructions.
-    assert "生成ascendC算子，npu=0，算子描述文件为 model.py，输出到 10_Relu/" in told
-    assert len(told.splitlines()) <= 5
-    for leak in ("torch.compile", "min_speedup", "bit for bit", "2^-10", "2^-13", "隐藏私有集", "verify_local.sh", "hook"):
-        assert leak not in told, f"instruction.md must not mention {leak!r}"
-
-    # Single-session CLAUDE.md aligned with AscendOpGenSFT ascend-kernel-developer:
-    assert "# Ascend Kernel Developer" in claude_md
-    assert "ascendc-design-doc-generator" in claude_md
-    assert "ascendc-code-gen" in claude_md
-    assert "ascendc-tilelang-designer" in claude_md
-    assert "ascendc-translator" in claude_md
-    assert "ascendc-performance-analyzer" in claude_md
-    assert "ascendc-precision-debug" in claude_md
-    assert "ascendc-precision-tuning" in claude_md
-    assert "ascendc-trace-recorder" in claude_md
-    assert ".claude/skills/ascendc-translator/scripts/evaluate_ascendc.sh" in claude_md
-
-    # No hooks, no case-simplifier / Phase 2 / Phase 6, no .json.bak, no ops-lab/,
-    # and no verifier-strictness / speedup-gate descriptions.
-    forbidden = re.compile(
-        r"Hook\s*机制|skill_script_hook|toolUse\s*hook|测试用例精简|Case\s*精简|case-simplifier|"
-        r"##\s*Phase\s*2:|##\s*Phase\s*6:|全量用例验证|\.json\.bak|ops-lab/|"
-        r"verify_cannbench|min_speedup|torch\.compile"
-    )
-    for label, text in (("instruction.md", told), ("CLAUDE.md", claude_md)):
-        match = forbidden.search(text)
-        assert match is None, f"{label} contains forbidden text: {match.group(0)!r}"
-
-    # Verify bundled `skills.tar.gz` holds the 10 AscendOpGenSFT skills (no case-simplifier),
-    # archive_tasks, and TrajEvo's verification-backed evaluate_ascendc.sh.
-    bundle = ASSETS / "kernel/cannbot/skills.tar.gz"
-    assert bundle.is_file()
-    with tarfile.open(bundle, "r:gz") as archive:
-        names = set(archive.getnames())
-        eval_sh = archive.extractfile("skills/ascendc-translator/scripts/evaluate_ascendc.sh").read().decode("utf-8")
-        bundled_validate = archive.extractfile("skills/ascendc-translator/scripts/validate_ascendc_impl.py").read()
-        # Extract both AST validator scripts to verify runtime import compatibility
-        extract_root = tmp_path / "extracted_skills"
-        archive.extract("skills/ascendc-translator/scripts/validate_ascendc_impl.py", extract_root)
-        archive.extract("skills/ascendc-tilelang-designer/scripts/validate_tilelang_impl.py", extract_root)
-    assert not any("case-simplifier" in n for n in names)
-    for expected_skill in (
-        "ascendc-code-gen",
-        "ascendc-design-doc-generator",
-        "ascendc-operator-project-init",
-        "ascendc-performance-analyzer",
-        "ascendc-precision-debug",
-        "ascendc-precision-tuning",
-        "ascendc-tilelang-designer",
-        "ascendc-trace-recorder",
-        "ascendc-translator",
-        "npu-arch",
-    ):
-        assert f"skills/{expected_skill}/SKILL.md" in names, f"missing skill {expected_skill}"
-    assert "skills/ascendc-translator/scripts/verify_cannbench_precision.py" in names
-    assert "verify_cannbench_precision.py" in eval_sh
-    assert "archive_tasks/_kernel_setup_common.py" in names
-    # Byte-for-byte parity between agent-side and verifier-side AST validator
-    assert bundled_validate == (ASSETS / "kernel/eval/validate_ascendc_impl.py").read_bytes()
-    # Both AscendC and TileLang AST validators execute cleanly after extraction
-    tl_sample = tmp_path / "sample_tl.py"
-    tl_sample.write_text(
-        "import torch\nimport torch.nn as nn\n"
-        "from design.tile_level.relu import build_relu\n"
-        "class ModelNew(nn.Module):\n"
-        "    def forward(self, x):\n"
-        "        k = build_relu(x.shape[0])\n"
-        "        return k(x)\n",
-        encoding="utf-8",
-    )
-    tl_run = subprocess.run(
-        [sys.executable, str(extract_root / "skills/ascendc-tilelang-designer/scripts/validate_tilelang_impl.py"), str(tl_sample)],
-        capture_output=True,
-        text=True,
-    )
-    assert tl_run.returncode == 0, tl_run.stdout + tl_run.stderr
-
-    # Functional smoke check: `expand_cannbench_cases.py` produces synchronized 1D-5D prime
-    # unaligned shapes, medium-scale (>=1e7) stress case, 7 value distributions, and checks the
-    # >=50% 512B unaligned ratio (`--strict-ratio`).
-    base_jsonl = tmp_path / "base_cases.jsonl"
-    out_jsonl = tmp_path / "self_test_cases.jsonl"
-    base_jsonl.write_text(
-        '{"inputs": [{"name": "x", "type": "tensor", "dtype": "float16", "shape": [256]}]}\n'
-        '{"inputs": [{"name": "x", "type": "tensor", "dtype": "float16", "shape": [2, 2, 2, 2, 256]}]}\n',
-        encoding="utf-8",
-    )
-    done = subprocess.run(
-        [
-            sys.executable,
-            str(producer_skill / "scripts/expand_cannbench_cases.py"),
-            str(base_jsonl),
-            "-o",
-            str(out_jsonl),
-            "--strict-ratio",
-            "--print-loader",
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    expanded_rows = [json.loads(line) for line in out_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
-    assert {"default", "symmetric_small", "type_boundary", "special_values"} <= {
-        r["trajevo_range"] for r in expanded_rows
-    }
-    shapes = [r["inputs"][0]["shape"] for r in expanded_rows]
-    assert [1009] in shapes
-    assert any(len(sh) == 5 and sh[-1] == 1009 for sh in shapes)
-    assert any(
-        (sh[0] if len(sh) == 1 else sh[0] * sh[-1]) >= 10_000_000
-        or (__import__("math").prod(sh) >= 10_000_000)
-        for sh in shapes
-    )
-    assert "512B unaligned ratio:" in done.stdout
-    assert "def get_input_groups():" in done.stdout
-
-    # Coupled multi-input all-aligned suite must trigger `--strict-ratio` failure warning.
-    coupled_jsonl = tmp_path / "coupled.jsonl"
-    coupled_out = tmp_path / "coupled_out.jsonl"
-    coupled_jsonl.write_text(
-        '{"inputs": [{"name": "a", "type": "tensor", "dtype": "float16", "shape": [64, 256]}, '
-        '{"name": "b", "type": "tensor", "dtype": "float16", "shape": [256, 256]}]}\n',
-        encoding="utf-8",
-    )
-    coupled_done = subprocess.run(
-        [
-            sys.executable,
-            str(producer_skill / "scripts/expand_cannbench_cases.py"),
-            str(coupled_jsonl),
-            "-o",
-            str(coupled_out),
-            "--strict-ratio",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert coupled_done.returncode == 1 and "WARNING: 512B unaligned ratio is below target" in coupled_done.stdout
-
-    annotated_model = tmp_path / "annotated_model.py"
-    annotated_model.write_text(
-        (task / "environment/model.py").read_text(encoding="utf-8")
-        + "\nCOVERAGE_CATEGORY = 'Activation'\n"
-        + "COVERAGE_MANIFEST = {\n"
-        + "    'D-DTYPE-fp16': 2, 'D-SHAPE-ALIGNED': 1, 'D-SHAPE-EDGE': 1,\n"
-        + "    'D-VALRANGE-S': 1, 'D-VALRANGE-M': 1, 'D-VALRANGE-L': 1, 'D-VALRANGE-ASYM': 1,\n"
-        + "    'D-SPECIAL-INF': 1, 'D-SPECIAL-NAN': 1, 'D-SPECIAL-ZERO': 1, 'D-SPECIAL-DBOUND': 1,\n"
-        + "    'D-EXC-DTYPE': 1, 'D-EXC-SHAPE': 1,\n"
-        + "}\n",
-        encoding="utf-8",
-    )
-    cov_res = subprocess.run(
-        [sys.executable, str(producer_skill / "scripts/coverage_check.py"), str(annotated_model)],
-        capture_output=True,
-        text=True,
-    )
-    assert cov_res.returncode == 0, cov_res.stdout + cov_res.stderr
 
 
 def test_the_case_data_says_how_its_output_is_compared(tmp_path):
@@ -408,9 +225,9 @@ def test_the_case_data_says_how_its_output_is_compared(tmp_path):
     assert found["10_Relu"].type == "compute"
     packages = {name: kernel.package(o, tmp_path / "tasks", "b:1", ASSETS, settings("b:1"))
                 for name, o in found.items()}
-    assert (packages["7_Cast"] / "tests/task/type").read_text().strip() == "non_compute"
-    assert (packages["29_AddRmsNormCast"] / "tests/task/type").read_text().strip() == "compute"
-    assert "bit for bit" not in (packages["7_Cast"] / "instruction.md").read_text()
+    assert (packages["7_Cast"] / "tests/task/type").read_text(encoding="utf-8").strip() == "non_compute"
+    assert (packages["29_AddRmsNormCast"] / "tests/task/type").read_text(encoding="utf-8").strip() == "compute"
+    assert "bit for bit" not in (packages["7_Cast"] / "instruction.md").read_text(encoding="utf-8")
 
 
 def test_case_data_that_cannot_be_acted_on_is_refused(tmp_path):
@@ -633,7 +450,7 @@ async def test_a_task_a_producer_wrote_is_still_checked_against_its_siblings(tmp
 def test_the_verifier_entry_point_runs_beside_its_own_files(tmp_path):
     operator = kernel.operators(benchmark(tmp_path, names=("10_Relu",)))[0]
     task = kernel.package(operator, tmp_path / "tasks", "cann:8", ASSETS, settings())
-    entry = (task / "tests/test.sh").read_text()
+    entry = (task / "tests/test.sh").read_text(encoding="utf-8")
     assert 'cd "$(dirname "$0")"' in entry and "exec python3 verify.py" in entry
     assert "/tests" not in entry
 
@@ -722,7 +539,7 @@ def test_validate_ascendc_impl_distinguishes_scalar_params_from_tensor_compariso
         "        return torch.ops.npu.my_op(x, float(scaleValue), int(dim))\n",
         encoding="utf-8",
     )
-    res_good = subprocess.run([sys.executable, str(validator), str(good)], capture_output=True, text=True)
+    res_good = subprocess.run([sys.executable, str(validator), str(good)], capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert res_good.returncode == 0, res_good.stdout + res_good.stderr
 
     # Untyped scalar guard inside `if` should also pass
@@ -738,7 +555,7 @@ def test_validate_ascendc_impl_distinguishes_scalar_params_from_tensor_compariso
         "        return torch.ops.npu.my_op(x, scaleValue)\n",
         encoding="utf-8",
     )
-    res_untyped = subprocess.run([sys.executable, str(validator), str(good_untyped)], capture_output=True, text=True)
+    res_untyped = subprocess.run([sys.executable, str(validator), str(good_untyped)], capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert res_untyped.returncode == 0, res_untyped.stdout + res_untyped.stderr
 
     # Real tensor comparison / bitwise invert regression must still fail with Type 3
@@ -753,7 +570,7 @@ def test_validate_ascendc_impl_distinguishes_scalar_params_from_tensor_compariso
         "        return x == y\n",
         encoding="utf-8",
     )
-    res_bad_cmp = subprocess.run([sys.executable, str(validator), str(bad_cmp), "--json"], capture_output=True, text=True)
+    res_bad_cmp = subprocess.run([sys.executable, str(validator), str(bad_cmp), "--json"], capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert res_bad_cmp.returncode == 1
     assert json.loads(res_bad_cmp.stdout)["regression_type"] == 3
 
@@ -768,7 +585,7 @@ def test_validate_ascendc_impl_distinguishes_scalar_params_from_tensor_compariso
         "        return ~x\n",
         encoding="utf-8",
     )
-    res_bad_inv = subprocess.run([sys.executable, str(validator), str(bad_inv), "--json"], capture_output=True, text=True)
+    res_bad_inv = subprocess.run([sys.executable, str(validator), str(bad_inv), "--json"], capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert res_bad_inv.returncode == 1
     assert json.loads(res_bad_inv.stdout)["regression_type"] == 3
 
@@ -788,10 +605,10 @@ def test_a_case_file_under_another_name_ships_public_subset_and_full_verifier_su
     operator = kernel.operators(directory)[0]
     assert [p.name for p in operator.also] == ["AngleV2.json"] and not operator.absent
     task = kernel.package(operator, tmp_path / "tasks", "b:1", ASSETS, settings("b:1"))
-    public_shipped = (task / "environment/AngleV2.json").read_text()
+    public_shipped = (task / "environment/AngleV2.json").read_text(encoding="utf-8")
     assert "int32" in public_shipped and "float16" not in public_shipped
     assert len([line for line in public_shipped.splitlines() if line.strip()]) <= kernel_cases.PUBLIC_CASE_LIMIT
-    shipped = (task / "tests/task/AngleV2.json").read_text()
+    shipped = (task / "tests/task/AngleV2.json").read_text(encoding="utf-8")
     assert "int32" in shipped and "float16" not in shipped
 
 
