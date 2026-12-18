@@ -274,6 +274,11 @@ def test_instruction_and_cannbot_sync_dataset_distillation_with_public_private_s
     with tarfile.open(bundle, "r:gz") as archive:
         names = set(archive.getnames())
         eval_sh = archive.extractfile("skills/ascendc-translator/scripts/evaluate_ascendc.sh").read().decode("utf-8")
+        bundled_validate = archive.extractfile("skills/ascendc-translator/scripts/validate_ascendc_impl.py").read()
+        # Extract both AST validator scripts to verify runtime import compatibility
+        extract_root = tmp_path / "extracted_skills"
+        archive.extract("skills/ascendc-translator/scripts/validate_ascendc_impl.py", extract_root)
+        archive.extract("skills/ascendc-tilelang-designer/scripts/validate_tilelang_impl.py", extract_root)
     assert not any("case-simplifier" in n for n in names)
     for expected_skill in (
         "ascendc-code-gen",
@@ -291,6 +296,25 @@ def test_instruction_and_cannbot_sync_dataset_distillation_with_public_private_s
     assert "skills/ascendc-translator/scripts/verify_cannbench_precision.py" in names
     assert "verify_cannbench_precision.py" in eval_sh
     assert "archive_tasks/_kernel_setup_common.py" in names
+    # Byte-for-byte parity between agent-side and verifier-side AST validator
+    assert bundled_validate == (ASSETS / "kernel/eval/validate_ascendc_impl.py").read_bytes()
+    # Both AscendC and TileLang AST validators execute cleanly after extraction
+    tl_sample = tmp_path / "sample_tl.py"
+    tl_sample.write_text(
+        "import torch\nimport torch.nn as nn\n"
+        "from design.tile_level.relu import build_relu\n"
+        "class ModelNew(nn.Module):\n"
+        "    def forward(self, x):\n"
+        "        k = build_relu(x.shape[0])\n"
+        "        return k(x)\n",
+        encoding="utf-8",
+    )
+    tl_run = subprocess.run(
+        [sys.executable, str(extract_root / "skills/ascendc-tilelang-designer/scripts/validate_tilelang_impl.py"), str(tl_sample)],
+        capture_output=True,
+        text=True,
+    )
+    assert tl_run.returncode == 0, tl_run.stdout + tl_run.stderr
 
     # Functional smoke check: `expand_cannbench_cases.py` produces synchronized 1D-5D prime
     # unaligned shapes, medium-scale (>=1e7) stress case, 7 value distributions, and checks the
