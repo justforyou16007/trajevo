@@ -304,6 +304,59 @@ flowchart LR
 
 参考实现在任务包里放两份：solver 那份是题面，验证器那份在 `tests/` 下、solver 碰不到——一份它能改的参考等于让它自己定自己的分。
 
+## 4b. 单发模式（默认，对齐 benchmark 判据）
+
+`kernel.instruction_mode` 默认是 `oneshot`：把 solver 的题面换成单发式 brief，把 benchmark
+自带的精度检查作为**前置闸**接进来，并在工作区放下编译探针。agent 本身完全不变（还是容器里
+的 claude-code，还是多轮），变的只是它被告诉了什么、以及判分多了一道。
+
+要回到从前的行为，显式设 `kernel.instruction_mode: agent`：题面换回 TrajEvo 自己的
+instruction，工作区铺 `CLAUDE.md` / `.cannbot/docs` / `.claude/skills`，不打包精度前置闸，
+也不下发编译探针。
+
+题面（`src/trajevo/resources/kernel/oneshot_brief/`）：
+
+- `KNOWLEDGE_910B2.md`：910B2 硬件与工程知识库。
+- `examples/`：`2_AddCustom` 与 `139_RmsNorm` 两个完整实现，作为同构范例。
+- `IMPL_CONTRACT.md`：计算主体必须在 `op_kernel`、禁止 ATen 退化、禁止空 kernel 入口。
+- `scaffold.py`：`ops.h` / `register.cpp` 生成器。它的签名推导（先找与文件同名的模块级带
+  注解算子函数，再退回 `Model.forward` 的参数名）与 `kernel_skeleton` 不同；两者产出的符号
+  不一致，混在同一个交付里会链不上，所以这里固定用这一份。
+- `scripts/build_probe.py` + `build_errors.py`：**编译探针**。`cmake` + `make` 之后真的把生成
+  的 `.so` `load_library` 一遍（schema 不匹配、undefined symbol 这类问题 `make` 不报、加载才
+  报），失败时用 `build_errors` 把 make 噪音去掉、只留 `文件:行: 消息` 形式的关键错误，末行
+  输出 `BUILD_PROBE: OK|FAIL`。脚本随算子目录下发，brief 要求 solver **先探针、再完整评测**。
+- 工作区**不再**铺 `CLAUDE.md` / `.cannbot/docs` / `.claude/skills`。
+
+题面是参考实现的文本**原样保留 + 末尾追加一节编译探针说明**，不删改参考实现原有的任何要求。
+探针循环由 solver 自己驱动（它有终端），不是宿主侧的轮次循环——那份上下文累积本来就在 agent
+手里，不需要像单发基线那样用 SEARCH/REPLACE 去模拟。
+
+精度判据（`src/trajevo/resources/kernel/eval/cannbench2/`）：`verification_ascendc.py` 是
+benchmark 的三项判定，**三条同时满足**才算通过：
+
+1. **allclose**：每个元素满足 `|actual-golden| <= atol + rtol*|golden|`（零违例）；
+2. **matched_ratio**：落在分桶容差内（小值域用绝对误差、正常值域用相对误差）的元素占比
+   `>= 0.9`；
+3. **MERE**：平均相对误差 `< rel_thr`（按 dtype 取表，fp16 为 2^-10、fp32 为 2^-13）。
+
+`verify.py` 的顺序是 退化检测 → **benchmark 精度检查** → `measure.py`。这一步是**前置条件**，
+不是替代：交付要先跑出 `Result: pass`，再进入 TRAJEVO 的扩展用例集与加速比闸。
+
+因此本模式的通过率**低于**纯 benchmark 口径，原因有两条、方向一致：
+
+1. **加速比闸保留着**（`kernel.min_speedup`，默认 1.2）。只过精度、没跑赢 `torch.compile`
+   的交付在这里判 0，而纯 benchmark 口径下它们算通过。
+2. **扩展用例集保留着**。TRAJEVO 会在 benchmark 的 case 之外补 1D~5D 非对齐尾块与 7 类极端
+   值域，同一个 kernel 比只在原始 case 上更容易挂。
+
+要完全复现纯 benchmark 的判定口径，需同时设 `kernel.min_speedup: 0`（关掉加速比闸）并把
+用例集改回原始 benchmark 用例（当前尚未提供该开关）。
+
+固定住的约束（`tests/test_kernel_oneshot.py`）：brief 与参考实现的题面逐字节一致；
+`ops.h` / `register.cpp` 与参考实现的生成器输出一致；agent 模式打包结果与本模式引入前完全
+相同。
+
 ## 5. 出问题怎么查
 
 错误信息都写成了自解释的，先看报的是哪一层。

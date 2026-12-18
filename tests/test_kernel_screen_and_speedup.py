@@ -55,7 +55,10 @@ def test_normalize_arch_and_load_spec_from_bundled_skills():
 
 
 def test_package_writes_speedup_config_and_instruction(tmp_path):
-    settings_ = config(harbor={"approved_images": ["cann:8"]}, kernel={"target_arch": "A3", "min_speedup": 1.2})
+    # `agent` is named explicitly: this test is about the speedup gate and the arch wording in
+    # TrajEvo's own instruction, not about whichever mode is the default.
+    settings_ = config(harbor={"approved_images": ["cann:8"]},
+                       kernel={"instruction_mode": "agent", "target_arch": "A3", "min_speedup": 1.2})
     ops = kernel.operators(_make_benchmark(tmp_path))
     task = kernel.package(ops[0], tmp_path / "tasks", "cann:8", ASSETS, settings_, project_root=tmp_path)
 
