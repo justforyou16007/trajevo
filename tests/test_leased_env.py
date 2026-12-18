@@ -506,3 +506,88 @@ async def test_slot_releases_lock_even_if_note_unlink_fails(tmp_path, monkeypatc
     assert slots.busy(slots_dir, "harbor", 1) == 0
 
 
+async def test_polar_remote_ssh_respects_custom_session_dir_and_windows_no_fcntl(tmp_path, monkeypatch):
+    """Verify:
+    1. `RemoteSshRuntime` consumes `ssh.session_dir` for all session/log/artifact/exec_job dirs
+       (fixing non-root containers such as `ma-user` that cannot `mkdir /polar`), while keeping
+       `/polar/session` as default.
+    2. `polar.runtime.ascend` gracefully imports when `fcntl` is unavailable (Windows hosts)."""
+    import importlib
+    from ascendc_sandbox.sandbox import ensure_polar_importable
+
+    ensure_polar_importable()
+    from polar.runtime import ExecResult as PolarExecResult, RemoteSshRuntime, RuntimeSpec
+    from polar.runtime.base import RUNTIME_SESSION_DIR
+
+    pem = tmp_path / "id.pem"
+    pem.write_text("-----BEGIN PRIVATE KEY-----\nfake\n-----END PRIVATE KEY-----\n", encoding="utf-8")
+
+    # Default (no session_dir): keeps `/polar/session`
+    default_rt = RemoteSshRuntime(
+        RuntimeSpec(
+            backend="remote_ssh",
+            image="cann:8",
+            workdir="/home/ma-user/workspace",
+            kwargs={
+                "rest_api": {"base_url": "https://sandbox.invalid/api"},
+                "ssh": {"pem_path": str(pem), "user": "root"},
+            },
+        ),
+        session_id="sess-default",
+        session_dir=tmp_path / "default",
+    )
+    assert default_rt.runtime_session_dir == RUNTIME_SESSION_DIR
+    assert default_rt._exec_jobs_dir == f"{RUNTIME_SESSION_DIR}/.exec_jobs"
+    assert RUNTIME_SESSION_DIR in default_rt._workspace_reset_dirs()
+
+    # Custom non-root session_dir (trailing slash normalized)
+    custom_root = "/home/ma-user/polar/session"
+    custom_rt = RemoteSshRuntime(
+        RuntimeSpec(
+            backend="remote_ssh",
+            image="cann:8",
+            workdir="/home/ma-user/workspace",
+            kwargs={
+                "rest_api": {"base_url": "https://sandbox.invalid/api"},
+                "ssh": {
+                    "pem_path": str(pem),
+                    "user": "ma-user",
+                    "session_dir": custom_root + "/",
+                },
+            },
+        ),
+        session_id="sess-custom",
+        session_dir=tmp_path / "custom",
+    )
+    assert custom_rt.runtime_session_dir == custom_root
+    assert custom_rt.runtime_artifacts_dir == f"{custom_root}/artifacts"
+    assert custom_rt.runtime_logs_dir == f"{custom_root}/logs"
+    assert custom_rt.runtime_agent_log_dir == f"{custom_root}/logs/agent"
+    assert custom_rt._exec_jobs_dir == f"{custom_root}/.exec_jobs"
+    assert custom_rt._workspace_reset_dirs() == [custom_root, "/home/ma-user/workspace"]
+
+    seen_cmds: list[str] = []
+
+    async def fake_exec_direct(cmd: str, *, cwd=None, env=None, timeout_sec=None):
+        seen_cmds.append(cmd)
+        return PolarExecResult(return_code=0, stdout="", stderr="")
+
+    monkeypatch.setattr(custom_rt, "_exec_direct", fake_exec_direct)
+    await custom_rt._ensure_remote_session_dirs()
+    assert len(seen_cmds) == 1
+    mkdir_tokens = seen_cmds[0].split()
+    assert custom_root in mkdir_tokens
+    assert f"{custom_root}/.exec_jobs" in mkdir_tokens
+    assert not any(tok.startswith("/polar/") for tok in mkdir_tokens)
+
+    # Simulate Windows host without `fcntl`: reloading `polar.runtime.ascend` must succeed
+    import polar.runtime.ascend as ascend_mod
+
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    reloaded = importlib.reload(ascend_mod)
+    assert reloaded.fcntl is None
+    monkeypatch.undo()
+    importlib.reload(ascend_mod)
+
+
+
