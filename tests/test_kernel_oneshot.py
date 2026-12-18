@@ -276,6 +276,23 @@ def test_the_brief_quotes_the_declaration_its_workspace_actually_has(tmp_path):
         encoding="utf-8")
 
 
+def test_a_tensor_list_parameter_is_declared_as_tensors(tmp_path):
+    """`List[torch.Tensor]` is a tensor list, not an int list.
+
+    Reading every container annotation as `int[]` declares the wrong schema — and the host skeleton
+    then treats the operator as scalar-driven and emits no kernel launch at all, so the built
+    shared object contains nothing and fails to link. The parametrisation here is the one that
+    regressed.
+    """
+    from trajevo.production import kernel_skeleton
+    spec = benchmark(tmp_path) / "81_ForeachNeg.py"
+    sig = kernel_skeleton._extract_op_signature(spec, spec.with_suffix(".json"))
+    assert [(p.name, p.kind) for p in sig.fwd] == [("inputs", "tensor[]")]
+    _, schema_args, cpp_args = kernel_skeleton._ordered_params(sig)
+    assert schema_args == "Tensor[] inputs"
+    assert cpp_args == "at::TensorList inputs"
+
+
 def test_agent_mode_is_untouched(tmp_path):
     """Opting back into `agent` has to package exactly as it did before this mode existed.
 

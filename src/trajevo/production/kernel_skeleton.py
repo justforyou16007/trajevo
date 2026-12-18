@@ -227,7 +227,21 @@ def _ann_kind(node) -> str | None:
         return "tensor?"
     if text in ("int", "float", "bool", "str"):
         return text
-    if text.startswith(("list", "tuple", "List", "Tuple")):
+    # A container keeps its element kind: `List[torch.Tensor]` is a list of tensors, not an int
+    # list. Treating every container as `int[]` declared the wrong schema (and the host then built
+    # a scalar-driven placeholder that launches no kernel at all), so such an operator produced a
+    # shared object with nothing in it and failed to link.
+    for wrapper in ("List", "list", "Sequence", "sequence", "Tuple", "tuple"):
+        for name in (wrapper, "typing." + wrapper):
+            prefix = f"{name}["
+            if text.startswith(prefix) and text.endswith("]"):
+                inner = _ann_kind(ast.parse(text[len(prefix):-1], mode="eval").body)
+                if inner in ("tensor", "tensor?"):
+                    return "tensor[]"
+                if inner in ("int", "float", "bool", "str"):
+                    return "int[]"
+                return "int[]"
+    if text in ("list", "List", "sequence", "Sequence", "tuple", "Tuple"):
         return "int[]"
     return None
 
