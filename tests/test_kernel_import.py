@@ -698,6 +698,81 @@ def test_a_reference_that_derives_its_case_file_still_finds_it_in_verifier(tmp_p
     assert (task / "tests/task/10_Relu.json").is_file()
 
 
+def test_validate_ascendc_impl_distinguishes_scalar_params_from_tensor_comparisons(tmp_path):
+    """Scalar parameters (typed `float`/`int`/`bool` or defaulted to a scalar literal) and
+    scalar control-flow guards (`if scaleValue <= 0:`, `if dim < 0:`) must not trigger false
+    Type 3 regressions, while actual tensor comparisons (`return x == y`, `mask = x > 0`,
+    `~x`) must still be rejected."""
+    import subprocess
+
+    validator = ASSETS / "kernel/eval/validate_ascendc_impl.py"
+
+    good = tmp_path / "good_scalar_guard.py"
+    good.write_text(
+        "import torch\n"
+        "import torch.nn as nn\n"
+        "torch.ops.load_library('libop.so')\n"
+        "class ModelNew(nn.Module):\n"
+        "    def forward(self, x: torch.Tensor, scaleValue: float, dim=-1, flag: bool | None = None):\n"
+        "        bad = scaleValue <= 0\n"
+        "        if dim < 0:\n"
+        "            dim = dim + x.dim()\n"
+        "        if bad or flag == True:\n"
+        "            scaleValue = 1.0\n"
+        "        return torch.ops.npu.my_op(x, float(scaleValue), int(dim))\n",
+        encoding="utf-8",
+    )
+    res_good = subprocess.run([sys.executable, str(validator), str(good)], capture_output=True, text=True)
+    assert res_good.returncode == 0, res_good.stdout + res_good.stderr
+
+    # Untyped scalar guard inside `if` should also pass
+    good_untyped = tmp_path / "good_untyped_guard.py"
+    good_untyped.write_text(
+        "import torch\n"
+        "import torch.nn as nn\n"
+        "torch.ops.load_library('libop.so')\n"
+        "class ModelNew(nn.Module):\n"
+        "    def forward(self, x, scaleValue):\n"
+        "        if scaleValue <= 0:\n"
+        "            raise ValueError('scale must be positive')\n"
+        "        return torch.ops.npu.my_op(x, scaleValue)\n",
+        encoding="utf-8",
+    )
+    res_untyped = subprocess.run([sys.executable, str(validator), str(good_untyped)], capture_output=True, text=True)
+    assert res_untyped.returncode == 0, res_untyped.stdout + res_untyped.stderr
+
+    # Real tensor comparison / bitwise invert regression must still fail with Type 3
+    bad_cmp = tmp_path / "bad_tensor_cmp.py"
+    bad_cmp.write_text(
+        "import torch\n"
+        "import torch.nn as nn\n"
+        "torch.ops.load_library('libop.so')\n"
+        "class ModelNew(nn.Module):\n"
+        "    def forward(self, x: torch.Tensor, y: torch.Tensor):\n"
+        "        _ = torch.ops.npu.my_op(x)\n"
+        "        return x == y\n",
+        encoding="utf-8",
+    )
+    res_bad_cmp = subprocess.run([sys.executable, str(validator), str(bad_cmp), "--json"], capture_output=True, text=True)
+    assert res_bad_cmp.returncode == 1
+    assert json.loads(res_bad_cmp.stdout)["regression_type"] == 3
+
+    bad_inv = tmp_path / "bad_tensor_inv.py"
+    bad_inv.write_text(
+        "import torch\n"
+        "import torch.nn as nn\n"
+        "torch.ops.load_library('libop.so')\n"
+        "class ModelNew(nn.Module):\n"
+        "    def forward(self, x):\n"
+        "        _ = torch.ops.npu.my_op(x)\n"
+        "        return ~x\n",
+        encoding="utf-8",
+    )
+    res_bad_inv = subprocess.run([sys.executable, str(validator), str(bad_inv), "--json"], capture_output=True, text=True)
+    assert res_bad_inv.returncode == 1
+    assert json.loads(res_bad_inv.stdout)["regression_type"] == 3
+
+
 def test_a_case_file_under_another_name_ships_public_subset_and_full_verifier_suite(tmp_path):
     """References like `6_AngleV2.py` read `AngleV2.json` rather than `6_AngleV2.json`. The
     prepared suite expands the file the reference actually reads, exposes only the small public

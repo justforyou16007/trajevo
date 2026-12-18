@@ -523,18 +523,126 @@ def _check_call_violation(node, qual, attr):
     return None
 
 
+_NON_TENSOR_ANNOTATION_LEAVES = frozenset({
+    "int", "float", "bool", "str", "bytes", "None", "complex",
+    "list", "tuple", "dict", "set", "frozenset", "Sequence", "List", "Tuple",
+    "dtype", "device", "layout", "memory_format", "Size",
+})
+
+
+def _annotation_is_definitely_non_tensor(ann) -> bool:
+    """Return True if a type annotation clearly describes a non-tensor parameter
+    (e.g. `float`, `int`, `bool`, `str`, `Optional[float]`, `int | None`, `list[int]`,
+    `torch.dtype`, `torch.device`), so comparisons like `scaleValue <= 0` or `dim < 0`
+    are not falsely flagged as tensor comparisons."""
+    if ann is None:
+        return False
+    if isinstance(ann, ast.Constant):
+        if ann.value is None:
+            return True
+        if isinstance(ann.value, str):
+            text = ann.value.strip()
+            if "Tensor" in text:
+                return False
+            try:
+                parsed = ast.parse(text, mode="eval").body
+            except SyntaxError:
+                return text in _NON_TENSOR_ANNOTATION_LEAVES
+            return _annotation_is_definitely_non_tensor(parsed)
+        return False
+    if isinstance(ann, ast.Name):
+        return ann.id in _NON_TENSOR_ANNOTATION_LEAVES
+    if isinstance(ann, ast.Attribute):
+        return ann.attr in _NON_TENSOR_ANNOTATION_LEAVES
+    if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
+        return (
+            _annotation_is_definitely_non_tensor(ann.left)
+            and _annotation_is_definitely_non_tensor(ann.right)
+        )
+    if isinstance(ann, ast.Subscript):
+        base = ann.value
+        base_name = (
+            base.id if isinstance(base, ast.Name)
+            else base.attr if isinstance(base, ast.Attribute)
+            else ""
+        )
+        if base_name in ("Optional", "Union"):
+            elts = ann.slice.elts if isinstance(ann.slice, ast.Tuple) else [ann.slice]
+            return bool(elts) and all(_annotation_is_definitely_non_tensor(e) for e in elts)
+        if base_name in ("list", "List", "tuple", "Tuple", "Sequence", "set", "frozenset", "dict", "Dict"):
+            return True
+    return False
+
+
+def _default_is_definitely_non_tensor(default_node) -> bool:
+    """Return True if a parameter's default value is a scalar/collection literal
+    (e.g. `dim=-1`, `eps=1e-5`, `keepdim=False`, `axes=(0, 1)`). `None` is intentionally
+    excluded because optional tensors also default to `None`."""
+    if default_node is None:
+        return False
+    if isinstance(default_node, ast.Constant):
+        return isinstance(default_node.value, (int, float, bool, str, bytes, complex))
+    if isinstance(default_node, ast.UnaryOp) and isinstance(default_node.op, (ast.UAdd, ast.USub)):
+        return isinstance(default_node.operand, ast.Constant) and isinstance(
+            default_node.operand.value, (int, float, complex)
+        )
+    if isinstance(default_node, (ast.List, ast.Tuple, ast.Dict, ast.Set)):
+        return True
+    return False
+
+
 def _forward_param_names(forward_node):
-    """Return the parameter names of a FunctionDef (the tensor inputs to forward)."""
-    names = set()
+    """Return parameter names of a FunctionDef that may be tensor inputs (excluding `self`/`cls`
+    and parameters clearly typed or defaulted as non-tensor scalars/collections)."""
     args = forward_node.args
-    names.update(a.arg for a in args.posonlyargs)
-    names.update(a.arg for a in args.args)
-    names.update(a.arg for a in args.kwonlyargs)
-    if args.vararg:
+    pos_args = list(args.posonlyargs) + list(args.args)
+    pos_defaults = [None] * (len(pos_args) - len(args.defaults)) + list(args.defaults)
+
+    names = set()
+    for idx, (arg, default_node) in enumerate(zip(pos_args, pos_defaults)):
+        if idx == 0 and arg.arg in ("self", "cls"):
+            continue
+        if _annotation_is_definitely_non_tensor(arg.annotation):
+            continue
+        if arg.annotation is None and _default_is_definitely_non_tensor(default_node):
+            continue
+        names.add(arg.arg)
+
+    for arg, default_node in zip(args.kwonlyargs, args.kw_defaults):
+        if _annotation_is_definitely_non_tensor(arg.annotation):
+            continue
+        if arg.annotation is None and _default_is_definitely_non_tensor(default_node):
+            continue
+        names.add(arg.arg)
+
+    if args.vararg and not _annotation_is_definitely_non_tensor(args.vararg.annotation):
         names.add(args.vararg.arg)
-    if args.kwarg:
+    if args.kwarg and not _annotation_is_definitely_non_tensor(args.kwarg.annotation):
         names.add(args.kwarg.arg)
     return names
+
+
+def _is_control_flow_condition(compare_node, parent_map) -> bool:
+    """Return True if `compare_node` is used purely as a Python boolean guard inside
+    `if ...:` / `while ...:` / `assert ...` / ternary `a if cond else b` (possibly combined
+    with `and`/`or`/`not`). A tensor comparison cannot serve as a Python truth value
+    without `.any()`/`.all()`, whereas scalar guards like `if dim < 0:` or `if scale <= 0:`
+    are standard host-side parameter checks."""
+    cur = compare_node
+    while cur in parent_map:
+        parent = parent_map[cur]
+        if isinstance(parent, ast.BoolOp):
+            cur = parent
+            continue
+        if isinstance(parent, ast.UnaryOp) and isinstance(parent.op, ast.Not):
+            cur = parent
+            continue
+        if isinstance(parent, (ast.If, ast.While, ast.IfExp)) and parent.test is cur:
+            return True
+        if isinstance(parent, ast.Assert) and parent.test is cur:
+            return True
+        return False
+    return False
 
 
 def check_forbidden_torch_ops(forward_node, known_class_methods=None, ext_aliases=None):
@@ -558,6 +666,11 @@ def check_forbidden_torch_ops(forward_node, known_class_methods=None, ext_aliase
 
     tensor_params = _forward_param_names(forward_node)
     comparison_ops = (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)
+    parent_map = {
+        child: parent
+        for parent in ast.walk(forward_node)
+        for child in ast.iter_child_nodes(parent)
+    }
 
     for node in ast.walk(forward_node):
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.MatMult):
@@ -574,6 +687,8 @@ def check_forbidden_torch_ops(forward_node, known_class_methods=None, ext_aliase
             })
             continue
         if isinstance(node, ast.Compare) and any(isinstance(op, comparison_ops) for op in node.ops):
+            if _is_control_flow_condition(node, parent_map):
+                continue
             if ((isinstance(node.left, ast.Name) and node.left.id in tensor_params)
                     or any(isinstance(c, ast.Name) and c.id in tensor_params for c in node.comparators)):
                 violations.append({
