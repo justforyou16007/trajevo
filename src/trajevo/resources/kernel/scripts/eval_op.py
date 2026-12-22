@@ -101,15 +101,15 @@ ADVICE = {
 
 
 def _find_eval_script(op_dir: Path) -> Path | None:
-    """Locate `evaluate_ascendc.sh`. The packaging step copies the benchmark's accuracy check to
-    `<op>/eval/cannbench2/`; a bare `<op>/eval/` or a sibling placement is also accepted so the tool
-    keeps working if either layout changes."""
+    """Locate `evaluate_ascendc.sh`. The packaging step copies the benchmark's evaluation resources
+    to `<op>/eval/`; a `cannbench2/` subdirectory or a sibling placement is also accepted, so the
+    tool keeps working whichever layout the packaging happens to use."""
     candidates = [
-        op_dir / "eval" / "cannbench2" / "evaluate_ascendc.sh",
         op_dir / "eval" / "evaluate_ascendc.sh",
-        op_dir.parent / "eval" / "cannbench2" / "evaluate_ascendc.sh",
+        op_dir / "eval" / "cannbench2" / "evaluate_ascendc.sh",
         op_dir.parent / "eval" / "evaluate_ascendc.sh",
-        Path.cwd() / "eval" / "cannbench2" / "evaluate_ascendc.sh",
+        op_dir.parent / "eval" / "cannbench2" / "evaluate_ascendc.sh",
+        Path.cwd() / "eval" / "evaluate_ascendc.sh",
     ]
     env = os.environ.get("EVAL_ASCENDC_SCRIPT", "").strip()
     if env:

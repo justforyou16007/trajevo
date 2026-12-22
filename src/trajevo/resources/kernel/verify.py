@@ -53,7 +53,8 @@ class Infrastructure(Exception):
 
 
 def run(argv: list[str], timeout: float) -> tuple[int, str]:
-    done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=timeout)
     return done.returncode, (done.stdout or "") + (done.stderr or "")
 
 
@@ -177,6 +178,7 @@ def measure(work: Path, operator: str, kind: str) -> tuple[bool, str, dict | Non
                    "TRAJEVO_OP": operator,
                    "TRAJEVO_NON_COMPUTE": "1" if kind == "non_compute" else ""}
     done = subprocess.run([sys.executable, str(MEASURE)], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace",
                           timeout=5400, env=environment)
     if done.returncode == INFRASTRUCTURE:
         raise Infrastructure((report_of(done.stdout) or {}).get("why") or done.stderr.strip()[-800:])
@@ -238,7 +240,7 @@ def accuracy_settings() -> dict | None:
         raise Infrastructure(f"{marker} is not readable JSON: {exc}") from exc
     if not isinstance(data, dict) or not data.get("enabled"):
         return None
-    script = TASK.parent / str(data.get("script") or "eval/cannbench2/evaluate_ascendc.sh")
+    script = TASK.parent / str(data.get("script") or "eval/evaluate_ascendc.sh")
     if not script.is_file():
         raise Infrastructure(f"the accuracy stage is not at {script}")
     return {"script": script, "soc_version": str(data.get("soc_version") or "Ascend910B2")}
@@ -262,6 +264,7 @@ def accuracy(work: Path, operator: str, settings: dict) -> tuple[bool, str]:
     environment.setdefault("WORKDIR", str(work))
     environment.setdefault("PYTHONWARNINGS", "ignore")
     done = subprocess.run(["bash", str(settings["script"]), str(work)], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace",
                           timeout=5400, env=environment)
     output = (done.stdout or "") + (done.stderr or "")
     verdicts = [line.strip() for line in output.splitlines() if line.strip().startswith("Result:")]

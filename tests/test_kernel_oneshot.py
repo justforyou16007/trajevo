@@ -220,7 +220,7 @@ def test_oneshot_packaging_stages_the_brief_and_the_precision_gate(tmp_path):
 
     # `eval_op.py` drives the benchmark's own accuracy check, so that check has to be in the
     # operator's directory too — without it the tool cannot run.
-    assert (task / "environment/81_ForeachNeg/eval/cannbench2/evaluate_ascendc.sh").is_file()
+    assert (task / "environment/81_ForeachNeg/eval/evaluate_ascendc.sh").is_file()
 
     # The brief closes the outside as a source of truth: an agent that can read the toolchain will
     # spend a session grepping it instead of writing the operator.
@@ -236,7 +236,7 @@ def test_oneshot_packaging_stages_the_brief_and_the_precision_gate(tmp_path):
     marker = json.loads((task / "tests/task/accuracy.json").read_text(encoding="utf-8"))
     assert marker["enabled"] is True and marker["soc_version"] == "Ascend910B2"
     for name in ("evaluate_ascendc.sh", "verification_ascendc.py", "msprof_perf_summary.py"):
-        assert (task / "tests/eval/cannbench2" / name).is_file(), name
+        assert (task / "tests/eval" / name).is_file(), name
 
 
 def test_the_workspace_is_named_the_way_the_brief_tells_the_solver_to_name_it(tmp_path):
@@ -309,21 +309,3 @@ def test_a_tensor_list_parameter_is_declared_as_tensors(tmp_path):
     assert cpp_args == "at::TensorList inputs"
 
 
-def test_agent_mode_is_untouched(tmp_path):
-    """Opting back into `agent` has to package exactly as it did before this mode existed.
-
-    Spelled out rather than relying on the default, so switching the default does not silently turn
-    this test into a second copy of the oneshot one.
-    """
-    operator = kernel.operators(benchmark(tmp_path))[0]
-    settings = config(kernel={"instruction_mode": "agent",
-                              "sandbox": {"url": "https://sandbox.invalid/api", "image": "cann:8"}})
-    task = kernel.package(operator, tmp_path / "tasks", "cann:8", ASSETS, settings)
-
-    instruction = (task / "instruction.md").read_text(encoding="utf-8")
-    assert "预初始化的算子工程目录" in instruction
-    assert "## 硬件与工程知识库" not in instruction
-    assert (task / "environment/CLAUDE.md").is_file()
-    assert not (task / "environment/81_ForeachNeg/build_probe.py").exists()
-    assert not (task / "tests/task/accuracy.json").exists()
-    assert not (task / "tests/eval/cannbench2").exists()

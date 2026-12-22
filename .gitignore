@@ -18,3 +18,7 @@ dist/
 .playwright-mcp/
 .tmp/
 .ruff_cache/
+
+# per-run local configs (contain container ids / endpoints)
+configs/local.yaml
+configs/local-*.yaml

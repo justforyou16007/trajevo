@@ -21,7 +21,7 @@ import re
 import sys
 from pathlib import Path
 
-BRIEF_DIR = Path(__file__).resolve().parent.parent / "resources" / "kernel" / "oneshot_brief"
+BRIEF_DIR = Path(__file__).resolve().parent.parent / "resources" / "kernel"
 
 
 def _scaffold_module():

@@ -150,8 +150,9 @@ def _read_npu_arch_docs(resources: Path, skills_dir: str | None = None) -> dict[
     """Read `ops/npu-arch/SKILL.md` and `ops/npu-arch/references/npu-hardware-params.md` from a
     host `skills_dir` override if configured, else from the bundled `cannbot/skills.tar.gz`."""
     wanted = {
-        "SKILL.md": ("ops/npu-arch/SKILL.md", "npu-arch/SKILL.md"),
+        "SKILL.md": ("skills/npu-arch/SKILL.md", "ops/npu-arch/SKILL.md", "npu-arch/SKILL.md"),
         "npu-hardware-params.md": (
+            "skills/npu-arch/references/npu-hardware-params.md",
             "ops/npu-arch/references/npu-hardware-params.md",
             "npu-arch/references/npu-hardware-params.md",
         ),
@@ -438,8 +439,11 @@ async def screen_operators(
     threshold = config.kernel.dag_similarity_threshold if dag_threshold is None else float(dag_threshold)
 
     filtered_reports: list[dict] = []
-    if use_dag and threshold > 0 and len(picked) > 1:
-        candidates, dup_reports, dags, _ = kernel_dag.dedup_operators(picked, threshold=threshold)
+    if use_dag and threshold > 0 and picked:
+        known = kernel_dag.load_known_dags(project_root)
+        candidates, dup_reports, dags, _ = kernel_dag.dedup_operators(
+            picked, threshold=threshold, known=known,
+        )
         filtered_reports.extend(dup_reports)
     else:
         candidates = list(picked)

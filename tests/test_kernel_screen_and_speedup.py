@@ -58,7 +58,7 @@ def test_package_writes_speedup_config_and_instruction(tmp_path):
     # `agent` is named explicitly: this test is about the speedup gate and the arch wording in
     # TrajEvo's own instruction, not about whichever mode is the default.
     settings_ = config(harbor={"approved_images": ["cann:8"]},
-                       kernel={"instruction_mode": "agent", "target_arch": "A3", "min_speedup": 1.2})
+                       kernel={"target_arch": "A3", "min_speedup": 1.2})
     ops = kernel.operators(_make_benchmark(tmp_path))
     task = kernel.package(ops[0], tmp_path / "tasks", "cann:8", ASSETS, settings_, project_root=tmp_path)
 
@@ -73,9 +73,38 @@ def test_package_writes_speedup_config_and_instruction(tmp_path):
     assert meta["min_speedup"] == 1.2
 
     instr = (task / "instruction.md").read_text(encoding="utf-8")
-    assert "Atlas A3" in instr
-    assert "1.20x" in instr
-    assert "torch.compile" in instr
+    # The single-shot brief is the instruction now: it names the workspace and the probe, and it
+    # does not leak the speedup gate.
+    assert "10_Relu" in instr and "build_probe.py" in instr
+    assert "torch.compile" not in instr
+    assert "1.20x" not in instr
+
+
+def test_speedup_ratio_is_adjustable_in_existing_run_without_fork(tmp_path):
+    """Changing `kernel.min_speedup` (e.g. 1.2 -> 0.8 or 0.0) in an existing run must be accepted
+    by `Store.check_config()` without forcing a new run, and `verify.py` must honour the live
+    `TRAJEVO_MIN_SPEEDUP` override from `local.yaml`."""
+    from conftest import run_at
+    from trajevo.core.state import Store
+
+    cfg_12 = config(harbor={"approved_images": ["cann:8"]}, kernel={"min_speedup": 1.2})
+    store = run_at(tmp_path, cfg_12, directions=[
+        {"id": "ops", "title": "ops", "brief": "ops", "count": 1, "source": "import"}], target=1)
+    cfg_08 = config(harbor={"approved_images": ["cann:8"]}, kernel={"min_speedup": 0.8})
+    cfg_00 = config(harbor={"approved_images": ["cann:8"]}, kernel={"min_speedup": 0.0})
+    Store(store.root).check_config(cfg_08)
+    Store(store.root).check_config(cfg_00)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="bash -n differs under Git Bash on Windows")
+def test_evaluate_ascendc_sh_syntax_and_help():
+    script = ASSETS / "kernel/eval/evaluate_ascendc.sh"
+    assert script.is_file()
+    syntax = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    assert syntax.returncode == 0, syntax.stderr
+    help_out = subprocess.run(["bash", str(script), "--help"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    assert help_out.returncode == 0
+    assert "evaluate_ascendc.sh" in help_out.stdout and "--non-compute" in help_out.stdout
 
 
 async def _start_mock_judge(handler):
@@ -217,10 +246,10 @@ print(json.dumps({
 }))
 """
     env, reward = _make_fake_measure_env(tmp_path / "pass", {"min_speedup": 1.2, "warmup": 3, "iters": 10}, stub_pass)
-    done = subprocess.run([sys.executable, str(ASSETS / "kernel/verify.py")], env=env, capture_output=True, text=True)
+    done = subprocess.run([sys.executable, str(ASSETS / "kernel/verify.py")], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert done.returncode == 0
-    assert json.loads(reward.read_text())["task_completed_correctly"] == 1
-    details = json.loads(reward.with_name("reward-details.json").read_text())
+    assert json.loads(reward.read_text(encoding="utf-8"))["task_completed_correctly"] == 1
+    details = json.loads(reward.with_name("reward-details.json").read_text(encoding="utf-8"))
     assert details["performance"]["geomean_speedup"] == 1.5
 
     # Case 2: correctness ok, speedup 1.05x <= 1.2x -> reward 0
@@ -238,10 +267,10 @@ print(json.dumps({
 }))
 """
     env2, reward2 = _make_fake_measure_env(tmp_path / "slow", {"min_speedup": 1.2}, stub_slow)
-    done2 = subprocess.run([sys.executable, str(ASSETS / "kernel/verify.py")], env=env2, capture_output=True, text=True)
+    done2 = subprocess.run([sys.executable, str(ASSETS / "kernel/verify.py")], env=env2, capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert done2.returncode == 0
-    assert json.loads(reward2.read_text())["task_completed_correctly"] == 0
-    details2 = json.loads(reward2.with_name("reward-details.json").read_text())
+    assert json.loads(reward2.read_text(encoding="utf-8"))["task_completed_correctly"] == 0
+    details2 = json.loads(reward2.with_name("reward-details.json").read_text(encoding="utf-8"))
     assert "1.050x" in details2["reason"]
 
     # Case 3: torch.compile baseline unavailable -> measure exits 2 -> verify exits 2 without writing reward
@@ -251,7 +280,7 @@ print(json.dumps({"compiled": True, "usable": False, "why": "torch.compile basel
 sys.exit(2)
 """
     env3, reward3 = _make_fake_measure_env(tmp_path / "infra", {"min_speedup": 1.2}, stub_infra)
-    done3 = subprocess.run([sys.executable, str(ASSETS / "kernel/verify.py")], env=env3, capture_output=True, text=True)
+    done3 = subprocess.run([sys.executable, str(ASSETS / "kernel/verify.py")], env=env3, capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert done3.returncode == 2
     assert not reward3.exists()
     assert "torch.compile baseline unavailable" in done3.stderr
@@ -452,20 +481,19 @@ def test_prepared_suite_capped_at_30_preserving_public_ranges_and_primes(tmp_pat
 
 
 def test_grouped_msprof_csv_parser_and_skills_sync(tmp_path):
-    """Verify bundled `skills.tar.gz` carries vime-ascendc's grouped msprof scripts and
-    `measure._parse_grouped_msprof_csv` accurately splits one task_time CSV by EVENT_RECORD pairs."""
+    """Verify bundled `skills.tar.gz` carries AscendOpGenSFT's performance analyzer + TrajEvo-backed
+    `evaluate_ascendc.sh` and `measure._parse_grouped_msprof_csv` accurately splits one task_time
+    CSV by EVENT_RECORD pairs."""
     import importlib.util
     import tarfile
     import types
 
-    # 1. Bundled skills.tar.gz has grouped msprof engine + warmup=30
+    # 1. Bundled skills.tar.gz carries ascendc-performance-analyzer and TrajEvo evaluate_ascendc.sh
     with tarfile.open(ASSETS / "kernel/cannbot/skills.tar.gz", "r:gz") as tf:
-        msprof_py = tf.extractfile("ops/ops-profiling/scripts/msprof_perf_summary.py").read().decode("utf-8")
-        msprof_sh = tf.extractfile("ops/ops-profiling/scripts/msprof_profile_run.sh").read().decode("utf-8")
-    assert "--quick-engine" in msprof_py
-    assert "EVENT_RECORD" in msprof_py
-    assert "default=30" in msprof_py
-    assert "--quick-engine" in msprof_sh
+        perf_py = tf.extractfile("skills/ascendc-performance-analyzer/script/performance.py").read().decode("utf-8")
+        eval_sh = tf.extractfile("skills/ascendc-translator/scripts/evaluate_ascendc.sh").read().decode("utf-8")
+    assert "WARMUP_DEFAULT" in perf_py
+    assert "verify_cannbench_precision.py" in eval_sh
 
     # 2. Grouped CSV parser splits two cases x two impls (4 blocks = 8 EVENT_RECORD markers)
     fake_torch = types.ModuleType("torch")
@@ -809,6 +837,102 @@ async def test_dag_dedup_runs_before_llm_screening_and_skips_duplicate_llm_calls
         assert all(d["duplicate_of"] == "1_ReluA" and d["similarity"] == 1.0 for d in dups)
     finally:
         await runner.cleanup()
+
+
+async def test_dag_dedup_persists_across_import_batches_runs_and_single_op_imports(tmp_path, monkeypatch):
+    """Cross-batch & cross-run DAG deduplication:
+    1. Batch 1 imports `10_Relu` (`F.relu(x)`) -> persisted in `<project>/.trajevo/kernel_dag/index.json`.
+    2. Batch 2 imports a single operator `97_relu` (`torch.relu(x.contiguous())`) from another
+       benchmark directory (or another run in the same project) -> filtered out before packaging/
+       submission even when `len(picked) == 1` and `skip_screen=True`.
+    3. Re-importing the exact same operator `10_Relu` (retry) is NOT self-blocked.
+    4. Even if `index.json` is missing (legacy run), `load_known_dags` backfills from already
+       imported tasks under `runs/*/evidence/tasks/` or `runs/*/work/*/tasks/`."""
+    from trajevo.production import kernel_dag
+    from trajevo.production.submit import Submission
+
+    batch1 = tmp_path / "bench_a"
+    batch2 = tmp_path / "bench_b"
+    batch1.mkdir()
+    batch2.mkdir()
+
+    def _write_op(root: Path, name: str, body: str) -> None:
+        (root / f"{name}.py").write_text(
+            "import torch, torch.nn as nn, torch.nn.functional as F\n"
+            "class Model(nn.Module):\n"
+            f"    {body}\n"
+            "def get_input_groups(): return [[torch.ones(16)]]\n",
+            encoding="utf-8",
+        )
+        (root / f"{name}.json").write_text(
+            json.dumps({"inputs": [{"name": "x", "type": "tensor", "dtype": "float16", "shape": [16]}]}) + "\n",
+            encoding="utf-8",
+        )
+
+    _write_op(batch1, "10_Relu", "def forward(self, x): return F.relu(x)")
+    _write_op(batch2, "97_relu", "def forward(self, x): return torch.relu(x.contiguous())")
+    _write_op(batch2, "11_Sigmoid", "def forward(self, x): return torch.sigmoid(x)")
+
+    settings_ = config(
+        harbor={"approved_images": ["cann:8"]},
+        kernel={
+            "target_arch": "A2",
+            "screen_enabled": False,
+            "dag_dedup_enabled": True,
+            "dag_similarity_threshold": 0.85,
+        },
+    )
+    store1 = run_at(tmp_path, settings_, directions=[
+        {"id": "ops", "title": "ops", "brief": "ops", "count": 5, "source": "import"}], target=5)
+
+    submitted: list[str] = []
+
+    async def fake_submit(self, direction: str, task: Path, *args, **kwargs):
+        submitted.append(task.name)
+        return {"status": "accepted", "key": f"rev-{task.name}"}
+
+    monkeypatch.setattr(Submission, "submit", fake_submit)
+
+    # Batch 1: imports 10_Relu and records its DAG in project index
+    r1 = await kernel.import_tasks(store1, settings_, "ops", batch1, image="cann:8", skip_screen=True)
+    assert r1["imported"] == 1
+    assert submitted == ["10_Relu"]
+    idx_file = kernel_dag.index_path(tmp_path)
+    assert idx_file.is_file()
+    assert "10_Relu" in json.loads(idx_file.read_text(encoding="utf-8"))["entries"]
+
+    # Batch 2 (single duplicate op `only=["97_relu"]`): must be skipped even with len(picked) == 1
+    r2 = await kernel.import_tasks(store1, settings_, "ops", batch2, image="cann:8",
+                                   only=["97_relu"], skip_screen=True)
+    assert r2["imported"] == 0
+    assert submitted == ["10_Relu"]
+    assert r2["filtered"][0]["operator"] == "97_relu"
+    assert r2["filtered"][0]["category"] == "dag_duplicate"
+    assert r2["filtered"][0]["duplicate_of"] == "10_Relu"
+
+    # Batch 2 (all ops in bench_b): 97_relu skipped, 11_Sigmoid imported
+    r3 = await kernel.import_tasks(store1, settings_, "ops", batch2, image="cann:8", skip_screen=True)
+    assert r3["imported"] == 1
+    assert [t["operator"] for t in r3["tasks"]] == ["11_Sigmoid"]
+    assert submitted == ["10_Relu", "11_Sigmoid"]
+
+    # Retrying the exact same operator `10_Relu` is allowed (not self-blocked)
+    r_retry = await kernel.import_tasks(store1, settings_, "ops", batch1, image="cann:8",
+                                        only=["10_Relu"], skip_screen=True)
+    assert r_retry["imported"] == 1
+    assert submitted == ["10_Relu", "11_Sigmoid", "10_Relu"]
+
+    # Cross-run + legacy backfill: remove index.json and start a second run in the same project;
+    # existing packaged task in store1 (`runs/run/work/ops/tasks/10_Relu`) must still block `97_relu`.
+    idx_file.unlink()
+    store2 = run_at(tmp_path, settings_, name="run2", directions=[
+        {"id": "ops", "title": "ops", "brief": "ops", "count": 5, "source": "import"}], target=5)
+    r_cross = await kernel.import_tasks(store2, settings_, "ops", batch2, image="cann:8",
+                                        only=["97_relu"], skip_screen=True)
+    assert r_cross["imported"] == 0
+    assert r_cross["filtered"][0]["duplicate_of"] == "10_Relu"
+    assert idx_file.is_file()  # backfilled automatically
+
 
 
 

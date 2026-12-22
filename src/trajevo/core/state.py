@@ -248,6 +248,8 @@ def run_dirs(project: Path) -> list[Path]:
 ADJUSTABLE = {"paseo": ("max_runs",), "sessions": ("max_running", "poll_s", "autocompact_tokens"),
               "harbor": ("timeout_s", "concurrency"),
               "harness": ("timeout_s", "concurrency"),
+              "kernel": ("min_speedup", "bench_warmup", "bench_iters", "max_cases",
+                         "screen_enabled", "dag_dedup_enabled", "dag_similarity_threshold"),
               "budget": ("seconds", "evaluations", "author_nudges", "infrastructure_retries", "unfinished_assignments"),
               "assignments": ("max_revisions", "extra_revisions", "decide_minutes", "remind_minutes", "backstop_minutes",
                               "grace_minutes", "max_depth", "max_family_descendants", "saturation", "over_share",

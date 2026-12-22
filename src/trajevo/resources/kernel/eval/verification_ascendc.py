@@ -984,23 +984,40 @@ def _setup_paths(kernel_build_dir):
     return inserted_paths
 
 
-def _execute_models(ref_model, cand_model, input_groups, device):
-    """Run both models on all input groups, returning normalized outputs and summaries."""
+def _resolve_per_case_inits(init_inputs, n_cases):
+    if (
+        isinstance(init_inputs, (list, tuple))
+        and len(init_inputs) == n_cases
+        and n_cases > 0
+        and all(isinstance(x, (list, tuple)) for x in init_inputs)
+    ):
+        return list(init_inputs)
+    return None
+
+
+def _execute_models(ref_model, cand_model, input_groups, device, per_case_inits=None, ref_cls=None, cand_cls=None):
+    """Run both models on all input groups, supporting both shared and per-case init_inputs."""
     ref_outputs = []
     cand_outputs = []
     input_summaries = []
     for index, inputs in enumerate(input_groups):
+        if per_case_inits is not None:
+            init_i = per_case_inits[index]
+            cur_ref = ref_cls(*_move_to_device(_clone_value(init_i), device)).to(device).eval()
+            cur_cand = cand_cls(*_move_to_device(_clone_value(init_i), device)).to(device).eval()
+        else:
+            cur_ref, cur_cand = ref_model, cand_model
         ref_inputs = _move_to_device(_clone_value(inputs), device)
         cand_inputs = _move_to_device(_clone_value(inputs), device)
         input_summaries.extend(_summarize_value(ref_inputs, f"inputs[{index}]"))
 
         with torch.no_grad():
-            ref_out = ref_model(*ref_inputs)
-            cand_out = cand_model(*cand_inputs)
+            ref_out = cur_ref(*ref_inputs)
+            cand_out = cur_cand(*cand_inputs)
 
-        if hasattr(ref_model, "postprocess_output"):
-            ref_out = ref_model.postprocess_output(ref_out, inputs)
-            cand_out = ref_model.postprocess_output(cand_out, inputs)
+        if hasattr(cur_ref, "postprocess_output"):
+            ref_out = cur_ref.postprocess_output(ref_out, inputs)
+            cand_out = cur_ref.postprocess_output(cand_out, inputs)
 
         ref_outputs.append(_normalize_output(ref_out))
         cand_outputs.append(_normalize_output(cand_out))
@@ -1008,12 +1025,13 @@ def _execute_models(ref_model, cand_model, input_groups, device):
     return ref_outputs, cand_outputs, input_summaries
 
 
-def _run_comparisons(ref_model, cand_model, input_groups, device, non_compute=False):
+def _run_comparisons(ref_model, cand_model, input_groups, device, non_compute=False, per_case_inits=None, ref_cls=None, cand_cls=None):
     all_ok = True
     comparisons = []
     case_oks = []
     ref_outputs, cand_outputs, input_summaries = _execute_models(
-        ref_model, cand_model, input_groups, device)
+        ref_model, cand_model, input_groups, device,
+        per_case_inits=per_case_inits, ref_cls=ref_cls, cand_cls=cand_cls)
     for index, (inputs, ref_out, cand_out) in enumerate(zip(input_groups, ref_outputs, cand_outputs)):
         input_type, _input_dtype = _infer_input_type(inputs)
         ok, comparison = _compare_values(
@@ -1062,11 +1080,17 @@ def _run_verification(op: str, non_compute: bool = False):
         input_groups = _get_input_groups(ref_module)
         device = _get_device()
 
-        ref_model = ref_cls(*_clone_value(init_inputs)).to(device).eval()
-        cand_model = cand_cls(*_clone_value(init_inputs)).to(device).eval()
+        per_case_inits = _resolve_per_case_inits(init_inputs, len(input_groups))
+        if per_case_inits is not None:
+            ref_model = None
+            cand_model = None
+        else:
+            ref_model = ref_cls(*_move_to_device(_clone_value(init_inputs), device)).to(device).eval()
+            cand_model = cand_cls(*_move_to_device(_clone_value(init_inputs), device)).to(device).eval()
 
         all_ok, comparisons, input_summaries, case_oks = _run_comparisons(
-            ref_model, cand_model, input_groups, device, non_compute=non_compute)
+            ref_model, cand_model, input_groups, device, non_compute=non_compute,
+            per_case_inits=per_case_inits, ref_cls=ref_cls, cand_cls=cand_cls)
 
         report["inputs"] = input_summaries
         report["comparisons"] = comparisons

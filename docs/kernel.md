@@ -5,7 +5,8 @@
 - **采样前先做硬件架构筛选**。在给算子列表生成测试集和申请 NPU 沙箱之前，宿主机先从 `cannbot-skills/ops/npu-arch` 读取目标芯片（默认 `A2`，支持 `A2` / `A3` / `A5` 等）的硬件能力，调用 `judge` 模型逐题审查是否适配当前硬件架构、是否具备自定义 kernel 的加速价值，把不合适的题直接过滤掉并缓存到 `.trajevo/kernel_screen/<arch>/`。
 - **题不是新编算子，测试集在出题准备阶段拆为「少量公开集 + 隐藏私有集」并预置通用 `kernel/` 骨架**。算子本身来自 benchmark，准备任务（`trajevo import`）时挑选 3～5 条干净的代表种子用例作为公开集放进 solver 环境（明确接口与契约、提速蒸馏采样），并**按 `model.py` 自动预初始化 `<op_name>/` 通用工程骨架**（`CMakeLists.txt`、`setup.py`、`utils/torch_kernel_helper.h`、`ops.h`、`register.cpp`、`op_host/`、`op_kernel/`、`model_new_ascendc.py`），让采样 Agent 直接聚焦在算子设计与 kernel 实现上，而不是去翻 CANN 源码或重写构建脚本；同时按 CANN Bench（arXiv:2607.20518）的方法扩展 1D～5D 非对齐尾块 shape（自动保留 `chunk(k)` 等整除轴约束）与 7 类极端值域作为完整评测集，固化到 `.trajevo/kernel_cases/<op>/` 随算子复用；独立判分器在 **公开集 + 私有集** 上全量验收。
 - **环境由外部 provider 起**，起在有加速器的机器上，用 REST API 要、用 ssh 连。agent 就在里面干活，所以轨迹里记的是真实的编译与自测命令。
-- **判分结合退化检测、CANN Bench 精度闸与 `torch.compile` 加速比闸**：退化检测沿用上游 `validate_ascendc_impl.py`；数值比对在 NPU 上跑参考实现与候选 kernel，按每个 case 独立隔离执行，用 `mean(e) < τ` 且 `max(e) < 10τ` 判定并拒绝空张量白送分；全部用例算对后，在所有正常有限值用例上对比 `torch.compile(Model)` 测速，**几何平均加速比 > 1.2x** 才判通过（若 `torch.compile` 自身在全部正常用例上都不可用，则按基础设施故障 `exit 2` 处理，不冤枉 solver）。
+- **判分结合退化检测、CANN Bench 精度闸与可配置的 `torch.compile` 加速比闸**：退化检测沿用上游 `validate_ascendc_impl.py`；数值比对在 NPU 上跑参考实现与候选 kernel，按每个 case 独立隔离执行，用 `mean(e) < τ` 且 `max(e) < 10τ` 判定并拒绝空张量白送分；全部用例算对后，在所有正常有限值用例上对比 `torch.compile(Model)` 测速，几何平均加速比需大于配置项 `kernel.min_speedup`（默认 `1.2`，支持在 `local.yaml` 中随时调整比例或设为 `0` 关闭，不触发配置指纹冲突，且对已有任务包立即生效；若 `torch.compile` 自身在全部正常用例上都不可用，则按基础设施故障 `exit 2` 处理，不冤枉 solver）。
+- **单主线直写 AscendC + 一轮全检合并脚本**：移除重型 TileLang 中间层分支（裁剪内置技能包中 500+ 个 TileLang / 废弃模板文件），在一级工作流内提供文档速查卡与常用算子快速直写模板，并提供一轮合并验证脚本 `bash eval/verify_local.sh <output_dir>`（默认增量编译，单轮完成 AST 检查 → 增量编译 → CANN Bench 严格精度验证），大幅压缩单算子迭代轮数。
 
 流程中的位置见 [workflow.md](workflow.md) 第 5b 节。
 

@@ -178,72 +178,22 @@ docker_image = "{image}"
 def instruction(operator: Operator, domain: list[str] | None = None,
                 public_count: int = 0, target_arch: str = "A2",
                 min_speedup: float = 1.2) -> str:
-    """Synchronized with `AscendOpGenSFT/dataset_distillation/run_benchmark_ascendc.sh` under a
-    public/private split: `environment/` holds `model.py` plus a small public subset of clean
-    representative cases (3–5 cases) so the solver immediately knows the exact input contract and
-    can run `evaluate_tilelang.sh` / `evaluate_ascendc.sh` without spending turns constructing
-    synthetic test loaders, while the verifier judges on the full public + hidden private CANN
-    Bench suite."""
-    precision_note = (
-        "This operator moves or reinterprets data rather than computing arithmetic (`non_compute`): "
-        "outputs must match `Model` bit for bit across all supported dtypes (pass `--non-compute` when "
-        "running `evaluate_ascendc.sh` and `verify_cannbench_precision.py`)."
-        if operator.non_compute else
-        "Outputs are compared on the NPU against `Model` across both mean and maximum elementwise "
-        "relative error (`FP16: mean < 2^-10, max < 10*2^-10`; `BF16: mean < 2^-7, max < 10*2^-7`; "
-        "`FP32: mean < 2^-13, max < 10*2^-13`), exact agreement on integer/boolean outputs, and exact "
-        "NaN and ±Inf positions and signs."
+    """Short, direct task prompt aligned with `AscendOpGenSFT` single-session execution.
+
+    Deliberately avoids spelling out verifier precision tolerances or speedup thresholds in the
+    agent prompt so the solver stays focused on designing and writing the AscendC kernel rather
+    than trying to reverse-engineer or micro-align with PyTorch reference quirks."""
+    return (
+        f"生成ascendC算子，npu=0，算子描述文件为 model.py，输出到 {operator.name}/。\n"
     )
-    arch_family = kernel_screen.normalize_arch(target_arch)
-    arch_display = kernel_screen.ARCH_DISPLAY.get(arch_family, arch_family)
-    speedup_note = (
-        f"性能验收门禁（必过）：在全部正常有限值用例上，交付的 AscendC kernel 相对 `torch.compile(Model)` "
-        f"的几何平均加速比必须 **> {min_speedup:.2f}x**，否则最终判分为 0；请在设计与优化阶段重点完成并行切分、UB 复用与访存性能优化。"
-        if min_speedup > 0 else
-        "性能分析：产出 `performance.json` 记录算子性能数据。"
-    )
-    domain_block = ""
-    if domain:
-        bullets = "\n".join(f"- {item}" for item in domain)
-        domain_block = (
-            "\n## Input Domain\n\n"
-            "Your implementation must handle the full parameter domain of `Model`, including:\n\n"
-            f"{bullets}\n"
-        )
-    public_note = (
-        f"工作区随 `model.py` 提供了 {public_count} 条公开代表用例（用于明确输入接口、参数契约与快速自测验证）。"
-        if public_count else
-        "工作区随 `model.py` 提供了少量公开代表用例（用于明确输入接口、参数契约与快速自测验证）。"
-    )
-
-    return f"""在当前主会话中独立生成 Ascend C 算子（不使用子代理），npu=0，目标硬件架构为 {arch_display}，算子描述文件为 model.py，预初始化的算子工程目录为 {operator.name}/。最终交付 {operator.name}/model_new_ascendc.py、{operator.name}/kernel/ 和 {operator.name}/performance.json，并在收尾时将已验证通过的 model_new_ascendc.py 与 kernel/ 源码同步复制到工作区根目录。
-
-## 任务说明与泛化要求
-
-`model.py` 定义了算子 `{operator.name}` 的 PyTorch 参考模型 `Model`，是算子语义的唯一标准。目标硬件架构：**{arch_display}**。
-
-{public_note}工程目录 `{operator.name}/` 已在启动前预初始化好 `model.py`、公开用例 JSON、`model_new_ascendc.py` 以及可直接编译打包的 `kernel/` 骨架（`CMakeLists.txt`、`setup.py`、`utils/torch_kernel_helper.h` 等机制文件默认原样保留，无需重写或从外部搜索 CANN 源码模板）。最终独立评测会在 **公开集 + 大量隐藏私有集**（包含非 512B 对齐尾块、质数/奇数边界形状、多核余数切分以及多种极端数值分布与特殊值）上全量验收。严禁针对公开用例硬编码，严禁退化为 PyTorch 算子调用，也严禁修改 `model.py` 或公开用例。{domain_block}
-## 验收标准
-
-1. **防 PyTorch 退化静态预检**：`python3 {EVAL_DIR}/validate_ascendc_impl.py {operator.name}/model_new_ascendc.py` 必须通过，确保调用你编译注册的 `torch.ops.npu.<op_symbol>(...)` 自定义算子，不含 `torch.*` / `F.*` / `torch_npu.*` 计算回退或逐元素 Python 循环。
-2. **严格精度验收**：{precision_note}
-3. **性能与交付标准**：
-   - {speedup_note}
-   - 隔离评测环境仅收集源码（`model_new_ascendc.py` 与 `kernel/` 源码，`build/`、`dist/`、`*.whl`、`*.so` 会被丢弃并从零重编译验证），请确保预置的 `kernel/` 工程保持可由 `cmake` + `make` + `python3 setup.py bdist_wheel` 独立编译安装。
-"""
 
 
 def _stage_cannbot_environment(environment: Path, resources: Path) -> None:
-    """Populate `environment/` with the minimal single-session `CLAUDE.md` and hierarchical local
-    workflow documentation under `.cannbot/docs/ascendc-dev-workflow/` (zero subagents, zero hooks,
-    and zero `.claude/skills/` entries so skill descriptions never pollute the system prompt)."""
+    """Populate `environment/` with the single-session `CLAUDE.md` (derived from AscendOpGenSFT's
+    `ascend-kernel-developer` system prompt, without subagent orchestration, hooks, or
+    case-simplifier phases)."""
     cannbot = resources / "kernel/cannbot"
     shutil.copy2(cannbot / "CLAUDE.md", environment / "CLAUDE.md")
-    workflow_src = cannbot / "docs/ascendc-dev-workflow"
-    workflow_dst = environment / ".cannbot/docs/ascendc-dev-workflow"
-    if workflow_dst.exists():
-        shutil.rmtree(workflow_dst)
-    shutil.copytree(workflow_src, workflow_dst)
 
 
 def package(operator: Operator, destination: Path, image: str, resources: Path, settings: Config,
@@ -274,14 +224,6 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
         (tests / EVAL_DIR).mkdir(parents=True)
 
         write_text(staging / "task.toml", task_toml(operator, settings))
-        oneshot = settings.kernel.instruction_mode == "oneshot"
-        if not oneshot:
-            write_text(
-                staging / "instruction.md",
-                instruction(operator, manifest.get("domain"),
-                            public_count=int(manifest.get("public_cases", 0)),
-                            target_arch=arch, min_speedup=speedup_gate),
-            )
         write_json(staging / "trajevo.json", {
             "source": "benchmark",
             "operator": operator.name,
@@ -295,10 +237,10 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
         })
 
         # Agent workspace (`environment/`): reference `model.py` paired with the small public subset
-        # (3–5 clean representative cases under the exact filename(s) `get_input_groups()` opens),
-        # a pre-initialized flat AscendC project under `environment/<operator.name>/` (with signature
-        # mirrored from `model.py`), standalone AST/precision validators, and the hierarchical CANNBot
-        # workflow docs. The full public + hidden private suite stays strictly inside `tests/task/`.
+        # (3–5 clean representative cases under the exact filename(s) `get_input_groups()` opens)
+        # and the AscendOpGenSFT single-session `CLAUDE.md`. Skills (including TrajEvo's
+        # `evaluate_ascendc.sh` verification script) are provisioned into `.claude/skills/` when
+        # the container starts. The full public + hidden private suite stays strictly inside `tests/task/`.
         shutil.copy2(operator.reference, environment / REFERENCE)
         for name in operator.case_names():
             shutil.copy2(suite_dir / "public_cases.json", environment / name)
@@ -310,60 +252,44 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
         shutil.copy2(operator.reference, op_dir / REFERENCE)
         for name in operator.case_names():
             shutil.copy2(suite_dir / "public_cases.json", op_dir / name)
-        if oneshot:
-            # Tools that ride along with the operator, for a solver to use or ignore: the compile
-            # probe (build, load the extension, print only the distinct diagnostics), the evaluator
-            # (run the real judgement and classify the failure instead of handing back a log), and
-            # the doc probe (report whether any API reference tree is installed here).
-            for script in ("build_probe.py", "build_errors.py", "eval_op.py", "check_docs.py"):
-                shutil.copy2(resources / "kernel/oneshot_brief/scripts" / script, op_dir / script)
-            # The benchmark's own accuracy check, so `eval_op.py` has something to drive. This is
-            # not a leak of the verdict: it is the same three-part check the brief already describes
-            # as "run this before delivering", and the verifier still applies the full gate set
-            # (degradation, hidden private cases, speedup) over a from-scratch rebuild.
-            shutil.copytree(resources / "kernel/eval/cannbench2", op_dir / EVAL_DIR / "cannbench2")
+        # Tools that ride along with the operator, for a solver to use or ignore: the compile probe
+        # (build, load the extension, print only the distinct diagnostics), the evaluator (run the
+        # real judgement and classify the failure instead of handing back a log), and the doc probe
+        # (report whether any API reference tree is installed here).
+        for script in ("build_probe.py", "build_errors.py", "eval_op.py", "check_docs.py"):
+            shutil.copy2(resources / "kernel/scripts" / script, op_dir / script)
+        # The benchmark's own accuracy check, so `eval_op.py` has something to drive. This is not a
+        # leak of the verdict: it is the same three-part check the brief already describes as "run
+        # this before delivering", and the verifier still applies the full gate set (degradation,
+        # hidden private cases, speedup) over a from-scratch rebuild.
+        shutil.copytree(resources / "kernel/eval", op_dir / EVAL_DIR)
         for other in operator.also:
             shutil.copy2(suite_dir / "public_cases.json", op_dir / other.name)
-        if oneshot:
-            # The brief told the solver to name everything `kernel_oneshot.op_snake(...)`, so the
-            # workspace it is handed has to be named that too. The default skeleton derives its own
-            # symbol from the directory (`op_81_ForeachNeg`), which no delivery written to the brief
-            # could link against.
-            kernel_skeleton.stage_named_skeleton(
-                op_dir,
-                operator.name,
-                kernel_oneshot.op_snake(operator.name),
-                operator.reference,
-                public_json=suite_dir / "public_cases.json",
-            )
-        else:
-            kernel_skeleton.stage_kernel_skeleton(
-                op_dir,
-                operator.name,
-                operator.reference,
-                public_json=suite_dir / "public_cases.json",
-            )
-
-        if oneshot:
-            # Written after the workspace exists: the brief quotes the generated `ops.h` and
-            # `register.cpp` back to the solver, so the two cannot describe different signatures.
-            staged_cases = [suite_dir / "public_cases.json"]
-            staged_cases += [suite_dir / name for name in operator.case_names()]
-            staged_cases += [suite_dir / other.name for other in operator.also]
-            write_text(
-                staging / "instruction.md",
-                kernel_oneshot.brief(operator.name, operator.reference,
-                                     [suite_dir / "prepared_cases.json", operator.cases,
-                                      suite_dir / "public_cases.json"],
-                                     staged_cases, level=operator.level, workspace=op_dir),
-            )
-
+        # The brief told the solver to name everything `kernel_oneshot.op_snake(...)`, so the
+        # workspace it is handed has to be named that too. The default skeleton derives its own
+        # symbol from the directory (`op_81_ForeachNeg`), which no delivery written to the brief
+        # could link against.
+        kernel_skeleton.stage_named_skeleton(
+            op_dir,
+            operator.name,
+            kernel_oneshot.op_snake(operator.name),
+            operator.reference,
+            public_json=suite_dir / "public_cases.json",
+        )
+        # Written after the workspace exists: the brief quotes the generated `ops.h` and
+        # `register.cpp` back to the solver, so the two cannot describe different signatures.
+        staged_cases = [suite_dir / "public_cases.json"]
+        staged_cases += [suite_dir / name for name in operator.case_names()]
+        staged_cases += [suite_dir / other.name for other in operator.also]
+        write_text(
+            staging / "instruction.md",
+            kernel_oneshot.brief(operator.name, operator.reference,
+                                 [suite_dir / "prepared_cases.json", operator.cases,
+                                  suite_dir / "public_cases.json"],
+                                 staged_cases, level=operator.level, workspace=op_dir),
+        )
         shutil.copy2(resources / "kernel/eval/validate_ascendc_impl.py",
                      environment / EVAL_DIR / "validate_ascendc_impl.py")
-        if not oneshot:
-            shutil.copy2(resources / "skills/ascendc-testcase-design/scripts/verify_cannbench_precision.py",
-                         environment / EVAL_DIR / "verify_cannbench_precision.py")
-            _stage_cannbot_environment(environment, resources)
 
         # Verifier workspace (`tests/`): full unmodified reference, the operator-bound prepared test
         # suite, and the CANN Bench verification scripts (`verify.py`, `measure.py`, `cases.py`,
@@ -376,10 +302,6 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
             shutil.copy2(suite_dir / other.name, tests / "task" / other.name)
         write_text(tests / "task/operator", operator.name + "\n")
         write_text(tests / "task/type", operator.type + "\n")
-        # Canonical skeleton mechanism files (`CMakeLists.txt`, `setup.py`, `utils/torch_kernel_helper.h`)
-        # so the verifier deterministically compiles with the exact same build recipe and prevents
-        # build-script tampering or drift.
-        kernel_skeleton.stage_skeleton_mechanism(tests / "task/skeleton", operator.name)
         write_json(tests / "task/speedup.json", {
             "min_speedup": speedup_gate,
             "warmup": settings.kernel.bench_warmup,
@@ -391,17 +313,17 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
             shutil.copy2(resources / "kernel" / script, tests / script)
         shutil.copy2(resources / "kernel/eval/validate_ascendc_impl.py",
                      tests / EVAL_DIR / "validate_ascendc_impl.py")
-        if oneshot:
-            # The benchmark's own accuracy stage: it builds the delivery, runs the three-part
-            # NPU-Benchmark check (per-element allclose, bucketed matched ratio, mean relative
-            # error) and writes `Result: pass|fail`. It is a *precondition* of the remaining gates,
-            # never a replacement for them.
-            shutil.copytree(resources / "kernel/eval/cannbench2", tests / EVAL_DIR / "cannbench2")
-            write_json(tests / "task/accuracy.json", {
-                "enabled": True,
-                "soc_version": ACCURACY_SOC_VERSION,
-                "script": f"{EVAL_DIR}/cannbench2/evaluate_ascendc.sh",
-            })
+        # The benchmark's own accuracy stage: it builds the delivery, runs the three-part
+        # NPU-Benchmark check (per-element allclose, bucketed matched ratio, mean relative
+        # error) and writes `Result: pass|fail`. It is a *precondition* of the remaining gates,
+        # never a replacement for them.
+        for script in ("evaluate_ascendc.sh", "verification_ascendc.py", "msprof_perf_summary.py"):
+            shutil.copy2(resources / "kernel/eval" / script, tests / EVAL_DIR / script)
+        write_json(tests / "task/accuracy.json", {
+            "enabled": True,
+            "soc_version": ACCURACY_SOC_VERSION,
+            "script": f"{EVAL_DIR}/evaluate_ascendc.sh",
+        })
         write_text(tests / "test.sh", "#!/bin/bash\n"
                    "# Harbor's verifier entry point. Exit 2 means the judging itself could not run, so\n"
                    "# Harbor records a verifier error instead of scoring the task zero.\n"
@@ -525,9 +447,13 @@ async def import_tasks(store, config: Config, direction: str, source: Path, imag
             picked, arch, ASSETS, config, deployment, project, speedup_gate,
             dag_dedup=use_dag, dag_threshold=effective_dag_threshold,
         )
-    elif use_dag and len(picked) > 1:
-        # Even when LLM screening is skipped, fast local DAG dedup still eliminates duplicate ops.
-        picked, dup_reports, _, _ = kernel_dag.dedup_operators(picked, threshold=effective_dag_threshold)
+    elif use_dag and picked:
+        # Even when LLM screening is skipped, fast local DAG dedup eliminates duplicates both
+        # within this batch and against all previously imported operators in the project.
+        known = kernel_dag.load_known_dags(project)
+        picked, dup_reports, _, _ = kernel_dag.dedup_operators(
+            picked, threshold=effective_dag_threshold, known=known,
+        )
         filtered_reports.extend(dup_reports)
 
     if screen_only:
@@ -548,6 +474,22 @@ async def import_tasks(store, config: Config, direction: str, source: Path, imag
     submission = Submission(store, config)
     results = []
     for operator in picked:
+        if use_dag:
+            op_dag = kernel_dag.extract_dag(
+                operator.reference.read_text(encoding="utf-8", errors="replace")
+            )
+            conflict = kernel_dag.claim_operator_dag(
+                project,
+                operator.name,
+                op_dag,
+                effective_dag_threshold,
+                source=str(operator.reference),
+                run=store.root.name,
+                direction=direction,
+            )
+            if conflict is not None:
+                filtered_reports.append(conflict)
+                continue
         task = package(operator, workspace, image, ASSETS, config, project_root=project,
                        target_arch=arch, min_speedup=speedup_gate)
         report = await submission.submit(direction, task)
