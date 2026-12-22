@@ -252,10 +252,17 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
         shutil.copy2(operator.reference, op_dir / REFERENCE)
         for name in operator.case_names():
             shutil.copy2(suite_dir / "public_cases.json", op_dir / name)
-        # The compile probe the brief tells the solver to run before paying for an evaluation:
-        # build, load the extension, and print only the distinct diagnostics.
-        for script in ("build_probe.py", "build_errors.py"):
+        # Tools that ride along with the operator, for a solver to use or ignore: the compile probe
+        # (build, load the extension, print only the distinct diagnostics), the evaluator (run the
+        # real judgement and classify the failure instead of handing back a log), and the doc probe
+        # (report whether any API reference tree is installed here).
+        for script in ("build_probe.py", "build_errors.py", "eval_op.py", "check_docs.py"):
             shutil.copy2(resources / "kernel/scripts" / script, op_dir / script)
+        # The benchmark's own accuracy check, so `eval_op.py` has something to drive. This is not a
+        # leak of the verdict: it is the same three-part check the brief already describes as "run
+        # this before delivering", and the verifier still applies the full gate set (degradation,
+        # hidden private cases, speedup) over a from-scratch rebuild.
+        shutil.copytree(resources / "kernel/eval", op_dir / EVAL_DIR)
         for other in operator.also:
             shutil.copy2(suite_dir / "public_cases.json", op_dir / other.name)
         # The brief told the solver to name everything `kernel_oneshot.op_snake(...)`, so the
