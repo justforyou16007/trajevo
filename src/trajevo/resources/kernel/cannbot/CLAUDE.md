@@ -448,7 +448,9 @@ while ac_iteration < max_ac_iterations:
            {output_dir}/model_new_ascendc.py
 
     ── 4.2 AST 退化预检查 ────────────────────────────
-    执行 validate_ascendc_impl.py 检测 PyTorch 退化
+    执行 validate_ascendc_impl.py 检测 Python 和同级 kernel/ 中的 C++ Host PyTorch 退化。
+    Host 可以做参数校验、张量元信息读取、分配、布局调整和 kernel 启动；ATen/PyTorch 算子计算必须移入 AscendC。
+    Host 搬运及 Device 疑似仅 DataCopy / DataCopyPad 只是提示，不影响退出码。
 
     python .claude/skills/ascendc-translator/scripts/validate_ascendc_impl.py \
         {output_dir}/model_new_ascendc.py

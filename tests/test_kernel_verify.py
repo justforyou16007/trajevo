@@ -5,6 +5,9 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
+
+import pytest
 
 VERIFY = Path(__file__).resolve().parents[1] / "src/trajevo/resources/kernel/verify.py"
 INFRASTRUCTURE = 2
@@ -94,6 +97,68 @@ def test_an_implementation_that_falls_back_to_torch_is_never_measured(tmp_path):
     assert code == 0 and scored["task_completed_correctly"] == 0
     assert "does not use an AscendC kernel" in output
     assert [c[0] for c in calls(tmp_path)] == [AST_CHECK]
+
+
+@pytest.mark.parametrize(("host_source", "denied", "diagnostic"), [
+    ("at::Tensor histc(at::Tensor x) { return at::histc(x, 8); }", True, "at::histc"),
+    ("namespace t = ::torch; namespace api = t; using api::sort; "
+     "auto f(at::Tensor x) { auto op = &sort; return op(x); }", True, "torch::sort"),
+    ("using namespace at; auto f(Tensor x) { return histc(x, 8); }", True, "histc"),
+    ("namespace t = at; t::Tensor f(t::Tensor* x) { return x->contiguous().histc(8); }", True, "histc"),
+    ("using Tensor = torch::Tensor; auto f(const Tensor& x) { "
+     "const auto& y = x; return y.index_select(0, x); }", True, "index_select"),
+    ("auto f(at::Tensor x) { return at::empty_like(x).relu(); }", True, "relu"),
+    ("auto f(at::Tensor x) { return at::_ops::histc::call(x, 8); }", True, "at::_ops::histc::call"),
+    ('''auto f(at::Tensor x) {
+        // at::histc(x, 8);
+        /* torch::sum(x); */
+        const char* hint = R"foo(torch::histc("literal"))foo";
+        auto opt = at::TensorOptions().dtype(x.scalar_type()).device(x.device());
+        auto sizes = x.sizes();
+        auto y = at::empty(sizes, opt);
+        y.copy_(x.reshape(sizes));
+        y.data_ptr<float>();
+        EXEC_KERNEL_CMD(k, 1, x, y);
+        return y;
+    }''', False, "copy_"),
+])
+def test_host_check_is_shared_by_skill_and_verifier(tmp_path, host_source, denied, diagnostic):
+    places = layout(tmp_path)
+    model = places["artifacts"] / "model_new_ascendc.py"
+    model.write_text("import demo_ext\nclass ModelNew:\n    def forward(self, x):\n        return demo_ext.run(x)\n")
+    (model.parent / "kernel/op_host/histc.cpp").write_text(host_source)
+    device = model.parent / "kernel/op_kernel"
+    device.mkdir()
+    (device / "histc.cpp").write_text("void HistcKernel() { AscendC::DataCopyPad(a, b, params, pad); }")
+
+    canonical = VERIFY.parent / "eval" / AST_CHECK
+    (places["eval"] / AST_CHECK).write_bytes(canonical.read_bytes())
+    skill_script = tmp_path / AST_CHECK
+    with tarfile.open(VERIFY.parent / "cannbot/skills.tar.gz") as archive:
+        bundled = archive.extractfile(f"skills/ascendc-translator/scripts/{AST_CHECK}")
+        assert bundled is not None
+        skill_script.write_bytes(bundled.read())
+    self_check = subprocess.run([sys.executable, str(skill_script), str(model), "--json"],
+                                capture_output=True, text=True, check=False)
+    result = json.loads(self_check.stdout)
+    assert result["valid"] is not denied
+    assert self_check.returncode == int(denied)
+    assert any("DataCopyPad" in item["call"] for item in result["warnings"])
+    diagnostics = result["checks"]["no_forbidden_host_ops"]["violations"] if denied else result["warnings"]
+    assert any(item["file"] == "kernel/op_host/histc.cpp" and item["call"] == diagnostic for item in diagnostics)
+    if denied:
+        assert result["regression_type"] == 3
+
+    scripted_measure(places["measure"], PASS_REPORT, 0, tmp_path / "calls.jsonl")
+    reward = tmp_path / "reward.json"
+    verifier = subprocess.run([sys.executable, str(VERIFY)], capture_output=True, text=True, timeout=120,
+                              env={**os.environ, "TRAJEVO_TASK": str(places["task"]),
+                                   "TRAJEVO_ARTIFACTS": str(places["artifacts"]),
+                                   "TRAJEVO_EVAL": str(places["eval"]), "TRAJEVO_MEASURE": str(places["measure"]),
+                                   "TRAJEVO_REWARD": str(reward), "TRAJEVO_WORK": str(tmp_path / "work")})
+    assert verifier.returncode == 0, verifier.stdout + verifier.stderr
+    assert json.loads(reward.read_text())["task_completed_correctly"] == int(not denied)
+    assert bool(calls(tmp_path)) is not denied
 
 
 def test_a_refusal_that_explains_itself_with_nothing_is_still_a_refusal(tmp_path):

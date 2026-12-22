@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
 """Judge one generated Ascend operator, from the files the agent delivered.
 
-The judging itself is not ours. Two scripts of the upstream benchmark decide it, unmodified, and
-what they decide is read from their exit codes rather than their output: their own authors note
-that the output of a run can be polluted (several processes share the stream, and a line can come
-back cut in half), which is why their verifier writes JSON to a file instead. An exit code cannot
-be cut in half.
+The static degradation check and measurement decide the verdict by exit code rather than by
+parsing their human-readable output: output may be interleaved or truncated.
 
     eval/validate_ascendc_impl.py   does the implementation really use an AscendC kernel?
-    measure.py                      does it compile, and does it compute what the reference does?
+    measure.py                    does it compile, and does it compute what the reference does?
 
-The degradation check is the benchmark's own, kept verbatim in `eval/` with its origin and licence
+The degradation check extends the benchmark's Python AST checks with C++ Host checks
 (`eval/upstream.json`, `eval/LICENSE.ascendopgensft`). The comparison is ours, following CANN Bench
 (arXiv:2607.20518): a bound on the mean relative error and one ten times it on the largest. The
 benchmark's own comparison is left unused because its thresholds were widened by ten to fifty times
@@ -133,9 +130,9 @@ def must_exist() -> None:
 
 
 def degraded(work: Path) -> str | None:
-    """Why this implementation does not really use an AscendC kernel, or None. It reads the file
-    and nothing else, so it runs before anything is built: an implementation that falls back to
-    torch matches the reference perfectly, and building it would prove nothing.
+    """Why this implementation does not really use an AscendC kernel, or None. The check reads
+    the Python wrapper and adjacent C++ sources before compiling: an implementation that falls
+    back to torch matches the reference perfectly, and building it would prove nothing.
 
     The verdict is the exit code. What it printed only explains it, and a refusal that explained
     itself with nothing is still a refusal — reading emptiness as approval is how an implementation

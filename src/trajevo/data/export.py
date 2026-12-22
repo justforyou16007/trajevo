@@ -14,8 +14,9 @@ from trajevo.core.fsutil import copy_tree, read_json, remove_tree, write_json, w
 from trajevo.core.secrets import Credentials, credentials, run_secrets
 from trajevo.core.state import Store
 from trajevo.evaluation.leakage import contains_benchmark_label
-from trajevo.data.trajectory import (TRAINABLE_KINDS, Loaded, build_segments, call_stats, corrupt_lines, failed_call_ids, failed_turns,
+from trajevo.data.trajectory import (COMPACTION, TRAINABLE_KINDS, Loaded, load_calls, segments_from_calls, call_stats, corrupt_lines, failed_call_ids, failed_turns,
                                      load, rollout_issues, sizes, usage_tokens)
+from trajevo.data.session import annotate, recording, split_compactions
 from trajevo.data.usage import _file_usage, usage_report  # noqa: F401 (re-exported for callers/tests)
 
 
@@ -33,7 +34,7 @@ def fingerprint(segments: list[dict]) -> str:
 
 
 def trajectory(attempt: dict, config: Config, secrets: Credentials, loaded: Loaded | None = None,
-               track: str = "harbor") -> tuple[list[dict], list[str]]:
+               track: str = "harbor", *, events: list | None = None) -> tuple[list[dict], list[str]]:
     """The trainable segments of a solver attempt and why it may not be trained on; `loaded` is
     its recording when the caller has read it already."""
     log = Path(attempt.get("log", ""))
@@ -48,10 +49,17 @@ def trajectory(attempt: dict, config: Config, secrets: Credentials, loaded: Load
     if stats["unsupported_protocols"] or any(e.get("missing_response_history") or e.get("missing_request_base")
                                              for e in loaded):
         return [], ["unsupported or missing model context"]
-    segments = build_segments(loaded, config.export.compaction_markers, one_conversation=track == "harness")
+    calls = load_calls(loaded)
+    segments = segments_from_calls(calls, config.export.compaction_markers, one_conversation=track == "harness")
     problems = rollout_issues(segments)
     retained = [asdict(s) for s in segments if s.kind in TRAINABLE_KINDS]
-    for segment in retained:
+    retained = split_compactions(retained, calls)
+    if not any(s["kind"] == "main" for s in retained):
+        problems.append("no main segment")
+    if events is not None:
+        annotate(retained, calls, failed_calls(attempt, loaded, track))
+        events.extend(recording(calls, retained))
+    for segment in [*retained, *(events or [])]:
         text = json.dumps(segment, ensure_ascii=False)
         if secrets.found(text):
             problems.append("credential in model context")
@@ -81,7 +89,8 @@ def make_record(attempt: dict, config: Config, secrets: Credentials, loaded: Loa
     """The training record of a try that passed, made once when the try is judged: its trainable
     segments with their sizes and failed calls, the tokens its model counted, its fingerprint; or
     None and why it may not be trained on (credentials, source labels, a broken recording)."""
-    segments, problems = trajectory(attempt, config, secrets, loaded, track)
+    events = []
+    segments, problems = trajectory(attempt, config, secrets, loaded, track, events=events)
     if problems or not segments:
         return None, problems or ["no trainable context"]
     loaded = load(Path(attempt["log"])) if loaded is None else loaded
@@ -90,7 +99,7 @@ def make_record(attempt: dict, config: Config, secrets: Credentials, loaded: Loa
         segment["sizes"] = sizes(segment["messages"])
         if failed is not None:
             segment["failed_call_turns"] = failed_turns(segment["messages"], failed)
-    return {"fingerprint": fingerprint(segments), "segments": segments, "tokens": usage_tokens(loaded)}, []
+    return {"fingerprint": fingerprint(segments), "segments": segments, "events": events, "tokens": usage_tokens(loaded)}, []
 
 
 def record_path(store: Store, key: str, index: int) -> Path:
@@ -116,6 +125,20 @@ def _trained(store: Store, config: Config, secrets, good: set[str], seen: set[st
             rejected.update(issues)
             return None
         write_json(path, record)
+    # Upgrade old caches only from an authenticated recording, without changing
+    # the ledger-bound record on disk. Never invent missing events.
+    if 'events' not in record and attempt.get('record_sha256') and Path(attempt.get('log') or '').is_file():
+        upgraded, issues = make_record(attempt, config, secrets(), None, item['track'])
+        if upgraded is None:
+            rejected.update(issues)
+            return None
+        record = upgraded
+    # Strip legacy training hints in memory only; keep the signed cache intact.
+    for segment in record["segments"]:
+        segment.pop("loss_masked_turns", None)
+        for message in segment["messages"]:
+            if message.get("role") == "assistant":
+                message.pop("weight", None)
     limit = config.export.max_reasoning_chars
     if limit is not None and any(len(message.get("reasoning_content") or "") > limit for segment in record["segments"]
                                  for message in segment["messages"] if message.get("role") == "assistant"):
@@ -126,7 +149,7 @@ def _trained(store: Store, config: Config, secrets, good: set[str], seen: set[st
         return None
     seen.add(record["fingerprint"])
     return {"id": record["fingerprint"], "meta": {**meta, **({"tokens": record["tokens"]} if record.get("tokens") else {})},
-            "segments": record["segments"]}
+            "segments": record["segments"], "events": record.get("events", [])}
 
 
 def collect(store: Store, config: Config, final: bool = False) -> tuple[list[dict], list[dict], Counter, list[str], set[str]]:
@@ -192,7 +215,7 @@ def export_inputs(store: Store, config: Config) -> str:
             stamps.append([path.name, stat.st_size, stat.st_mtime_ns])
         except FileNotFoundError:
             stamps.append([path.name, None, None])
-    settings = {"mode": config.mode, "export": config.export.model_dump(mode="json"), "solver": config.role("solver").model}
+    settings = {"schema": 4, "mode": config.mode, "export": config.export.model_dump(mode="json"), "solver": config.role("solver").model}
     return hashlib.sha256(json.dumps([stamps, settings], sort_keys=True).encode()).hexdigest()
 
 
@@ -248,8 +271,11 @@ def _export_run(store: Store, config: Config, final: bool) -> dict:
     known = {path: entry for path, entry in earlier.items()
              if path.split("/")[0] in ("tasks", "environments", "bases") and path.count("/") >= 2
              and "/".join(path.split("/")[:2]) not in copied}
-    for name in ("trajectories.jsonl", "rollouts.jsonl", "rl_tasks.jsonl", "rl_rollouts.jsonl", "sft.jsonl"):
+    for name in ("trajectories.jsonl", "rollouts.jsonl", "rl_tasks.jsonl", "rl_rollouts.jsonl", "sft.jsonl", "sessions.jsonl", "summaries.jsonl"):
         known[name] = {}  # hashed as they are written
+    sessions = write_jsonl(out / "sessions.jsonl", session_lines(records), known["sessions.jsonl"])
+    for record in records:
+        record.pop("events", None)
     write_jsonl(out / "trajectories.jsonl", records, known["trajectories.jsonl"])
     write_jsonl(out / "rollouts.jsonl", rollouts, known["rollouts.jsonl"])
     rl = {}
@@ -262,6 +288,7 @@ def _export_run(store: Store, config: Config, final: bool) -> dict:
         for name in ("rl_tasks.jsonl", "rl_rollouts.jsonl"):
             (out / name).unlink(missing_ok=True)
     count = write_jsonl(out / "sft.jsonl", sft_lines(records), known["sft.jsonl"])
+    summaries = write_jsonl(out / "summaries.jsonl", sft_lines(records, summaries=True), known["summaries.jsonl"])
     # The run's tasks are the ones it counts; a task the model finds easy is exported, not counted.
     tasks = Counter(record["meta"]["direction"] for record in {r["meta"]["task"]: r for r in records if r["meta"]["counted"]}.values())
     trajectories = Counter(record["meta"]["direction"] for record in records)
@@ -269,6 +296,7 @@ def _export_run(store: Store, config: Config, final: bool) -> dict:
                   for item in store.directions()}
     target = store.target() or None
     summary = {"target_tasks": target, "accepted_tasks": sum(tasks.values()), "n_trajectories": len(records), "sft_records": count,
+               "summary_records": summaries, "sessions": sessions, "missing_sessions": len(records) - sessions,
                "uncounted_trajectories": sum(not r["meta"]["counted"] for r in records),
                "sizes": mean_sizes(records) if records else {},
                "profile": profile(store, config, records),
@@ -286,13 +314,36 @@ def profile(store: Store, config: Config, records: list[dict]) -> dict:
     return build(store, config, records)
 
 
-def sft_lines(records: list[dict]):
-    """One line per trainable segment: its messages and tools, and the record's meta with the segment's
-    sizes and, where the recording tells, the assistant turns holding a failed tool call."""
+def _identity(record: dict, index: int) -> dict:
+    segment = record["segments"][index]
+    root = record["id"]
+
+    def ident(i):
+        return root if i == 0 else f"{root}:{i}"
+
+    parent = segment.get("parent_segment")
+    return {"trajectory_id": ident(index), "root_trajectory_id": root, "root_success": True,
+            "parent_trajectory_id": ident(parent) if parent is not None else None,
+            "agent_id": ident(segment.get("agent", index)), "segment": index, "kind": segment["kind"],
+            **{k: segment[k] for k in ("agent_depth", "agent_status", "spawn_seq", "spawn_tool_call_id", "link",
+                                      "compacted", "call_seqs") if k in segment}}
+
+
+def session_lines(records: list[dict]):
+    for record in records:
+        if record.get("events"):
+            yield {"id": record["id"], "meta": record["meta"], "events": record["events"],
+                   "segments": [_identity(record, i) for i in range(len(record["segments"]))]}
+
+
+def sft_lines(records: list[dict], *, summaries: bool = False):
+    """One independent example per context; summary generation is a separate dataset."""
     for record in records:
         for index, segment in enumerate(record["segments"]):
+            if (segment["kind"] == COMPACTION) != summaries:
+                continue
             yield {"messages": segment["messages"], "tools": segment["tools"],
-                   "meta": {**record["meta"], "trajectory_id": record["id"], "segment": index, "kind": segment["kind"],
+                   "meta": {**record["meta"], **_identity(record, index),
                             **{name: segment[name] for name in ("sizes", "failed_call_turns") if name in segment}}}
 
 
