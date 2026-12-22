@@ -133,10 +133,12 @@ def _trained(store: Store, config: Config, secrets, good: set[str], seen: set[st
             rejected.update(issues)
             return None
         record = upgraded
-    # Older signed records held the mask separately. Convert only the in-memory copy.
+    # Strip legacy training hints in memory only; keep the signed cache intact.
     for segment in record["segments"]:
-        for i in segment.pop("loss_masked_turns", []):
-            segment["messages"][i] = {**segment["messages"][i], "weight": 0}
+        segment.pop("loss_masked_turns", None)
+        for message in segment["messages"]:
+            if message.get("role") == "assistant":
+                message.pop("weight", None)
     limit = config.export.max_reasoning_chars
     if limit is not None and any(len(message.get("reasoning_content") or "") > limit for segment in record["segments"]
                                  for message in segment["messages"] if message.get("role") == "assistant"):
@@ -213,7 +215,7 @@ def export_inputs(store: Store, config: Config) -> str:
             stamps.append([path.name, stat.st_size, stat.st_mtime_ns])
         except FileNotFoundError:
             stamps.append([path.name, None, None])
-    settings = {"schema": 3, "mode": config.mode, "export": config.export.model_dump(mode="json"), "solver": config.role("solver").model}
+    settings = {"schema": 4, "mode": config.mode, "export": config.export.model_dump(mode="json"), "solver": config.role("solver").model}
     return hashlib.sha256(json.dumps([stamps, settings], sort_keys=True).encode()).hexdigest()
 
 

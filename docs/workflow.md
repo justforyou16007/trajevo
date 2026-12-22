@@ -404,7 +404,7 @@ python -m trajevo.data.session export/sessions.jsonl <root_trajectory_id> > repl
 
 `events` 按网关请求开始顺序排列，`request.messages`、`request.tools` 已展开，`response` 是该次模型回复。`segment` 对应 `segments` 下标；没有进入训练的旁路调用可以为 null。`spawn_seq` 和 `spawn_tool_call_id` 定位父回复中的具体子任务，`agent_id` 跨压缩保持不变。找到 `kind=compaction` 的段，按 `call_seqs` 查看生成摘要的输入和输出，再看以它为父段的 `continuation` 实际收到了什么。`link` 说明关系依据；缺少明确的父调用 ID 时按提示或上下文匹配，有歧义标 `unresolved`。这是网关可见内容的回放，不执行工具，也不能恢复未上报的客户端内部操作。旧记录缺少可校验的原始日志时不伪造事件，见 `summary.json` 的 `missing_sessions`。
 
-训练行的 `messages` 里，作为上下文的历史 assistant 消息直接带 `"weight": 0`，新回复默认权重为 1。训练器需支持消息级权重，才能跳过旧回复、只学习摘要样本的最后一次回复。回放数据不添加权重。`root_success` 只代表整次尝试通过，子任务没有独立结论时 `agent_status=unknown`，已知调用失败时为 `failed`。
+每次压缩的完整摘要生成对话单独写入 `summaries.jsonl`，压缩前后的普通任务段仍写入 `sft.jsonl`。导出不添加消息权重或损失掩码，哪些回复参与训练由下游框架决定。`root_success` 只代表整次尝试通过，子任务没有独立结论时 `agent_status=unknown`，已知调用失败时为 `failed`。
 
 ## 输出总表
 

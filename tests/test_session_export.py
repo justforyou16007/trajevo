@@ -42,15 +42,15 @@ def test_nested_agent_and_compactions_replay_without_original_log(tmp_path):
     out = store.layout.export
     train, summaries = rows(out / 'sft.jsonl'), rows(out / 'summaries.jsonl')
     assert train[2]['messages'] == before and train[2]['tools']
-    assert train[3]['messages'][2] == {**leaf, 'weight': 0}
-    assert train[3]['messages'][-1] == say('checked')
-    assert not summaries[0]['tools']
-    for row in summaries:
-        assert all(m.get('weight') == 0 for m in row['messages'][:-1] if m['role'] == 'assistant')
-        assert 'weight' not in row['messages'][-1]
-    assert summaries[0]['messages'][-1] == expected[3]['response']['message']
+    assert train[3]['messages'] == [*after, say('checked')]
+    assert all(row['meta']['kind'] != 'compaction' for row in train)
+    for row, seq in zip(summaries, (3, 5), strict=True):
+        assert row['meta']['kind'] == 'compaction'
+        assert row['messages'] == [*expected[seq]['request']['messages'], expected[seq]['response']['message']]
+        assert not row['tools']
     for name in ('sft', 'summaries', 'trajectories', 'sessions'):
-        assert 'loss_masked_turns' not in (out / f'{name}.jsonl').read_text(encoding='utf-8')
+        exported = (out / f'{name}.jsonl').read_text(encoding='utf-8')
+        assert 'loss_masked_turns' not in exported and '"weight"' not in exported
     assert len({s['meta']['trajectory_id'] for s in train + summaries}) == 7
     root = train[0]['meta']['root_trajectory_id']
     session = restore_session(out / 'sessions.jsonl', root)

@@ -91,11 +91,6 @@ def annotate(segments: list[dict], calls: list[Call], failed: set[str] | None) -
                 status = 'failed'
             s.update(agent=s['index'], agent_depth=0 if kind == MAIN else None if depth is None else depth + 1,
                      agent_status=status)
-        # Existing assistant messages copied into a new context are input only.
-        prefix = len(s['messages']) - 1 if kind == COMPACTION else len(first.messages)
-        # Copy rather than mutating messages shared with the replay events.
-        s['messages'] = [{**m, 'weight': 0} if i < prefix and m.get('role') == 'assistant' else m
-                         for i, m in enumerate(s['messages'])]
 
 
 def recording(calls: list[Call], segments: list[dict]) -> list[dict]:
