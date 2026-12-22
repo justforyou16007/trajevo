@@ -211,6 +211,22 @@ def test_oneshot_packaging_stages_the_brief_and_the_precision_gate(tmp_path):
     assert (task / "environment/81_ForeachNeg/build_errors.py").is_file()
     assert "build_probe.py" in instruction
 
+    # …and so do the two tools the solver can drive itself: the evaluator that classifies a failure
+    # instead of handing back a log, and the probe that says whether the local API docs are
+    # reachable. Neither is named in the brief — they are there to be found by a solver that looks.
+    for name in ("eval_op.py", "check_docs.py"):
+        assert (task / "environment/81_ForeachNeg" / name).is_file(), name
+        assert name not in instruction, name
+
+    # `eval_op.py` drives the benchmark's own accuracy check, so that check has to be in the
+    # operator's directory too — without it the tool cannot run.
+    assert (task / "environment/81_ForeachNeg/eval/cannbench2/evaluate_ascendc.sh").is_file()
+
+    # The brief closes the outside as a source of truth: an agent that can read the toolchain will
+    # spend a session grepping it instead of writing the operator.
+    assert "## 信息边界（硬性）" in instruction
+    assert "/usr/local/Ascend" in instruction
+
     # No CANNBot workflow for the agent to explore: the brief is the whole of what it knows.
     assert not (task / "environment/CLAUDE.md").exists()
     assert not (task / "environment/.cannbot").exists()
