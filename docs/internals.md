@@ -165,11 +165,11 @@ runner（`resources/harness/runner.py`）只用标准库：通过 stdio 和环�
 比较 assistant 消息用"签名"：有 tool call 时只看工具名和规范化后的参数，没有时看归一化的文字。不带工具的旁路调用（生成标题之类）不会接进带工具的链。每条链的最后一次成功调用（请求加回复）就是这条链的完整上下文。
 
 **分段**：
-- `compaction`：一次不带历史、不带工具、提示里含压缩标记（`export.compaction_markers`）的调用，并且它产出的摘要（至少 20 个字）出现在后面某条链的开头。
+- `compaction`：导出时，链尾带历史的压缩调用从原段拆出，原段保留压缩前的工具和回复。独立压缩则是一次不带历史、不带工具、提示里含压缩标记（`export.compaction_markers`）的调用，并且它产出的摘要（至少 20 个字）出现在后面某条链的开头。
 - `continuation`：开头含有之前某次压缩的摘要的链。
 - `main`：第一条带工具的链；之后带工具的链是 `subagent`；不带工具的是 `aux`（不训练）。
 - 模拟用户的链是 `usersim`，不训练。
-- 被放弃的对话记为 `aux`：以失败调用结束、后面又开始了新对话的链；自建线一次试次只有一段对话，所以最后一段之前的都算被放弃。
+- 被放弃的对话记为 `aux`：以失败调用结束、后面又开始了新对话的链；自建线未发现派发子任务或压缩时，最后一段之前的都算被放弃。
 
 **检查**：每段检查回复是否被截断、有没有没解析成 tool call 的工具调用文字、tool call 参数是不是合法 JSON、有没有不认识的内容块；整次尝试检查有没有 `main`、各段是不是同一个模型回答的、有没有停在一半（最后一条回复是还没有结果的 tool call）。有问题的尝试不导出。
 
@@ -178,11 +178,11 @@ runner（`resources/harness/runner.py`）只用标准库：通过 stdio 和环�
 `data/export.py` 的 `export_run`：
 1. 校验账本，取每道题最新通过的修订，跳过种子。SFT 模式下模型常过、没计入份额的题照样导出，`meta.counted` 为 false，`meta.pass_rate` 是模型的通过率；RL 模式下区间外的题不导出 SFT 记录。
 2. 对每次通过的尝试（一道题 `attempts` 次里通过的每一次）：直接读测评时做好的训练记录 `evaluations/<修订>/solver-NNN.record.json`，不再检查。记录是在评测判定这次尝试时做的（`export.make_record`，只做一次）：核对网关录制的哈希和测评时记下的一致，还原分段，检查凭据和来源标签（上下文长度在 rollout 时已经按模型自己的 token 数控制）；有问题的尝试记下 `trajectory_problems`，没有记录，也不导出。记录里还有：
-   - 轨迹指纹（每段消息去掉 tool call id 后序列化、哈希，也就是 `trajectory_id`），导出据此去重；
+   - 轨迹指纹（每段消息去掉 tool call id 后序列化、哈希，也就是 `root_trajectory_id`），导出据此去重；
    - 每段的 `sizes`（`data/trajectory.py` 的 `sizes`）和能判断时的 `failed_call_turns`：出错调用的 id 来自自建线试次 `out/result.json` 的 `failed_calls`（runner 记下返回错误或参数不是合法 JSON 的调用）和 Anthropic 记录里 `is_error` 的 tool_result；两者都没有时不写这个字段；
    - `tokens`：rollout 模型的服务在每次调用的 `usage` 里报的数（`trajectory.usage_tokens`）：`context` 是调用达到的最大上下文，`output`、`reasoning` 是生成的总量。导出时放进 `meta.tokens`。
    1.1.0 之前判定的尝试没有记录，下一次导出给它做一次、存下来。
-3. 导出只做两项不需要读录制的筛选：每条回复的推理长度（配置了 `export.max_reasoning_chars` 时）和按指纹去重。记录写 `sft.jsonl` 和 `trajectories.jsonl`，`summary.json` 的 `profile` 由 `data/profile.py` 统计。
+3. 导出只做两项不需要读录制的筛选：每条回复的推理长度（配置了 `export.max_reasoning_chars` 时）和按指纹去重。有可信原始录制的旧缓存可在导出时重建回放，不改账本绑定的缓存。记录写 `sft.jsonl`、`summaries.jsonl`、`sessions.jsonl` 和 `trajectories.jsonl`，`summary.json` 的 `profile` 由 `data/profile.py` 统计。
 4. 先删掉旧的 `manifest.json`，再写各文件，最后写 manifest（每个文件的大小和 SHA-256）。manifest 不在或对不上，说明导出没写完。
 5. 用量统计（`logs/usage.json`）逐行读两处的记录，不把整份记录读进内存；每个记录文件的统计按（大小、修改时间）缓存在 `logs/.usage-files.json`。
 

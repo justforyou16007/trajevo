@@ -245,13 +245,15 @@ trajevo import <run> <direction> --from <种子算子目录> [--image <kernel �
 监督进程每两分钟和运行结束时导出一次（`data/export.py`）：
 
 1. 只取结论和账本一致、状态为 accepted 的提交；一道题只取它最新通过的修订；种子题不导出（它属于做出它的那次运行）。
-2. 每次通过的尝试（一道题有几次就是几条）从网关记录还原完整的模型上下文（增量记录按原样还原），切成段：主对话 `main`，Harbor 线压缩后的续段 `continuation` 和压缩调用 `compaction`，子 agent `subagent`；模拟用户自己的调用不进训练数据。
+2. 每次通过的尝试（一道题有几次就是几条）从网关记录还原完整的模型上下文（增量记录按原样还原），切成段：主对话 `main`，压缩后的续段 `continuation` 和压缩调用 `compaction`，子 agent `subagent`；模拟用户自己的调用不进训练数据。
 3. 丢掉有问题的：记录不完整或在测评后被改动、上下文里有凭据或来源标签、有一条回复的推理超过 `export.max_reasoning_chars`（配置了时）、和已导出的轨迹完全重复。被丢掉的按原因计数，写进 `summary.json` 的 `filtered`。
 4. 写出文件，最后写 `manifest.json`。没有 manifest，或文件和 manifest 对不上，说明导出还没写完。
 
 ```text
 export/
-  sft.jsonl            每行一段：{"messages", "tools", "meta"}，OpenAI 格式，assistant 消息带 reasoning_content；每次通过的尝试各一条
+  sft.jsonl            每行一段：{"messages", "tools", "meta"}，OpenAI 格式，assistant 消息带 reasoning_content；主会话、子会话、压缩后的续段各一条
+  summaries.jsonl      每次摘要生成一条，保留该次请求、工具定义和模型输出，不混入 sft.jsonl
+  sessions.jsonl       每次通过且有回放记录的尝试一行，保留全局调用顺序和各段的关系
   trajectories.jsonl   每行一条轨迹：{"id", "meta", "segments": [{"index", "kind", "messages", "tools", ...}]}
   rollouts.jsonl       被导出的题（accepted 的最新修订）的每次 solver 尝试一行，包括其中没通过的：结束原因、调用次数、得分、用时、转写路径
   tasks/<revision>/    记录用到的题目
@@ -387,10 +389,22 @@ export/
 
 - `sft.jsonl` 每行：`messages`（OpenAI 格式的列表，assistant 消息可能带 `reasoning_content`，取决于上游是否返回）、`tools`（这一段可用的工具定义）、`meta`。
 - `meta`：`pass_rate`（模型在这道题上的通过率）、`counted`（这道题是否计入份额；太容易的题不计入，轨迹照样导出）、`task`（修订号，字符串）、`direction`、`track`（`harness` 或 `harbor`）、`environment`（自建线是环境 digest，Harbor 线为 null）、`assignment`、`parent`（派生题的父题修订号，非派生为 null）、`reused`（重用的项目库题 id，只有重用的题有）、`attempt`（第几次尝试，从 0 起）、`model`（solver 模型名）、`tool_calls`、`user_turns`；sft 每行另有 `trajectory_id`、`segment`（段序号）、`kind`（`main`、`continuation`、`compaction`、`subagent`）；合并后另有 `run`。
-- 一条轨迹的几段共享同一个 `trajectory_id`，按 `segment` 排序就是原来的顺序。
+- 每段有独立的 `trajectory_id`，同次尝试共享 `root_trajectory_id`。`parent_trajectory_id` 指向发起子任务、生成摘要之前或提供摘要的那一段。并发时按 `events[].seq` 看调用先后，不要拼接各段。
 - `tool_calls`、`user_turns` 是整次尝试的数，不是这一段的。
 - `sizes` 是这一段的字符数：`reasoning_chars`、`content_chars`、`tool_argument_chars`（模型写的）、`tool_result_chars`（模型读的），以及 `assistant_turns`、`tool_calls`。
 - `failed_call_turns` 是这一段 `messages` 里含有返回错误的工具调用的 assistant 消息下标，供训练时决定是否不计 loss；消息本身不改。自建线来自 runner 记下的出错调用（1.1.0 起的试次），Anthropic 协议的记录来自 `is_error`；判断不了时（例如 Codex 的记录）没有这个字段。
+
+### 从导出文件还原一次会话
+
+从训练行 `meta.root_trajectory_id` 取 ID，执行以下命令（也可直接调用 `trajevo.data.session.restore_session(path, root_trajectory_id)`）：
+
+```bash
+python -m trajevo.data.session export/sessions.jsonl <root_trajectory_id> > replay.json
+```
+
+`events` 按网关请求开始顺序排列，`request.messages`、`request.tools` 已展开，`response` 是该次模型回复。`segment` 对应 `segments` 下标；没有进入训练的旁路调用可以为 null。`spawn_seq` 和 `spawn_tool_call_id` 定位父回复中的具体子任务，`agent_id` 跨压缩保持不变。找到 `kind=compaction` 的段，按 `call_seqs` 查看生成摘要的输入和输出，再看以它为父段的 `continuation` 实际收到了什么。`link` 说明关系依据；缺少明确的父调用 ID 时按提示或上下文匹配，有歧义标 `unresolved`。这是网关可见内容的回放，不执行工具，也不能恢复未上报的客户端内部操作。旧记录缺少可校验的原始日志时不伪造事件，见 `summary.json` 的 `missing_sessions`。
+
+训练行的 `messages` 里，作为上下文的历史 assistant 消息直接带 `"weight": 0`，新回复默认权重为 1。训练器需支持消息级权重，才能跳过旧回复、只学习摘要样本的最后一次回复。回放数据不添加权重。`root_success` 只代表整次尝试通过，子任务没有独立结论时 `agent_status=unknown`，已知调用失败时为 `failed`。
 
 ## 输出总表
 

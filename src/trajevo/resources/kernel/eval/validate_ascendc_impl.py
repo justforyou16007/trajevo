@@ -13,11 +13,13 @@
 检测四种退化类型：
   Type 1: 无 AscendC kernel 扩展导入（纯 PyTorch）
   Type 2: 有扩展导入但 forward() 未调用 kernel 函数
-  Type 3: forward() 调用了 kernel 但仍有部分计算使用 torch 接口
+  Type 3: forward() 调用了 kernel 但 Python 或 C++ Host 仍使用 PyTorch 计算
   Type 4: forward() 中存在逐元素 Python for 循环（标量写法退化）
 
 用法:
     python validate_ascendc_impl.py <file_path> [--json]
+
+若 <file_path> 旁有 kernel/，同时静态检查 C++ Host 源码，并提示疑似纯搬运的 Device 源码。
 
 退出码: 0 = 通过, 1 = 检测到退化
 """
@@ -846,6 +848,257 @@ def _format_loop_details(loop_violations):
 
 
 # ---------------------------------------------------------------------------
+# AscendC C++ Host 检查（无 CANN / 编译器依赖的源码启发式，不是 C++ 类型检查器）
+# ---------------------------------------------------------------------------
+
+_HOST_NAMESPACES = {"at", "torch", "at_npu", "torch_npu", "op_api"}
+_HOST_ALLOC = set("""
+    empty empty_like empty_strided zeros zeros_like ones ones_like full full_like
+    scalar_tensor scalar_to_tensor from_blob
+""".split())
+_HOST_UTILS = set("""
+    Tensor TensorOptions IntArrayRef OptionalIntArrayRef TensorList Scalar Device
+    device dtype layout memory_format require_grad requires_grad pinned_memory
+    isFloatingType isIntegralType isComplexType elementSize toString get_dtype
+    getCurrentNPUStream getDefaultNPUStream getCurrentCUDAStream RunOpApi
+""".split())
+_HOST_METADATA = set("""
+    sizes size sym_sizes sym_size strides stride sym_strides sym_stride dim ndimension
+    numel sym_numel defined is_contiguous is_non_overlapping_and_dense scalar_type
+    options device dtype layout is_cpu is_cuda is_npu is_meta is_floating_point
+    is_complex is_sparse is_quantized get_device element_size storage_offset nbytes
+    data_ptr const_data_ptr mutable_data_ptr data storage unsafeGetTensorImpl
+    accessor packed_accessor32 packed_accessor64 has_value value value_or
+    is_same is_alias_of
+""".split())
+_HOST_VIEWS = set("""
+    alias view view_as reshape reshape_as flatten unflatten permute transpose
+    transpose_ t t_ squeeze squeeze_ unsqueeze unsqueeze_ expand expand_as
+    select slice narrow as_strided as_strided_ detach detach_ resize_ resize_as_
+    new_empty new_empty_strided new_zeros new_ones new_full set_ requires_grad_
+""".split())
+_HOST_TRANSFER = set("""
+    contiguous clone copy copy_ pin_memory to cpu cuda npu to_device to_dtype
+    aclrtMemcpy aclrtMemcpyAsync aclrtMemcpy2d aclrtMemcpy2dAsync memcpy memmove
+""".split())
+_HOST_BARE_COMPUTE = FORBIDDEN_TENSOR_METHODS | set("""
+    histc histogram bincount sort argsort topk kthvalue gather scatter scatter_add
+    index_select index_add index_put masked_select cat stack nonzero unique
+    rand randn randperm arange linspace einsum
+""".split())
+_HOST_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp", ".tpp"}
+_HOST_BUILD_DIRS = {"build", "dist", ".git", "__pycache__"}
+# Keep line numbers while removing comments and string/character literals, including raw strings.
+_CPP_NON_CODE = re.compile(
+    r'//(?:\\\n|[^\n])*|/\*[\s\S]*?\*/|R"([^\s()\\]{0,16})\([\s\S]*?\)\1"'
+    r'|"(?:\\[\s\S]|[^"\\])*"|(?<![\w\'])\'(?:\\[\s\S]|[^\'\\\n])*\''
+)
+_CPP_NAME = r"[A-Za-z_]\w*"
+_CPP_PATH = rf"(?:::\s*)?{_CPP_NAME}(?:\s*::\s*{_CPP_NAME})*"
+_CPP_CALL = re.compile(rf"(?<!\w)(?P<name>{_CPP_PATH})(?:\s*<[^;{{}}()]*?>)?\s*\(")
+_CPP_MEMBER = re.compile(rf"(?:\.|->)\s*(?P<name>{_CPP_NAME})(?:\s*<[^;{{}}()]*?>)?\s*\(")
+_CPP_ALIASES = re.compile(
+    rf"\b(?:namespace\s+(?P<ns>{_CPP_NAME})\s*=\s*(?P<ns_path>{_CPP_PATH})\s*;"
+    rf"|using\s+(?P<using_ns>namespace\s+)?(?P<using>{_CPP_PATH})\s*;"
+    rf"|using\s+(?P<type>{_CPP_NAME})\s*=\s*(?P<type_path>{_CPP_PATH})\s*;"
+    rf"|auto\s*[&*]?\s+(?P<var>{_CPP_NAME})\s*=\s*&?\s*(?P<value>{_CPP_PATH})\s*;)"
+)
+
+
+def _host_cpp(path):
+    text = path.read_text(encoding="utf-8", errors="replace")
+    text = _CPP_NON_CODE.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), text)
+    return text.replace("\\\n", "\n")
+
+
+def _host_aliases(source):
+    aliases = {}
+    imports = set()
+    for match in _CPP_ALIASES.finditer(source):
+        fields = match.groupdict()
+        for key, value in (("ns", "ns_path"), ("type", "type_path"), ("var", "value")):
+            if fields[key]:
+                aliases[fields[key]] = re.sub(r"\s+", "", fields[value])
+        if fields["using"]:
+            name = re.sub(r"\s+", "", fields["using"])
+            if fields["using_ns"]:
+                imports.add(name)
+            elif "::" in name:
+                aliases[name.rsplit("::", 1)[-1]] = name
+    return aliases, imports
+
+
+def _host_resolve(name, aliases):
+    parts = re.sub(r"\s+", "", name).removeprefix("::").split("::")
+    seen = set()
+    while parts[0] in aliases and parts[0] not in _HOST_NAMESPACES and parts[0] not in seen:
+        seen.add(parts[0])
+        parts[:1] = aliases[parts[0]].removeprefix("::").split("::")
+    return "::".join(parts)
+
+
+def _host_api(name, aliases):
+    resolved = _host_resolve(name, aliases)
+    parts = resolved.split("::")
+    if len(parts) < 2 or parts[0] not in _HOST_NAMESPACES:
+        return None
+    return resolved
+
+
+def _host_tensor_members(source, aliases, imports):
+    """Infer common tensor receivers (declarations, simple assignments and method chains)."""
+    namespaces = {"at", "torch"} | {x for x in aliases if _host_resolve(x, aliases) in {"at", "torch"}}
+    namespace_pattern = "|".join(map(re.escape, sorted(namespaces)))
+    tensor_types = [rf"(?:{namespace_pattern})\s*::\s*(?:Tensor|TensorList)"]
+    tensor_types.extend(re.escape(x) for x in aliases
+                        if _host_resolve(x, aliases).split("::")[-1] in {"Tensor", "TensorList"})
+    if any(_host_resolve(x, aliases) in {"at", "torch"} for x in imports):
+        tensor_types.extend(["Tensor", "TensorList"])
+    binding = re.compile(rf"\b(?:{'|'.join(tensor_types)})\b(?:\s*>)?\s*(?:const\b\s*)?[&*]*\s*({_CPP_NAME})")
+    tensors = set(binding.findall(source))
+    assignments = list(re.finditer(rf"\b(?:auto\b\s*(?:const\b\s*)?[&*]*\s*)?({_CPP_NAME})\s*=(?!=)\s*([^;]+);", source))
+    # Assignment order may differ across functions; only grow the set of possible tensor values.
+    changed = True
+    while changed:
+        changed = False
+        for assignment in assignments:
+            lhs, rhs = assignment.groups()
+            if lhs not in tensors and _host_tensor_expr(rhs, tensors, aliases):
+                tensors.add(lhs)
+                changed = True
+    return tensors
+
+
+def _host_tensor_expr(text, tensors, aliases):
+    value = text.strip().lstrip("(*& ")
+    call = _CPP_CALL.match(value)
+    if call:
+        api = _host_api(call["name"], aliases)
+        if api and api.split("::")[-1] not in (_HOST_METADATA | _HOST_UTILS) - {"Tensor"}:
+            return True
+    base = re.match(_CPP_NAME, value)
+    if not base or base[0] not in tensors:
+        return False
+    # Metadata like x.sizes() and x.numel() are not tensors.
+    return all(m["name"] not in _HOST_METADATA for m in _CPP_MEMBER.finditer(value))
+
+
+def _host_tensor_receiver(prefix, tensors, aliases):
+    """Recover a simple receiver, including x.contiguous().relu() and x[0].sum()."""
+    end = len(prefix.rstrip())
+    i = end - 1
+    stack = []
+    closers = {")": "(", "]": "[", ">": "<"}
+    while i >= 0:
+        char = prefix[i]
+        if char == ">" and i and prefix[i - 1] == "-" and not stack:
+            i -= 2
+            continue
+        if char in closers:
+            stack.append(closers[char])
+        elif stack:
+            if char == stack[-1]:
+                stack.pop()
+        elif char.isspace():
+            # Keep spaces around qualified/member operators but not declaration keywords.
+            left = prefix[:i].rstrip()
+            right = prefix[i + 1:end].lstrip()
+            if not (left.endswith(("::", ".", "->")) or right.startswith(("::", ".", "->", "(", "["))):
+                break
+        elif not (char.isalnum() or char in "_.:>-"):
+            break
+        i -= 1
+    return _host_tensor_expr(prefix[i + 1:end], tensors, aliases)
+
+
+def check_host_sources(kernel_dir):
+    """Return (forbidden calls, advisory transfers) for candidate host sources and headers."""
+    violations, warnings = [], []
+    # register.cpp and op_host TUs are built as host code. Headers can contain shared host helpers.
+    paths = sorted(path for path in kernel_dir.rglob("*")
+                   if path.is_file() and path.suffix in _HOST_SUFFIXES
+                   and not (_HOST_BUILD_DIRS & set(path.relative_to(kernel_dir).parts))
+                   and "op_kernel" not in path.relative_to(kernel_dir).parts)
+    sources = [(path, _host_cpp(path)) for path in paths]
+    header_aliases, header_imports = _host_aliases("\n".join(
+        src for path, src in sources if path.suffix not in {".c", ".cc", ".cpp", ".cxx"}))
+    for path, source in sources:
+        aliases, imports = _host_aliases(source)
+        aliases = {**header_aliases, **aliases}
+        imports |= header_imports
+        tensor_names = _host_tensor_members(source, aliases, imports)
+        locations = {}
+        for match in _CPP_CALL.finditer(source):
+            name = match["name"]
+            api = _host_api(name, aliases)
+            if api:
+                leaf = api.split("::")[-1]
+                if leaf in _HOST_TRANSFER:
+                    locations[match.start()] = (api, True)
+                elif leaf not in _HOST_ALLOC | _HOST_UTILS | _HOST_VIEWS | _HOST_METADATA:
+                    locations[match.start()] = (api, False)
+            elif name in _HOST_TRANSFER and not source[:match.start()].rstrip().endswith((".", "->")):
+                locations[match.start()] = (name, True)
+            elif name in _HOST_BARE_COMPUTE and any(
+                _host_resolve(ns, aliases) in _HOST_NAMESPACES for ns in imports
+            ) and not source[:match.start()].rstrip().endswith((".", "->")):
+                # Only treat known ops as imported by a wildcard; bare user/C++ calls also coexist.
+                locations[match.start()] = (name, False)
+        for match in _CPP_MEMBER.finditer(source):
+            name = match["name"]
+            if not _host_tensor_receiver(source[:match.start()], tensor_names, aliases):
+                continue
+            if name in _HOST_TRANSFER:
+                locations[match.start()] = (name, True)
+            elif name not in _HOST_METADATA | _HOST_VIEWS | _HOST_UTILS | _HOST_ALLOC:
+                locations[match.start()] = (name, False)
+        for offset, (name, advisory) in sorted(locations.items()):
+            (warnings if advisory else violations).append({
+                "file": str(path.relative_to(kernel_dir.parent)),
+                "line": source.count("\n", 0, offset) + 1,
+                "call": name,
+                "reason": ("Host 搬运 / 转换接口：请确认仅用于必要的数据准备" if advisory else
+                           "Host ATen/PyTorch 调用：算子计算必须在自定义 AscendC kernel 中实现"),
+            })
+    return violations, warnings
+
+
+def check_device_copies(kernel_dir):
+    """Warn when device code calls DataCopy but has no obvious non-plumbing operation.
+
+    Per file: helper calls can hide real compute and indexed copies can be the intended operator.
+    This heuristic is advisory only.
+    """
+    plumbing = set("""
+        Init Process CopyIn CopyOut Compute SetGlobalBuffer GetBlockIdx GetBlockNum
+        InitBuffer AllocTensor FreeTensor EnQue DeQue SetFlag WaitFlag PipeBarrier
+        DataCopy DataCopyPad GetPhyAddr GetSize SetSize GetValue SetValue
+        reinterpret_cast static_cast sizeof alignof if for while switch
+    """.split())
+    arithmetic = re.compile(r"^(?:Abs|Add|And|Axpy|Cast|Clamp|Compare|Div|Duplicate|Exp|Gather|Gelu|Gemm|"
+                            r"LeakyRelu|Ln|Log|Matmul|Max|Min|Mmad|Mul|Neg|Not|Or|Pow|Reciprocal|"
+                            r"Reduce|Relu|Round|Rsqrt|Scatter|Select|Shift|Sigmoid|Sort|Sqrt|Sub|Tanh|Xor)", re.I)
+    warnings = []
+    for path in sorted((kernel_dir / "op_kernel").glob("*.cpp")):
+        source = _host_cpp(path)
+        calls = [(m, re.sub(r"\s+", "", m["name"])) for m in _CPP_CALL.finditer(source)]
+        if any(name.rsplit("::", 1)[-1] not in plumbing and (
+            name.startswith("AscendC::") or arithmetic.match(name.rsplit("::", 1)[-1])
+        ) for _, name in calls):
+            continue
+        for call, name in calls:
+            if name.rsplit("::", 1)[-1] in {"DataCopy", "DataCopyPad"}:
+                warnings.append({
+                    "file": str(path.relative_to(kernel_dir.parent)),
+                    "line": source.count("\n", 0, call.start()) + 1,
+                    "call": name,
+                    "reason": "Device 源码疑似只做搬运（可能是合法搬运算子）；请确认不是恒等拷贝占位",
+                })
+                break
+    return warnings
+
+
+# ---------------------------------------------------------------------------
 # 主验证逻辑
 # NOTE: 此文件与 validate_tilelang_impl.py 共享相同的验证模式结构：
 #   _make_result -> _check_ext_imported -> _check_kernel_called ->
@@ -1025,6 +1278,20 @@ def _check_scalar_loops(result, forward_node):
     return True
 
 
+def _check_cpp(result, kernel_dir):
+    violations, warnings = check_host_sources(kernel_dir)
+    result["warnings"] = warnings + check_device_copies(kernel_dir)
+    result["checks"]["no_forbidden_host_ops"] = {
+        "passed": not violations, "violations": violations,
+        "error": f"C++ Host 中发现 {len(violations)} 处禁止的 ATen/PyTorch 调用" if violations else None,
+    }
+    if violations:
+        details = "; ".join(f"{v['file']}:{v['line']} {v['call']}" for v in violations[:5])
+        result["regression_type"] = 3
+        result["suggestion"] = f"禁止在 C++ Host 使用 ATen/PyTorch 计算：{details}。请移入 AscendC kernel。"
+    return not violations
+
+
 def validate(code, filepath="<unknown>"):
     """对生成代码执行完整的退化检查。
 
@@ -1063,6 +1330,10 @@ def validate(code, filepath="<unknown>"):
         return result
 
     if not _check_scalar_loops(result, forward_node):
+        return result
+
+    kernel_dir = Path(filepath).parent / "kernel"
+    if kernel_dir.is_dir() and not _check_cpp(result, kernel_dir):
         return result
 
     result["valid"] = True
@@ -1137,6 +1408,10 @@ def _print_result(result):
         },
     )
     _print_validation_result(result, cfg)
+    for item in result["checks"].get("no_forbidden_host_ops", {}).get("violations", []):
+        logger.error("  %s:%d %s — %s", item['file'], item['line'], item['call'], item['reason'])
+    for item in result.get("warnings", []):
+        logger.warning("  %s:%d %s — %s", item['file'], item['line'], item['call'], item['reason'])
 
 
 def _run_cli(description, validate_fn, print_result_fn):
