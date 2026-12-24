@@ -19,7 +19,7 @@ import time
 from aiohttp import ClientError, ClientSession
 from filelock import FileLock
 
-from trajevo.core.config import ROLES, Config, ConfigError
+from trajevo.core.config import ROLES, SOLVER_CLAUDE_ENV_DEFAULTS, Config, ConfigError
 from trajevo.core.fsutil import read_json, write_json
 from trajevo.core.process import detached_process, live_processes, process_alive, process_created, run, terminate_tree
 from trajevo.core.state import Store
@@ -280,7 +280,8 @@ class Deployment:
             if records.get(f"{role_name}/{run_id}") != token:
                 records[f"{role_name}/{run_id}"] = token
                 write_json(issued, records)
-        return {**role.options.get("env", {}), "ANTHROPIC_BASE_URL": base, "ANTHROPIC_API_KEY": token,
+        solver_defaults = dict(SOLVER_CLAUDE_ENV_DEFAULTS) if role_name == "solver" and role.harness == "claude-code" else {}
+        return {**solver_defaults, **role.options.get("env", {}), "ANTHROPIC_BASE_URL": base, "ANTHROPIC_API_KEY": token,
             "ANTHROPIC_MODEL": role.model, "ANTHROPIC_DEFAULT_SONNET_MODEL": role.model,
             "ANTHROPIC_DEFAULT_OPUS_MODEL": role.model, "ANTHROPIC_DEFAULT_HAIKU_MODEL": role.model,
             "OPENAI_BASE_URL": base + "/v1", "OPENAI_API_KEY": token,

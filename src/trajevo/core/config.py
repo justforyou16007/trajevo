@@ -37,6 +37,13 @@ class Endpoint(Settings):
 # The desk talks to the operator and plans; producers write tasks; the rest evaluate them. The
 # solver is the run's model: its tries are the data, and how often they pass is how hard a task is.
 ROLES = ("desk", "producer", "solver", "user", "judge")
+# Claude Code limits for solver runs; configs may override individual keys via roles.solver.options.env.
+SOLVER_CLAUDE_ENV_DEFAULTS = {
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "1000000",
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "262144",
+    "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT": "1",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "786432",
+}
 
 
 class Role(Settings):

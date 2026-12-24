@@ -39,7 +39,7 @@ from ascendc_sandbox import (
     lint_task_package,
 )
 from trajevo.agents.deployment import ASSETS, Deployment
-from trajevo.core.config import Config, ConfigError
+from trajevo.core.config import SOLVER_CLAUDE_ENV_DEFAULTS, Config, ConfigError
 from trajevo.core.fsutil import read_json, write_json
 from trajevo.core.state import Store
 from trajevo.data.gateway import wait_drained
@@ -355,12 +355,8 @@ class Harbor:
 
     def solver_env(self) -> dict[str, str]:
         role = self.config.role("solver")
-        window = (
-            {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(self.config.export.max_tokens)}
-            if role.harness == "claude-code"
-            else {}
-        )
-        return {**window, **role.options.get("env", {})}
+        defaults = dict(SOLVER_CLAUDE_ENV_DEFAULTS) if role.harness == "claude-code" else {}
+        return {**defaults, **role.options.get("env", {})}
 
     def model_endpoint(self, role_name: str, log_id: str) -> ModelEndpoint:
         role = self.config.role(role_name)
