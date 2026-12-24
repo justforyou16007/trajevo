@@ -37,11 +37,16 @@ class Call:
     streamed: bool = False
     kind: str = "agent"  # gateway kind: agent (the model being recorded) / sim (simulated user)
     model: str | None = None  # the model that served the call (as sent upstream)
+    parent_tool_use_id: str | None = None
+    ts: float | None = None
+    latency_s: float | None = None
+    status: int | None = None
     unsupported: tuple[str, ...] = ()  # content block types the internal shape cannot represent
 
 
 @dataclass
 class _Chain:
+    spawned: bool = False
     calls: list[Call] = field(default_factory=list)
 
 
@@ -56,6 +61,7 @@ class Segment:
     last_seq: int
     n_calls: int
     issues: tuple[str, ...] = ()  # reasons this segment must not be trained on
+    call_seqs: tuple[int, ...] = ()
     model: str | None = None  # the model that served the segment's final call
 
 
@@ -267,6 +273,8 @@ def load_calls(logs: LogPaths) -> list[Call]:
                 streamed=bool(entry.get("stream")),
                 kind=str(entry.get("kind") or "agent"),
                 model=(entry.get("request") or {}).get("model"),
+                parent_tool_use_id=entry.get("parent_tool_use_id") or (entry.get("request") or {}).get("parent_tool_use_id"),
+                ts=entry.get("ts"), latency_s=entry.get("latency_s"), status=entry.get("status"),
                 unsupported=_unsupported_blocks(entry),
             )
         )
@@ -361,14 +369,53 @@ def _group(kind: str) -> str:
     return "sim" if kind == "sim" else "agent"
 
 
+def agent_spawns(call: Call) -> list[dict]:
+    return [tc for tc in (call.response or {}).get("tool_calls") or []
+            if (tc.get("function") or {}).get("name", "").lower() in {"task", "agent", "spawn_agent"}]
+
+
+def spawn_prompt(tc: dict) -> str:
+    args = tc["function"].get("arguments")
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return ""
+    if isinstance(args, dict):
+        return str(args.get("prompt") or args.get("message") or args.get("p") or "").strip()
+    return ""
+
+
 def build_chains(calls: list[Call], markers: list[str]) -> list[_Chain]:
     chains: list[_Chain] = []
+    pending = []
+    summaries = []
     for call in calls:
-        candidates = [c for c in chains if _group(c.calls[0].kind) == _group(call.kind)]
+        # A fork can inherit the parent's full history. A fresh task instruction
+        # takes precedence over that shared prefix, even for tool-less children.
+        spawned = False
+        if pending and call.kind != "sim":
+            tail = text_of(call.messages[-1].get("content")).lower() if call.messages and call.messages[-1].get("role") == "user" else ""
+            for tc in pending:
+                prompt = spawn_prompt(tc)
+                if (call.parent_tool_use_id and call.parent_tool_use_id == tc.get("id")) or (prompt and prompt.lower() == tail.strip()):
+                    pending.remove(tc)
+                    spawned = True
+                    break
+        pending.extend(agent_spawns(call))
+        # Standalone summaries may preserve an old assistant message as well.
+        continuation = next((text for text in summaries if call.kind != "sim" and _contains_summary(call, [text])), None)
+        if continuation:
+            summaries.remove(continuation)
+        if call.kind != "sim" and is_compaction_call(call, markers):
+            summary = _summary_of(call)
+            if len(summary) >= MIN_SUMMARY_CHARS:
+                summaries.append(summary)
+        candidates = [] if spawned or continuation else [c for c in chains if _group(c.calls[0].kind) == _group(call.kind)]
         scored = [(_link_score(chain, call, markers), chain.calls[-1].seq, chain) for chain in candidates]
         best = max((s for s in scored if s[0] > 0), key=lambda s: (s[0], s[1]), default=None)
         if best is None:
-            target = _Chain()
+            target = _Chain(spawned=spawned)
             chains.append(target)
         else:
             target = best[2]
@@ -442,7 +489,10 @@ def segment_issues(chain: _Chain, final: Call, unparsed: re.Pattern[str] | None 
 
 
 def _summary_of(call: Call) -> str:
-    return _norm(text_of((call.response or {}).get("content")))[:200]
+    text = text_of((call.response or {}).get("content"))
+    # Some clients discard the analysis and the wrapper before reinjection.
+    summary = re.search(r"<summary>(.*?)</summary>", text, re.S | re.I)
+    return _norm(summary.group(1) if summary else text)[:200]
 
 
 def _confirmed_standalone(chains: list[_Chain], index: int, markers: list[str]) -> bool:
@@ -470,7 +520,14 @@ def build_segments(logs: LogPaths, compaction_markers: list[str],
     """The recording's segments. With `one_conversation` (a harness trial: one agent conversation,
     no compaction or subagents), only the last conversation is the trial; earlier ones were runs of it
     abandoned when a service failed."""
-    chains = build_chains(load_calls(logs), compaction_markers)
+    return segments_from_calls(load_calls(logs), compaction_markers, unparsed, one_conversation)
+
+
+def segments_from_calls(calls: list[Call], compaction_markers: list[str],
+                        unparsed: re.Pattern[str] | None = DEFAULT_UNPARSED, one_conversation: bool = False) -> list[Segment]:
+    chains = build_chains(calls, compaction_markers)
+    if one_conversation and any(is_compaction_call(c, compaction_markers) or agent_spawns(c) for c in calls):
+        one_conversation = False
     agent_chains = [index for index, chain in enumerate(chains) if chain.calls[0].kind != "sim" and _final_call(chain)]
     segments: list[Segment] = []
     summaries: list[str] = []
@@ -500,8 +557,11 @@ def build_segments(logs: LogPaths, compaction_markers: list[str],
             kind = AUX
         elif standalone:
             kind = COMPACTION
+        elif chain.spawned:
+            kind = SUBAGENT
         elif _contains_summary(first, summaries):
             kind = CONTINUATION
+            summaries.remove(next(text for text in summaries if _contains_summary(first, [text])))
         elif has_tools and not seen_main:
             kind = MAIN
             seen_main = True
@@ -523,6 +583,7 @@ def build_segments(logs: LogPaths, compaction_markers: list[str],
                 first_seq=first.seq,
                 last_seq=chain.calls[-1].seq,
                 n_calls=len(chain.calls),
+                call_seqs=tuple(c.seq for c in chain.calls),
                 issues=segment_issues(chain, final, unparsed),
                 model=final.model,
             )
