@@ -1,4 +1,4 @@
 [submodule "third_party/ProRL-Agent-Server"]
 	path = third_party/ProRL-Agent-Server
 	url = ssh://git@kwe-g.codehub.huawei.com:2222/l00613274/ProRL-Agent-Server.git
-	branch = feat/ascendc-rl-t2a-remote-ssh
+	branch = main
