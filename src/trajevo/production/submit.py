@@ -62,6 +62,10 @@ class Submission:
         self.trials = Trials(store, config, self.deployment)
         self.harbor = Harbor(store, config, self.deployment)
         self.harbor.retry_failed = True  # handing a task in again is the go-ahead to retry what was left unscored
+        # Several submissions can evaluate in one process (batch import): the gateway lock below is
+        # a blocking file lock held across awaits, so serialize those calls first or an event loop
+        # would deadlock on the second coroutine.
+        self._gateway_lock = asyncio.Lock()
 
     def redact(self, text: str) -> str:
         return redact(self.store.root, text, self.config)
@@ -349,8 +353,9 @@ class Submission:
 
     async def gateway(self) -> None:
         from filelock import FileLock
-        with FileLock(str(self.store.layout.lock("gateway")), timeout=300, is_singleton=True):
-            await self.deployment.gateway()
+        async with self._gateway_lock:
+            with FileLock(str(self.store.layout.lock("gateway")), timeout=300, is_singleton=True):
+                await self.deployment.gateway()
 
     def transcript(self, key: str, index: int, attempt: dict, loaded=None, track: str = "harbor",
                    role: str = "solver") -> dict:

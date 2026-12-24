@@ -22,7 +22,9 @@ What the solver agent receives vs. what the verifier holds:
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 import os
 import re
 import shlex
@@ -344,7 +346,16 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
                 except OSError:
                     stale = None
                     remove_tree(task)
-            os.replace(staging, task)
+            # Windows can briefly deny the directory rename while an indexer/antivirus scans the
+            # files just written into staging; retry the atomic swap instead of losing the batch.
+            for attempt in range(10):
+                try:
+                    os.replace(staging, task)
+                    break
+                except PermissionError:
+                    if attempt == 9:
+                        raise
+                    time.sleep(0.3 * (attempt + 1))
             if stale is not None and stale.exists():
                 remove_tree(stale)
     finally:
@@ -472,7 +483,7 @@ async def import_tasks(store, config: Config, direction: str, source: Path, imag
     workspace = store.workspace(direction) / "tasks"
     workspace.mkdir(parents=True, exist_ok=True)
     submission = Submission(store, config)
-    results = []
+    pending = []
     for operator in picked:
         if use_dag:
             op_dag = kernel_dag.extract_dag(
@@ -492,10 +503,20 @@ async def import_tasks(store, config: Config, direction: str, source: Path, imag
                 continue
         task = package(operator, workspace, image, ASSETS, config, project_root=project,
                        target_arch=arch, min_speedup=speedup_gate)
-        report = await submission.submit(direction, task)
-        results.append({"operator": operator.name, "type": operator.type,
-                        "status": report.get("status"), "revision": report.get("key"),
-                        "why": trouble(report)})
+        pending.append((operator, task))
+
+    async def submit_one(operator, task):
+        try:
+            report = await submission.submit(direction, task)
+        except Exception as exc:  # one broken task must not cancel the rest of the batch
+            report = {"status": "unscored", "key": None, "error": f"{type(exc).__name__}: {exc}"}
+        return {"operator": operator.name, "type": operator.type,
+                "status": report.get("status"), "revision": report.get("key"),
+                "why": trouble(report)}
+
+    # Every packaged operator is submitted at once; the run's `harbor` slots (concurrency) bound
+    # how many jobs actually hold containers, so queued tasks start as slots free up.
+    results = list(await asyncio.gather(*(submit_one(op, task) for op, task in pending)))
     return {"direction": direction, "from": str(source), "image": image,
             "target_arch": arch, "min_speedup": speedup_gate,
             "imported": len(results), "tasks": results,

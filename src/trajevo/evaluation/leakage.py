@@ -43,6 +43,17 @@ _OFFICE = {".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp"}
 _VCS_DIR = ".git"
 _IMAGES = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".tif", ".tiff"}
 MAX_TASK_TEXT_BYTES = 64 * 1024 * 1024
+# Some task packages hand the solver the verifier's own self-check scripts, so the agent optimizes
+# against the gate it is actually scored on. These files are public tooling, not answers; keep
+# them out of the private-content comparison that protects the hidden test suite.
+SHARED_VERIFIER_SCRIPTS = frozenset({
+    "tests/measure.py",
+    "tests/cases.py",
+    "tests/compare.py",
+    "tests/eval/evaluate_ascendc.sh",
+    "tests/eval/verification_ascendc.py",
+    "tests/eval/msprof_perf_summary.py",
+})
 
 
 
@@ -334,6 +345,8 @@ def _private_texts(task: Path, cfg: LeakageConfig, private_paths: Iterable[str] 
     for top in ("tests", "solution"):
         for rel, path, kind in walk_tree(task / top):
             name = f"{top}/{rel}"
+            if name in SHARED_VERIFIER_SCRIPTS:
+                continue
             if kind == FILE and not any(name == part or name.startswith(part.rstrip("/") + "/") for part in open_):
                 text, _ = file_text(path, cfg.max_text_file_bytes)
                 if text:

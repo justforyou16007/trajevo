@@ -288,7 +288,15 @@ def freeze(source: Path, parent: Path, name: Callable[[str], str]) -> tuple[str,
                 raise ConfigError(f"stored snapshot {destination.name} changed; do not reuse corrupted evidence")
             return content, destination
         try:
-            os.replace(temporary, destination)
+            # Windows can briefly deny the directory rename while an indexer scans the fresh copy.
+            for attempt in range(10):
+                try:
+                    os.replace(temporary, destination)
+                    break
+                except PermissionError:
+                    if attempt == 9:
+                        raise
+                    time.sleep(0.3 * (attempt + 1))
         except OSError:
             if not destination.exists():  # another submission froze the same content first
                 raise

@@ -234,6 +234,7 @@ class KernelSandbox:
         instruction_remote_path: str,
         *,
         runtime: Any,
+        instruction_bytes: int | None = None,
     ) -> tuple[str, dict[str, str]]:
         """Build the in-container CLI command and environment variables for `claude-code` or
         `codex`. Honours `runtime.gateway_url_override` when SSH reverse tunneling is active."""
@@ -254,8 +255,17 @@ class KernelSandbox:
             env.setdefault("ANTHROPIC_MODEL", endpoint.model_name)
             env.setdefault("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
             env.setdefault("DISABLE_TELEMETRY", "1")
+            # Linux caps a single argv string at MAX_ARG_STRLEN (128KiB). The large level4
+            # one-shot briefs can exceed that; point Claude at the uploaded prompt file instead
+            # of expanding it into the command line.
+            if instruction_bytes is not None and instruction_bytes > 120_000:
+                prompt_arg = shlex.quote(
+                    f"请先读取并严格执行 {instruction_remote_path} 中的完整任务说明，然后按要求完成算子实现。"
+                )
+            else:
+                prompt_arg = f'"$(cat {q_prompt})"'
             cmd = (
-                f'claude -p "$(cat {q_prompt})" '
+                f'claude -p {prompt_arg} '
                 f"--model {shlex.quote(endpoint.model_name)} "
                 "--dangerously-skip-permissions --output-format stream-json --verbose"
             )
@@ -325,7 +335,10 @@ class KernelSandbox:
         finally:
             tmp_prompt.unlink(missing_ok=True)
 
-        cmd, env = self._build_agent_command(model, remote_prompt, runtime=runtime)
+        cmd, env = self._build_agent_command(
+            model, remote_prompt, runtime=runtime,
+            instruction_bytes=len(task.instruction.encode("utf-8")),
+        )
         res = await runtime.exec(cmd, cwd=workdir, env=env, timeout_sec=effective_timeout)
         with suppress(Exception):
             await runtime.exec(f"rm -f {shlex.quote(remote_prompt)}", cwd=workdir, timeout_sec=30.0)
