@@ -237,6 +237,12 @@ def test_oneshot_packaging_stages_the_brief_and_the_precision_gate(tmp_path):
     assert marker["enabled"] is True and marker["soc_version"] == "Ascend910B2"
     for name in ("evaluate_ascendc.sh", "verification_ascendc.py", "msprof_perf_summary.py"):
         assert (task / "tests/eval" / name).is_file(), name
+    # Both the solver workspace and the verifier carry the same grad-aware accuracy script:
+    # the reference runs with autograd enabled, the candidate stays under no_grad.
+    for place in (task / "environment/81_ForeachNeg/eval", task / "tests/eval"):
+        script = (place / "verification_ascendc.py").read_text(encoding="utf-8")
+        assert "with torch.enable_grad():" in script
+        assert "with torch.no_grad():" in script
 
 
 def test_the_workspace_is_named_the_way_the_brief_tells_the_solver_to_name_it(tmp_path):

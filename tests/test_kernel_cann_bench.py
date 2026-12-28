@@ -276,14 +276,25 @@ def _make_fake_torch() -> types.ModuleType:
 
     torch.equal = equal
 
-    class NoGrad:
+    _grad_state = [True]
+
+    class _GradContext:
+        def __init__(self, enabled: bool):
+            self.enabled = enabled
+            self.previous = None
+
         def __enter__(self):
+            self.previous = _grad_state[0]
+            _grad_state[0] = self.enabled
             return self
 
         def __exit__(self, *exc):
+            _grad_state[0] = self.previous
             return False
 
-    torch.no_grad = NoGrad
+    torch.no_grad = lambda: _GradContext(False)
+    torch.enable_grad = lambda: _GradContext(True)
+    torch.is_grad_enabled = lambda: _grad_state[0]
 
     nn = types.ModuleType("torch.nn")
 
@@ -456,6 +467,37 @@ def test_measure_isolates_each_case_and_rejects_empty_only_suites(tmp_path, kern
     assert empty_report["proved"] == 0
 
 
+def test_measure_runs_reference_with_grad_and_candidate_without_grad(tmp_path, kernel_modules, monkeypatch):
+    """Gradient references compute their golden via autograd inside forward() and must not be
+    wrapped in no_grad; the candidate keeps the measured no_grad path."""
+    _, _, _, measure = kernel_modules
+    monkeypatch.setenv("TRAJEVO_DEVICE", "npu")
+
+    (tmp_path / "model.py").write_text(
+        "import torch, torch.nn as nn\n"
+        "class Model(nn.Module):\n"
+        "    def forward(self, x):\n"
+        "        if not torch.is_grad_enabled():\n"
+        "            raise RuntimeError('reference requires grad')\n"
+        "        return x * 2.0\n"
+        "def get_input_groups():\n"
+        "    return [[torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)]]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "model_new_ascendc.py").write_text(
+        "import torch, torch.nn as nn\n"
+        "class ModelNew(nn.Module):\n"
+        "    def forward(self, x):\n"
+        "        if torch.is_grad_enabled():\n"
+        "            raise RuntimeError('candidate must run under no_grad')\n"
+        "        return x * 2.0\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "prepared_cases.json").write_text('{"trajevo_range": "default"}\n', encoding="utf-8")
+    report = measure.judge(tmp_path, "10_Grad")
+    assert report["passed"] is True and report["failed"] == 0 and report["proved"] == 1
+
+
 def test_measure_isolates_candidate_exception_per_case_and_checks_device(tmp_path, kernel_modules, monkeypatch):
     _, _, _, measure = kernel_modules
     monkeypatch.setenv("TRAJEVO_DEVICE", "npu")
@@ -498,6 +540,48 @@ def test_measure_isolates_candidate_exception_per_case_and_checks_device(tmp_pat
     cpu_report = measure.judge(tmp_path, "10_AddOne")
     assert cpu_report["passed"] is False
     assert any("expected 'npu'" in r["why"] for r in cpu_report["results"])
+
+
+def test_skill_verify_runs_reference_with_grad_and_candidate_without_grad(
+    tmp_path, kernel_modules, monkeypatch, capsys
+):
+    """The solver self-test must mirror the verifier: reference with autograd enabled for
+    gradient operators, candidate under no_grad."""
+    import json
+
+    skill_script = (
+        KERNEL_RESOURCES.parent
+        / "skills/ascendc-testcase-design/scripts/verify_cannbench_precision.py"
+    )
+    spec = importlib.util.spec_from_file_location("verify_cannbench_precision_grad", skill_script)
+    assert spec and spec.loader
+    self_verify = importlib.util.module_from_spec(spec)
+    sys.modules["verify_cannbench_precision_grad"] = self_verify
+    spec.loader.exec_module(self_verify)
+    (tmp_path / "model.py").write_text(
+        "import torch, torch.nn as nn\n"
+        "class Model(nn.Module):\n"
+        "    def forward(self, x):\n"
+        "        if not torch.is_grad_enabled():\n"
+        "            raise RuntimeError('reference requires grad')\n"
+        "        return x * 2.0\n"
+        "def get_input_groups():\n"
+        "    return [[torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)]]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "model_new_ascendc.py").write_text(
+        "import torch, torch.nn as nn\n"
+        "class ModelNew(nn.Module):\n"
+        "    def forward(self, x):\n"
+        "        if torch.is_grad_enabled():\n"
+        "            raise RuntimeError('candidate must run under no_grad')\n"
+        "        return x * 2.0\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", ["verify_cannbench_precision.py", str(tmp_path), "--cpu"])
+    assert self_verify.main() == 0
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert report["passed"] is True and report["proved"] == 1
 
 
 def test_skill_verify_cannbench_precision_matches_strict_gate(tmp_path, kernel_modules, monkeypatch, capsys):

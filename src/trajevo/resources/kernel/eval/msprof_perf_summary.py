@@ -997,7 +997,7 @@ if _use_kwargs and _forward_sig is not None:
 
 
 def _one_iter():
-    with torch.no_grad():
+    with {iter_context}:
         if _use_kwargs:
             if _use_positional_fallback == 0:
                 _ = model(**_inputs_dict)
@@ -1038,6 +1038,9 @@ def _build_wrapper_script_content(cfg, model_file, cls_name, inputs_code):
         model_file=model_file,
         cls_name=cls_name,
         inputs_code=inputs_code,
+        # Gradient references compute their golden via autograd inside forward(); the
+        # candidate stays under no_grad like the verifier's measured path.
+        iter_context="torch.enable_grad()" if cfg.impl == "reference" else "torch.no_grad()",
     )
 
 

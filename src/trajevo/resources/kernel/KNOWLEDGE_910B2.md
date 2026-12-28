@@ -100,7 +100,7 @@ kernel/
 
 - SOC：`Ascend910B2`（脚本环境变量 `ASCENDC_SOC_VERSION`）。
 - CANN 包：`$ASCEND_HOME_PATH`（沙箱默认 /usr/local/Ascend/ascend-toolkit/latest）。
-- 验证：`bash <root>/.claude/skills/ascendc-translator/scripts/evaluate_ascendc.sh <op_dir>`（`ASCENDC_CLEAN_BUILD=1`、`ASCEND_RT_VISIBLE_DEVICES=<npu>`）。
+- 验证：`bash <root>/.claude/skills/ascendc-translator/scripts/evaluate_ascendc.sh <op_dir>`（`ASCENDC_CLEAN_BUILD=1`、`ASCEND_RT_VISIBLE_DEVICES=<npu>`）。自测脚本会在 `torch.enable_grad()` 下运行参考模型（梯度类算子的 `Model.forward` 可能内部调用 `backward()/autograd.grad()`），候选 `ModelNew` 仍在 `torch.no_grad()` 下运行；自行写参考对比脚本时同样照此处理。
 - 性能：performance 脚本（`ascendc-performance-analyzer`）：device=npu, warmup=5, repeats=50, seed=0；加速比 = torch 参考延迟 / ascendc 延迟。
 - model_new_ascendc.py 双路径加载：优先 `import <op>_ext`，失败则 load `kernel/build/<op>_ext*.so`。
 

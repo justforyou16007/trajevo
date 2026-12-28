@@ -1011,8 +1011,13 @@ def _execute_models(ref_model, cand_model, input_groups, device, per_case_inits=
         cand_inputs = _move_to_device(_clone_value(inputs), device)
         input_summaries.extend(_summarize_value(ref_inputs, f"inputs[{index}]"))
 
-        with torch.no_grad():
+        # The reference runs with autograd enabled: gradient operators (`*Grad` /
+        # `*Backward`) compute their golden via `requires_grad_(True)` + `backward()` /
+        # `torch.autograd.grad()` inside `Model.forward`. The candidate still runs under
+        # `torch.no_grad()`, matching the verifier's measured execution path.
+        with torch.enable_grad():
             ref_out = cur_ref(*ref_inputs)
+        with torch.no_grad():
             cand_out = cur_cand(*cand_inputs)
 
         if hasattr(cur_ref, "postprocess_output"):

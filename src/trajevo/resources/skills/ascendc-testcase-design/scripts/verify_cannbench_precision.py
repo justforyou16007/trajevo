@@ -5,7 +5,8 @@ Why this script is needed alongside `evaluate_ascendc.sh`:
 - Upstream `evaluate_ascendc.sh` compiles and installs `kernel/` and checks loose `allclose` with
   `matched_ratio >= 0.9` (which allows up to 10% of elements to exceed tolerance).
 - Final independent judging uses CANN Bench (arXiv:2607.20518 §3) strict gates on every case:
-  1. Reference `Model` and candidate `ModelNew` both execute on NPU at native dtype.
+  1. Reference `Model` (with autograd enabled, for gradient operators) and candidate `ModelNew`
+     (under `torch.no_grad()`) both execute on NPU at native dtype.
   2. Each case runs in an isolated `try` block; cases on which `Model` itself raises are skipped
      with a recorded drop reason, while any candidate failure fails the suite.
   3. Floating outputs require `mean(e) < tau` AND `max(e) < 10 * tau` where
@@ -225,7 +226,9 @@ def main() -> int:
             tag = f"case {idx}" if trial_idx == 0 else f"case {idx} (trial 2, +{delta})"
             try:
                 ref_model = ref_mod.Model(*_clone_to_device(case_init, device)).to(device).eval()
-                with torch.no_grad():
+                # Gradient operators' reference forward uses autograd (backward/autograd.grad),
+                # so the reference runs with grad enabled while the candidate stays under no_grad.
+                with torch.enable_grad():
                     ref_out = ref_model(*_clone_to_device(inputs, device))
                 if use_npu:
                     torch.npu.synchronize()

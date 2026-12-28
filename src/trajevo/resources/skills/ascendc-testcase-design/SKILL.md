@@ -73,6 +73,8 @@ description: "昇腾算子测试用例设计与自测验收技能（融合 tilel
    python3 "$SKILL_DIR/scripts/coverage_check.py" {output_dir}/model.py
 
    # 2) 在 NPU 上用参考 Model 预跑全部自构用例，确保零非法输入报错
+   #    梯度类算子的参考 Model.forward 内部可能调用 backward()/autograd.grad()，
+   #    参考模型需在 torch.enable_grad() 下运行（ModelNew 自测仍在 torch.no_grad() 下）。
    python3 -c "
    import sys, torch, torch_npu
    sys.path.insert(0, '{output_dir}')
@@ -83,7 +85,8 @@ description: "昇腾算子测试用例设计与自测验收技能（融合 tilel
    for i, g in enumerate(groups):
        args = [x.npu() if isinstance(x, torch.Tensor) else x for x in g]
        ini = [x.npu() if isinstance(x, torch.Tensor) else x for x in inits]
-       _ = m.Model(*ini).npu().eval()(*args)
+       with torch.enable_grad():
+           _ = m.Model(*ini).npu().eval()(*args)
    torch.npu.synchronize()
    print(f'Reference NPU sanity check passed on {len(groups)} cases')
    "

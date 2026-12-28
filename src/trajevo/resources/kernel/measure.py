@@ -216,6 +216,17 @@ def _is_normal_bench_case(case) -> bool:
     return not _has_non_finite_tensor(case.inputs)
 
 
+def _grad_enabled(fn):
+    """Wrap `fn` so it runs with autograd enabled even inside `_time_callable_ms`'s `no_grad`.
+
+    `torch.compile` references of gradient operators compute their result through
+    `backward()`/`autograd.grad()` inside `forward()` and fail without grad."""
+    def call(*args, **kwargs):
+        with torch.enable_grad():
+            return fn(*args, **kwargs)
+    return call
+
+
 def _time_callable_ms(fn, inputs_pool: list, device, warmup: int, iters: int) -> float:
     """Measure median execution time in milliseconds using a pre-allocated input clone pool
     (CANN Bench v2 S1 + P1): no `.clone()` happens inside the timed window, and each iteration
@@ -504,8 +515,10 @@ for block in blocks:
                     shared_cand = cand_cls().to(device).eval()
                 model = shared_cand
 
+        _grad_context = torch.enable_grad if block["impl"] == "reference" else torch.no_grad
+
         for w_idx in range(warmup):
-            with torch.no_grad():
+            with _grad_context():
                 model(*inputs_pool[w_idx % pool_size])
             _REAL_SYNC()
 
@@ -515,7 +528,7 @@ for block in blocks:
             end_ev = _REAL_EVENT()
             start_ev.record()
             try:
-                with torch.no_grad():
+                with _grad_context():
                     model(*inputs_pool[(warmup + r_idx) % pool_size])
             except Exception as exc:
                 timed_err = exc
@@ -733,7 +746,7 @@ def benchmark_speedup(
                 if shared_ref_compiled is None:
                     shared_ref_compiled = _compile_reference(reference_class().to(device).eval(), device)
                 compiled_ref = shared_ref_compiled
-            compile_ms = _time_callable_ms(compiled_ref, inputs_pool, device, warmup, iters)
+            compile_ms = _time_callable_ms(_grad_enabled(compiled_ref), inputs_pool, device, warmup, iters)
         except Exception as exc:
             baseline_errors.append(f"case {case.index}: {type(exc).__name__}: {exc}")
             case_timings.append({
@@ -917,9 +930,10 @@ def judge(work: Path, operator: str, non_compute: bool = False,
 
     for case in usable.cases:
         # Step 1: run reference in its own try — a reference failure on this case means the case
-        # is unusable, not that the candidate failed.
+        # is unusable, not that the candidate failed. Gradient operators' reference forward uses
+        # autograd (backward/autograd.grad), so the reference runs with grad enabled.
         try:
-            with torch.no_grad():
+            with torch.enable_grad():
                 if case.init_inputs:
                     ref_model = reference_class(*case_builder.on(case_builder.clone(case.init_inputs), device)).to(device).eval()
                 else:
@@ -971,7 +985,7 @@ def judge(work: Path, operator: str, non_compute: bool = False,
             ref2_ok = True
             expected2 = None
             try:
-                with torch.no_grad():
+                with torch.enable_grad():
                     ref2_inputs = case_builder.on(case_builder.clone(perturbed), device)
                     expected2 = ref_model(*ref2_inputs)
                     if hasattr(ref_model, "postprocess_output"):

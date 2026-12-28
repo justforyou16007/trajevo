@@ -215,7 +215,9 @@ def build(reference_cls, input_groups: list, init_groups: list, prepared_entries
     shared_model = None
     for case in wanted_cases(input_groups, init_groups, prepared_entries, operator):
         try:
-            with torch.no_grad():
+            # Reference models of gradient operators compute their golden via autograd inside
+            # forward(); keep grad enabled while validating that the reference can run.
+            with torch.enable_grad():
                 if case.init_inputs:
                     ref_model = reference_cls(*on(clone(case.init_inputs), device)).to(device).eval()
                 else:
