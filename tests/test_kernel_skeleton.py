@@ -60,6 +60,8 @@ class Model(nn.Module):
     assert "TORCH_LIBRARY_IMPL(npu, PrivateUse1, m)" in register_cpp
     assert "at::Tensor op_10_Relu(const at::Tensor &x);" in ops_h
     assert "EXEC_KERNEL_CMD(op_10_Relu_kernel," in host_cpp
+    # 1 input queue + 1 output queue, BUFFER_NUM=2 -> 4 buffers budgeted in tile sizing.
+    assert "int64_t _bufferCoefficient = _dtypeSize * 4;" in host_cpp
     assert "class KernelOp10Relu" in kernel_cpp
     assert "torch.ops.npu.op_10_Relu(x)" in model_new
     assert "torch.ops.load_library" in model_new
@@ -116,6 +118,8 @@ def get_init_inputs():
     assert "int64_t _causal_l = causal ? 1 : 0;" in host_cpp
     assert "float _eps_l = static_cast<float>(eps);" in host_cpp
     assert "GM_ADDR in0, GM_ADDR in1" in kernel_cpp and "GM_ADDR in2" in kernel_cpp
+    # 3 input queues + 1 output queue, BUFFER_NUM=2 -> 8 buffers budgeted in tile sizing.
+    assert "int64_t _bufferCoefficient = _dtypeSize * 8;" in host_cpp
     assert "torch.ops.npu.flash_attn_fused(q, k, v, mask, causal, self.eps, self.scale)" in model_new
 
     res = subprocess.run(

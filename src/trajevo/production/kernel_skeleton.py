@@ -897,6 +897,10 @@ namespace ascend_kernel {{
 def _render_op_host_cpp(sym: str, sig: _OpSig, ordered: list[_Param], cpp_args: str) -> str:
     tensors = [p for p in ordered if p.kind == "tensor"]
     tensor_lists = [p for p in ordered if p.kind == "tensor[]"]
+    # Must match `_render_op_kernel_cpp`: one input queue per tensor input (at least one) plus one
+    # output queue, each with `BUFFER_NUM = 2` buffers.
+    n_inputs = max(1, len(tensors))
+    buffer_slots = (n_inputs + 1) * 2
     unwired = [
         p for p in ordered
         if p.kind in ("tensor?", "int?", "float?", "str", "int[]", "int[]?", "tensor[]")
@@ -995,7 +999,7 @@ def _render_op_host_cpp(sym: str, sig: _OpSig, ordered: list[_Param], cpp_args: 
         "    int64_t _formerLength = _totalLengthCoreAlign;",
         "    int64_t _tailLength = _totalLength - _formerNum * _formerLength;",
         "",
-        "    int64_t _bufferCoefficient = _dtypeSize * 4;  // 请按实际 UB 缓冲规划调整",
+        f"    int64_t _bufferCoefficient = _dtypeSize * {buffer_slots};  // {n_inputs} 输入队列 + 1 输出队列 × BUFFER_NUM=2",
         "    if (_bufferCoefficient <= 0) { _bufferCoefficient = 1; }",
         "    int64_t _maxTileElements = static_cast<int64_t>(_ubSize) / _bufferCoefficient;",
         "    int64_t _alignElements = 32 / (_dtypeSize > 0 ? _dtypeSize : 1);",
