@@ -1,8 +1,9 @@
 # 算子生成：配置与使用
 
-这条分支让 solver 写昇腾 AscendC 算子，产出的是解题轨迹。和别的方向有三处不同，其余完全一样（同一个运行、同一套测评、同一份导出）：
+这条分支让 solver 写昇腾 AscendC 算子，产出经过验证的解题轨迹。
 
 - **采样前先做硬件架构筛选**。在给算子列表生成测试集和申请 NPU 沙箱之前，宿主机先从 `cannbot-skills/ops/npu-arch` 读取目标芯片（默认 `A2`，支持 `A2` / `A3` / `A5` 等）的硬件能力，调用 `judge` 模型逐题审查是否适配当前硬件架构、是否具备自定义 kernel 的加速价值，把不合适的题直接过滤掉并缓存到 `.trajevo/kernel_screen/<arch>/`。
+- **架构筛选后补齐算子等级**。导入时沿用数据中的 L1–L5 标签，缺级的题由 `judge` 按 CANN Bench 标准定级。等级随任务和训练数据导出。
 - **题不是新编算子，测试集在出题准备阶段拆为「公开集 + 私有集」并预置通用 `kernel/` 骨架**。算子本身来自 benchmark，准备任务（`trajevo import`）时默认将全部 prepared 用例放进 solver 环境（`kernel.private_case_ratio` 保留公开/私有拆分设置，默认 `0.0` 即私有集比例为 0、全部用例公开），并**按 `model.py` 自动预初始化 `<op_name>/` 通用工程骨架**（`CMakeLists.txt`、`setup.py`、`utils/torch_kernel_helper.h`、`ops.h`、`register.cpp`、`op_host/`、`op_kernel/`、`model_new_ascendc.py`），让采样 Agent 直接聚焦在算子设计与 kernel 实现上，而不是去翻 CANN 源码或重写构建脚本；同时按 CANN Bench（arXiv:2607.20518）的方法扩展 1D～5D 非对齐尾块 shape（自动保留 `chunk(k)` 等整除轴约束）与 7 类极端值域作为完整评测集，固化到 `.trajevo/kernel_cases/<op>/` 随算子复用；独立判分器在 **公开集 + 私有集** 上全量验收。
 - **环境由外部 provider 起**，起在有加速器的机器上，用 REST API 要、用 ssh 连。agent 就在里面干活，所以轨迹里记的是真实的编译与自测命令。
 - **判分结合退化检测、CANN Bench 精度闸与可配置的 `torch.compile` 加速比闸**：退化检测沿用上游 `validate_ascendc_impl.py`；数值比对在 NPU 上跑参考实现与候选 kernel，按每个 case 独立隔离执行，采用 cann-bench 对齐判定（整体 `MERE < τ` 且 `MARE < 10τ`，失败后按正常域/小值域/相消域兜底；NaN 位置一致、单侧 Inf 饱和到 dtype 最大有限值，拒绝空张量白送分）；全部用例算对后，在所有正常有限值用例上对比 `torch.compile(Model)` 测速，几何平均加速比需大于配置项 `kernel.min_speedup`（默认 `1.2`，支持在 `local.yaml` 中随时调整比例或设为 `0` 关闭，不触发配置指纹冲突，且对已有任务包立即生效；若 `torch.compile` 自身在全部正常用例上都不可用，则按基础设施故障 `exit 2` 处理，不冤枉 solver）。
@@ -37,6 +38,7 @@ kernel:
   dag_dedup_enabled: true       # 先在本地按参考 PyTorch 计算图 (DAG) 相似度快速去重，再送 LLM 筛选
   dag_similarity_threshold: 0.85 # DAG 相似度阈值（≥ 该值视为重复算子跳过，0 表示关闭）
   screen_enabled: true          # 采样前用 judge 模型结合 ops/npu-arch 筛选去重后的代表算子
+  screen_max_tokens: 2048       # 架构筛选和缺级补判各自的单次回复上限
   max_cases: 30                 # 每个算子的总测试用例上限（公开集 + 私有集合计）
   private_case_ratio: 0.0       # 私有集比例；默认 0.0 表示公开/私有拆分机制保留但全部用例放入公开集
   min_speedup: 1.2              # 判分器加速比门禁（相对 torch.compile 的几何平均加速比，0 表示关闭）
@@ -117,7 +119,7 @@ cat > plan.json <<'JSON'
 JSON
 trajevo plan ops-1 plan.json
 
-# 3. DAG 去重 + 架构筛选 + 取题并测评
+# 3. DAG 去重、架构筛选、补齐等级、打包并测评
 trajevo import ops-1 ops \
   --from /path/to/benchmark/NPUKernelBench/level0 \
   --only 10_Relu,13_Elu,3_LogicalNot \
@@ -125,10 +127,44 @@ trajevo import ops-1 ops \
   --dag-threshold 0.85 \
   --min-speedup 1.2
 # 环境镜像默认取 kernel.sandbox.image，也可以 --image 覆盖
-# 先只看去重和筛选清单不采样：加 --screen-only；跳过 LLM 筛选：--skip-screen；跳过 DAG 去重：--skip-dag-dedup
+# 仅预览筛选结果可加 --screen-only。跳过 DAG 去重可加 --skip-dag-dedup。
 ```
 
-`import` 先在宿主机本地解析每个算子的 PyTorch 参考代码提取计算图（DAG），按图结构相似度（默认阈值 `0.85`）毫秒级去重（重复算子记在 `filtered` 里、`category="dag_duplicate"`，不发任何 LLM 请求）；再把去重后的代表算子交给筛选 Agent 按目标架构（默认 `A2`）过滤掉架构不支持或无加速价值的算子（结论缓存在 `.trajevo/kernel_screen/<arch>/`）；最后对保留的算子逐道打包、提交、等判分。不给 `--only` 就取整个目录，`--limit N` 取前 N 道。
+`--only` 点名要导入的题，`--limit N` 取前 N 道。宿主机先按 PyTorch 参考实现的计算图（DAG）去重，默认相似度阈值为 `0.85`。重复题记入 `filtered`，类别为 `dag_duplicate`。接着，1.5 架构筛选剔除目标芯片不支持或缺少加速价值的题。只有保留的题才进入 **1.6 算子难度分级**，随后构造测试集、打包并提交。
+
+### 1.6 算子难度分级
+
+分级描述实现算子所需的计算与数据依赖复杂度。导入时统一写成 `L1`–`L5`，保留原等级，种子文件保持原样。比如 `level2`、`L2` 和数字 `2` 都代表 L2。`level0` 和普通目录名不提供等级。
+
+| 查找顺序 | 数据位置 | `level_source` |
+| --- | --- | --- |
+| 1 | `--levels-file` 指定的 JSON 或种子目录中的 `levels.json`，用完整算子名匹配 | `levels_file` |
+| 1 | 种子用例行顶层的 `level` 或 `difficulty`，包括参考代码引用的其他用例文件 | `cases` |
+| 1 | `<id>_<Name>.proto.yaml` 的 `difficulty`。整个目录只有一道题时也读取 `proto.yaml` | `proto` |
+| 2 | 种子目录下的 `level` 文本文件 | `marker` |
+| 3 | 当前目录或最近的等级目录，如 `level4` | `directory` |
+| 4 | 项目分级缓存，未命中时调用分级技能 | `skill` |
+
+同一道题的逐题标签必须一致。若用例写了 L2、转换报告写了 L3，导入会给出算子名和冲突值，避免覆盖已有标签。逐题标签优先于目录默认值。导入仍使用并排的 `.py` 和 `.json` 文件，原始 Season2 题目需先转换为该格式。
+
+**混合等级目录**可以用一份 `levels.json` 保存已知等级，未列出的题继续按上表查找。
+
+```json
+{"1_Exp": "L1", "101_ApplyRotaryPosEmb": "L2"}
+```
+
+若转换工具已经输出 `[{"seed":"1_Exp","level":"level1"}]` 格式的报告，可直接指定文件。
+
+```bash
+trajevo import ops-1 ops --from /path/to/seeds --levels-file /path/to/report.json
+```
+
+**补级与缓存**。宿主机将带行号的 PyTorch 源码、用例摘要交给 `judge`，按 [分级技能](../src/trajevo/resources/skills/operator-difficulty-grading/SKILL.md) 和 [60 道校准题](../src/trajevo/resources/skills/operator-difficulty-grading/references/anchors.md) 定级。`.trajevo/kernel_level/<op>.json` 保存等级、置信度、判据、证据和分级理由。源码、用例、提示内容或模型名变化会使缓存失效。返回等级越界、算子名不匹配、证据少于两条或调用失败时，导入在打包前停止，重跑可复用已成功的分级。
+
+**查看结果**。导入结果的 `tasks[]` 与任务包 `trajevo.json` 都含 `level` 和 `level_source`。题面和 `tests/task/level` 记录等级。导出的 `sft.jsonl`、`trajectories.jsonl`、`rollouts.jsonl` 带 `meta.level`，RL 任务索引带 `level`。模型实测通过率仍由 `meta.pass_rate` 记录，分级不会改变验收门槛或计数规则。
+
+- `--screen-only` 在 1.5 后返回筛选清单，不分级、不提交。
+- `--skip-screen` 或 `kernel.screen_enabled: false` 跳过架构筛选，正式导入仍会补齐缺失等级。
 
 ### 怎么比对，由用例数据说了算
 
@@ -169,101 +205,54 @@ benchmark 自带的 1009 个算子都没有声明 `type`，所以全部按容差
 
 ## 4. 完整数据生成流程图（端到端复现参考）
 
-整套流程拆为两张横向流程图：**图 1（端到端流水线与宿主机重试）** 展示从种子导入到 SFT 导出的跨机器流转，**图 2（沙箱 A 内部双层编排与 A/D 类修复回环）** 展示 Agent 采样内部的详细迭代路径；紧随其后的明细表列出每个节点的精确文件与命令，照图和表即可完整复现。
+图 1 单独展示宿主机的选题和分级，图 2 说明任务如何经过两个沙箱进入导出，图 3 展开采样时的自测过程。下表按节点编号列出对应的模块和文件。
 
-### 图 1：端到端数据生成流水线
+### 图 1　宿主机导入与难度分级
 
 ```mermaid
-flowchart LR
-    subgraph S1["阶段一：宿主机去重、架构筛选与出题准备 (trajevo import)"]
-        direction LR
-        A1["1. 校验种子算子<br/>&lt;id&gt;_&lt;Op&gt;.py + .json"]
-        A1D["1.2 本地 PyTorch DAG 去重<br/>kernel_dag (相似度 ≥0.85)"]
-        A1S["1.5 架构筛选 Agent<br/>ops/npu-arch (默认 A2)"]
-        A2["2. 拆分公开/私有集<br/>public(=prepared≤30，ratio=0) + private"]
-        A3["3. 打包任务<br/>tasks/&lt;op&gt;/ (+ speedup.json)"]
-        A1 -->|"Operator元信息"| A1D -->|"唯一代表"| A1S -->|"keep=true"| A2 -->|"suite_dir + manifest"| A3
-        A1D -.->|"dag_duplicate"| R_FLT["跳过采样"]
-        A1S -.->|"keep=false：记 filtered"| R_FLT
-    end
-
-    subgraph S2["阶段二：宿主机调度与防放水 (submit.py)"]
-        direction LR
-        B1["4. 快照 &amp; 防泄漏<br/>check_task()"]
-        B2["5. Harbor 并发队列<br/>slots/harbor"]
-        B3["6. 空操作门禁<br/>nop 试次"]
-        B1 -->|"通过"| B2 -->|"启动 nop"| B3
-    end
-
-    subgraph S3["阶段三：远端 NPU 沙箱 A (单会话采样)"]
-        direction LR
-        C1["7. 初始化沙箱 A<br/>清工作区 + 装 CC + 挂 .cannbot/ 本地文档"]
-        C2["8. 单主会话按需读文档开发<br/>(零子代理/零Hook，详见图 2)"]
-        C3["9. 收集纯源码 &amp; 销毁 A<br/>model_new_ascendc.py + kernel/"]
-        C1 -->|"工作区就绪"| C2 -->|"纯源码"| C3
-    end
-
-    subgraph S4["阶段四：远端 NPU 沙箱 B (独立判分)"]
-        direction LR
-        D1["10. 启动干净沙箱 B<br/>传 tests/ + 纯源码"]
-        D2["11. 第一闸：AST 退化检测<br/>validate_ascendc_impl.py"]
-        D3["12. 第二/三闸：重编译 + 精度 + 加速比<br/>measure.py (全量精度 + &gt;1.2x torch.compile)"]
-        D4["13. 写 reward &amp; 销毁 B<br/>reward.json / exit 2"]
-        D1 --> D2
-        D2 -->|"exit 0"| D3 -->|"JSON 报告"| D4
-        D2 -->|"非 0：直接 0 分"| D4
-    end
-
-    subgraph S5["阶段五：宿主机入库与导出"]
-        direction LR
-        E1["14. 重建主/子轨迹 &amp; 质检<br/>main + subagent → ledger"]
-        E2["15. 导出 SFT 数据集<br/>sft.jsonl / trajectories.jsonl"]
-        E1 -->|"accepted"| E2
-    end
-
-    A3 -->|"tasks/&lt;op&gt;/"| B1
-    B3 -->|"nop=0 通过"| C1
-    B3 -.->|"nop=1 放水：直接 reject"| R0["拒绝任务"]
-    C3 -->|"artifacts 源码"| D1
-    D4 -->|"reward=1 + 网关日志"| E1
-    D4 -.->|"reward=0：记 rejected"| R1["不导出"]
-    D4 -.->|"exit 2 基础设施故障：retrying() 重试"| B2
+flowchart TD
+    A["1 校验种子文件<br/>参考实现和用例"] --> B["1.2 本地 DAG 去重"]
+    B -->|代表算子| C{"1.5 目标架构适配<br/>且有加速价值？"}
+    B -.->|重复| F["记录到 filtered"]
+    C -->|否| F
+    C -->|是| D{"1.6 已有有效等级？"}
+    D -->|有| E["沿用数据等级"]
+    D -->|无| G{"命中分级缓存？"}
+    G -->|否| H["judge 按技能定级<br/>校验并缓存证据"]
+    G -->|是| I["读取缓存等级"]
+    E --> J["2 构造测试集<br/>按配置拆分公开和私有用例"]
+    I --> J
+    H --> J
+    J --> K["3 打包任务<br/>写入等级和来源"]
 ```
 
-### 图 2：沙箱 A 内部单主会话分级读文档与修复回环
+### 图 2　调度、独立判分与导出
 
 ```mermaid
-flowchart LR
-    L0["极简 CLAUDE.md<br/>角色 + 入口路径 + 目标目录"]
-    L1["Read 一级工作流文档<br/>.cannbot/docs/ascendc-dev-workflow/SKILL.md"]
-    P0["Phase 0/1<br/>探测芯片 + 初始化 output_dir/kernel/"]
+flowchart TD
+    A["4 快照与防泄漏检查"] --> B["5 等待并发槽位"]
+    B --> C{"6 空交付得 0 分？"}
+    C -->|否| R["拒绝任务"]
+    C -->|是| D["7–9 沙箱 A<br/>开发、自测和回收源码"]
+    D --> E["10–12 沙箱 B<br/>检查产物、防退化、重编译<br/>全量精度与加速比验证"]
+    E --> F{"13 释放沙箱 B<br/>读取判分结果"}
+    F -->|基础设施故障| T["按配置重试失败阶段"]
+    F -->|0 分| X["记录失败"]
+    F -->|1 分| G["14 重建轨迹、质检与入账"]
+    G -->|通过| H["15 导出训练数据<br/>meta.level 和 meta.pass_rate"]
+```
 
-    subgraph P2["Phase 2：按需读二级分支文档与 .cannbot/skills/ 手册"]
-        direction LR
-        P2S["分支 A：简单算子<br/>Read simple-op-path.md → 直写 AscendC"]
-        P2C["分支 B：复杂算子<br/>Read tilelang-path.md → TileLang + 泛化转译"]
-        P2C -.->|"TileLang 失败重修 / 调优"| P2C
-    end
+### 图 3　沙箱 A 内的单会话开发与自测
 
-    subgraph P3["Phase 3：三重本地验证与排障闭环 (无 Hook)"]
-        direction LR
-        P3G["编写 / 修改 kernel/ &amp; model_new_ascendc.py"]
-        G1["1. AST 防退化<br/>eval/validate_ascendc_impl.py"]
-        G2["2. 编译与初验<br/>.cannbot/skills/.../evaluate_ascendc.sh"]
-        G3["3. CANN Bench 精度闸<br/>eval/evaluate_ascendc.sh"]
-        P3G --> G1 -->|"通过"| G2 -->|"通过"| G3
-        G1 -.->|"A 类退化 → 修复"| P3G
-        G2 -.->|"A/D 类 → Read debug-and-perf-loop.md"| P3G
-        G3 -.->|"D 类超标 → Read 精度排障手册"| P3G
-    end
-
-    P4["Phase 4<br/>msprof --quick → performance.json + 同步源码至根目录"]
-
-    L0 --> L1 --> P0
-    P0 -->|"Index/Gather/Scatter 等"| P2S --> P3G
-    P0 -->|"Elementwise/Norm/MatMul 等"| P2C --> P3G
-    G3 -->|"全部通过"| P4
-    P4 -.->|"加速比不足 → Read ascendc-perf-optimize 优化并复验"| P3G
+```mermaid
+flowchart TD
+    A["读取题面、公开用例<br/>和工程骨架"] --> B["实现 AscendC 算子"]
+    B --> C{"编译探针通过？<br/>build_probe.py"}
+    C -->|是| E{"公开用例自测通过？"}
+    C -->|否| F["根据报错修复源码"]
+    E -->|否| F
+    F --> C
+    E -->|是| G["交付源码<br/>model_new_ascendc.py<br/>和 kernel/"]
 ```
 
 ### 各阶段输入、动作与传输明细（复现清单）
@@ -273,6 +262,7 @@ flowchart LR
 | **1. 校验种子** | `kernel.operators()` 检查 `<id>_<Op>.py` 与 `.json` 成对存在、校验引用文件名不缺失、读取顶层 `type`（`compute` / `non_compute`） | `Operator` 元信息与种子文件路径 |
 | **1.2 DAG 去重** | `kernel_dag.dedup_operators()` 本地 AST 提取 PyTorch 参考计算图，归一化等价写法并按图结构相似度（默认 `≥0.85`）毫秒级聚类去重，重复项不发 LLM 请求 | 唯一计算图代表算子 + `dag_duplicate` 清单 |
 | **1.5 架构筛选** | `kernel_screen.screen_operators()` 从 `cannbot-skills/ops/npu-arch` 读取目标芯片（默认 `A2`）规格，结合 `model.py` 与用例摘要调用 `judge` 模型筛除不支持或无加速价值的算子，结果缓存至 `.trajevo/kernel_screen/<arch>/` | 保留算子列表 + `filtered` 过滤清单 |
+| **1.6 算子难度分级** | `kernel_level.assign_levels()` 沿用已有等级，缺级时优先复用缓存，再由 `judge` 按分级技能补齐 | `Operator.level` 和 `level_source` |
 | **2. 构造测试集** | `kernel_cases.py` 按 CANN Bench 2 的 7 类用途（`hotspot`/`shape`/`tail`/`dtype`/`attribute`/`boundary`/`throughput`）构造全量集（上限 30 条，保底大 shape 吞吐、7 类值域与非 512B 对齐尾块），再按 `kernel.private_case_ratio` 拆分公开/私有（默认 `0.0` 即全部公开），按 `seed_digest` 缓存至 `.trajevo/kernel_cases/<op>/` | `suite_dir`（含公开集与全量集）+ `manifest` |
 | **3. 打包任务** | `kernel.package()` 生成 `task.toml`、`instruction.md`、`environment/`（`model.py` + 公开集 + `eval/{evaluate_ascendc.sh,verification_ascendc.py,msprof_perf_summary.py,validate_ascendc_impl.py}`）与 `tests/`（完整参考 + `prepared_cases.json` + `speedup.json` + 判分脚本） | 任务目录 `tasks/<op>/` |
 | **4～6. 调度与门禁** | `submit.py` 快照任务并跑 `check_task()`（跳过参考解与同运行查重），启动宿主机进程版录屏网关（`gateway_process: true`），经 `slots/harbor` 排队；先跑 `nop` 空操作验证（跳过采样容器，直接用空产物起验证容器确认必得 0 分），再启动 `solver-001`；基础设施报错触发 `retrying()` 重试 | 宿主机网关地址 + `RuntimeConfig` + 任务包 |

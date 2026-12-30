@@ -183,10 +183,12 @@ def collect(store: Store, config: Config, final: bool = False) -> tuple[list[dic
             rejected["outside the model's pass-rate band"] += 1
             continue
         found = item.get("difficulty") or {}
+        level = (item.get("imported") or {}).get("level")
         common = {"task": key, "direction": item["direction"], "track": item["track"], "environment": item.get("environment"),
                   "assignment": item.get("assignment"), "parent": store.assignments().get(item.get("assignment"), {}).get("parent"),
                   **({"reused": item["reused"]} if item.get("reused") else {}),
                   "counted": not item.get("uncounted"),
+                  **({"level": level} if level else {}),
                   **({"pass_rate": found["pass_rate"]} if found.get("pass_rate") is not None else {}),
                   "reasoning_effort": item.get("reasoning_effort")}  # none: the model's default
         for index, attempt in enumerate(item.get("attempts", [])):
@@ -375,7 +377,9 @@ def rl_data(store: Store, config: Config, keys: list[str], good: set[str] | None
     for key in keys:
         item = store.submission(key) or {}
         found = item.get("difficulty") or {}
+        level = (item.get("imported") or {}).get("level")
         tasks.append({"task": key, "path": f"tasks/{key}", "direction": item.get("direction"), "track": item.get("track"),
+                      **({"level": level} if level else {}),
                       "model": found.get("model"), "tries": found.get("tries"), "passed": found.get("passed"),
                       "pass_rate": found.get("pass_rate")})
         for index, attempt in enumerate(item.get("attempts") or []):

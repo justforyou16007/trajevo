@@ -104,15 +104,17 @@ def parser() -> argparse.ArgumentParser:
                                       "defaults to kernel.sandbox.image")
     bring.add_argument("--only", help="comma-separated operator names, instead of the whole directory")
     bring.add_argument("--limit", type=int, help="take only the first N problems")
+    bring.add_argument("--levels-file", type=Path,
+                       help="existing operator levels as a JSON mapping or seed/level report (default: levels.json in --from)")
     bring.add_argument("--arch", help="target Ascend NPU architecture for pre-screening and instructions "
                                      "(e.g. A2, A3, A5, Ascend910B3); defaults to kernel.target_arch (A2)")
     bring.add_argument("--min-speedup", dest="min_speedup", type=float,
                        help="minimum geomean speedup over torch.compile required in the verifier "
                             "(default: kernel.min_speedup = 1.2; set 0 to disable)")
     bring.add_argument("--screen-only", dest="screen_only", action="store_true",
-                       help="only run DAG dedup + hardware-architecture screening and print kept/filtered operators")
+                       help="only run DAG dedup + architecture screening, without grading or submitting tasks")
     bring.add_argument("--skip-screen", dest="skip_screen", action="store_true",
-                       help="skip LLM hardware-architecture screening for this import")
+                       help="skip architecture screening only (missing levels still use the judge)")
     bring.add_argument("--dag-threshold", dest="dag_threshold", type=float,
                        help="PyTorch reference DAG similarity threshold in [0, 1] for pre-LLM deduplication "
                             "(default: kernel.dag_similarity_threshold = 0.85; set 0 to disable)")
@@ -629,6 +631,7 @@ async def dispatch(args: argparse.Namespace) -> dict | int:
                                   args.image, only, args.limit,
                                   target_arch=args.arch, min_speedup=args.min_speedup,
                                   screen_only=args.screen_only, skip_screen=args.skip_screen,
+                                  levels_file=args.levels_file.expanduser() if args.levels_file else None,
                                   dag_threshold=args.dag_threshold, skip_dag_dedup=args.skip_dag_dedup)
     if args.command == "wiki":
         return wiki_command(args, config, project)

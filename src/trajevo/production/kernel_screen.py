@@ -202,7 +202,7 @@ def load_arch_spec(arch: str, resources: Path, skills_dir: str | None = None) ->
     return "\n\n".join(parts)
 
 
-def summarize_cases(cases_path: Path) -> str:
+def summarize_cases(cases_path: Path, *, include_attrs: bool = False) -> str:
     """Compact summary of an operator's seed `.json` cases (dtypes, ranks, shapes, sample rows)."""
     dtypes: set[str] = set()
     ranks: set[int] = set()
@@ -231,6 +231,8 @@ def summarize_cases(cases_path: Path) -> str:
                     if isinstance(shape, list):
                         ranks.add(len(shape))
                         shapes.append(f"{inp.get('name', 'x')}:{dt or ''}{shape}")
+                    elif include_attrs and "value" in inp:
+                        shapes.append(f"{inp.get('name', 'attr')}={str(inp['value'])[:100]}")
                 if len(samples) < CASES_SAMPLE_LIMIT and shapes:
                     samples.append(", ".join(shapes))
     header = (
@@ -296,7 +298,7 @@ def build_user_prompt(operator: Operator, arch_spec: str, min_speedup: float) ->
     )
 
 
-def _resolve_model_call(config: Config, deployment: Deployment | None, call_id: str) -> tuple[str, dict[str, str], str]:
+def resolve_model_call(config: Config, deployment: Deployment | None, call_id: str) -> tuple[str, dict[str, str], str]:
     """Resolve `(messages_url, headers, model)` for the `judge` role.
 
     When a gateway deployment is provided and already running, route through it; otherwise call the
@@ -329,6 +331,20 @@ def _resolve_model_call(config: Config, deployment: Deployment | None, call_id: 
         if endpoint.auth_header in ("both", "x-api-key"):
             headers["x-api-key"] = secret
     return url, headers, model
+
+
+async def judge_message(url: str, headers: dict[str, str], body: dict) -> tuple[str, bool]:
+    """Host-side judge transport shared by architecture screening and difficulty grading."""
+    async with ClientSession(timeout=ClientTimeout(total=TIMEOUT_S), trust_env=True) as client:
+        async with client.post(url, json=body, headers=headers) as response:
+            payload = await response.json(content_type=None)
+            if response.status != 200:
+                raise ClientError(f"HTTP {response.status}: {str(payload)[:300]}")
+    if not isinstance(payload, dict) or not isinstance(payload.get("content"), list):
+        raise ValueError("missing judge message content")
+    text = "".join(block["text"] for block in payload["content"]
+                   if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str))
+    return text, payload.get("stop_reason") == "max_tokens"
 
 
 async def screen_operator(
@@ -365,7 +381,7 @@ async def screen_operator(
         if hit := _read_cached():
             return hit
 
-        url, headers, model = _resolve_model_call(config, deployment, f"kernel-screen-{family}-{operator.name}")
+        url, headers, model = resolve_model_call(config, deployment, f"kernel-screen-{family}-{operator.name}")
         body = {
             "model": model,
             "max_tokens": config.kernel.screen_max_tokens,
@@ -375,18 +391,13 @@ async def screen_operator(
         verdict: dict = {"graded": False, "keep": False, "category": "error", "reason": "no response"}
         for _ in range(2):
             try:
-                async with ClientSession(timeout=ClientTimeout(total=TIMEOUT_S), trust_env=True) as client:
-                    async with client.post(url, json=body, headers=headers) as response:
-                        payload = await response.json(content_type=None)
-                        if response.status != 200:
-                            raise ClientError(f"HTTP {response.status}: {str(payload)[:300]}")
+                text, truncated = await judge_message(url, headers, body)
             except (ClientError, OSError, asyncio.TimeoutError, ValueError) as exc:
                 verdict = {"graded": False, "keep": False, "category": "error",
                            "reason": f"{type(exc).__name__}: {exc}"}
                 break
-            text = "".join(block.get("text", "") for block in payload.get("content", []) if block.get("type") == "text")
             verdict = parse_verdict(text)
-            if verdict["graded"] or payload.get("stop_reason") != "max_tokens":
+            if verdict["graded"] or not truncated:
                 break
             body = {
                 **body,

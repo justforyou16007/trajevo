@@ -120,10 +120,24 @@ async def _start_mock_judge(handler):
 
 async def test_import_screens_with_agent_caches_and_filters(tmp_path, monkeypatch):
     calls: list[str] = []
+    grades: list[str] = []
 
     async def judge_handler(request: web.Request):
         body = await request.json()
         user_text = body["messages"][-1]["content"]
+        if "operator-difficulty-grading" in body["system"]:
+            assert "校准锚点：CANN Bench Season2" in body["system"]
+            assert "torch.relu(x)" in user_text and "float16[16, 16]" in user_text
+            grades.append(user_text.splitlines()[0])
+            reply = {
+                "operator": "10_Relu", "level": "L1", "category": "Elementwise", "confidence": "high",
+                "alternative_level": None, "matched_signatures": ["L1: unary pointwise activation"],
+                "evidence": [{"source": "10_Relu.py:3", "fact": "torch.relu(x)"},
+                             {"source": "10_Relu.json:inputs", "fact": "one float16 tensor"}],
+                "label_conflict": "none", "boundary_notes": "Similar to exp, no reduction",
+                "rationale": "Each element is processed independently.",
+            }
+            return web.json_response({"content": [{"type": "text", "text": json.dumps(reply)}]})
         calls.append(user_text)
         if "Name: 11_Fp8Matmul" in user_text:
             reply = {"keep": False, "category": "arch_unsupported", "reason": "Atlas A2 (DAV_2201) does not support FP8."}
@@ -162,15 +176,40 @@ async def test_import_screens_with_agent_caches_and_filters(tmp_path, monkeypatc
             "12_ViewOnly": "no_kernel_value",
         }
         assert handed == []
-        assert len(calls) == 3
+        assert len(calls) == 3 and not grades
 
-        # Second call: full import reuses the cache (0 new judge calls) and only submits 10_Relu.
+        # Only the retained operator is graded, after reusing the architecture verdicts.
         res = await kernel.import_tasks(store, settings_, "ops", bench, "cann:8")
         assert len(calls) == 3
+        assert grades == ["operator: 10_Relu"]
         assert handed == ["10_Relu"]
         assert res["imported"] == 1
         assert len(res["filtered"]) == 2
         assert all(item["cached"] for item in res["filtered"])
+        assert res["tasks"][0]["level"] == "L1" and res["tasks"][0]["level_source"] == "skill"
+        task = store.workspace("ops") / "tasks/10_Relu"
+        assert kernel.imported(task)["level"] == "L1"
+        assert (task / "tests/task/level").read_text().strip() == "L1"
+        assert "level=L1, op=10_Relu" in (task / "instruction.md").read_text(encoding="utf-8")
+        saved = tmp_path / ".trajevo/kernel_level/10_Relu.json"
+        assert len(json.loads(saved.read_text(encoding="utf-8"))["evidence"]) == 2
+
+        # Skipping architecture screening does not bypass grading. Same content hits the cache.
+        async def repeat():
+            result = await kernel.import_tasks(store, settings_, "ops", bench, "cann:8",
+                                               only=["10_Relu"], skip_screen=True)
+            return result["tasks"][0]
+
+        assert (await repeat())["level"] == "L1"
+        assert len(grades) == 1
+        with (bench / "10_Relu.py").open("a", encoding="utf-8") as f:
+            f.write("# updated reference\n")
+        assert (await repeat())["level"] == "L1"
+        assert len(grades) == 2
+        (bench / "levels.json").write_text('{"10_Relu": "level2"}', encoding="utf-8")
+        declared = await repeat()
+        assert declared["level"] == "L2" and declared["level_source"] == "levels_file"
+        assert len(grades) == 2
     finally:
         await runner.cleanup()
 
@@ -917,7 +956,7 @@ async def test_dag_dedup_persists_across_import_batches_runs_and_single_op_impor
             encoding="utf-8",
         )
         (root / f"{name}.json").write_text(
-            json.dumps({"inputs": [{"name": "x", "type": "tensor", "dtype": "float16", "shape": [16]}]}) + "\n",
+            json.dumps({"level": "L1", "inputs": [{"name": "x", "type": "tensor", "dtype": "float16", "shape": [16]}]}) + "\n",
             encoding="utf-8",
         )
 
