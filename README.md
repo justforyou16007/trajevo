@@ -6,11 +6,30 @@
 
 产出有两条线，按数据要教的能力选择：
 - **自建 harness 线**（练特定领域的工具调用：选对工具、参数准确、链式依赖、先查再改、报错恢复、守政策、向客户澄清）：解题 agent 只有系统提示和业务工具，没有终端、文件，长上下文也不压缩，所以题目难在工具怎么用，并且在一段对话内能完成。环境是出题会话写的 MCP 工具服务加业务状态，在运行的测评容器里执行。
-- **昇腾 AscendC 算子生成线（本分支核心，详见 [docs/kernel.md](docs/kernel.md)）**：零 Harbor、宿主机零 Docker 依赖，基于 `ProRL-Agent-Server` (`polar.runtime`) + 独立包 [packages/ascendc-sandbox](packages/ascendc-sandbox/README.md) 实现本地 PyTorch DAG 去重、硬件架构筛选、单主会话分级文档采样、产物归档与 5 闸独立验证（含 `>1.2x torch.compile` 加速比门禁），并与 RL 训练无缝共用同一套沙箱。
+- **昇腾 AscendC 算子生成线**使用 `ProRL-Agent-Server` 和 [ascendc-sandbox](packages/ascendc-sandbox/README.md) 采样、归档并独立验证算子，默认要求加速比超过 `torch.compile` 的 1.2 倍。远程 NPU 模式下宿主机无需 Docker 或 Harbor，RL 训练可复用同一套沙箱。
+
+### 算子导入与难度分级
+
+`trajevo import` 在 **1.5 架构筛选之后、构造测试集之前**补齐 L1–L5 等级。已有分级的题沿用原等级，只有缺级且未命中缓存的题才会调用 `judge` 执行 [算子难度分级技能](src/trajevo/resources/skills/operator-difficulty-grading/SKILL.md)。
+
+```mermaid
+flowchart TD
+    A["1.2 本地 DAG 去重"] --> B["1.5 架构筛选"]
+    B -->|保留| C{"1.6 已有等级？"}
+    C -->|有| D["沿用原等级"]
+    C -->|无| E["查缓存，缺失时按技能补级"]
+    D --> F["构造测试集并打包"]
+    E --> F
+    F --> G["采样、独立验证和导出"]
+```
+
+混合题集可用 `--levels-file` 指定转换报告。导入结果含 `level` 和 `level_source`，导出的 `meta.level` 记录算子复杂度，`meta.pass_rate` 记录模型通过率。标签来源、缓存和命令示例见 [算子导入指南](docs/kernel.md#16-算子难度分级)。
+
+### 文档导航
 
 | 文档 | 内容 |
 | --- | --- |
-| **[docs/kernel.md](docs/kernel.md)** | **昇腾 AscendC 算子生成分支完整指南（无 Docker 宿主机网关、REST/SSH 沙箱配置、DAG 去重、5 闸验证与复现流程图）** |
+| **[docs/kernel.md](docs/kernel.md)** | **昇腾 AscendC 算子生成指南（REST/SSH 沙箱配置、DAG 去重、架构筛选、L1–L5 分级、5 闸验证与纵向流程图）** |
 | [packages/ascendc-sandbox/README.md](packages/ascendc-sandbox/README.md) | 独立可安装的算子采样与验证沙箱包（供 SFT 生产与 RL 训练共用） |
 | [docs/workflow.md](docs/workflow.md) | 完整运行流程、自建/终端两条线、导出格式与调度规则细节 |
 | [docs/architecture.md](docs/architecture.md) | 模块分工、监督进程调度与每个文件的写入方 |

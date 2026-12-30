@@ -96,8 +96,8 @@ kernel:                         # operator problems imported from a benchmark (`
   agent_timeout_s: 7200         # one solving attempt, builds and runs included
   verifier_timeout_s: 7200      # building the delivered kernel again and measuring it
   target_arch: A2               # target AscendC architecture (e.g. A2)
-  screen_enabled: true          # pre-screen candidate cases before judging (rejects trivially bad kernels early)
-  screen_max_tokens: 2048       # token cap for the screening judge call
+  screen_enabled: true          # architecture screening only. Imports still fill missing L1–L5 labels.
+  screen_max_tokens: 2048       # per-call reply limit for architecture screening and difficulty grading
   dag_dedup_enabled: true       # local de-dup by reference PyTorch DAG similarity before sampling
   dag_similarity_threshold: 0.85  # keep a candidate only if its DAG similarity is below this
   max_cases: 30                 # max prepared cases per operator

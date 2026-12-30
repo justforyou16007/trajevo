@@ -297,12 +297,22 @@ async def test_import_packages_every_problem_and_hands_each_in(tmp_path, monkeyp
                 "attempts": [{"passed": task.name != "11_Sigmoid"}]}
 
     monkeypatch.setattr("trajevo.production.submit.Submission.submit", submit)
+    seeds = benchmark(tmp_path)
+    report = tmp_path / "conversion.json"
+    report.write_text('[{"seed":"10_Relu","level":"level1"}]', encoding="utf-8")
+    (seeds / "11_Sigmoid.json").write_text(CASES + json.dumps({"difficulty": 2, **json.loads(CASES)}),
+                                           encoding="utf-8")
+    (seeds / "3_LogicalNot.proto.yaml").write_text("difficulty: L3\n", encoding="utf-8")
     result = await kernel.import_tasks(
-        store, settings_, "ops", benchmark(tmp_path), "kernel-base:cann8",
-        skip_screen=True, skip_dag_dedup=True,
+        store, settings_, "ops", seeds, "kernel-base:cann8",
+        skip_screen=True, skip_dag_dedup=True, levels_file=report,
     )
     assert [name for _, name in handed] == ["10_Relu", "11_Sigmoid", "3_LogicalNot"]
     assert result["imported"] == 3
+    assert [(t["level"], t["level_source"]) for t in result["tasks"]] == [
+        ("L1", "levels_file"), ("L2", "cases"), ("L3", "proto"),
+    ]
+    assert not (tmp_path / ".trajevo/kernel_level").exists()
     statuses = {item["operator"]: item["status"] for item in result["tasks"]}
     assert statuses == {"10_Relu": "accepted", "11_Sigmoid": "rejected", "3_LogicalNot": "accepted"}
     refused = [item for item in result["tasks"] if item["operator"] == "11_Sigmoid"][0]
@@ -316,6 +326,62 @@ async def test_import_refuses_a_direction_that_writes_its_own_tasks(tmp_path):
         {"id": "ops", "title": "ops", "brief": "operators", "count": 3}], target=3)
     with pytest.raises(ConfigError, match='give it `"source": "import"`'):
         await kernel.import_tasks(store, settings_, "ops", benchmark(tmp_path), "b:1")
+
+
+async def test_level_directory_is_preserved_through_submission_and_export(tmp_path, monkeypatch):
+    from trajevo.data.export import collect, rl_data, sft_lines
+    from trajevo.production.submit import Submission
+
+    cfg = settings(screen_enabled=False)
+    store = run_at(tmp_path, cfg, directions=[
+        {"id": "ops", "title": "ops", "brief": "operators", "count": 1, "source": "import"}])
+    seeds = benchmark(tmp_path, names=("10_Relu",)).rename(tmp_path / "level4")
+    sub = Submission(store, cfg)
+    Jobs(monkeypatch, sub, {"nop": FAILED, "solver-001": PASSED})
+    monkeypatch.setattr("trajevo.production.submit.Submission", lambda *_: sub)
+    monkeypatch.setattr("trajevo.production.submit.make_record", lambda *args: (
+        {"fingerprint": "test", "segments": [{"kind": "main", "messages": [], "tools": []}]}, []))
+    result = await kernel.import_tasks(store, cfg, "ops", seeds)
+    task = result["tasks"][0]
+    assert task["status"] == "accepted" and task["level_source"] == "directory"
+    records, rollouts, *_ = collect(store, cfg)
+    for item in (records[0], rollouts[0], next(sft_lines(records))):
+        assert item["meta"]["level"] == "L4" and item["meta"]["pass_rate"] == 1.0
+    assert rl_data(store, cfg, [task["revision"]])[0][0]["level"] == "L4"
+
+
+@pytest.mark.parametrize("response", ["not JSON", '{"level":"L6"}', '{"level":"L2"}'])
+async def test_missing_level_requires_valid_evidence_before_packaging(tmp_path, monkeypatch, response):
+    from trajevo.production import kernel_dag
+
+    cfg = settings(screen_enabled=False)
+    store = run_at(tmp_path, cfg, directions=[
+        {"id": "ops", "title": "ops", "brief": "operators", "count": 1, "source": "import"}])
+    seeds = benchmark(tmp_path, names=("10_Relu",))
+
+    async def invalid(*args):
+        return response, False
+
+    monkeypatch.setattr(kernel.kernel_screen, "judge_message", invalid)
+    with pytest.raises(ConfigError, match="difficulty grading failed for 10_Relu"):
+        await kernel.import_tasks(store, cfg, "ops", seeds)
+    assert not (tmp_path / ".trajevo/kernel_level/10_Relu.json").exists()
+    assert not (tmp_path / ".trajevo/kernel_cases/10_Relu").exists()
+    assert not kernel_dag.load_known_dags(tmp_path)
+
+
+async def test_conflicting_seed_levels_are_not_overwritten(tmp_path):
+    cfg = settings(screen_enabled=False)
+    store = run_at(tmp_path, cfg, directions=[
+        {"id": "ops", "title": "ops", "brief": "operators", "count": 1, "source": "import"}])
+    seeds = benchmark(tmp_path, names=("10_Relu",))
+    cases = seeds / "10_Relu.json"
+    original = '{"level":"L2","inputs":[]}\n{"difficulty":3,"inputs":[]}\n'
+    cases.write_text(original, encoding="utf-8")
+    with pytest.raises(ConfigError, match="conflicting levels for 10_Relu"):
+        await kernel.import_tasks(store, cfg, "ops", seeds)
+    assert cases.read_text(encoding="utf-8") == original
+    assert not (tmp_path / ".trajevo/kernel_level").exists()
 
 
 async def test_import_refuses_an_unapproved_base_before_writing_anything(tmp_path):

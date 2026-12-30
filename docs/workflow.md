@@ -218,8 +218,10 @@ evidence/evaluations/<revision>/
 有些方向的题不是出出来的，是现成的。算子 benchmark 已经有上千道题，运行的价值在于解它们的轨迹，而不是题本身。这样的方向在 `plan.json` 里写 `"source": "import"`：它**不派出题会话**（下个版本会给它自己的 build 和 derive 派单），题由 `trajevo import` 从种子目录机械地打包进来。
 
 ```bash
-trajevo import <run> <direction> --from <种子算子目录> [--image <kernel 基础镜像>] [--only 10_Relu,13_Elu] [--limit N]
+trajevo import <run> <direction> --from <种子算子目录> [--image <kernel 基础镜像>] [--only 10_Relu,13_Elu] [--limit N] [--levels-file <分级报告.json>]
 ```
+
+在构造测试集前，宿主机依次完成 DAG 去重、1.5 架构筛选和 [1.6 算子难度分级](kernel.md#16-算子难度分级)。已有 L1–L5 标签的算子直接沿用原等级，缺级的算子先查项目缓存，未命中时由 `judge` 按分级技能判定。导出时可同时查看算子复杂度 `meta.level` 和模型通过率 `meta.pass_rate`。`--screen-only` 在架构筛选后返回，`--skip-screen` 只跳过架构筛选。
 
 种子目录里一道题是并排的两个文件：`<id>_<Name>.py`（PyTorch 参考实现，`Model` 和 `get_input_groups()` 定义了这个算子要做什么）和 `<id>_<Name>.json`（要支持的 shape 和 dtype）。导入阶段会按 CANN Bench 规则扩展出 1D～5D 非对齐尾块（自动保留 `chunk(k)` 等整除轴约束）和 7 类值域分布作为完整评测集，固化到 `.trajevo/kernel_cases/<op>/` 随算子复用；公开/私有拆分设置仍保留（`kernel.private_case_ratio`），默认 `0.0` 即私有集比例为 0、全部评测用例放入公开集。每道题打成一个原生 Harbor 任务包，逐个提交，一道题解不出来不影响其余的。
 

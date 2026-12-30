@@ -37,7 +37,7 @@ from filelock import FileLock
 
 from trajevo.core.config import Config, ConfigError
 from trajevo.core.fsutil import remove_tree, write_json, write_text
-from trajevo.production import kernel_cases, kernel_oneshot, kernel_screen, kernel_skeleton
+from trajevo.production import kernel_cases, kernel_level, kernel_oneshot, kernel_screen, kernel_skeleton
 
 # `<id>_<Name>.py` beside `<id>_<Name>.json`; `<id>_<Name>_all_case.json` is the unreduced case list
 # the benchmark keeps next to the one its reference actually reads.
@@ -60,7 +60,8 @@ class Operator:
     also: tuple[Path, ...] = ()
     absent: tuple[str, ...] = ()
     type: str = DEFAULT_TYPE
-    level: str = ""  # the benchmark level directory the operator came from (`level2`), when known
+    level: str = ""  # static CANN Bench level (L1–L5), independent of solver pass rate
+    level_source: str = ""
 
     @property
     def non_compute(self) -> bool:
@@ -100,6 +101,7 @@ def operators(directory: Path) -> list[Operator]:
     if not directory.is_dir():
         raise ConfigError(f"{directory} is not a directory of operator problems")
     found = []
+    level = kernel_level.directory_level(directory)
     for reference in sorted(directory.glob("*.py")):
         match = OPERATOR.match(reference.stem)
         cases = reference.with_suffix(".json")
@@ -108,7 +110,7 @@ def operators(directory: Path) -> list[Operator]:
         named = set(NAMED_CASES.findall(reference.read_text(encoding="utf-8", errors="replace")))
         wanted = sorted(named - {cases.name})
         found.append(Operator(name=reference.stem, reference=reference, cases=cases,
-                              type=declared_type(cases), level=directory.name,
+                              type=declared_type(cases), level=level, level_source="directory" if level else "",
                               also=tuple(directory / name for name in wanted if (directory / name).is_file()),
                               absent=tuple(name for name in wanted if not (directory / name).is_file())))
     if not found:
@@ -231,6 +233,7 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
             "source": "benchmark",
             "operator": operator.name,
             "type": operator.type,
+            **({"level": operator.level, "level_source": operator.level_source} if operator.level else {}),
             "target_arch": arch,
             "min_speedup": speedup_gate,
             "image": image,
@@ -343,6 +346,8 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
             shutil.copy2(suite_dir / other.name, tests / "task" / other.name)
         write_text(tests / "task/operator", operator.name + "\n")
         write_text(tests / "task/type", operator.type + "\n")
+        if operator.level:
+            write_text(tests / "task/level", operator.level + "\n")
         # Canonical build/packaging mechanism overlaid by verify.py before compiling. It must use
         # the exact same symbol as the solver workspace scaffold (`kernel_oneshot.op_snake`), not
         # the directory-derived `op_<name>` spelling, or model_new_ascendc.py cannot load the .so.
@@ -450,10 +455,11 @@ async def import_tasks(store, config: Config, direction: str, source: Path, imag
                        only: list[str] | None = None, limit: int | None = None,
                        target_arch: str | None = None, min_speedup: float | None = None,
                        screen_only: bool = False, skip_screen: bool = False,
-                       dag_threshold: float | None = None, skip_dag_dedup: bool = False) -> dict:
+                       dag_threshold: float | None = None, skip_dag_dedup: bool = False,
+                       levels_file: Path | None = None) -> dict:
     """Deduplicate operators by PyTorch reference DAG similarity, screen remaining representatives
-    against the target NPU architecture, prepare each kept operator's bound test suite, write its
-    task package, and submit it."""
+    against the target NPU architecture, fill missing levels, prepare each kept operator's bound
+    test suite, write its task package, and submit it."""
     from trajevo.agents.deployment import ASSETS, Deployment
     from trajevo.production import kernel_dag
     from trajevo.production.library import project_of
@@ -489,10 +495,10 @@ async def import_tasks(store, config: Config, direction: str, source: Path, imag
     project = project_of(store)
 
     should_screen = (config.kernel.screen_enabled and not skip_screen) or screen_only
+    deployment = Deployment(store, config)
     kept_reports: list[dict] = []
     filtered_reports: list[dict] = []
     if should_screen and picked:
-        deployment = Deployment(store, config)
         picked, kept_reports, filtered_reports = await kernel_screen.screen_operators(
             picked, arch, ASSETS, config, deployment, project, speedup_gate,
             dag_dedup=use_dag, dag_threshold=effective_dag_threshold,
@@ -519,6 +525,9 @@ async def import_tasks(store, config: Config, direction: str, source: Path, imag
                             "operators": unusable}} if unusable else {}),
         }
 
+    picked = await kernel_level.assign_levels(
+        picked, ASSETS, config, deployment, project, single=len(every) == 1, levels_file=levels_file,
+    )
     workspace = store.workspace(direction) / "tasks"
     workspace.mkdir(parents=True, exist_ok=True)
     submission = Submission(store, config)
@@ -550,6 +559,7 @@ async def import_tasks(store, config: Config, direction: str, source: Path, imag
         except Exception as exc:  # one broken task must not cancel the rest of the batch
             report = {"status": "unscored", "key": None, "error": f"{type(exc).__name__}: {exc}"}
         return {"operator": operator.name, "type": operator.type,
+                "level": operator.level, "level_source": operator.level_source,
                 "status": report.get("status"), "revision": report.get("key"),
                 "why": trouble(report)}
 

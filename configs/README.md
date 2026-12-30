@@ -42,6 +42,7 @@
 | assignments.tasks_per_session / session_reuse_max_tokens | `tasks_per_session`（默认 2，范围 1..5，同一冻结环境上的 Claude Code 自建线派生会话通过后直接热复用承接下一道派生题的上限）与 `session_reuse_max_tokens`（默认 150000，超过此上下文则停止复用） |
 | desk.review_minutes | 生产中给总控推运行概况的间隔，默认 30 分钟 |
 | review.max_tokens/nearest_originals | 评审回复的输出上限（默认 32000）；给评审看的最相近原题数（默认 3） |
+| kernel.screen_enabled / screen_max_tokens | 前者控制 1.5 架构筛选，默认开启。后者限制架构筛选和 [1.6 算子难度分级](../docs/kernel.md#16-算子难度分级) 各自的单次回复，默认 2048 tokens。分级沿用已有标签，缺级且缓存未命中时使用 `roles.judge` |
 | budget.seconds | 可选的总生产时限，默认不限 |
 | budget.evaluations | 一个运行最多评分的提交数，默认不限 |
 | budget.author_nudges | 派单会话空闲、题还没通过、没有待处理事项时的连续提醒次数，新的提交清零；用完仍空闲则派单结束 |
