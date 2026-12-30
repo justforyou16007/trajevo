@@ -139,39 +139,54 @@ def load(path: Path, name: str, wanted: str):
     return module, found
 
 
-def read_prepared(work: Path) -> list[dict] | None:
-    """Read the prepared test suite entries (`prepared_cases.json`), or fall back to any `.json`
-    case file in `work`."""
-    prepared_file = work / PREPARED
-    targets = [prepared_file] if prepared_file.is_file() else [
+def read_prepared(work: Path, case_file: str | None = None) -> list[dict] | None:
+    """Read the test-suite entries (`prepared_cases.json` by default, or `case_file`), falling
+    back to any `.json` case file in `work`."""
+    named = case_file or PREPARED
+    preferred = work / named
+    targets = [preferred] if preferred.is_file() else [
         c for c in sorted(work.glob("*.json"))
         if not c.name.endswith((".bak", "_all_case.json"))
     ]
     for candidate in targets:
         lines = []
+        parsed = True
         for line in candidate.read_text(encoding="utf-8", errors="replace").splitlines():
             if line.strip():
                 try:
                     lines.append(json.loads(line))
                 except ValueError:
-                    return None
-        if lines:
+                    parsed = False
+                    break
+        if parsed and lines:
             return lines
     return None
 
 
-def unmaterialised_reason(output, expected_device_type: str) -> str | None:
-    """Refuse lazy/meta tensors or outputs left off the accelerator when the reference returned
-    a tensor on the accelerator."""
+def unmaterialised_reason(output, expected_device_type: str, reference=None) -> str | None:
+    """Refuse lazy/meta tensors or outputs whose device does not match the reference contract.
+
+    Normally the reference output lives on the accelerator and so must the candidate output.  A
+    few imported references intentionally return a CPU tensor for some output (e.g. post-processing
+    done on CPU in `model.py`); in that case the candidate is expected to follow the reference
+    output's device for that output rather than being rejected for matching it.
+    """
     import torch
 
+    expected_map = dict(gate.flatten(reference)) if reference is not None else {}
     for where, item in gate.flatten(output):
         if not isinstance(item, torch.Tensor):
             continue
         if getattr(item, "is_meta", False):
             return f"{where}: returned a meta tensor without materialised storage"
-        if item.device.type != expected_device_type:
-            return f"{where}: returned on device {item.device.type!r}, expected {expected_device_type!r}"
+        allowed = expected_device_type
+        expected_item = expected_map.get(where)
+        if isinstance(expected_item, torch.Tensor):
+            expected_type = getattr(getattr(expected_item, "device", None), "type", None)
+            if expected_type and expected_type != expected_device_type:
+                allowed = expected_type
+        if item.device.type != allowed:
+            return f"{where}: returned on device {item.device.type!r}, expected {allowed!r}"
     return None
 
 
@@ -826,7 +841,7 @@ def _perturb_inputs(value, delta: float = 0.01):
     import torch
 
     if isinstance(value, torch.Tensor):
-        if value.is_floating_point() and value.numel() > 0:
+        if (value.is_floating_point() or value.is_complex()) and value.numel() > 0:
             shifted = value.clone()
             finite = torch.isfinite(shifted)
             if bool(finite.any()):
@@ -846,7 +861,7 @@ def _has_floating_tensor(value) -> bool:
     import torch
 
     if isinstance(value, torch.Tensor):
-        return bool(value.is_floating_point() and value.numel() > 0)
+        return bool((value.is_floating_point() or value.is_complex()) and value.numel() > 0)
     if isinstance(value, (list, tuple)):
         return any(_has_floating_tensor(item) for item in value)
     if isinstance(value, dict):
@@ -854,8 +869,55 @@ def _has_floating_tensor(value) -> bool:
     return False
 
 
+def _changed_meaningfully(a, b) -> bool:
+    import torch
+
+    if isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor):
+        if a.shape != b.shape or a.dtype != b.dtype:
+            return True
+        if a.numel() == 0:
+            return False
+        if a.is_complex():
+            return _changed_meaningfully(torch.view_as_real(a), torch.view_as_real(b))
+        if a.is_floating_point():
+            diff = (b - a).abs()
+            max_diff = float(diff.max()) if diff.numel() else 0.0
+            scale = max(float(a.abs().max()) if a.numel() else 0.0, 1.0)
+            return max_diff > 1e-4 * scale
+        return not torch.equal(a, b)
+    return a != b
+
+
+def _cache_violation(expected, expected2, got, got2) -> bool:
+    """True only when the reference reacts to the perturbed input but the candidate output is
+    bit-identical across both inputs (the signature of an output cache / hardcoded constant)."""
+    import torch
+
+    left = gate.flatten(expected)
+    left2 = gate.flatten(expected2)
+    right = gate.flatten(got)
+    right2 = gate.flatten(got2)
+    if not (len(left) == len(left2) == len(right) == len(right2)):
+        return False
+    reference_changed = False
+    candidate_unchanged = True
+    has_floating = False
+    for (_, a), (_, b), (_, c), (_, d) in zip(left, left2, right, right2):
+        if isinstance(a, torch.Tensor):
+            if a.is_complex() or a.is_floating_point():
+                has_floating = True
+            if not torch.equal(c, d):
+                candidate_unchanged = False
+        elif c != d:
+            candidate_unchanged = False
+        if _changed_meaningfully(a, b):
+            reference_changed = True
+    return has_floating and reference_changed and candidate_unchanged
+
+
 def judge(work: Path, operator: str, non_compute: bool = False,
-          min_speedup: float = 0.0, bench_warmup: int = 30, bench_iters: int = 5) -> dict:
+          min_speedup: float = 0.0, bench_warmup: int = 30, bench_iters: int = 5,
+          case_file: str | None = None) -> dict:
     """Load both models, materialise the prepared cases, and judge each one in its own `try`.
 
     Enforces CANN Bench v2 correctness upgrades:
@@ -910,7 +972,7 @@ def judge(work: Path, operator: str, non_compute: bool = False,
     else:
         raw_init = []
 
-    prepared_entries = read_prepared(work)
+    prepared_entries = read_prepared(work, case_file)
     # `groups` comes from `get_input_groups()` reading the full prepared suite beside the reference
     # (`tests/task/<operator>.json`, up to 30 rows), so it must stay 1:1 with `prepared_entries`;
     # a mismatch would mean a hidden case was silently dropped — a defect in judging, not the kernel.
@@ -971,15 +1033,22 @@ def judge(work: Path, operator: str, non_compute: bool = False,
                             "evidence": True, "why": f"candidate raised {type(exc).__name__}: {exc}"})
             continue
 
-        if bad_device := unmaterialised_reason(got, device.type):
+        if bad_device := unmaterialised_reason(got, device.type, reference=expected):
             failed += 1
             results.append({"case": case.index, "origin": case.origin, "status": "failed",
                             "evidence": True, "why": bad_device})
             continue
 
+        # The reference model runs at the task's native dtype (no independent fp64 oracle or
+        # same-precision bench hook exists), so compare in cann-bench's no-native mode rather than
+        # fabricating a degenerate native==golden tensor (which made normal-region ratios
+        # systematically over-strict and broke single-sided Inf saturation).
         outcome = gate.compare(expected, got, non_compute=non_compute)
-        # Step 3 (CANN Bench v2 A3): unconditional fresh-input second trial (+0.01 perturbation)
-        # on passing finite-float cases to catch output caching / hardcoded constant cheating.
+        # Step 3: fresh-input anti-cache probe (+0.01 perturbation).  Aligned with cann-bench,
+        # numerical disagreement on the perturbed input is NOT a correctness failure by itself
+        # (it caused near-zero/rounding-boundary false rejects); this probe only flags the cache
+        # signature: the reference output changes meaningfully while the candidate output is
+        # bit-identical across the two inputs.
         if outcome.passed and outcome.evidence and _has_floating_tensor(case.inputs):
             perturbed = _perturb_inputs(case.inputs, delta=0.01)
             ref2_ok = True
@@ -1009,17 +1078,17 @@ def judge(work: Path, operator: str, non_compute: bool = False,
                                     "evidence": True,
                                     "why": f"trial-2 (perturbed input) candidate raised {type(exc).__name__}: {exc}"})
                     continue
-                if bad_device2 := unmaterialised_reason(got2, device.type):
+                if bad_device2 := unmaterialised_reason(got2, device.type, reference=expected2):
                     failed += 1
                     results.append({"case": case.index, "origin": case.origin, "status": "failed",
                                     "evidence": True, "why": f"trial-2: {bad_device2}"})
                     continue
-                outcome2 = gate.compare(expected2, got2, non_compute=non_compute)
-                if not outcome2.passed:
+                if _cache_violation(expected, expected2, got, got2):
                     failed += 1
                     results.append({"case": case.index, "origin": case.origin, "status": "failed",
                                     "evidence": True,
-                                    "why": f"trial-2 (fresh-input anti-cache check) failed: {outcome2.why}"})
+                                    "why": "trial-2 (fresh-input anti-cache check) failed: "
+                                           "candidate output is unchanged while reference output changed"})
                     continue
 
         if npu_mod is not None and (

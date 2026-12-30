@@ -221,11 +221,11 @@ evidence/evaluations/<revision>/
 trajevo import <run> <direction> --from <种子算子目录> [--image <kernel 基础镜像>] [--only 10_Relu,13_Elu] [--limit N]
 ```
 
-种子目录里一道题是并排的两个文件：`<id>_<Name>.py`（PyTorch 参考实现，`Model` 和 `get_input_groups()` 定义了这个算子要做什么）和 `<id>_<Name>.json`（要支持的 shape 和 dtype）。导入阶段会拆出 3～5 条干净的代表种子作为公开集，同时按 CANN Bench 规则扩展出 1D～5D 非对齐尾块（自动保留 `chunk(k)` 等整除轴约束）和 7 类值域分布作为完整公开+私有评测集，固化到 `.trajevo/kernel_cases/<op>/` 随算子复用；每道题打成一个原生 Harbor 任务包，逐个提交，一道题解不出来不影响其余的。
+种子目录里一道题是并排的两个文件：`<id>_<Name>.py`（PyTorch 参考实现，`Model` 和 `get_input_groups()` 定义了这个算子要做什么）和 `<id>_<Name>.json`（要支持的 shape 和 dtype）。导入阶段会按 CANN Bench 规则扩展出 1D～5D 非对齐尾块（自动保留 `chunk(k)` 等整除轴约束）和 7 类值域分布作为完整评测集，固化到 `.trajevo/kernel_cases/<op>/` 随算子复用；公开/私有拆分设置仍保留（`kernel.private_case_ratio`），默认 `0.0` 即私有集比例为 0、全部评测用例放入公开集。每道题打成一个原生 Harbor 任务包，逐个提交，一道题解不出来不影响其余的。
 
 **agent 跑在环境里面**，也就是那台有卡的机器上，所以它的 Bash 调用就是 `cmake`、`make`、`bash evaluate_ascendc.sh`——和真正写算子的人敲的一样。环境由外部 provider 按镜像起（REST API 要、ssh 连），初始化时清空工作区、装上这次运行记录的那个 Claude Code 版本，并挂载 `cannbot-skills` 与 `ascendc-testcase-design` 技能包。判分脚本随任务包走，所以镜像不用预先准备什么。
 
-参考实现与用例**分公开/私有两份**，是有意的。agent 拿到 `model.py` 和少量公开代表用例（3～5 条），一眼看懂接口契约即可直接进入设计与实现（不再设 Phase 2/Phase 6 自构测试集或精简阶段，提升蒸馏效率）；验证器那份在 `tests/` 下，附带完整的公开+隐藏私有测试集，agent 碰不到——一份它能改的参考等于让它自己定自己的分。
+参考实现与用例**分公开/私有两份**，是有意的。默认 `private_case_ratio=0.0` 时 solver 拿到 `model.py` 和全部公开用例（与 prepared 集一致，上限 30 条），一眼看懂接口契约即可直接进入设计与实现（不再设 Phase 2/Phase 6 自构测试集或精简阶段，提升蒸馏效率）；验证器那份在 `tests/` 下，附带完整的公开+（按比例拆出的）私有测试集，agent 碰不到——一份它能改的参考等于让它自己定自己的分。
 
 ### 这种题跳过什么，不跳过什么
 
@@ -236,7 +236,7 @@ trajevo import <run> <direction> --from <种子算子目录> [--image <kernel �
 
 ### 怎么判
 
-判分分两步：先跑上游 `validate_ascendc_impl.py`（`resources/kernel/eval/`，出处和许可见其中的 `upstream.json`）查实现有没有退化成 torch 兜底——这种实现数值上会完美通过，测它等于教模型糊弄，所以它一票决定要不要往下编译；再跑 `measure.py` + `cases.py` + `compare.py`，从源码重编译并在 NPU 上逐个隐藏 case 独立 `try` 对比，浮点要求 `mean(e) < τ` 且 `max(e) < 10τ`，拒绝空张量混过关。
+判分分两步：先跑上游 `validate_ascendc_impl.py`（`resources/kernel/eval/`，出处和许可见其中的 `upstream.json`）查实现有没有退化成 torch 兜底——这种实现数值上会完美通过，测它等于教模型糊弄，所以它一票决定要不要往下编译；再跑 `measure.py` + `cases.py` + `compare.py`，从源码重编译并在 NPU 上逐个 case 独立 `try` 对比，浮点采用 cann-bench 对齐判定（整体 `MERE < τ` 且 `MARE < 10τ`，失败后走 normal/small/cancel 区域兜底，NaN 位置一致、单侧 Inf 饱和），整数/布尔逐位一致，拒绝空张量混过关。
 
 退化检测读**退出码**不读输出，精度比对由独立进程输出结构化结果；验证器在**另一个新起的环境**里，从收集到的源码**重新编译**。所以 agent 干活时装过什么、留下什么构建产物，都不是被测的对象（`kernel/build` 在产物收集时就被排除）。答案错记 0 分；环境起不来、provider 够不到、判分脚本不在，都不写 reward 而留作未评分——记错了会把基础设施问题写成"agent 写不出 kernel"。
 

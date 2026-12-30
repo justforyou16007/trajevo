@@ -8,10 +8,10 @@ parsing their human-readable output: output may be interleaved or truncated.
     measure.py                    does it compile, and does it compute what the reference does?
 
 The degradation check extends the benchmark's Python AST checks with C++ Host checks
-(`eval/upstream.json`, `eval/LICENSE.ascendopgensft`). The comparison is ours, following CANN Bench
-(arXiv:2607.20518): a bound on the mean relative error and one ten times it on the largest. The
-benchmark's own comparison is left unused because its thresholds were widened by ten to fifty times
-what its documentation states, with nothing recorded about why.
+(`eval/upstream.json`, `eval/LICENSE.ascendopgensft`). The comparison follows `hicann/cann-bench`
+(`utils/compare.py`, `utils/thresholds.py`): overall MERE/MARE bounds plus normal/small-value/
+cancellation region fallbacks, NaN-position matching, one-sided Inf saturation, and strict
+tensor/dtype/contiguous output contracts.
 
 The order matters. An implementation that quietly falls back to torch passes the numbers perfectly
 and teaches a model to cheat, so it is refused before anything is measured.
@@ -247,9 +247,8 @@ def accuracy_settings() -> dict | None:
 def accuracy(work: Path, operator: str, settings: dict) -> tuple[bool, str]:
     """Build the delivery and run the benchmark's accuracy check over it.
 
-    The check is the three-part one the benchmark defines: per-element `allclose` within
-    `atol + rtol*|golden|`, at least 90% of elements inside the bucketed small/normal tolerance,
-    and a mean relative error under the dtype's relative threshold — all three must hold.
+    The check is aligned with hicann/cann-bench: overall MERE < tau and MARE < 10*tau, followed by
+    normal / small-value / cancellation region fallbacks when the overall bound fails.
 
     It rebuilds the kernel from the delivered sources the same way `measure()` does, so a build the
     agent left behind is never what is measured. The verdict is the `Result:` line the check prints;

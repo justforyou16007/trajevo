@@ -3,9 +3,9 @@
 这条分支让 solver 写昇腾 AscendC 算子，产出的是解题轨迹。和别的方向有三处不同，其余完全一样（同一个运行、同一套测评、同一份导出）：
 
 - **采样前先做硬件架构筛选**。在给算子列表生成测试集和申请 NPU 沙箱之前，宿主机先从 `cannbot-skills/ops/npu-arch` 读取目标芯片（默认 `A2`，支持 `A2` / `A3` / `A5` 等）的硬件能力，调用 `judge` 模型逐题审查是否适配当前硬件架构、是否具备自定义 kernel 的加速价值，把不合适的题直接过滤掉并缓存到 `.trajevo/kernel_screen/<arch>/`。
-- **题不是新编算子，测试集在出题准备阶段拆为「少量公开集 + 隐藏私有集」并预置通用 `kernel/` 骨架**。算子本身来自 benchmark，准备任务（`trajevo import`）时挑选 3～5 条干净的代表种子用例作为公开集放进 solver 环境（明确接口与契约、提速蒸馏采样），并**按 `model.py` 自动预初始化 `<op_name>/` 通用工程骨架**（`CMakeLists.txt`、`setup.py`、`utils/torch_kernel_helper.h`、`ops.h`、`register.cpp`、`op_host/`、`op_kernel/`、`model_new_ascendc.py`），让采样 Agent 直接聚焦在算子设计与 kernel 实现上，而不是去翻 CANN 源码或重写构建脚本；同时按 CANN Bench（arXiv:2607.20518）的方法扩展 1D～5D 非对齐尾块 shape（自动保留 `chunk(k)` 等整除轴约束）与 7 类极端值域作为完整评测集，固化到 `.trajevo/kernel_cases/<op>/` 随算子复用；独立判分器在 **公开集 + 私有集** 上全量验收。
+- **题不是新编算子，测试集在出题准备阶段拆为「公开集 + 私有集」并预置通用 `kernel/` 骨架**。算子本身来自 benchmark，准备任务（`trajevo import`）时默认将全部 prepared 用例放进 solver 环境（`kernel.private_case_ratio` 保留公开/私有拆分设置，默认 `0.0` 即私有集比例为 0、全部用例公开），并**按 `model.py` 自动预初始化 `<op_name>/` 通用工程骨架**（`CMakeLists.txt`、`setup.py`、`utils/torch_kernel_helper.h`、`ops.h`、`register.cpp`、`op_host/`、`op_kernel/`、`model_new_ascendc.py`），让采样 Agent 直接聚焦在算子设计与 kernel 实现上，而不是去翻 CANN 源码或重写构建脚本；同时按 CANN Bench（arXiv:2607.20518）的方法扩展 1D～5D 非对齐尾块 shape（自动保留 `chunk(k)` 等整除轴约束）与 7 类极端值域作为完整评测集，固化到 `.trajevo/kernel_cases/<op>/` 随算子复用；独立判分器在 **公开集 + 私有集** 上全量验收。
 - **环境由外部 provider 起**，起在有加速器的机器上，用 REST API 要、用 ssh 连。agent 就在里面干活，所以轨迹里记的是真实的编译与自测命令。
-- **判分结合退化检测、CANN Bench 精度闸与可配置的 `torch.compile` 加速比闸**：退化检测沿用上游 `validate_ascendc_impl.py`；数值比对在 NPU 上跑参考实现与候选 kernel，按每个 case 独立隔离执行，用 `mean(e) < τ` 且 `max(e) < 10τ` 判定并拒绝空张量白送分；全部用例算对后，在所有正常有限值用例上对比 `torch.compile(Model)` 测速，几何平均加速比需大于配置项 `kernel.min_speedup`（默认 `1.2`，支持在 `local.yaml` 中随时调整比例或设为 `0` 关闭，不触发配置指纹冲突，且对已有任务包立即生效；若 `torch.compile` 自身在全部正常用例上都不可用，则按基础设施故障 `exit 2` 处理，不冤枉 solver）。
+- **判分结合退化检测、CANN Bench 精度闸与可配置的 `torch.compile` 加速比闸**：退化检测沿用上游 `validate_ascendc_impl.py`；数值比对在 NPU 上跑参考实现与候选 kernel，按每个 case 独立隔离执行，采用 cann-bench 对齐判定（整体 `MERE < τ` 且 `MARE < 10τ`，失败后按正常域/小值域/相消域兜底；NaN 位置一致、单侧 Inf 饱和到 dtype 最大有限值，拒绝空张量白送分）；全部用例算对后，在所有正常有限值用例上对比 `torch.compile(Model)` 测速，几何平均加速比需大于配置项 `kernel.min_speedup`（默认 `1.2`，支持在 `local.yaml` 中随时调整比例或设为 `0` 关闭，不触发配置指纹冲突，且对已有任务包立即生效；若 `torch.compile` 自身在全部正常用例上都不可用，则按基础设施故障 `exit 2` 处理，不冤枉 solver）。
 - **单主线直写 AscendC + 一轮全检合并脚本**：移除重型 TileLang 中间层分支（裁剪内置技能包中 500+ 个 TileLang / 废弃模板文件），在一级工作流内提供文档速查卡与常用算子快速直写模板，并提供一轮合并验证脚本 `bash eval/verify_local.sh <output_dir>`（默认增量编译，单轮完成 AST 检查 → 增量编译 → CANN Bench 严格精度验证），大幅压缩单算子迭代轮数。
 
 流程中的位置见 [workflow.md](workflow.md) 第 5b 节。
@@ -38,6 +38,7 @@ kernel:
   dag_similarity_threshold: 0.85 # DAG 相似度阈值（≥ 该值视为重复算子跳过，0 表示关闭）
   screen_enabled: true          # 采样前用 judge 模型结合 ops/npu-arch 筛选去重后的代表算子
   max_cases: 30                 # 每个算子的总测试用例上限（公开集 + 私有集合计）
+  private_case_ratio: 0.0       # 私有集比例；默认 0.0 表示公开/私有拆分机制保留但全部用例放入公开集
   min_speedup: 1.2              # 判分器加速比门禁（相对 torch.compile 的几何平均加速比，0 表示关闭）
   bench_warmup: 30              # 测速预热轮数（与 vime-ascendc 单次分组 msprof 保持一致）
   bench_iters: 5                # 正式采集迭代轮数（每轮成对 EVENT_RECORD 取中位数，输入轮换池放在计时外）
@@ -179,7 +180,7 @@ flowchart LR
         A1["1. 校验种子算子<br/>&lt;id&gt;_&lt;Op&gt;.py + .json"]
         A1D["1.2 本地 PyTorch DAG 去重<br/>kernel_dag (相似度 ≥0.85)"]
         A1S["1.5 架构筛选 Agent<br/>ops/npu-arch (默认 A2)"]
-        A2["2. 拆分公开/私有集<br/>public(≤7) + prepared(≤30)"]
+        A2["2. 拆分公开/私有集<br/>public(=prepared≤30，ratio=0) + private"]
         A3["3. 打包任务<br/>tasks/&lt;op&gt;/ (+ speedup.json)"]
         A1 -->|"Operator元信息"| A1D -->|"唯一代表"| A1S -->|"keep=true"| A2 -->|"suite_dir + manifest"| A3
         A1D -.->|"dag_duplicate"| R_FLT["跳过采样"]
@@ -249,7 +250,7 @@ flowchart LR
         P3G["编写 / 修改 kernel/ &amp; model_new_ascendc.py"]
         G1["1. AST 防退化<br/>eval/validate_ascendc_impl.py"]
         G2["2. 编译与初验<br/>.cannbot/skills/.../evaluate_ascendc.sh"]
-        G3["3. CANN Bench 严格精度<br/>eval/verify_cannbench_precision.py"]
+        G3["3. CANN Bench 精度闸<br/>eval/evaluate_ascendc.sh"]
         P3G --> G1 -->|"通过"| G2 -->|"通过"| G3
         G1 -.->|"A 类退化 → 修复"| P3G
         G2 -.->|"A/D 类 → Read debug-and-perf-loop.md"| P3G
@@ -272,8 +273,8 @@ flowchart LR
 | **1. 校验种子** | `kernel.operators()` 检查 `<id>_<Op>.py` 与 `.json` 成对存在、校验引用文件名不缺失、读取顶层 `type`（`compute` / `non_compute`） | `Operator` 元信息与种子文件路径 |
 | **1.2 DAG 去重** | `kernel_dag.dedup_operators()` 本地 AST 提取 PyTorch 参考计算图，归一化等价写法并按图结构相似度（默认 `≥0.85`）毫秒级聚类去重，重复项不发 LLM 请求 | 唯一计算图代表算子 + `dag_duplicate` 清单 |
 | **1.5 架构筛选** | `kernel_screen.screen_operators()` 从 `cannbot-skills/ops/npu-arch` 读取目标芯片（默认 `A2`）规格，结合 `model.py` 与用例摘要调用 `judge` 模型筛除不支持或无加速价值的算子，结果缓存至 `.trajevo/kernel_screen/<arch>/` | 保留算子列表 + `filtered` 过滤清单 |
-| **2. 构造测试集** | `kernel_cases.py` 按 CANN Bench 2 的 7 类用途（`hotspot`/`shape`/`tail`/`dtype`/`attribute`/`boundary`/`throughput`）挑轻量化公开集（上限 7 条）与全量集（上限 30 条，保底大 shape 吞吐、7 类值域与非 512B 对齐尾块），按 `seed_digest` 缓存至 `.trajevo/kernel_cases/<op>/` | `suite_dir`（含公开集与全量集）+ `manifest` |
-| **3. 打包任务** | `kernel.package()` 生成 `task.toml`、`instruction.md`、`environment/`（`model.py` + 公开集 + `eval/{validate_ascendc_impl,verify_cannbench_precision}.py` + 极简 `CLAUDE.md` + `.cannbot/docs/ascendc-dev-workflow/`，零子代理、零 Hook）与 `tests/`（完整参考 + `prepared_cases.json` + `speedup.json` + 判分脚本） | 任务目录 `tasks/<op>/` |
+| **2. 构造测试集** | `kernel_cases.py` 按 CANN Bench 2 的 7 类用途（`hotspot`/`shape`/`tail`/`dtype`/`attribute`/`boundary`/`throughput`）构造全量集（上限 30 条，保底大 shape 吞吐、7 类值域与非 512B 对齐尾块），再按 `kernel.private_case_ratio` 拆分公开/私有（默认 `0.0` 即全部公开），按 `seed_digest` 缓存至 `.trajevo/kernel_cases/<op>/` | `suite_dir`（含公开集与全量集）+ `manifest` |
+| **3. 打包任务** | `kernel.package()` 生成 `task.toml`、`instruction.md`、`environment/`（`model.py` + 公开集 + `eval/{evaluate_ascendc.sh,verification_ascendc.py,msprof_perf_summary.py,validate_ascendc_impl.py}`）与 `tests/`（完整参考 + `prepared_cases.json` + `speedup.json` + 判分脚本） | 任务目录 `tasks/<op>/` |
 | **4～6. 调度与门禁** | `submit.py` 快照任务并跑 `check_task()`（跳过参考解与同运行查重），启动宿主机进程版录屏网关（`gateway_process: true`），经 `slots/harbor` 排队；先跑 `nop` 空操作验证（跳过采样容器，直接用空产物起验证容器确认必得 0 分），再启动 `solver-001`；基础设施报错触发 `retrying()` 重试 | 宿主机网关地址 + `RuntimeConfig` + 任务包 |
 | **7～9. 沙箱 A 采样** | `ascendc_sandbox.KernelSandbox` 调用 `polar.runtime.RemoteSshRuntime`（异步 REST 创建/销毁轮询、失败重建、SSH 断连恢复、脱离终端 `exec`、`ssh -R` 反向隧道保留网关路径前缀，可选 `fast_init` 复用池），清空 `workdir` 与可写 `logs_dir`、下发 `environment/` 与 `.cannbot/skills/`（不装入 `.claude/skills/`）；单主会话按需 `Read` 分级文档完成开发；收集 `model_new_ascendc.py`、`kernel/` 纯源码与 `performance.json` 至 `<logs_dir>/artifacts` 并拉回宿主机，**先释放沙箱 A** | 纯源码与 `performance.json`（拉回 `evaluations/<key>/solver-001/artifacts/` 并归档至 `evidence/submissions/<key>/artifacts/`）+ 网关模型调用日志 |
 | **10～13. 沙箱 B 判分（5 闸）** | 另起干净 NPU 容器（或池中重置槽位），上传 `tests/` 与纯源码至 `<logs_dir>/{tests,artifacts}`；`verify.py` 依次过 5 闸：① 产物非空组装 → ② AST 防退化（含拦截 `torch_npu.*` 与张量比较/按位运算符） → ③ `measure.py` 从零重编译 → ④ `get_input_groups()` 与 `prepared_cases.json` 1:1 校验 + 全量正确性（严检 `torch.Tensor`/dtype + CANN Bench 2 精度表 + `+0.01` 第二组扰动输入防缓存） → ⑤ 单次分组 `msprof --task-time=on`（预热 30 轮 + 计时外输入克隆轮换池 + 5 轮中位数 + 防 API 篡改/零 NPU 任务拦截）对比 `torch.compile(Model)`，几何平均加速比 `> 1.2x`；销毁/归还沙箱 B | `<logs_dir>/verifier/reward.json`（`1`/`0`）+ `reward-details.json`（含加速比明细），同步写入 `evidence/submissions/<key>.json`；基础设施或 `torch.compile` 基线不可用则 `exit 2` 不写 reward |
@@ -282,7 +283,7 @@ flowchart LR
 ### 关键设计约束
 
 1. **两个隔离环境，源码从零重编译**：沙箱 A（采样）与沙箱 B（判分）均由 provider 现起且独占 NPU；验证器只收纯源码并从头编译，杜绝 Agent 环境污染判分。
-2. **公开/私有集分离**：`environment/` 只放最多 7 条覆盖 7 类用途的轻量化公开用例用于快速验证；`tests/task/prepared_cases.json` 放公开 + 私有全量集（上限 30 条）用于最终判分。
+2. **公开/私有集分离**：拆分机制保留，由 `kernel.private_case_ratio` 控制私有集比例；默认 `0.0`，即全部 prepared 用例（上限 30 条）都写入公开用例文件 `environment/<op>.json`，`tests/task/prepared_cases.json` 仍放全量集用于最终判分；将比例设为大于 0 时才把相应比例用例留在隐藏私有集。
 3. **极简 `CLAUDE.md` + 分级本地文档版本隔离（单主会话、零子代理、零 Hook）**：`CLAUDE.md` 只保留角色、一级文档路径和目标目录结构，不向 `.claude/skills/` 注册 20+ 技能描述，避免系统提示词膨胀与绑定技能版本；Agent 按需用工具读取 `.cannbot/docs/` 与 `.cannbot/skills/` 文档，工具返回在训练时被 mask，后续升级算子生成技能不影响已有轨迹。
 4. **判分与基础设施故障严格分界**：
 
@@ -333,13 +334,16 @@ instruction，工作区铺 `CLAUDE.md` / `.cannbot/docs` / `.claude/skills`，�
 探针循环由 solver 自己驱动（它有终端），不是宿主侧的轮次循环——那份上下文累积本来就在 agent
 手里，不需要像单发基线那样用 SEARCH/REPLACE 去模拟。
 
-精度判据（`src/trajevo/resources/kernel/eval/cannbench2/`）：`verification_ascendc.py` 是
-benchmark 的三项判定，**三条同时满足**才算通过：
+精度判据（`src/trajevo/resources/kernel/compare.py` 与 `eval/verification_ascendc.py`，完全对齐
+`hicann/cann-bench` 的 `utils/compare.py` / `utils/thresholds.py`）：
 
-1. **allclose**：每个元素满足 `|actual-golden| <= atol + rtol*|golden|`（零违例）；
-2. **matched_ratio**：落在分桶容差内（小值域用绝对误差、正常值域用相对误差）的元素占比
-   `>= 0.9`；
-3. **MERE**：平均相对误差 `< rel_thr`（按 dtype 取表，fp16 为 2^-10、fp32 为 2^-13）。
+1. 计算 `e_i = |actual-golden| / (|golden| + 1e-7)`；整体通过条件为 `MERE < τ` 且 `MARE < 10τ`
+   （fp16 `2^-10`、bf16 `2^-7`、fp32/fp64 `2^-13`、hifloat32 `2^-11`、fp8 e4m3 `2^-3`、e5m2 `2^-2`）。
+2. 整体未通过时按 cann-bench 区域兜底：正常域（无独立同精度 native 时 `MARE <= 10τ`；有 native
+   时比较 MARE/MERE ratio `<=5` / `<=1.5`）、小值域（`ErrorCount` 比例 `<=2`）、相消域
+   （`ErrorCount` 比例 `<=2`）。
+3. NaN 位置必须完全一致；单侧 Inf 饱和到 dtype 带符号最大有限值；双边 Inf 符号必须一致；
+   输出要求严格 `torch.Tensor`、shape、dtype 与连续布局；整数/布尔逐位一致，空张量不计有效证据。
 
 `verify.py` 的顺序是 退化检测 → **benchmark 精度检查** → `measure.py`。这一步是**前置条件**，
 不是替代：交付要先跑出 `Result: pass`，再进入 TRAJEVO 的扩展用例集与加速比闸。

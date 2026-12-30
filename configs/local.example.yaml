@@ -101,6 +101,7 @@ kernel:                         # operator problems imported from a benchmark (`
   dag_dedup_enabled: true       # local de-dup by reference PyTorch DAG similarity before sampling
   dag_similarity_threshold: 0.85  # keep a candidate only if its DAG similarity is below this
   max_cases: 30                 # max prepared cases per operator
+  private_case_ratio: 0.0       # fraction of prepared cases kept private; 0.0 = all cases public
   min_speedup: 1.2              # delivered kernel must beat the reference by this factor to count as faster
   bench_warmup: 30              # warmup iterations when benchmarking
   bench_iters: 5                # timed iterations when benchmarking

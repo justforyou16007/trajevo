@@ -41,7 +41,7 @@ from filelock import FileLock
 
 from trajevo.core.fsutil import read_json, write_json, write_text
 
-SUITE_FORMAT = 4
+SUITE_FORMAT = 6
 KERNEL_CASES_DIR = Path(".trajevo/kernel_cases")
 PUBLIC_CASE_LIMIT = 7
 MAX_TOTAL_CASES = 30
@@ -110,10 +110,11 @@ def read_seed_rows(paths: list[Path]) -> list[dict]:
     return rows
 
 
-def seed_digest(reference: Path, case_files: list[Path], max_cases: int = MAX_TOTAL_CASES) -> str:
-    """Content digest of the operator's reference, seed case files, and total case budget."""
+def seed_digest(reference: Path, case_files: list[Path], max_cases: int = MAX_TOTAL_CASES,
+                private_ratio: float = 0.0) -> str:
+    """Content digest of the operator's reference, seed case files, case budget and split ratio."""
     hasher = hashlib.sha256()
-    hasher.update(f"format:{SUITE_FORMAT}\nmax_cases:{max_cases}\n".encode())
+    hasher.update(f"format:{SUITE_FORMAT}\nmax_cases:{max_cases}\nprivate_ratio:{private_ratio:.6f}\n".encode())
     for item in [reference, *case_files]:
         hasher.update(item.name.encode("utf-8"))
         hasher.update(b"\0")
@@ -138,7 +139,7 @@ def _attr_signature(row: dict) -> str:
         ]
         return json.dumps(attrs, sort_keys=True, ensure_ascii=False)
     filtered = {k: v for k, v in row.items()
-                if k not in ("case_id", "trajevo_range", "trajevo_note")}
+                if k != "case_id" and not str(k).startswith("trajevo_")}
     return json.dumps(filtered, sort_keys=True, ensure_ascii=False)
 
 
@@ -712,6 +713,41 @@ def _annotate_purposes(rows: list[dict]) -> list[dict]:
     return rows
 
 
+def split_suite_rows(
+    suite_rows: list[dict],
+    seed_public_rows: list[dict],
+    private_ratio: float = 0.0,
+) -> tuple[list[dict], list[dict]]:
+    """Split a prepared suite into the public case file and hidden private remainder.
+
+    `private_ratio` is the fraction of the prepared suite held back from the solver environment.
+    Default `0.0` keeps the split machinery intact while placing every verification case in the
+    public set. Seed-representative rows selected by `select_public_rows` always remain public.
+    """
+    ratio = max(0.0, min(1.0, float(private_ratio)))
+    if ratio <= 0.0 or not suite_rows:
+        return list(suite_rows), []
+    private_target = min(len(suite_rows) - 1, max(1, int(round(len(suite_rows) * ratio))))
+    public_target = max(1, len(suite_rows) - private_target)
+    seed_keys = {_dedup_key(r, "default") for r in seed_public_rows}
+    public_indices: list[int] = []
+    public_set: set[int] = set()
+    for idx, row in enumerate(suite_rows):
+        if row.get("trajevo_range") == "default" and _dedup_key(row, "default") in seed_keys:
+            public_indices.append(idx)
+            public_set.add(idx)
+    for idx in range(len(suite_rows)):
+        if len(public_indices) >= public_target:
+            break
+        if idx not in public_set:
+            public_indices.append(idx)
+            public_set.add(idx)
+    public_indices.sort()
+    public_rows = [suite_rows[idx] for idx in public_indices]
+    private_rows = [row for idx, row in enumerate(suite_rows) if idx not in public_set]
+    return public_rows, private_rows
+
+
 def construct_suite_rows(
     seed_rows: list[dict],
     reference_source: str = "",
@@ -757,20 +793,24 @@ def construct_suite_rows(
 
 def prepare_operator_cases(project_root: Path, operator_name: str, reference: Path,
                            primary_cases: Path, extra_cases: tuple[Path, ...] = (),
-                           max_cases: int = MAX_TOTAL_CASES) -> tuple[Path, dict]:
+                           max_cases: int = MAX_TOTAL_CASES,
+                           private_ratio: float = 0.0) -> tuple[Path, dict]:
     """Ensure the prepared public + private test suite for `operator_name` exists in
     `<project>/.trajevo/kernel_cases/` and return `(suite_dir, manifest)`.
 
-    - `public_cases.json`: 3–5 clean representative seed cases exposed in `environment/` so the
-      solver sees the exact input contract without guessing.
+    - `public_cases.json`: cases exposed in `environment/`. `private_ratio=0.0` (default) keeps
+      every prepared verification case public; a positive ratio holds back that fraction as the
+      hidden private set while preserving the split machinery.
     - `prepared_cases.json` (plus `<op>.json` / `model.json`): full public + private suite
       (capped to at most `max_cases`, default 30: public seeds + prime/unaligned tail-tile cases +
-      CANN Bench value distributions) kept strictly inside `tests/task/` for independent verification.
+      CANN Bench value distributions) kept strictly inside `tests/task/` for independent
+      verification.
     """
+    ratio = max(0.0, min(1.0, float(private_ratio)))
     store_dir = project_root.resolve() / KERNEL_CASES_DIR / operator_name
     manifest_path = store_dir / "manifest.json"
     all_case_files = [primary_cases, *extra_cases]
-    digest = seed_digest(reference, all_case_files, max_cases=max_cases)
+    digest = seed_digest(reference, all_case_files, max_cases=max_cases, private_ratio=ratio)
 
     def _cached_manifest() -> dict | None:
         if not manifest_path.is_file():
@@ -779,8 +819,13 @@ def prepare_operator_cases(project_root: Path, operator_name: str, reference: Pa
             existing = read_json(manifest_path)
         except (OSError, ValueError):
             return None
+        try:
+            cached_ratio = float(existing.get("private_case_ratio", 0.0))
+        except (TypeError, ValueError):
+            cached_ratio = -1.0
         if (existing.get("format") == SUITE_FORMAT
                 and existing.get("seed_digest") == digest
+                and cached_ratio == ratio
                 and (store_dir / "prepared_cases.json").is_file()
                 and (store_dir / "public_cases.json").is_file()):
             return existing
@@ -801,10 +846,11 @@ def prepare_operator_cases(project_root: Path, operator_name: str, reference: Pa
         target_source = extra_cases[0] if len(extra_cases) == 1 else primary_cases
         seed_rows = read_seed_rows([target_source])
         reference_source = reference.read_text(encoding="utf-8", errors="replace")
-        public_rows = select_public_rows(seed_rows, limit=min(PUBLIC_CASE_LIMIT, max_cases))
+        seed_public_rows = select_public_rows(seed_rows, limit=min(PUBLIC_CASE_LIMIT, max_cases))
         suite_rows = construct_suite_rows(
-            seed_rows, reference_source=reference_source, public_rows=public_rows, max_cases=max_cases
+            seed_rows, reference_source=reference_source, public_rows=seed_public_rows, max_cases=max_cases
         )
+        public_rows, private_rows = split_suite_rows(suite_rows, seed_public_rows, ratio)
 
         public_text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in public_rows)
         write_text(store_dir / "public_cases.json", public_text)
@@ -838,7 +884,9 @@ def prepare_operator_cases(project_root: Path, operator_name: str, reference: Pa
             "seed_cases": len(seed_rows),
             "public_cases": len(public_rows),
             "prepared_cases": len(suite_rows),
-            "private_cases": max(0, len(suite_rows) - len(public_rows)),
+            "private_cases": len(private_rows),
+            "private_case_ratio": ratio,
+            "target_source": target_source.name,
             "ranges": sorted({r.get("trajevo_range", "default") for r in suite_rows}),
             "purposes": purpose_counts,
             "public_purposes": sorted(set(public_purposes)),

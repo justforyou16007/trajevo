@@ -16,8 +16,8 @@ description: "昇腾算子测试用例设计与自测验收技能（融合 tilel
    - **黑盒阶段（生成环境 Phase 2 / 出题环境隐藏集构造）**：在未写任何 kernel 代码前，基于算子类别、输入域契约、512B 非对齐质数尾块规则和 CANN Bench 7 类数值分布构造基础与扩展测试集。
    - **白盒阶段（生成环境 Phase 6）**：在 `op_host`（Tiling）和 `op_kernel` 代码落盘后，对照真实源码中的 `tilingKey`、多核余数核（`formerNum` / `tailNum`）、UB 多次循环 vs 单次装入、32B 对齐/非对齐 `DataCopyPad` 分支补齐边界用例。
 3. **两级精度门禁对齐**：
-   - 开发迭代中 `evaluate_tilelang.sh` / `evaluate_ascendc.sh` 负责快速编译安装与初步比对（其内部 `matched_ratio >= 0.9` 较宽松，最多容忍 10% 元素超差，**通过它不代表能通过最终评测**）。
-   - 最终自测验收（以及独立判分器）一律执行 **CANN Bench 严格精度标准**（`scripts/verify_cannbench_precision.py`）：NPU 同精度对照下，浮点满足 `mean(e) < τ` **且** `max(e) < 10τ`，非有限值位置与符号 100% 一致，整型/布尔精确相等，且至少存在 1 个非空有效证据用例。
+   - 开发迭代中 `evaluate_tilelang.sh` / `evaluate_ascendc.sh` 负责本地验证；`evaluate_ascendc.sh` 通过 `verify_cannbench_precision.py` 调用 verifier 同一份 `measure.py`、`cases.py`、`compare.py`，除公开集范围外行为与最终判分一致。
+   - 最终自测验收（以及独立判分器）执行 **cann-bench 对齐精度标准**（`scripts/verify_cannbench_precision.py` 委托 `measure.py`）：参考模型在 native dtype 下运行，浮点整体满足 `MERE < τ` **且** `MARE < 10τ`，失败后按 normal/small/cancel 区域兜底；NaN 位置一致、单侧 Inf 饱和到 dtype 最大有限值、双边 Inf 符号一致；整型/布尔精确相等；同一套值域注入、trial-2 防缓存、设备/证据检查、编排/编译与加速比闸，且至少存在 1 个非空有效证据用例。
 
 ---
 
@@ -36,7 +36,7 @@ description: "昇腾算子测试用例设计与自测验收技能（融合 tilel
 | 空张量派生指南 | [references/empty-tensor-guide.md](references/empty-tensor-guide.md) | 从合法正常用例派生空轴（`shape` 含 `0`），不与 dtype 笛卡尔积膨胀 |
 | 覆盖矩阵 AST 检查器 | `scripts/coverage_check.py` | 校验测试清单的 `COVERAGE_CATEGORY`、`COVERAGE_MANIFEST` / `tags` 与 `COVERAGE_NA` 是否满足强制维度（退出码 0 为通过） |
 | CANN Bench 用例扩展器 | `scripts/expand_cannbench_cases.py` | 将基础 JSONL 用例自动补充质数非对齐尾块（≥50% 512B 非对齐）与 7 类值域分布，并可输出标准 `get_input_groups()` 加载代码 |
-| CANN Bench 严格精度自检 | `scripts/verify_cannbench_precision.py` | 在 NPU 上逐 case 独立隔离运行 `Model` 与 `ModelNew`，按 `mean(e) < τ` 且 `max(e) < 10τ`（或 `--non-compute` 逐位一致）出具有效性判定报告 |
+| CANN Bench 精度自检 | `scripts/verify_cannbench_precision.py` | 委托 verifier 同一份 `measure.py`/`cases.py`/`compare.py`，在 NPU 上逐 case 隔离运行 `Model` 与 `ModelNew`，执行值域注入、cann-bench MERE/MARE + normal/small/cancel 兜底、trial-2 防缓存与加速比闸（或 `--non-compute` 逐位一致） |
 
 ---
 
@@ -115,9 +115,9 @@ description: "昇腾算子测试用例设计与自测验收技能（融合 tilel
 
    # Gate 2: 全量自测集重编译与运行验证（非计算类算子追加 --non-compute）
    ASCENDC_SOC_VERSION=$SOC_VERSION ASCEND_RT_VISIBLE_DEVICES=${npu} \
-       bash .claude/skills/tilelang2ascend-translator/scripts/evaluate_ascendc.sh {output_dir}
+       bash .claude/skills/ascendc-translator/scripts/evaluate_ascendc.sh {output_dir}
 
-   # Gate 3: CANN Bench 严格精度门禁（MERE < τ 且 MARE < 10τ，真实 torch.Tensor 类型校验，两轮扰动防缓存，proved >= 1）
+   # Gate 3: CANN Bench 精度门禁（MERE/MARE + 区域兜底，真实 torch.Tensor 类型/严格 dtype/连续布局校验，两轮扰动防缓存，proved >= 1）
    python3 "$SKILL_DIR/scripts/verify_cannbench_precision.py" {output_dir} --two-trial
    ```
    - 若为纯搬运/类型重解释算子（`non_compute`），Gate 2 与 Gate 3 均追加 `--non-compute`（若算子对输入值域有严格边界约束导致 `+0.01` 越界，可去掉 `--two-trial`）。
@@ -132,10 +132,11 @@ $$e_i = \frac{|\hat{y}_i - y_i|}{|y_i| + 10^{-7}}$$
 
 | 输出类型 | 通过条件 |
 |---------|---------|
-| `float16` | $\text{mean}(e) < 2^{-10}\ (9.766\times 10^{-4})$ **且** $\max(e) < 10\times 2^{-10}\ (9.766\times 10^{-3})$ |
-| `bfloat16` | $\text{mean}(e) < 2^{-7}\ (7.8125\times 10^{-3})$ **且** $\max(e) < 10\times 2^{-7}\ (7.8125\times 10^{-2})$ |
-| `float32` / `float64` | $\text{mean}(e) < 2^{-13}\ (1.221\times 10^{-4})$ **且** $\max(e) < 10\times 2^{-13}\ (1.221\times 10^{-3})$ |
+| `float16` | 整体 $\text{MERE} < 2^{-10}$ 且 $\text{MARE} < 10\times 2^{-10}$；失败后 normal/small/cancel 兜底 |
+| `bfloat16` | 整体 $\text{MERE} < 2^{-7}$ 且 $\text{MARE} < 10\times 2^{-7}$；失败后 normal/small/cancel 兜底 |
+| `float32` / `float64` | 整体 $\text{MERE} < 2^{-13}$ 且 $\text{MARE} < 10\times 2^{-13}$；失败后 normal/small/cancel 兜底 |
+| `hifloat32` / `float8_e4m3fn` / `float8_e5m2` | 阈值分别为 $2^{-11}$ / $2^{-3}$ / $2^{-2}$；同样走区域兜底 |
 | 整数 / `bool` | 逐元素精确一致 |
-| `non_compute` 算子 | 全类型二进制逐位一致（含浮点位模式） |
-| `NaN` / `±Inf` | 出现位置与正负号必须与 NPU 上的 `Model` 100% 一致 |
+| `non_compute` 算子 | 全类型二进制逐位一致（含浮点位模式/NaN payload） |
+| `NaN` / `±Inf` | NaN 位置必须一致；单侧 Inf 饱和到 dtype 带符号最大有限值；双边 Inf 符号必须一致 |
 | 空张量 / 全非有限张量 | 校验设备、dtype 与 shape 一致，但**不计入 `proved` 有效证据数**（必须 `proved >= 1`） |

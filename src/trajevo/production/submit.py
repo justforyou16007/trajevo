@@ -206,11 +206,12 @@ class Submission:
         if track == "harness":
             check = check_harness_task(task, prepared["environment_dir"], index, self.config.leakage)
         else:
-            # An imported problem shows the agent the reference `Model`, the small public subset of
-            # cases (3–5 representative rows so the agent sees the real input contract without
-            # guessing), and the AST degradation check, while `tests/task/` holds the full public +
-            # hidden private suite (`prepared_cases.json`). Public rows overlap with `tests/task/`,
-            # so `tests/task` and `tests/eval/validate_ascendc_impl.py` are declared public_paths.
+            # An imported problem shows the agent the reference `Model`, the public cases (all
+            # prepared rows when `private_case_ratio=0.0` so the agent sees the real input
+            # contract without guessing), and the AST degradation check, while `tests/task/` holds
+            # the full public + (ratio-split) private suite (`prepared_cases.json`). Public rows
+            # overlap with `tests/task/`, so `tests/task` and `tests/eval/validate_ascendc_impl.py`
+            # are declared public_paths.
             public = ("tests/task", "tests/eval/validate_ascendc_impl.py") if (meta or {}).get("imported") else ()
             check = check_task(task, index, self.config.leakage, public_paths=public)
             # The base images it builds on are what its agent sees too, whoever made them.

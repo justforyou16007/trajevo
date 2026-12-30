@@ -1197,7 +1197,8 @@ def _render_op_kernel_cpp(sym: str, camel: str, sig: _OpSig, ordered: list[_Para
     return "\n".join(lines) + "\n"
 
 
-def stage_skeleton_mechanism(target_dir: Path, op_name: str) -> dict[str, object]:
+def stage_skeleton_mechanism(target_dir: Path, op_name: str,
+                             symbol: str | None = None) -> dict[str, object]:
     """Write ONLY the canonical build/packaging mechanism files for the verifier (`tests/task/skeleton/`):
     - `kernel/CMakeLists.txt`
     - `kernel/setup.py`
@@ -1209,7 +1210,7 @@ def stage_skeleton_mechanism(target_dir: Path, op_name: str) -> dict[str, object
       injecting build-time side effects, forcing Debug, or breaking setup.py) cannot alter or bypass
       the verifier's build pipeline.
     """
-    sym = op_symbol(op_name)
+    sym = symbol or op_symbol(op_name)
     files = {
         "kernel/CMakeLists.txt": _render_cmakelists(sym),
         "kernel/setup.py": _render_setup_py(sym),

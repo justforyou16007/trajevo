@@ -311,6 +311,9 @@ class KernelSettings(Settings):
     dag_similarity_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
     # Maximum total verification test cases per operator (public + private combined).
     max_cases: int = Field(default=30, ge=1)
+    # Fraction of the prepared suite kept as the hidden private split. Default 0.0: the public/private
+    # split setting stays in place, but every verification case is exposed in the public case file.
+    private_case_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
     # Performance gate inside the verifier: delivered kernel must beat `torch.compile` by more than
     # this factor (geomean across all normal cases) to score 1. Set to 0 to disable the speedup gate.
     min_speedup: float = Field(default=1.2, ge=0)

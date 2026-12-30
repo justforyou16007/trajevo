@@ -55,18 +55,21 @@ kernel/
 - 布尔输出实际是 uint8 语义 0/1；`bool_t` **不存在**（论文统计 19.8% 的类型错误多源于此）。
 - fp16 表示范围 ±65504：中间累加**必须**用 float（`Cast→float32 → Add/Mul → Cast 回`），否则大 case 溢出。
 
-## 6. 精度验证阈值（NPUKernelBench/cann_bench 统一口径）
+## 6. 精度验证阈值（hicann/cann-bench 对齐口径）
 
-| dtype | atol/rtol | 说明 |
+| dtype | MERE 阈值 τ | 说明 |
 |---|---|---|
-| float16 | 2^-10 (0.0009765625) | tanh 近似 Gelu 与 erf 版本在此阈值下可过 |
-| bfloat16 | 2^-7 | |
-| float32 | 2^-13 | |
+| float16 | 2^-10 (0.0009765625) | 整体还需 MARE < 10τ；失败后走 normal/small/cancel 区域兜底 |
+| bfloat16 | 2^-7 | 同上 |
+| float32 / float64 | 2^-13 | 同上 |
+| hifloat32 / float8_e4m3fn / float8_e5m2 | 2^-11 / 2^-3 / 2^-2 | 同上 |
 | int32/int64/bool | 严格一致 torch.equal | 任何舍入都不允许 |
 
+- NaN 位置必须与参考一致；单侧 Inf 饱和到 dtype 带符号最大有限值，双边 Inf 符号必须一致。
+- 小值域与相消域按 cann-bench `ErrorCount` 比例（`<=2`）兜底；normal 域无独立 native 时要求 `MARE <= 10τ`。
 - `Rsqrt` 硬件精度 ~2^-10 → fp16 越界风险：用 `Sqrt + Reciprocal`（`Sqrt32` 走 fp32 通道更稳）组合替代。
 - tanh 类：`Tanh` 原语存在；Gelu 梯度里的 tanh 手写展开时注意 `Exp(2x)` 溢出。
-- MERE/MARE 计算在 `evaluate_ascendc.sh` 内（comparison 自动）：**别自己写验证逻辑**，跑脚本即可。
+- MERE/MARE 计算在 `evaluate_ascendc.sh` / `verify_cannbench_precision.py` 内：**别自己写验证逻辑**，跑脚本即可。
 
 ## 7. Tiling 设计速查
 

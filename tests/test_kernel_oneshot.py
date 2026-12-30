@@ -218,9 +218,33 @@ def test_oneshot_packaging_stages_the_brief_and_the_precision_gate(tmp_path):
         assert (task / "environment/81_ForeachNeg" / name).is_file(), name
         assert name not in instruction, name
 
-    # `eval_op.py` drives the benchmark's own accuracy check, so that check has to be in the
-    # operator's directory too — without it the tool cannot run.
-    assert (task / "environment/81_ForeachNeg/eval/evaluate_ascendc.sh").is_file()
+    # `eval_op.py` drives the solver-side verification, so it must ship with the same
+    # measure/cases/compare modules the verifier uses (only public_cases.json differs).
+    env_eval = task / "environment/81_ForeachNeg/eval"
+    # The verifier's canonical build mechanism must use the same scaffold symbol as the solver
+    # workspace (`foreach_neg`, not the directory-derived `op_81_ForeachNeg`), otherwise the
+    # verifier builds `<wrong>_ext.so` while model_new_ascendc.py loads `foreach_neg_ext`.
+    for rel in ("kernel/CMakeLists.txt", "kernel/setup.py", "kernel/utils/torch_kernel_helper.h"):
+        assert (task / "tests/task/skeleton" / rel).read_bytes() == (
+            task / "environment/81_ForeachNeg" / rel
+        ).read_bytes(), rel
+    assert (env_eval / "evaluate_ascendc.sh").is_file()
+    for name in ("measure.py", "cases.py", "compare.py", "verify_cannbench_precision.py",
+                 "evaluate_accuracy.sh", "operator_type"):
+        assert (env_eval / name).is_file(), name
+    assert "verify_cannbench_precision.py" in (env_eval / "evaluate_ascendc.sh").read_text(encoding="utf-8")
+    # The solver keeps the same accuracy pre-gate script as the verifier's tests/eval stage.
+    assert (env_eval / "evaluate_accuracy.sh").read_bytes() == (
+        ASSETS / "kernel/eval/evaluate_ascendc.sh"
+    ).read_bytes()
+    assert "_accuracy_gate" in (env_eval / "verify_cannbench_precision.py").read_text(encoding="utf-8")
+    assert (task / "environment/81_ForeachNeg/public_cases.json").is_file()
+    assert (task / "environment/81_ForeachNeg/speedup.json").read_text(encoding="utf-8") == (
+        task / "tests/task/speedup.json"
+    ).read_text(encoding="utf-8")
+    # Byte-for-byte same judge modules as the verifier.
+    for name in ("measure.py", "cases.py", "compare.py"):
+        assert (env_eval / name).read_bytes() == (task / "tests" / name).read_bytes()
 
     # The brief closes the outside as a source of truth: an agent that can read the toolchain will
     # spend a session grepping it instead of writing the operator.

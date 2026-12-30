@@ -214,6 +214,7 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
     suite_dir, manifest = kernel_cases.prepare_operator_cases(
         cache_base, operator.name, operator.reference, operator.cases, operator.also,
         max_cases=settings.kernel.max_cases,
+        private_ratio=settings.kernel.private_case_ratio,
     )
 
     destination.mkdir(parents=True, exist_ok=True)
@@ -236,24 +237,37 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
             "cases_digest": manifest["seed_digest"],
             "public_cases": manifest.get("public_cases", 0),
             "prepared_cases": manifest["prepared_cases"],
+            "private_cases": manifest.get("private_cases", 0),
+            "private_case_ratio": manifest.get("private_case_ratio", 0.0),
         })
 
-        # Agent workspace (`environment/`): reference `model.py` paired with the small public subset
-        # (3–5 clean representative cases under the exact filename(s) `get_input_groups()` opens)
-        # and the AscendOpGenSFT single-session `CLAUDE.md`. Skills (including TrajEvo's
-        # `evaluate_ascendc.sh` verification script) are provisioned into `.claude/skills/` when
-        # the container starts. The full public + hidden private suite stays strictly inside `tests/task/`.
+        # Agent workspace (`environment/`): reference `model.py` paired with the public cases
+        # (`private_case_ratio=0.0` by default keeps every prepared case public) under the exact
+        # filename(s) `get_input_groups()` opens, and the AscendOpGenSFT single-session `CLAUDE.md`.
+        # Skills (including TrajEvo's `evaluate_ascendc.sh` verification script) are provisioned
+        # into `.claude/skills/` when the container starts. Any hidden private split stays strictly
+        # inside `tests/task/`.
+        target_source_name = manifest.get("target_source")
+        case_names = set(operator.case_names())
+
+        def _env_case_source(case_path: Path) -> Path:
+            # Files whose suite was prepared carry the split's public subset; untouched extra case
+            # files are copied verbatim so environment and tests/task stay consistent.
+            if case_path.name == target_source_name or case_path.name in case_names:
+                return suite_dir / "public_cases.json"
+            return suite_dir / case_path.name
+
         shutil.copy2(operator.reference, environment / REFERENCE)
         for name in operator.case_names():
-            shutil.copy2(suite_dir / "public_cases.json", environment / name)
+            shutil.copy2(_env_case_source(Path(name)), environment / name)
         for other in operator.also:
-            shutil.copy2(suite_dir / "public_cases.json", environment / other.name)
+            shutil.copy2(_env_case_source(other), environment / other.name)
 
         op_dir = environment / operator.name
         op_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(operator.reference, op_dir / REFERENCE)
         for name in operator.case_names():
-            shutil.copy2(suite_dir / "public_cases.json", op_dir / name)
+            shutil.copy2(_env_case_source(Path(name)), op_dir / name)
         # Tools that ride along with the operator, for a solver to use or ignore: the compile probe
         # (build, load the extension, print only the distinct diagnostics), the evaluator (run the
         # real judgement and classify the failure instead of handing back a log), and the doc probe
@@ -261,12 +275,36 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
         for script in ("build_probe.py", "build_errors.py", "eval_op.py", "check_docs.py"):
             shutil.copy2(resources / "kernel/scripts" / script, op_dir / script)
         # The benchmark's own accuracy check, so `eval_op.py` has something to drive. This is not a
-        # leak of the verdict: it is the same three-part check the brief already describes as "run
-        # this before delivering", and the verifier still applies the full gate set (degradation,
-        # hidden private cases, speedup) over a from-scratch rebuild.
-        shutil.copytree(resources / "kernel/eval", op_dir / EVAL_DIR)
+        # leak of the verdict: it is the cann-bench aligned gate the brief describes as "run this
+        # before delivering", and the verifier still applies the full gate set (degradation,
+        # hidden private cases when private_ratio > 0, speedup) over a from-scratch rebuild.
+        shutil.copytree(resources / "kernel/eval", op_dir / EVAL_DIR,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        # Solver-side local verification runs the *same* measure.py / cases.py / compare.py as the
+        # verifier (via verify_cannbench_precision.py), and keeps the original accuracy pre-gate
+        # script (verification_ascendc.py) under `evaluate_accuracy.sh`. Only the case scope
+        # differs: the solver reads public_cases.json while the verifier reads prepared_cases.json.
+        shutil.copy2(resources / "kernel/eval/evaluate_ascendc.sh",
+                     op_dir / EVAL_DIR / "evaluate_accuracy.sh")
+        for script in ("measure.py", "cases.py", "compare.py"):
+            shutil.copy2(resources / "kernel" / script, op_dir / EVAL_DIR / script)
+        shutil.copy2(
+            resources / "skills/ascendc-testcase-design/scripts/verify_cannbench_precision.py",
+            op_dir / EVAL_DIR / "verify_cannbench_precision.py",
+        )
+        shutil.copy2(resources / "kernel/eval/evaluate_measure.sh",
+                     op_dir / EVAL_DIR / "evaluate_ascendc.sh")
+        shutil.copy2(suite_dir / "public_cases.json", op_dir / "public_cases.json")
+        write_text(op_dir / EVAL_DIR / "operator_type", operator.type + "\n")
+        speedup_cfg = {
+            "min_speedup": speedup_gate,
+            "warmup": settings.kernel.bench_warmup,
+            "iters": settings.kernel.bench_iters,
+            "baseline": "torch.compile",
+        }
+        write_json(op_dir / "speedup.json", speedup_cfg)
         for other in operator.also:
-            shutil.copy2(suite_dir / "public_cases.json", op_dir / other.name)
+            shutil.copy2(_env_case_source(other), op_dir / other.name)
         # The brief told the solver to name everything `kernel_oneshot.op_snake(...)`, so the
         # workspace it is handed has to be named that too. The default skeleton derives its own
         # symbol from the directory (`op_81_ForeachNeg`), which no delivery written to the brief
@@ -280,14 +318,15 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
         )
         # Written after the workspace exists: the brief quotes the generated `ops.h` and
         # `register.cpp` back to the solver, so the two cannot describe different signatures.
+        # Only the public cases are shown to the solver (never prepared_cases.json / raw seed files,
+        # which contain hidden private rows when private_case_ratio > 0).
         staged_cases = [suite_dir / "public_cases.json"]
         staged_cases += [suite_dir / name for name in operator.case_names()]
         staged_cases += [suite_dir / other.name for other in operator.also]
         write_text(
             staging / "instruction.md",
             kernel_oneshot.brief(operator.name, operator.reference,
-                                 [suite_dir / "prepared_cases.json", operator.cases,
-                                  suite_dir / "public_cases.json"],
+                                 [suite_dir / "public_cases.json"],
                                  staged_cases, level=operator.level, workspace=op_dir),
         )
         shutil.copy2(resources / "kernel/eval/validate_ascendc_impl.py",
@@ -304,21 +343,21 @@ def package(operator: Operator, destination: Path, image: str, resources: Path, 
             shutil.copy2(suite_dir / other.name, tests / "task" / other.name)
         write_text(tests / "task/operator", operator.name + "\n")
         write_text(tests / "task/type", operator.type + "\n")
-        write_json(tests / "task/speedup.json", {
-            "min_speedup": speedup_gate,
-            "warmup": settings.kernel.bench_warmup,
-            "iters": settings.kernel.bench_iters,
-            "baseline": "torch.compile",
-        })
+        # Canonical build/packaging mechanism overlaid by verify.py before compiling. It must use
+        # the exact same symbol as the solver workspace scaffold (`kernel_oneshot.op_snake`), not
+        # the directory-derived `op_<name>` spelling, or model_new_ascendc.py cannot load the .so.
+        kernel_skeleton.stage_skeleton_mechanism(
+            tests / "task/skeleton", operator.name, symbol=kernel_oneshot.op_snake(operator.name),
+        )
+        write_json(tests / "task/speedup.json", speedup_cfg)
 
         for script in ("verify.py", "measure.py", "cases.py", "compare.py"):
             shutil.copy2(resources / "kernel" / script, tests / script)
         shutil.copy2(resources / "kernel/eval/validate_ascendc_impl.py",
                      tests / EVAL_DIR / "validate_ascendc_impl.py")
-        # The benchmark's own accuracy stage: it builds the delivery, runs the three-part
-        # NPU-Benchmark check (per-element allclose, bucketed matched ratio, mean relative
-        # error) and writes `Result: pass|fail`. It is a *precondition* of the remaining gates,
-        # never a replacement for them.
+        # The benchmark's own accuracy stage: it builds the delivery, runs the cann-bench aligned
+        # MERE/MARE + small/cancel/normal fallback check and writes `Result: pass|fail`. It is a
+        # *precondition* of the remaining gates, never a replacement for them.
         for script in ("evaluate_ascendc.sh", "verification_ascendc.py", "msprof_perf_summary.py"):
             shutil.copy2(resources / "kernel/eval" / script, tests / EVAL_DIR / script)
         write_json(tests / "task/accuracy.json", {

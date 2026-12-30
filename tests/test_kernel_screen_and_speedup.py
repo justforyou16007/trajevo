@@ -474,10 +474,23 @@ def test_prepared_suite_capped_at_30_preserving_public_ranges_and_primes(tmp_pat
     cases_file.write_text("".join(json.dumps(r) + "\n" for r in seed_rows), encoding="utf-8")
     suite_dir, manifest = kernel_cases.prepare_operator_cases(tmp_path, "10_BigOp", ref, cases_file)
     assert manifest["prepared_cases"] == 30
-    assert manifest["public_cases"] == 7
-    assert manifest["private_cases"] == 23
+    assert manifest["public_cases"] == 30
+    assert manifest["private_cases"] == 0
+    assert manifest["private_case_ratio"] == 0.0
     assert "purposes" in manifest and "throughput" in manifest["purposes"]
     assert len((suite_dir / "prepared_cases.json").read_text(encoding="utf-8").splitlines()) == 30
+    assert (suite_dir / "public_cases.json").read_text(encoding="utf-8") == (
+        suite_dir / "prepared_cases.json"
+    ).read_text(encoding="utf-8")
+
+    # The private-split setting remains functional when configured above 0%.
+    split_dir, split_manifest = kernel_cases.prepare_operator_cases(
+        tmp_path / "split", "10_BigOp", ref, cases_file, private_ratio=0.2
+    )
+    assert split_manifest["private_cases"] > 0
+    assert split_manifest["public_cases"] + split_manifest["private_cases"] == split_manifest["prepared_cases"]
+    split_public = [json.loads(l) for l in (split_dir / "public_cases.json").read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert 0 < len(split_public) < split_manifest["prepared_cases"]
 
 
 def test_grouped_msprof_csv_parser_and_skills_sync(tmp_path):
@@ -492,8 +505,19 @@ def test_grouped_msprof_csv_parser_and_skills_sync(tmp_path):
     with tarfile.open(ASSETS / "kernel/cannbot/skills.tar.gz", "r:gz") as tf:
         perf_py = tf.extractfile("skills/ascendc-performance-analyzer/script/performance.py").read().decode("utf-8")
         eval_sh = tf.extractfile("skills/ascendc-translator/scripts/evaluate_ascendc.sh").read().decode("utf-8")
+        for name in ("verify_cannbench_precision.py", "measure.py", "cases.py", "compare.py",
+                     "evaluate_accuracy.sh"):
+            assert tf.extractfile(f"skills/ascendc-translator/scripts/{name}") is not None
+        held_measure = tf.extractfile("skills/ascendc-translator/scripts/measure.py").read()
+        held_verify = tf.extractfile("skills/ascendc-translator/scripts/verify_cannbench_precision.py").read()
+        held_accuracy = tf.extractfile("skills/ascendc-translator/scripts/evaluate_accuracy.sh").read()
     assert "WARMUP_DEFAULT" in perf_py
     assert "verify_cannbench_precision.py" in eval_sh
+    assert held_measure == (ASSETS / "kernel/measure.py").read_bytes()
+    assert held_verify == (
+        ASSETS / "skills/ascendc-testcase-design/scripts/verify_cannbench_precision.py"
+    ).read_bytes()
+    assert held_accuracy == (ASSETS / "kernel/eval/evaluate_ascendc.sh").read_bytes()
 
     # 2. Grouped CSV parser splits two cases x two impls (4 blocks = 8 EVENT_RECORD markers)
     fake_torch = types.ModuleType("torch")
@@ -613,6 +637,12 @@ def test_cannbench2_compare_fp8_strict_dtype_and_small_value_guard():
         def detach(self):
             return self
 
+        def cpu(self):
+            return self
+
+        def is_contiguous(self):
+            return True
+
         def contiguous(self):
             return self
 
@@ -634,7 +664,14 @@ def test_cannbench2_compare_fp8_strict_dtype_and_small_value_guard():
             return self
 
         def __sub__(self, other):
+            if isinstance(other, (int, float)):
+                return FakeTensor([a - other for a in self._values], dtype=self.dtype)
             return FakeTensor([a - b for a, b in zip(self._values, other._values)], dtype=self.dtype)
+
+        def __mul__(self, other):
+            if isinstance(other, (int, float)):
+                return FakeTensor([a * other for a in self._values], dtype=self.dtype)
+            return FakeTensor([a * b for a, b in zip(self._values, other._values)], dtype=self.dtype)
 
         def __add__(self, other):
             if isinstance(other, (int, float)):
@@ -650,11 +687,23 @@ def test_cannbench2_compare_fp8_strict_dtype_and_small_value_guard():
         def __le__(self, other):
             return FakeTensor([a <= other for a in self._values], dtype="bool")
 
+        def __gt__(self, other):
+            return FakeTensor([a > other for a in self._values], dtype="bool")
+
+        def __ge__(self, other):
+            return FakeTensor([a >= other for a in self._values], dtype="bool")
+
         def __ne__(self, other):
             return FakeTensor([a != b for a, b in zip(self._values, other._values)], dtype="bool")
 
         def __and__(self, other):
             return FakeTensor([bool(a and b) for a, b in zip(self._values, other._values)], dtype="bool")
+
+        def __or__(self, other):
+            return FakeTensor([bool(a or b) for a, b in zip(self._values, other._values)], dtype="bool")
+
+        def __invert__(self):
+            return FakeTensor([not bool(a) for a in self._values], dtype="bool")
 
         def abs(self):
             return FakeTensor([abs(v) for v in self._values], dtype=self.dtype)
@@ -687,6 +736,8 @@ def test_cannbench2_compare_fp8_strict_dtype_and_small_value_guard():
     fake_torch.isnan = lambda t: FakeTensor([_math.isnan(v) for v in t._values], dtype="bool")
     fake_torch.isinf = lambda t: FakeTensor([_math.isinf(v) for v in t._values], dtype="bool")
     fake_torch.isfinite = lambda t: FakeTensor([_math.isfinite(v) for v in t._values], dtype="bool")
+    fake_torch.sign = lambda t: FakeTensor([0.0 if v == 0 else _math.copysign(1.0, v) for v in t._values], dtype=t.dtype)
+    fake_torch.maximum = lambda a, b: FakeTensor([max(x, y) for x, y in zip(a._values, b._values)], dtype=a.dtype) if isinstance(b, FakeTensor) else FakeTensor([max(x, b) for x in a._values], dtype=a.dtype)
     fake_torch.equal = lambda a, b: a.dtype == b.dtype and a.shape == b.shape and a._values == b._values
     fake_torch.zeros_like = lambda t: FakeTensor([0.0] * len(t._values), dtype=t.dtype)
     fake_torch.where = lambda cond, a, b: FakeTensor(
@@ -711,8 +762,9 @@ def test_cannbench2_compare_fp8_strict_dtype_and_small_value_guard():
         # A2: FP8 E4M3 tolerance = 2^-3 = 0.125 -> 0.05 relative error passes; 0.2 fails
         assert comp.tolerance("fp8_e4m3") == 2.0 ** -3
         assert comp.tolerance("fp8_e5m2") == 2.0 ** -2
-        assert comp.compare_tensor(FakeTensor([1.0, 2.0], "fp8_e4m3"), FakeTensor([1.05, 2.1], "fp8_e4m3"), "out").passed
-        assert not comp.compare_tensor(FakeTensor([1.0, 2.0], "fp8_e4m3"), FakeTensor([1.2, 2.4], "fp8_e4m3"), "out").passed
+        fp8_ref = FakeTensor([1.0, 2.0], "fp8_e4m3")
+        assert comp.compare_tensor(fp8_ref, FakeTensor([1.05, 2.1], "fp8_e4m3"), "out", native=fp8_ref).passed
+        assert not comp.compare_tensor(fp8_ref, FakeTensor([1.2, 2.4], "fp8_e4m3"), "out", native=fp8_ref).passed
 
         # A2: packed FP4 verified as exact uint8 bytes
         assert comp.compare_tensor(FakeTensor([0x12, 0x34], "fp4_x2"), FakeTensor([0x12, 0x34], "fp4_x2"), "out").passed

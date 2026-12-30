@@ -93,10 +93,10 @@ def test_a_package_is_a_native_harbor_task(tmp_path):
     assert not list(task.rglob("Dockerfile"))
 
 
-def test_the_agent_receives_public_subset_only_while_verifier_holds_private_suite(tmp_path):
-    """Public/private split: the agent gets `model.py` plus a small public subset (<=5 clean seed
-    rows) so it sees the exact input contract without guessing, while the verifier holds the full
-    public + hidden private CANN Bench suite (`prepared_cases.json`)."""
+def test_all_prepared_cases_are_public_by_default_with_private_split_retained(tmp_path):
+    """With `private_case_ratio` at its default 0.0, every prepared verification case is placed in
+    the solver-visible public case file; the public/private split mechanism and manifest fields
+    remain in place (`private_cases == 0`), and the verifier still reads `prepared_cases.json`."""
     directory = tmp_path / "level0"
     directory.mkdir()
     (directory / "10_Relu.py").write_text(REFERENCE, encoding="utf-8")
@@ -108,14 +108,14 @@ def test_the_agent_receives_public_subset_only_while_verifier_holds_private_suit
     operator = kernel.operators(directory)[0]
     task = kernel.package(operator, tmp_path / "tasks", "cann:8", ASSETS, settings())
 
-    # Agent workspace gets only the small public subset (<= 5 seed rows, zero private prime/range rows)
+    # Agent workspace gets the complete prepared suite (public ratio = 1 - 0.0) as public cases.
     public_rows = [
         json.loads(line)
         for line in (task / "environment/10_Relu.json").read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    assert 1 <= len(public_rows) <= kernel_cases.PUBLIC_CASE_LIMIT
-    assert all("trajevo_range" not in r for r in public_rows)
+    assert len(public_rows) > kernel_cases.PUBLIC_CASE_LIMIT
+    assert all("trajevo_range" in r for r in public_rows)
     assert not (task / "environment/prepared_cases.json").exists()
     assert (task / "environment/model.json").is_file()
     agent_model = (task / "environment/model.py").read_text(encoding="utf-8")
@@ -134,10 +134,13 @@ def test_the_agent_receives_public_subset_only_while_verifier_holds_private_suit
         for line in (task / "tests/task/prepared_cases.json").read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    assert len(prepared_rows) > len(public_rows)
+    assert prepared_rows == public_rows
     assert {"default", "symmetric_small", "type_boundary", "special_values"} <= {
         r["trajevo_range"] for r in prepared_rows
     }
+    meta = kernel.imported(task)
+    assert meta["public_cases"] == meta["prepared_cases"] == len(prepared_rows)
+    assert meta["private_cases"] == 0 and meta["private_case_ratio"] == 0.0
     assert (task / "tests/task/operator").read_text(encoding="utf-8").strip() == "10_Relu"
     for script in ("verify.py", "measure.py", "cases.py", "compare.py"):
         assert (task / "tests" / script).is_file()
@@ -607,8 +610,8 @@ def test_a_case_file_under_another_name_ships_public_subset_and_full_verifier_su
     task = kernel.package(operator, tmp_path / "tasks", "b:1", ASSETS, settings("b:1"))
     public_shipped = (task / "environment/AngleV2.json").read_text(encoding="utf-8")
     assert "int32" in public_shipped and "float16" not in public_shipped
-    assert len([line for line in public_shipped.splitlines() if line.strip()]) <= kernel_cases.PUBLIC_CASE_LIMIT
     shipped = (task / "tests/task/AngleV2.json").read_text(encoding="utf-8")
+    assert public_shipped == shipped
     assert "int32" in shipped and "float16" not in shipped
 
 

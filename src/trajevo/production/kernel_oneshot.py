@@ -280,7 +280,7 @@ symbol 这类问题 `make` 不报、加载才报），失败时只打印**关键
 出现，说明上一次改法没生效——换思路，回读知识库对应条目，不要重复同一处改动。**
 
 自测精度用 skill 包里的 `evaluate_ascendc.sh`（路径见知识库），它跑的是和最终判分同一套
-三项判据（allclose / matched_ratio / MERE），通过了再交付。
+cann-bench 对齐判据（整体 MERE/MARE + normal/small/cancel 区域兜底），通过了再交付。
 
 ## 信息边界（硬性）
 

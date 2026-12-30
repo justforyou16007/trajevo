@@ -4,8 +4,8 @@
 Why this exists
 ---------------
 `evaluate_ascendc.sh` already runs the exact judgements the verifier grades with, but it answers in
-a few hundred lines of build chatter and a three-metric comparison per case. A solver reading that
-has to re-derive "which case failed, in which of the three ways, and what usually causes it" every
+a few hundred lines of build chatter and a cann-bench MERE/MARE comparison per case. A solver reading that
+has to re-derive "which case failed and what usually causes it" every
 round — and the rounds are where a session's budget goes. The classification is mechanical, so it
 belongs in a tool rather than in the model's context.
 
@@ -13,9 +13,9 @@ This is the part of the pilot's structured-failure feedback that transfers to a 
 terminal: the analysis, not the orchestration. The solver still decides what to change; it no longer
 has to spend a round deciding what went wrong.
 
-It deliberately does *not* judge the speedup gate. Speed is the verifier's business and a correct
-kernel is worth delivering at 0.4x; `speedup` is reported so the brief can offer an optimisation pass,
-never so this tool can fail a delivery over it.
+The solver-side verification delegates to the verifier's `measure.py`, so its correctness, trial-2
+and speedup gate match final judging (only the public case scope differs). Speedup failures are
+reported as their own `SPEEDUP` kind rather than being mixed into precision failures.
 
 Usage (from inside the sandbox, with the operator's directory beside you):
 
@@ -52,7 +52,7 @@ BUILD_ERROR = re.compile(r"(?m)^\s*(?:[^\s:]+\.(?:cpp|h|cc|cxx):\d+:\d*:?\s*(?:e
 # `MERE` follow it on the same line.
 CMP_NUMERIC = re.compile(
     r"case\[(?P<case>\d+)\]:.*?(?P<ok>mismatch|matched)\b.*?allclose_ok(?:=(?P<ac>\w+))?"
-    r".*?matched_ratio=(?P<mr>[0-9.]+).*?MERE=(?P<mere>[0-9.eE+-]+)"
+    r".*?matched_ratio=(?P<mr>[0-9.]+).*?MERE=(?P<mere>[0-9.eE+-]+|n/a)"
 )
 # Integer and bool outputs are compared exactly and reported in their own shape: no
 # `matched_ratio`/`MERE`, but an element-mismatch count. Without this pattern an int case that is
@@ -78,15 +78,25 @@ ADVICE = {
         "检查是否用绝对误差比较接近 0 的结果而没有先 Cast 到 fp32",
         "检查 x*x / 1/x / exp 一类运算是否在 fp16 下先做再升精度",
     ]),
-    "ratio": ("matched_ratio 不达标但 allclose 部分通过", [
+    "ratio": ("cann-bench 正常域 MARE/MERE 仍超阈值", [
         "多半是尾部/非对齐块算错：DataCopyPad 的 blockLen 单位是字节，不是元素",
         "检查最后一个 tile 的边界：取 min(tileSize, remaining) 后是否仍按满 tile 处理",
         "检查多核切分时每核负责的元素区间是否有重叠或遗漏",
     ]),
-    "allclose": ("逐元素 allclose 有违例", [
-        "对比失败 case 的 dtype 分支：fp16/bf16 的路径是否真的走到了",
+    "allclose": ("cann-bench 精度判定未通过", [
+        "对比失败 case 的 dtype 分支：fp16/bf16/fp8 的阈值是否走对",
         "检查归约（sum/max/argmax）的初值和跨核合并是否正确",
         "检查输出写入位置：是否所有核都写到了自己的那一段，没有互相覆盖",
+    ]),
+    "speedup": ("精度通过但加速比低于阈值", [
+        "先确认 correctness 已全部通过；再优化 kernel 的核数切分、tile 大小与双缓冲",
+        "对照 torch.compile 基线，重点排查单核运行、未开双缓冲、重复搬运和过多同步",
+        "检查分组 msprof 计时是否真的包含 NPU 任务（0 NPU task 会被判失败）",
+    ]),
+    "compile": ("编译失败", [
+        "先跑 build_probe.py 看精简后的 文件:行: 错误",
+        "检查 CMakeLists/setup.py 被覆盖的安装包名与符号是否一致",
+        "确认 SOC_VERSION/ASCEND_HOME_PATH 环境与头文件路径正确",
     ]),
     "stub": ("op_kernel 里没有真实计算", [
         "计算主体必须在 op_kernel 的 device 侧完成（TQue/LocalTensor 向量指令/DataCopy）",
@@ -141,6 +151,7 @@ def _run_eval(script: Path, op_dir: Path, non_compute: bool, timeout: float) -> 
     usable = _python_with_torch()
     if usable:
         env["PATH"] = os.path.dirname(usable) + os.pathsep + env.get("PATH", "")
+        env["PYTHON"] = usable
     try:
         done = subprocess.run(argv, cwd=str(op_dir.parent), capture_output=True, text=True,
                               timeout=timeout, env=env)
@@ -197,10 +208,83 @@ def soc_version() -> str:
     return "ascend910b2"
 
 
+def _measure_report(log: str) -> dict | None:
+    """Last JSON report from the measure-delegating solver verification script."""
+    for line in reversed(log.strip().splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            found = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(found, dict) and "passed" in found and any(
+            key in found for key in ("results", "failures", "compiled", "degraded", "reason", "why", "usable")
+        ):
+            return found
+    return None
+
+
+def _classify_report(report: dict, returncode: int = 0) -> tuple[str, list[str]]:
+    if report.get("usable") is False or returncode == 2:
+        reason = report.get("reason") or report.get("why") or (report.get("failures") or ["evaluation could not run"])[0]
+        return "error", [f"评测无法运行（基础设施/配置问题）：{str(reason)[:600]}"]
+    if report.get("degraded"):
+        reason = str((report.get("failures") or ["degradation check failed"])[0])
+        return "stub", [f"退化检测未通过：{reason[:500]}"] + list(ADVICE["stub"][1])
+    if report.get("compiled") is False:
+        build_log = str(report.get("build_log") or "")
+        errors = BUILD_ERROR.findall(build_log)
+        if errors:
+            return "compile", [f"编译错误：{e.strip()}" for e in errors[:5]] + list(ADVICE["compile"][1])
+        lines = [line.strip() for line in build_log.splitlines() if line.strip()]
+        return "compile", ["编译失败：" + " | ".join(lines[-5:])[:800]] + list(ADVICE["compile"][1])
+    if report.get("passed"):
+        return "pass", []
+    failures = [str(x) for x in (report.get("failures") or []) if str(x).strip()]
+    results = report.get("results") or []
+    if not failures:
+        failures = [f"case {r.get('case')} ({r.get('origin', 'default')}): {r.get('why', 'failed')}"
+                    for r in results if isinstance(r, dict) and r.get("status") != "passed"]
+    if not failures and report.get("reason"):
+        failures = [str(report["reason"])]
+    if not failures and report.get("why"):
+        failures = [str(report["why"])]
+    if failures and any(text in failures[0] for text in ("NPU device is not available", "task directory not found",
+                                                         "case metadata file not found")):
+        return "error", [f"评测无法运行：{failures[0][:600]}"]
+    perf = report.get("performance")
+    if isinstance(perf, dict) and not perf.get("passed", True):
+        return "speedup", [
+            f"（加速比不足）{perf.get('why') or perf.get('geomean_speedup')}"
+        ] + list(ADVICE["speedup"][1])
+    if not failures:
+        return "precision", ["验证未通过，但报告没有给出具体 case 原因"]
+    first = failures[0]
+    if "candidate raised" in first or "Error:" in first:
+        return "runtime", failures[:4]
+    if "NaN" in first:
+        return "precision", [
+            f"（NaN 掩码不一致）{first[:400]}",
+            "检查除零、0/0、log(0)、未初始化读取；饱和/掩码边界是否与参考一致",
+        ]
+    if "small-value" in first or "小值域" in first:
+        return "precision", [f"（小值域精度）{first[:400]}"] + list(ADVICE["tiny"][1])
+    if "trial-2" in first or "anti-cache" in first:
+        return "precision", [f"（防缓存检查）{first[:400]}"] + list(ADVICE["ratio"][1])
+    return "precision", [f"（精度判定未通过）{first[:500]}"] + list(ADVICE["allclose"][1])
+
+
 def classify(log: str, returncode: int) -> tuple[str, list[str]]:
     """Name the failure and say what to check. Returns (kind, must_fix)."""
     if returncode == 124:
         return "timeout", list(ADVICE["timeout"][1])
+
+    report = _measure_report(log)
+    if report is not None:
+        return _classify_report(report, returncode)
+    if returncode == 2:
+        return "error", _runtime_advice(log)
 
     if BUILD_ERROR.search(log):
         errors = BUILD_ERROR.findall(log)
@@ -311,6 +395,35 @@ def summarize(log: str, returncode: int) -> dict:
     kind, must_fix = classify(log, returncode)
     log_file = _save_log(log)
     failed = []
+    report = _measure_report(log)
+    if report is not None:
+        for item in report.get("results") or []:
+            if not isinstance(item, dict) or item.get("status") == "passed":
+                continue
+            failed.append({
+                "case": item.get("case"),
+                "origin": item.get("origin"),
+                "why": str(item.get("why") or item.get("status") or "")[:500],
+            })
+        if not failed:
+            for text in (report.get("failures") or [])[:10]:
+                failed.append({"why": str(text)[:500]})
+        speedup = None
+        perf = report.get("performance")
+        if isinstance(perf, dict):
+            speedup = safe_float(str(perf.get("geomean_speedup")))
+        return {
+            "verdict": "PASS" if kind == "pass" else kind.upper(),
+            "kind": kind,
+            "returncode": returncode,
+            "failed_cases": failed[:10],
+            "must_fix": must_fix,
+            "speedup": speedup,
+            "log_file": log_file,
+            "next": ("交付即可。" if kind == "pass" else
+                     "按 must_fix 逐条改，改完重跑本工具；同一条建议连续两轮还失败就换思路，"
+                     "并回读知识库对应小节。"),
+        }
     for m in CMP_NUMERIC.finditer(log):
         if m.group("ok") != "mismatch":
             continue

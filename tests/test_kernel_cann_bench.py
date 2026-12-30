@@ -129,6 +129,15 @@ def _make_fake_torch() -> types.ModuleType:
         def detach(self) -> "Tensor":
             return self
 
+        def cpu(self) -> "Tensor":
+            return self
+
+        def contiguous(self) -> "Tensor":
+            return self
+
+        def is_contiguous(self) -> bool:
+            return True
+
         def clone(self) -> "Tensor":
             return Tensor(list(self._data), self.shape, self.dtype, self.device.type, self.is_meta)
 
@@ -199,11 +208,20 @@ def _make_fake_torch() -> types.ModuleType:
         def __gt__(self, other):
             return self._bin(other, lambda a, b: a > b, torch.bool)
 
+        def __ge__(self, other):
+            return self._bin(other, lambda a, b: a >= b, torch.bool)
+
         def __ne__(self, other):
             return self._bin(other, lambda a, b: a != b, torch.bool)
 
         def __and__(self, other):
             return self._bin(other, lambda a, b: bool(a) and bool(b), torch.bool)
+
+        def __or__(self, other):
+            return self._bin(other, lambda a, b: bool(a) or bool(b), torch.bool)
+
+        def __invert__(self):
+            return Tensor([not bool(v) for v in self._data], self.shape, torch.bool, self.device.type)
 
         def abs(self) -> "Tensor":
             return Tensor([abs(v) for v in self._data], self.shape, self.dtype, self.device.type)
@@ -263,6 +281,7 @@ def _make_fake_torch() -> types.ModuleType:
     torch.isinf = lambda t: Tensor([isinstance(v, float) and math.isinf(v) for v in t._data], t.shape, torch.bool, t.device.type)
     torch.isfinite = lambda t: Tensor([not (isinstance(v, float) and (math.isnan(v) or math.isinf(v))) for v in t._data], t.shape, torch.bool, t.device.type)
     torch.sign = lambda t: Tensor([0.0 if v == 0 else math.copysign(1.0, v) for v in t._data], t.shape, torch.float32, t.device.type)
+    torch.maximum = lambda a, b: Tensor([max(x, y) for x, y in zip(a._data, b._data)], a.shape, a.dtype, a.device.type) if isinstance(b, Tensor) else Tensor([max(x, b) for x in a._data], a.shape, a.dtype, a.device.type)
 
     def equal(a: Tensor, b: Tensor) -> bool:
         if a.shape != b.shape or a.dtype != b.dtype:
@@ -348,8 +367,8 @@ def test_cann_bench_float_tolerances_check_both_mean_and_max(kernel_modules):
     out = compare.compare(ref, spiky)
     assert not out.passed and "largest" in out.why
 
-    # Max error under 10 * tau, but mean error exceeds tau across all elements: rejected
-    drifted = torch.tensor([1.0 + 2e-4] * 100, dtype=torch.float32)
+    # Both mean and largest exceed the dtype bounds across all elements: rejected
+    drifted = torch.tensor([1.0 + 2e-3] * 100, dtype=torch.float32)
     out2 = compare.compare(ref, drifted)
     assert not out2.passed and "mean relative error" in out2.why
 
@@ -586,7 +605,8 @@ def test_skill_verify_runs_reference_with_grad_and_candidate_without_grad(
 
 def test_skill_verify_cannbench_precision_matches_strict_gate(tmp_path, kernel_modules, monkeypatch, capsys):
     """The solver self-test script (`ascendc-testcase-design/scripts/verify_cannbench_precision.py`)
-    enforces the exact same CANN Bench MERE/MARE and non-empty-evidence gate as the hidden verifier."""
+    delegates to the verifier's measure.py/cases.py/compare.py, so its accuracy, range
+    materialisation, trial-2 and evidence gate are identical to the hidden verifier."""
     import json
 
     skill_script = (
@@ -631,7 +651,8 @@ def test_skill_verify_cannbench_precision_matches_strict_gate(tmp_path, kernel_m
     monkeypatch.setattr(sys, "argv", ["verify_cannbench_precision.py", str(tmp_path), "--cpu"])
     assert self_verify.main() == 1
     fail_report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
-    assert fail_report["passed"] is False and "MARE=" in fail_report["failures"][0]
+    assert fail_report["passed"] is False
+    assert "mean relative error" in fail_report["failures"][0] and "largest" in fail_report["failures"][0]
 
     # 3) Tensor subclass (FakeTensor / lazy wrapper) is rejected by strict `type(cand) is torch.Tensor`
     (tmp_path / "model_new_ascendc.py").write_text(
@@ -646,7 +667,7 @@ def test_skill_verify_cannbench_precision_matches_strict_gate(tmp_path, kernel_m
     monkeypatch.setattr(sys, "argv", ["verify_cannbench_precision.py", str(tmp_path), "--cpu"])
     assert self_verify.main() == 1
     fake_report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
-    assert fake_report["passed"] is False and "expected exact torch.Tensor" in fake_report["failures"][0]
+    assert fake_report["passed"] is False and "must be exact torch.Tensor" in fake_report["failures"][0]
 
     # 4) `--two-trial` (+0.01 perturbation) catches a kernel that hardcodes/caches trial-1 output
     (tmp_path / "model_new_ascendc.py").write_text(
@@ -660,4 +681,64 @@ def test_skill_verify_cannbench_precision_matches_strict_gate(tmp_path, kernel_m
     assert self_verify.main() == 1
     cached_report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert cached_report["passed"] is False and cached_report["trials"] == 2
-    assert any("trial 2" in msg for msg in cached_report["failures"])
+    assert any("trial-2" in msg for msg in cached_report["failures"])
+
+
+def test_cannbench_small_value_and_cancellation_error_count_fallbacks(kernel_modules):
+    """cann-bench aligned fallbacks: <=2 small-value or cancellation errors pass when the
+    same-precision native baseline has none; >=3 fail."""
+    torch, compare, _, _ = kernel_modules
+
+    # Small-value region: |golden| < 2^-14 for fp32.
+    base_small = torch.tensor([1e-5] * 500 + [1.0] * 500, dtype=torch.float32)
+    cand2 = base_small.clone()
+    cand2[0] = 1e-2
+    cand2[1] = 1e-2
+    assert compare.compare(base_small, cand2).passed
+    cand3 = cand2.clone()
+    cand3[2] = 1e-2
+    assert not compare.compare(base_small, cand3).passed
+
+    # Cancellation region: |golden| = 0.01 in fp16 cancellation band [2^-11, 2^-5),
+    # output near zero (<2^-5).
+    base_cancel = torch.tensor([0.01] * 100, dtype=torch.float16)
+    cancel2 = base_cancel.clone()
+    cancel2[0] = 0.0
+    cancel2[1] = 0.0
+    assert compare.compare(base_cancel, cancel2).passed
+    cancel3 = cancel2.clone()
+    cancel3[2] = 0.0
+    assert not compare.compare(base_cancel, cancel3).passed
+
+
+def test_cannbench_inf_saturation_and_contiguous_and_native_ratio(kernel_modules):
+    torch, compare, _, _ = kernel_modules
+
+    # One-sided Inf saturates to signed max finite and continues comparison.
+    ref = torch.tensor([65504.0, 1.0], dtype=torch.float16)
+    cand_inf = torch.tensor([float("inf"), 1.0], dtype=torch.float16)
+    assert compare.compare(ref, cand_inf).passed
+    assert compare.compare(cand_inf, ref).passed
+
+    # NaN masks must still agree.
+    ref_nan = torch.tensor([float("nan"), 1.0], dtype=torch.float32)
+    cand_finite = torch.tensor([1.0, 1.0], dtype=torch.float32)
+    assert not compare.compare(ref_nan, cand_finite).passed
+
+    # Non-contiguous candidate output is rejected structurally.
+    bad_layout = torch.tensor([1.0, 2.0], dtype=torch.float32)
+    bad_layout.is_contiguous = lambda: False
+    verdict = compare.compare_tensor(torch.tensor([1.0, 2.0], dtype=torch.float32),
+                                     bad_layout, "out")
+    assert not verdict.passed and "non-contiguous" in verdict.reason
+
+    # Normal-region three-way ratio: candidate error / native error <= (5, 1.5).
+    golden = torch.tensor([1.0] * 100, dtype=torch.float32)
+    native = torch.tensor([1.02] * 100, dtype=torch.float32)
+    assert compare.compare(golden, torch.tensor([1.03] * 100, dtype=torch.float32),
+                           native=native).passed
+    assert not compare.compare(golden, torch.tensor([1.04] * 100, dtype=torch.float32),
+                               native=native).passed
+
+    # hifloat32 threshold table aligned with cann-bench.
+    assert compare.tolerance("hifloat32") == 2.0 ** -11

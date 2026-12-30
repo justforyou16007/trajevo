@@ -11,6 +11,7 @@
 
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -199,9 +200,13 @@ def _get_limits(data_type):
         "float16": (2**(-11), 2**(-16), 2**(-10)),
         "bfloat16": (2**(-8), 2**(-16), 2**(-7)),
         "float32": (2**(-14), 2**(-30), 2**(-13)),
+        "float64": (2**(-14), 2**(-30), 2**(-13)),
         "hifloat32": (2**(-12), 2**(-28), 2**(-11)),
         "float8_e4m3": (2**(-4), 2**(-6), 2**(-3)),
+        "float8_e4m3fn": (2**(-4), 2**(-6), 2**(-3)),
+        "float8_e4m3fnuz": (2**(-4), 2**(-6), 2**(-3)),
         "float8_e5m2": (2**(-3), 2**(-5), 2**(-2)),
+        "float8_e5m2fnuz": (2**(-3), 2**(-5), 2**(-2)),
         "fp8_e4m3": (2**(-4), 2**(-6), 2**(-3)),
         "fp8_e5m2": (2**(-3), 2**(-5), 2**(-2)),
     }
@@ -213,14 +218,21 @@ def _get_limits(data_type):
         torch.bfloat16: (2**(-8), 2**(-16), 2**(-7)),
         torch.float32: (2**(-14), 2**(-30), 2**(-13)),
     }
+    if hasattr(torch, "float64"):
+        dtype_limits_map[torch.float64] = (2**(-14), 2**(-30), 2**(-13))
+    hifloat32 = getattr(torch, "hifloat32", None)
+    if hifloat32 is not None:
+        dtype_limits_map[hifloat32] = (2**(-12), 2**(-28), 2**(-11))
 
-    float8_e4m3 = getattr(torch, 'float8_e4m3fn', None) or getattr(torch, 'float8_e4m3', None)
-    if float8_e4m3 is not None:
-        dtype_limits_map[float8_e4m3] = (2**(-4), 2**(-6), 2**(-3))
-
-    float8_e5m2 = getattr(torch, 'float8_e5m2fn', None) or getattr(torch, 'float8_e5m2', None)
-    if float8_e5m2 is not None:
-        dtype_limits_map[float8_e5m2] = (2**(-3), 2**(-5), 2**(-2))
+    for name, limits in (
+        ("float8_e4m3fn", (2**(-4), 2**(-6), 2**(-3))),
+        ("float8_e4m3", (2**(-4), 2**(-6), 2**(-3))),
+        ("float8_e5m2fn", (2**(-3), 2**(-5), 2**(-2))),
+        ("float8_e5m2", (2**(-3), 2**(-5), 2**(-2))),
+    ):
+        dt = getattr(torch, name, None)
+        if dt is not None:
+            dtype_limits_map[dt] = limits
 
     return dtype_limits_map.get(data_type, (2**(-14), 2**(-30), 2**(-13)))
 
@@ -246,6 +258,55 @@ def _get_allclose_tols(data_type):
         torch.float32: ALLCLOSE_TOLS_STR["float32"],
     }
     return dtype_map.get(data_type, ALLCLOSE_DEFAULT_TOLS)
+
+
+# cann-bench cancellation band / dtype max-finite tables
+_CANCEL_THRESHOLDS = {
+    "float16": (2.0 ** -5, 2.0 ** -5),
+    "bfloat16": (2.0 ** -3, 2.0 ** -3),
+    "float32": (2.0 ** -8, 2.0 ** -8),
+    "float64": (2.0 ** -8, 2.0 ** -8),
+    "hifloat32": (2.0 ** -8, 2.0 ** -8),
+    "float8_e4m3": (2.0 ** -1, 2.0 ** -1),
+    "float8_e4m3fn": (2.0 ** -1, 2.0 ** -1),
+    "float8_e5m2": (1.0, 1.0),
+    "fp8_e4m3": (2.0 ** -1, 2.0 ** -1),
+    "fp8_e5m2": (1.0, 1.0),
+}
+_MAX_FINITE_BY_NAME = {
+    "float16": 65504.0,
+    "bfloat16": 3.3895313892515355e38,
+    "float32": 3.4028234663852886e38,
+    "float64": 1.7976931348623157e308,
+    "float8_e4m3": 448.0,
+    "float8_e4m3fn": 448.0,
+    "float8_e5m2": 57344.0,
+    "fp8_e4m3": 448.0,
+    "fp8_e5m2": 57344.0,
+}
+_NORMAL_MARE_RATIO_LIMIT = 5.0
+_NORMAL_MERE_RATIO_LIMIT = 1.5
+
+
+def _dtype_key_name(data_type):
+    if isinstance(data_type, str):
+        return data_type.lower().replace("torch.", "")
+    return str(data_type).replace("torch.", "").lower()
+
+
+def _get_cancel_thresholds(data_type):
+    return _CANCEL_THRESHOLDS.get(_dtype_key_name(data_type), _CANCEL_THRESHOLDS["float32"])
+
+
+def _get_max_finite(data_type):
+    name = _dtype_key_name(data_type)
+    finfo = getattr(torch, "finfo", None)
+    if callable(finfo):
+        try:
+            return float(finfo(data_type).max)
+        except Exception:
+            pass
+    return _MAX_FINITE_BY_NAME.get(name, _MAX_FINITE_BY_NAME["float32"])
 
 
 # ---------------------------------------------------------------------------
@@ -386,45 +447,142 @@ def _compute_benchmark_checks(golden_f, actual_f, params):
 
 
 def _check_accuracy_npu_benchmark(golden, actual, data_type):
-    """执行 NPU Benchmark 精度验证（三项判定：allclose, matched_ratio, MERE）。
+    """执行 cann-bench 对齐的精度判定（整体 MERE/MARE + 正常域/小值域/相消域兜底）。
 
-    Returns:
-        (passed, metrics_dict, message)
+    The reference model runs at the task's native dtype (no independent fp64 oracle or
+    same-precision bench hook exists), so this follows cann-bench's no-native two-way branch for
+    the normal region and treats CPU truncation errors as zero for small/cancel regions.
+    Returns (passed, metrics_dict, message).
     """
-    golden_f = golden.float()
-    actual_f = actual.float()
-
+    golden_fp64 = golden.detach().cpu().to(torch.float64)
+    actual_fp64 = actual.detach().cpu().to(torch.float64)
     sv_thr, sv_err, rel_thr = _get_limits(data_type)
     atol, rtol = _get_allclose_tols(data_type)
+    mare_limit = 10.0 * rel_thr
+    target_dtype = golden.dtype if isinstance(golden.dtype, torch.dtype) else data_type
 
-    params = _CheckParams(sv_thr=sv_thr, sv_err=sv_err, rel_thr=rel_thr, atol=atol, rtol=rtol)
-    d = _compute_benchmark_checks(golden_f, actual_f, params)
+    golden_nan = torch.isnan(golden_fp64)
+    actual_nan = torch.isnan(actual_fp64)
+    fail_msg = ""
+    both_inf = torch.zeros_like(golden_nan)
+    if not torch.equal(golden_nan, actual_nan):
+        fail_msg = (f"NaN mask mismatch: ref={int(golden_nan.sum())}/{golden_fp64.numel()}, "
+                    f"cand={int(actual_nan.sum())}/{actual_fp64.numel()}")
+    else:
+        golden_inf = torch.isinf(golden_fp64)
+        actual_inf = torch.isinf(actual_fp64)
+        both_inf = golden_inf & actual_inf
+        if golden_inf.any() or actual_inf.any():
+            only_golden = golden_inf & ~actual_inf
+            only_actual = actual_inf & ~golden_inf
+            if only_golden.any() or only_actual.any():
+                max_finite = _get_max_finite(target_dtype)
+                if only_actual.any():
+                    actual_fp64 = torch.where(only_actual, torch.sign(actual_fp64) * max_finite, actual_fp64)
+                if only_golden.any():
+                    golden_fp64 = torch.where(only_golden, torch.sign(golden_fp64) * max_finite, golden_fp64)
+            if both_inf.any() and not torch.equal(torch.sign(golden_fp64[both_inf]),
+                                                  torch.sign(actual_fp64[both_inf])):
+                fail_msg = "Inf sign mismatch"
 
-    ratio_ok = d["matched_ratio"] >= REQUIRED_MATCHED_RATIO
-    is_pass = d["allclose_ok"] and ratio_ok and d["mere_ok"]
-
+    total_finite = 0
+    overall_mere = overall_mare = None
+    matched_ratio = 0.0
+    matched_count = 0
+    max_abs_diff = 0.0
+    small_total = small_errors = cancel_total = cancel_errors = 0
+    normal_passed = small_passed = cancel_passed = False
+    passed = False
+    if not fail_msg:
+        abs_diff = (actual_fp64 - golden_fp64).abs()
+        golden_abs = golden_fp64.abs()
+        rel = abs_diff / (golden_abs + 1e-7)
+        # Match cann-bench: exclude matching infinities and fp64 overflow edges where the relative
+        # error itself is non-finite.
+        valid_mask = torch.isfinite(rel) & ~both_inf
+        total_finite = int(valid_mask.sum().item())
+        if total_finite == 0:
+            passed = True
+            overall_mere = overall_mare = 0.0
+            matched_ratio = 1.0
+            normal_passed = small_passed = cancel_passed = True
+        else:
+            valid_rel = rel[valid_mask]
+            overall_mere = float(valid_rel.mean().item())
+            overall_mare = float(valid_rel.max().item())
+            matched_count = int((valid_rel <= rel_thr).sum().item())
+            matched_ratio = matched_count / total_finite
+            max_abs_diff = float(abs_diff[valid_mask].max().item())
+            if overall_mere < rel_thr and overall_mare < mare_limit:
+                passed = True
+                normal_passed = small_passed = cancel_passed = True
+            else:
+                small_mask = (golden_abs < sv_thr) & valid_mask
+                small_total = int(small_mask.sum().item())
+                small_errors = int((small_mask & (abs_diff > sv_err)).sum().item())
+                small_passed = small_total == 0 or small_errors <= 2
+                cancel_boundary, cancel_zero = _get_cancel_thresholds(target_dtype)
+                cancel_mask = ((actual_fp64.abs() < cancel_zero)
+                               & (golden_abs < cancel_boundary)
+                               & (golden_abs >= sv_thr)
+                               & valid_mask)
+                cancel_total = int(cancel_mask.sum().item())
+                cancel_errors = int((cancel_mask & (rel > mare_limit)).sum().item())
+                cancel_passed = cancel_total == 0 or cancel_errors <= 2
+                normal_mask = valid_mask & ~small_mask & ~cancel_mask
+                normal_passed = True
+                if normal_mask.any():
+                    normal_rel = rel[normal_mask]
+                    normal_mere = float(normal_rel.mean().item())
+                    normal_mare = float(normal_rel.max().item())
+                    # cann-bench no-native normal-region branch.
+                    normal_passed = (math.isfinite(normal_mere) and math.isfinite(normal_mare)
+                                     and normal_mare <= mare_limit)
+                passed = normal_passed and small_passed and cancel_passed
+    if fail_msg:
+        msg = (f"mismatch, {fail_msg}, allclose_ok=False, matched_ratio=0.000000, "
+               f"MERE=n/a, MARE=n/a")
+    elif passed:
+        msg = (f"matched, cannbench pass, allclose_ok=True, matched_ratio={matched_ratio:.6f}, "
+               f"MERE={overall_mere:.6g}, MARE={overall_mare:.6g}, "
+               f"small_errors={small_errors}/{small_total}, "
+               f"cancel_errors={cancel_errors}/{cancel_total}, normal={normal_passed}")
+    else:
+        msg = (f"mismatch, cannbench fail, allclose_ok=False, matched_ratio={matched_ratio:.6f}, "
+               f"MERE={overall_mere:.6g} (limit {rel_thr:.3e}), "
+               f"MARE={overall_mare:.6g} (limit {mare_limit:.3e}), "
+               f"small_errors={small_errors}/{small_total}, "
+               f"cancel_errors={cancel_errors}/{cancel_total}, normal={normal_passed}")
     acc = _AccuracyResult(
-        is_pass=is_pass,
-        matched_ratio=d["matched_ratio"],
-        max_abs_diff=d["max_abs_diff"],
-        mere=d["mere"],
+        is_pass=passed,
+        matched_ratio=matched_ratio,
+        max_abs_diff=max_abs_diff,
+        mere=overall_mere,
         rel_thr=rel_thr,
         sv_thr=sv_thr,
         sv_err=sv_err,
         atol=atol,
         rtol=rtol,
-        allclose_violation_count=d["allclose_violation_count"],
-        total_finite=d["total_finite"],
-        matched_count=d["matched_count"],
-        small_count=d["small_count"],
-        normal_count=d["normal_count"],
-        allclose_ok=d["allclose_ok"],
-        ratio_ok=ratio_ok,
-        mere_ok=d["mere_ok"],
+        allclose_violation_count=max(0, total_finite - matched_count),
+        total_finite=total_finite,
+        matched_count=matched_count,
+        small_count=small_total,
+        normal_count=max(0, total_finite - small_total - cancel_total),
+        allclose_ok=bool(normal_passed),
+        ratio_ok=bool(cancel_passed and small_passed),
+        mere_ok=bool(overall_mere is not None and overall_mere < rel_thr),
     )
     metrics = _build_accuracy_metrics(acc)
-    msg = _format_accuracy_message(acc)
-    return is_pass, metrics, msg
+    metrics.update({
+        "cannbench_passed": passed,
+        "MARE": overall_mare,
+        "small_value_errors": small_errors,
+        "small_value_passed": small_passed,
+        "cancel_errors": cancel_errors,
+        "cancel_passed": cancel_passed,
+        "normal_passed": normal_passed,
+    })
+    return passed, metrics, msg
 
 
 # ---------------------------------------------------------------------------
@@ -580,10 +738,19 @@ def _find_first_mismatch(lhs, rhs, mismatch_mask):
     return f", first_mismatch(index={first_index}, ref={lhs_val}, cand={rhs_val})"
 
 
+def _fmt_metric(value, spec: str) -> str:
+    return "n/a" if value is None else format(value, spec)
+
+
+def _max_metric(a, b, spec: str) -> str:
+    values = [v for v in (a, b) if v is not None]
+    return format(max(values), spec) if values else "n/a"
+
+
 def _complex_diff_summary(lhs, rhs):
-    """复数差异摘要（使用 NPU Benchmark 三项判定分别评估实部/虚部）。"""
-    passed_r, metrics_r, _msg_r = _check_accuracy_npu_benchmark(rhs.real, lhs.real, rhs.real.dtype)
-    passed_i, metrics_i, _msg_i = _check_accuracy_npu_benchmark(rhs.imag, lhs.imag, rhs.imag.dtype)
+    """复数差异摘要（分别评估实部/虚部）。"""
+    passed_r, metrics_r, _msg_r = _check_accuracy_npu_benchmark(lhs.real, rhs.real, lhs.real.dtype)
+    passed_i, metrics_i, _msg_i = _check_accuracy_npu_benchmark(lhs.imag, rhs.imag, lhs.imag.dtype)
     lhs_fp = torch.view_as_real(lhs).to(torch.float32)
     rhs_fp = torch.view_as_real(rhs).to(torch.float32)
     diff = (lhs_fp - rhs_fp).abs()
@@ -593,19 +760,24 @@ def _complex_diff_summary(lhs, rhs):
     mr_i = metrics_i["matched_ratio"]
     mere_r = metrics_r["MERE"]
     mere_i = metrics_i["MERE"]
-    thr_r = metrics_r["rel_threshold"]
+    mare_r = metrics_r.get("MARE")
+    mare_i = metrics_i.get("MARE")
     return (
         f"dtype(ref={lhs.dtype}, cand={rhs.dtype}), "
         f"max_abs_diff={max_abs:.6g}, mean_abs_diff={mean_abs:.6g}, "
-        f"MR(real={mr_r:.6f}, imag={mr_i:.6f}), "
-        f"MERE(real={mere_r:.6g}, imag={mere_i:.6g}), "
-        f"rel_thr={thr_r:.3e}, "
+        f"allclose_ok={bool(passed_r and passed_i)}, "
+        f"matched_ratio={min(mr_r, mr_i):.6f}, "
+        f"MERE={_max_metric(mere_r, mere_i, '.6g')}, "
+        f"MARE={_max_metric(mare_r, mare_i, '.6g')}, "
+        f"MERE(real={_fmt_metric(mere_r, '.6g')}, imag={_fmt_metric(mere_i, '.6g')}), "
+        f"MARE(real={_fmt_metric(mare_r, '.6g')}, imag={_fmt_metric(mare_i, '.6g')}), "
+        f"rel_thr={metrics_r['rel_threshold']:.3e}, "
         f"passed_real={passed_r}, passed_imag={passed_i}"
     )
 
 
 def _float_diff_summary(lhs, rhs):
-    """浮点差异摘要（使用 NPU Benchmark 三项判定）。"""
+    """浮点差异摘要（使用 cann-bench 对齐判定）。"""
     lhs_fp = torch.nan_to_num(lhs.to(torch.float32))
     rhs_fp = torch.nan_to_num(rhs.to(torch.float32))
     diff = (lhs_fp - rhs_fp).abs()
@@ -613,14 +785,15 @@ def _float_diff_summary(lhs, rhs):
     diff[both_inf_mask] = 0.0
     max_abs = diff.max().item() if diff.numel() else 0.0
     mean_abs = diff.mean().item() if diff.numel() else 0.0
-    passed, metrics, _msg = _check_accuracy_npu_benchmark(rhs, lhs, lhs.dtype)
+    passed, metrics, _msg = _check_accuracy_npu_benchmark(lhs, rhs, lhs.dtype)
     return (
         f"dtype(ref={lhs.dtype}, cand={rhs.dtype}), "
         f"max_abs_diff={max_abs:.6g}, mean_abs_diff={mean_abs:.6g}, "
-        f"matched_ratio={metrics['matched_ratio']:.6f}, "
-        f"MERE={metrics['MERE']:.6g}, "
-        f"rel_thr={metrics['rel_threshold']:.3e}, "
         f"allclose_ok={metrics['checks']['max_error_cap']}, "
+        f"matched_ratio={metrics['matched_ratio']:.6f}, "
+        f"MERE={_fmt_metric(metrics['MERE'], '.6g')}, "
+        f"MARE={_fmt_metric(metrics.get('MARE'), '.6g')}, "
+        f"rel_thr={metrics['rel_threshold']:.3e}, "
         f"passed={passed}"
     )
 
@@ -685,8 +858,12 @@ def _check_nan_inf(lhs, rhs, path):
             f"cand={cand_inf_count}/{rhs.numel()}"
         )
     if ref_inf.any():
-        ref_sign = torch.sign(lhs[ref_inf])
-        cand_sign = torch.sign(rhs[ref_inf])
+        if lhs.is_complex() or rhs.is_complex():
+            ref_sign = torch.sign(torch.view_as_real(lhs)[ref_inf])
+            cand_sign = torch.sign(torch.view_as_real(rhs)[ref_inf])
+        else:
+            ref_sign = torch.sign(lhs[ref_inf])
+            cand_sign = torch.sign(rhs[ref_inf])
         if not torch.equal(ref_sign, cand_sign):
             return False, f"{path}: Inf sign mismatch"
 
@@ -699,53 +876,15 @@ _TensorCmpCtx = namedtuple(
 
 
 def _compare_int_tensors(ctx: _TensorCmpCtx, input_type):
-    """整型输出比较：按 input_type 分流为量化类 / 整数计算类。"""
+    """整型/bool 输出比较：与 compare.py 一致，要求逐位完全一致。"""
     lhs_finite, rhs_finite = ctx.lhs_finite, ctx.rhs_finite
     path = ctx.path
     finite_count, total_numel = ctx.finite_count, ctx.total_numel
-    # input_type == "float" → 量化类 (|diff|<=1)
-    if input_type == "float":
-        diff = (lhs_finite.to(torch.int64) - rhs_finite.to(torch.int64)).abs()
-        violation_count = int((diff > 1).sum().item())
-        if violation_count == 0:
-            return True, (
-                f"{path}: quant matched (fp->int, |diff|<=1, "
-                f"{finite_count}/{total_numel} finite)"
-            )
-        max_diff = int(diff.max().item())
-        violation_idx = torch.where(diff > 1)[0]
-        num_to_show = min(10, len(violation_idx))
-        detail = f", first {num_to_show} quant violations:\n"
-        for i in range(num_to_show):
-            idx = violation_idx[i].item()
-            detail += (
-                f"    [{idx}]: ref={lhs_finite[idx].item()}, "
-                f"cand={rhs_finite[idx].item()}, |diff|={diff[idx].item()}\n"
-            )
-        return False, (
-            f"{path}: quant mismatch (fp->int, |diff|<=1), "
-            f"{violation_count}/{diff.numel()} violations, max_abs_diff={max_diff}"
-            f"{detail}"
-        )
-
-    # 整数计算类：先用 LSB tolerance，否则严格相等
-    tol = INT_LSB_TOLERANCE.get(lhs_finite.dtype) \
-        if lhs_finite.dtype == rhs_finite.dtype else None
-    if tol is not None:
-        diff = (rhs_finite.to(torch.int32) - lhs_finite.to(torch.int32)).abs()
-        max_abs = diff.max().item() if diff.numel() else 0
-        if max_abs <= tol:
-            return True, (
-                f"{path}: int matched within ±{tol} LSB "
-                f"(max_abs_diff={max_abs}, dtype={lhs_finite.dtype}, "
-                f"{finite_count}/{total_numel} finite)"
-            )
-        return False, f"{path}: {_tensor_diff_summary(lhs_finite, rhs_finite)}"
     if torch.equal(lhs_finite, rhs_finite):
         return True, (
             f"{path}: int matched (strict, {finite_count}/{total_numel} finite)"
         )
-    return False, f"{path}: {_tensor_diff_summary(lhs_finite, rhs_finite)}"
+    return False, f"{path}: mismatch, {_tensor_diff_summary(lhs_finite, rhs_finite)}"
 
 
 def _compare_bool_tensors(lhs_finite, rhs_finite, finite_count, total_numel, path):
@@ -754,95 +893,80 @@ def _compare_bool_tensors(lhs_finite, rhs_finite, finite_count, total_numel, pat
         return True, f"{path}: bool matched ({finite_count}/{total_numel} finite)"
     diff_idx = torch.where(lhs_finite != rhs_finite)[0]
     violation_count = int(diff_idx.numel())
+    total = lhs_finite.numel()
+    ratio = (violation_count / total) if total else 0.0
     num_to_show = min(10, violation_count)
     detail = f", first {num_to_show} mismatches:\n"
     for i in range(num_to_show):
         idx = diff_idx[i].item()
         detail += f"    [{idx}]: ref={lhs_finite[idx].item()}, cand={rhs_finite[idx].item()}\n"
     return False, (
-        f"{path}: bool mismatch, {violation_count}/{lhs_finite.numel()} elements differ"
+        f"{path}: bool mismatch, unequal_elements={violation_count}, "
+        f"mismatch_ratio={ratio:.6%}, {violation_count}/{total} elements differ"
         f"{detail}"
     )
 
 
 def _compare_complex_tensors(lhs, rhs, path):
-    """Compare complex tensors: run NPU Benchmark 3 checks on real/imag parts separately."""
-    passed_r, metrics_r, _msg_r = _check_accuracy_npu_benchmark(rhs.real, lhs.real, rhs.real.dtype)
-    passed_i, metrics_i, _msg_i = _check_accuracy_npu_benchmark(rhs.imag, lhs.imag, rhs.imag.dtype)
-    passed = passed_r and passed_i
-    if passed:
-        return True, (
-            f"{path}: matched, "
-            f"MR(real={metrics_r['matched_ratio']:.6f}, imag={metrics_i['matched_ratio']:.6f}), "
-            f"MERE(real={metrics_r['MERE']:.6g}, imag={metrics_i['MERE']:.6g}), "
-            f"allclose_ok(real={metrics_r['checks']['max_error_cap']}, "
-            f"imag={metrics_i['checks']['max_error_cap']})"
-        )
-    return False, f"{path}: {_tensor_diff_summary(lhs, rhs)}"
+    """Compare complex tensors: run cann-bench checks on real/imag parts separately."""
+    passed_r, _metrics_r, msg_r = _check_accuracy_npu_benchmark(lhs.real, rhs.real, lhs.real.dtype)
+    passed_i, _metrics_i, msg_i = _check_accuracy_npu_benchmark(lhs.imag, rhs.imag, lhs.imag.dtype)
+    if passed_r and passed_i:
+        return True, f"{path}: real: {msg_r}; imag: {msg_i}"
+    return False, (
+        f"{path}: mismatch, real: {msg_r}; imag: {msg_i}; "
+        f"{_tensor_diff_summary(lhs, rhs)}"
+    )
 
 
-def _compare_float_tensors(ctx: _TensorCmpCtx, lhs):
-    """Compare float tensors using NPU Benchmark 3 checks."""
-    lhs_finite, rhs_finite = ctx.lhs_finite, ctx.rhs_finite
-    path = ctx.path
-    finite_count, total_numel = ctx.finite_count, ctx.total_numel
-    if rhs_finite.dtype != lhs_finite.dtype:
-        rhs_finite = rhs_finite.to(lhs_finite.dtype)
-    passed, metrics, msg = _check_accuracy_npu_benchmark(rhs_finite, lhs_finite, lhs_finite.dtype)
+def _compare_float_tensors(lhs, rhs, path):
+    """Compare float tensors using the cann-bench aligned accuracy gate."""
+    if rhs.dtype != lhs.dtype:
+        return False, f"{path}: mismatch, dtype mismatch: ref={lhs.dtype}, cand={rhs.dtype}"
+    passed, _metrics, msg = _check_accuracy_npu_benchmark(lhs, rhs, lhs.dtype)
     if passed:
-        return True, f"{path}: matched, {msg} ({finite_count}/{total_numel} finite)"
-    return False, f"{path}: {_tensor_diff_summary(lhs_finite, rhs_finite)}"
+        return True, f"{path}: {msg}"
+    return False, f"{path}: {msg}; {_tensor_diff_summary(lhs, rhs)}"
 
 
 def _compare_tensors(lhs, rhs, path, input_type=None, non_compute=False):
-    """Compare two tensors using NPU Benchmark precision standards.
+    """Compare two tensors using cann-bench aligned precision standards.
 
-    决策矩阵（non_compute=False 时）：
-        | 输出 dtype | 输入类型    | 类别        | 判定                    |
-        |-----------|------------|------------|------------------------|
-        | bool      | 任意        | bool 输出   | torch.equal            |
-        | int       | int        | 整数计算类   | |                                 diff| == 0              |
-        | int       | float      | 量化类      | |                                 diff| <= 1              |
-        | int       | no_tensor  | 整数计算类   | |                                 diff| == 0              |
-        | float     | 任意        | 浮点计算类   | NPU Benchmark 三项判定  |
+    Structural contract matches compare.py: exact torch.Tensor, shape, strict dtype, contiguous
+    layout; bool/int outputs are exact; float outputs use the cann-bench accuracy gate.
     """
+    if type(rhs) is not torch.Tensor:
+        return False, f"{path}: expected exact torch.Tensor, got {type(rhs).__name__}"
     if lhs.shape != rhs.shape:
         return False, f"{path}: shape mismatch: ref={tuple(lhs.shape)}, cand={tuple(rhs.shape)}"
+    if lhs.dtype != rhs.dtype:
+        return False, f"{path}: mismatch, dtype mismatch: ref={lhs.dtype}, cand={rhs.dtype}"
+    contig = getattr(rhs, "is_contiguous", None)
+    if callable(contig):
+        try:
+            if not bool(contig()):
+                return False, f"{path}: mismatch, output memory layout is non-contiguous"
+        except Exception:
+            pass
+    if lhs.numel() == 0:
+        return True, f"{path}: matched (no elements)"
 
-    ok, msg = _check_nan_inf(lhs, rhs, path)
-    if not ok:
-        return False, msg
-
-    # 非计算类：二进制完全一致
     if non_compute:
+        ok, msg = _check_nan_inf(lhs, rhs, path)
+        if not ok:
+            return False, msg
         return _compare_binary_exact(lhs, rhs, path)
 
-    finite_mask = torch.isfinite(lhs) & torch.isfinite(rhs)
-    finite_count = finite_mask.sum().item()
-
-    # 所有元素均为双 NaN 或双 Inf
-    if finite_count == 0:
-        return True, f"{path}: matched (all non-finite)"
-
-    lhs_finite = lhs[finite_mask]
-    rhs_finite = rhs[finite_mask]
-
-    # bool 输出：严格相等
-    if lhs_finite.dtype == torch.bool:
-        return _compare_bool_tensors(lhs_finite, rhs_finite, finite_count, lhs.numel(), path)
-
-    # 输出整型：按 input_type 分流到量化类 / 整数计算类
-    if _is_integer_dtype(lhs_finite.dtype):
-        int_ctx = _TensorCmpCtx(lhs_finite, rhs_finite, path, finite_count, lhs.numel())
-        return _compare_int_tensors(int_ctx, input_type)
-
-    # 复数：实部/虚部分别做 NPU Benchmark 三项判定
     if lhs.is_complex() or rhs.is_complex():
         return _compare_complex_tensors(lhs, rhs, path)
+    if torch.is_floating_point(lhs) or torch.is_floating_point(rhs):
+        return _compare_float_tensors(lhs, rhs, path)
 
-    # 输出浮点（默认）：NPU Benchmark 三项判定
-    float_ctx = _TensorCmpCtx(lhs_finite, rhs_finite, path, finite_count, lhs.numel())
-    return _compare_float_tensors(float_ctx, lhs)
+    if lhs.dtype == torch.bool:
+        return _compare_bool_tensors(lhs, rhs, lhs.numel(), lhs.numel(), path)
+    if torch.equal(lhs, rhs):
+        return True, f"{path}: int matched (strict, {lhs.numel()}/{lhs.numel()} finite)"
+    return False, f"{path}: mismatch, {_tensor_diff_summary(lhs, rhs)}"
 
 
 def _compare_structured(lhs, rhs, compare_leaf, path: str = "output"):
