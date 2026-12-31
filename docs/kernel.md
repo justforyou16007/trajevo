@@ -320,7 +320,9 @@ instruction，工作区铺 `CLAUDE.md` / `.cannbot/docs` / `.claude/skills`，�
   输出 `BUILD_PROBE: OK|FAIL`。脚本随算子目录下发，brief 要求 solver **先探针、再完整评测**。
 - 工作区**不再**铺 `CLAUDE.md` / `.cannbot/docs` / `.claude/skills`。
 
-题面是参考实现的文本**原样保留 + 末尾追加一节编译探针说明**，不删改参考实现原有的任何要求。
+题面保留 benchmark 的 PyTorch 参考源码，并附上编译探针说明。开头的输出契约与末尾的交付要求均
+只要求 solver 输出三个文件，即 `kernel/op_kernel/<op>.cpp`、`kernel/op_host/<op>.cpp` 和
+`model_new_ascendc.py`。工作区已预置 `kernel/ops.h` 和 `kernel/register.cpp`，最终回答无需重复输出。
 探针循环由 solver 自己驱动（它有终端），不是宿主侧的轮次循环——那份上下文累积本来就在 agent
 手里，不需要像单发基线那样用 SEARCH/REPLACE 去模拟。
 
@@ -348,9 +350,8 @@ instruction，工作区铺 `CLAUDE.md` / `.cannbot/docs` / `.claude/skills`，�
 要完全复现纯 benchmark 的判定口径，需同时设 `kernel.min_speedup: 0`（关掉加速比闸）并把
 用例集改回原始 benchmark 用例（当前尚未提供该开关）。
 
-固定住的约束（`tests/test_kernel_oneshot.py`）：brief 与参考实现的题面逐字节一致；
-`ops.h` / `register.cpp` 与参考实现的生成器输出一致；agent 模式打包结果与本模式引入前完全
-相同。
+`tests/test_kernel_oneshot.py` 校验 benchmark 源码原样嵌入题面、两处交付要求与输出清单一致，
+以及题面引用的声明和注册签名与工作区中的脚手架相符。
 
 ## 5. 出问题怎么查
 

@@ -213,21 +213,18 @@ def brief(operator: str, reference: Path, cases: list[Path], public_cases: list[
     knowledge = _knowledge()
     examples = "\n\n".join(_render_examples())
     scaffold_note = _scaffold_note(workspace, operator) if workspace else ""
-    out_files = "\n".join(f"- {key.format(op=snake)}" for key in MODEL_FILE_KEYS)
+    output_files = [key.format(op=snake) for key in MODEL_FILE_KEYS]
+    output_markers = "\n".join(f"===== FILE: {path} =====\n<完整文件内容>" for path in output_files)
+    out_files = "\n".join(f"- {path}" for path in output_files)
     level_text = f"level={level}" if level else "level=?"
 
     return f"""你是华为昇腾 AscendC 资深算子开发工程师（目标硬件 Ascend 910B2）。
 任务：为下面这个算子编写完整的 AscendC 自定义算子实现（torch-extension 工程结构）。
 
 ## 输出契约（严格遵守）
-只输出以下 {len(MODEL_FILE_KEYS)} 个文件，每个文件用标记行包围，标记行外不允许任何其它内容（不许解释、不许总结）：
+只输出以下 {len(output_files)} 个文件，每个文件用标记行包围，标记行外不允许任何其它内容（不许解释、不许总结）：
 
-===== FILE: kernel/op_kernel/{snake}.cpp =====
-<完整文件内容>
-===== FILE: kernel/op_host/{snake}.cpp =====
-<完整文件内容>
-===== FILE: model_new_ascendc.py =====
-<完整文件内容>
+{output_markers}
 
 输出文件清单：
 {out_files}
@@ -258,7 +255,7 @@ bench.py（算子描述：Model 参考实现 + get_inputs 测试生成逻辑）�
 
 ## 要求
 {contract}
-1. 一次生成全部 {len(GEN_FILE_KEYS)} 个文件，直接给最终代码；假设所有输入已 contiguous。
+1. 请按开头的「输出文件清单」一次给出 {len(output_files)} 个文件的完整代码。工作区已提供 `kernel/ops.h` 和 `kernel/register.cpp`，请勿重复输出。假设所有输入已 contiguous。
 2. 覆盖 bench.py 支持的全部 dtype 分支（int64 不支持向量原语→用 Cast/标量方案，布尔输出走 uint8+Cast）。
 3. 精度优先（fp16 阈值 2^-10，中间累加用 float32），其次性能（双缓冲、按 GetCoreNumAiv 切分）。
 4. tail（非对齐尾部）必须处理；DataCopyPad 的 blockLen 单位是字节。
