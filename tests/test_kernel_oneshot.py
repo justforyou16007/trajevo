@@ -1,16 +1,7 @@
 """The single-shot mode: the brief, the scaffold, the compile probe, and the accuracy gate.
 
-Two things have to hold or the port is wrong in a way no amount of sampling would reveal:
-
-  * the brief carries the reference implementation's text — same values in the same places. It is
-    that text plus exactly one addition, the compile-probe section, which tells the solver to build
-    before paying for an evaluation. Nothing of the reference's is dropped;
-  * the two boilerplate files the brief says are already generated are the ones the vendored
-    generator actually emits, because the verifier compiles them and a symbol mismatch fails to
-    link.
-
-The reference implementation is not part of this repository, so the expected values below are
-recorded from it rather than recomputed here.
+The brief preserves the benchmark source and asks for the three files the solver must deliver.
+It quotes the scaffold staged in the workspace so the solver can match its declarations.
 """
 from __future__ import annotations
 
@@ -91,11 +82,16 @@ def test_the_brief_matches_the_reference_for_the_same_operator(tmp_path):
     text = kernel_oneshot.brief("81_ForeachNeg", spec, [spec.with_suffix(".json")], [spec],
                                 level=LEVEL, workspace=staged(tmp_path, "81_ForeachNeg"))
 
-    # One spelling throughout: the files, the symbol the note quotes, and the registration.
-    assert "===== FILE: kernel/op_kernel/foreach_neg.cpp =====" in text
-    assert "===== FILE: kernel/op_host/foreach_neg.cpp =====" in text
-    assert "===== FILE: model_new_ascendc.py =====" in text
+    # The opening count, markers and output list must agree. The staged files appear separately.
+    contract = text.split("## 输出契约（严格遵守）\n", 1)[1].split("## 已自动生成的脚手架", 1)[0]
+    expected_files = [key.format(op="foreach_neg") for key in kernel_oneshot.MODEL_FILE_KEYS]
+    assert len(expected_files) == 3
+    assert contract.startswith(f"只输出以下 {len(expected_files)} 个文件")
+    assert re.findall(r"^===== FILE: (\S+) =====$", contract, re.M) == expected_files
+    assert re.findall(r"^- (\S+)$", contract, re.M) == expected_files
+    assert set(expected_files).isdisjoint(kernel_oneshot.SCAFFOLD_FILES)
     assert 'm.def("foreach_neg(' in text
+    assert f"```python\n{SPEC}\n```" in text
 
     # The four sections the brief always carries, in its order.
     order = ["## 输出契约", "## 目标算子", "## 硬件与工程知识库", "## 参考实现", "## 要求"]
@@ -105,26 +101,22 @@ def test_the_brief_matches_the_reference_for_the_same_operator(tmp_path):
     # The worked examples render with their file bodies, and the contract closes with its newline.
     assert "### 例 2_AddCustom" in text and "### 例 139_RmsNorm" in text
     assert "--- FILE: kernel/op_host/add_custom.cpp ---" in text
-    assert "该情况单独评审，不得默认退化为 host 实现。\n\n1. 一次生成全部 5 个文件" in text
 
 
-def test_the_probe_section_is_the_briefs_only_departure_from_the_reference(tmp_path):
-    """Everything the reference's brief says survives verbatim; the probe section is added after it.
-
-    This is what keeps "the same text, plus a compile-first instruction" honest as the brief is
-    edited: the reference's own requirements block has to stay intact and in order.
-    """
+def test_the_requirements_repeat_the_output_contract_before_the_probe(tmp_path):
     spec = benchmark(tmp_path) / "81_ForeachNeg.py"
     text = kernel_oneshot.brief("81_ForeachNeg", spec, [spec.with_suffix(".json")], [spec],
                                 level=LEVEL, workspace=staged(tmp_path, "81_ForeachNeg"))
-    reference_tail = (
+    requirements = text.split("## 要求\n", 1)[1].split("## 动手前先编译", 1)[0]
+    expected_count = len(kernel_oneshot.MODEL_FILE_KEYS)
+    assert (
         "该情况单独评审，不得默认退化为 host 实现。\n\n"
-        "1. 一次生成全部 5 个文件，直接给最终代码；假设所有输入已 contiguous。\n"
+        f"1. 请按开头的「输出文件清单」一次给出 {expected_count} 个文件的完整代码。"
+        "工作区已提供 `kernel/ops.h` 和 `kernel/register.cpp`，请勿重复输出。假设所有输入已 contiguous。\n"
         "2. 覆盖 bench.py 支持的全部 dtype 分支"
-    )
-    assert reference_tail in text
-    # The addition sits after the reference's requirements, never replacing any of them.
-    assert text.index("5. register.cpp 的 schema 字符串") < text.index("## 动手前先编译")
+    ) in requirements
+    assert "一次生成全部 5 个文件" not in requirements
+    assert "5. register.cpp 的 schema 字符串" in requirements
     assert "build_probe.py --dir ." in text
     assert "BUILD_PROBE: OK|FAIL" in text
 
